@@ -413,6 +413,8 @@ BEGIN SELECT RAISE(ABORT,'invalid pipeline limit wait transition'); END;
 
 `PIPELINE_TABLES` に登録した表すべてに、次を `pipeline::install_schema` で作る（`pipeline_test_cleanup` の epoch・更新規則は §7.1 の独立した保守に従う）。D28 の binding 表も対象とする。
 
+D28 では、表名・全一意制約の衝突条件・epoch 列を 1 つの定数 tuple 配列にまとめ、この配列から表名一覧 `PIPELINE_TABLES` と trigger を作る。別配列との `zip` と、未登録の表を `owner_epoch` に割り当てる fallback は使わない。binding は `accepted_epoch` を明示し、cleanup の epoch 欄は独立した保守を表す `None` とする。schema に存在する pipeline 表の集合との一致と長さも検査し、表の追加で末尾の cleanup の登録が落ちないようにする。
+
 | 規則 | 対象 | 内容 |
 |---|---|---|
 | R-epoch（行の owner） | `pipeline_runs`、`pipeline_steps`、`pipeline_ref_journal`、`pipeline_limit_wait` | INSERT と UPDATE で、`NEW.owner_epoch IS NOT (SELECT epoch FROM runtime_epoch WHERE singleton=1)` なら abort する。**書込み API は、すべての UPDATE で `owner_epoch` に自分の epoch を明示して書く**（変えない列として省略しない）。そのため、引継ぎの後に古い epoch の書き手が行を更新すると、NEW.owner_epoch が古い値になり、trigger だけで拒否される |
@@ -423,7 +425,7 @@ BEGIN SELECT RAISE(ABORT,'invalid pipeline limit wait transition'); END;
 | R-delete | 登録した全表 | `no_delete` |
 | writer guard | 登録した全表 | `writer_<table>_{INSERT,UPDATE,DELETE}`（`rrx_writer_contract_version()<>12`） |
 
-**D28 の binding の挿入**: INSERT trigger は、参照する profile と Task が同じ Goal・Project に属し、`accepted_epoch` が profile の受入 epoch と一致することを検査する。`plan_key` に完全一致する `body.task_scopes` の要素がちょうど 1 つあり、保存する scope の配列と一致することも検査する。key を JSON path に連結せず、`json_each` の key と値を比較する。配列の各要素の型・長さ・glob の妥当性と、Goal 全体の過不足のない対応は §2.5 の受入 API が同じ tx で検査する。行単位の制約だけでは全 Task の被覆を証明しない。
+**D28 の binding の挿入**: INSERT trigger は、参照する profile と Task が同じ Goal・Project に属し、`accepted_epoch` が profile の受入 epoch と一致することを検査する。`plan_key` に完全一致する `body.task_scopes` の要素がちょうど 1 つあり、保存する scope の配列と一致することも検査する。key を JSON path に連結せず、`json_each` の alias を `je` として `je.key = NEW.plan_key COLLATE BINARY` と `json(NEW.scope_json) = je.value` を比較する。`scope_json` は body と同じ `serde_json` の直列化で書き、JSON の空白差で拒否しない。配列の各要素の型・長さ・glob の妥当性と、Goal 全体の過不足のない対応は §2.5 の受入 API が同じ tx で検査する。行単位の制約だけでは全 Task の被覆を証明しない。
 
 **参照する TestsProfile の保護**: 既存の `verification_profiles` には `no_replace` がない（`state/execution/verification.sql:1-10`）。FK の検査が有効な接続では、`goal_execution_profiles` の FK `(project_id, tests_profile_digest)` があるので、digest を変える REPLACE は参照先が消えて失敗する。しかし、同じ `project_id`・`digest` のまま body だけを変える REPLACE は、文の終わりに参照先が存在するので FK では防げない。そこでパイプラインは、TestsProfile を読むたびに body と digest を照合する（§7.2）。不一致なら採用も起動もせず held にする。既存の表への `no_replace` の追加は別 Issue に記録する（§13.3）。
 
@@ -438,13 +440,15 @@ BEGIN SELECT RAISE(ABORT,'invalid pipeline limit wait transition'); END;
 5. 結果を進める API（規則 G）は、同じ tx で Goal が Running であることを確かめる。
 6. trigger（§2.3）は、API の検査が抜けたときの第 2 の層である。
 
-D28 の binding の書き手は、認証済みのローカル control ingress を通った `accept_runtime_goal_with_pipeline` だけとする。helper は外部から key・Task ID の組合せを受け付ける更新 API にせず、検証済み plan から受入が生成した対応を受け取る。Task 挿入、`goal_authority`、profile、全 binding、受入 ack と監査イベントは 1 つの `BEGIN IMMEDIATE` で commit する。途中で 1 行でも失敗すれば全体を rollback する。既存の request ID の再送は保存した ack を返すだけで、binding を作り直したり補充したりしない。`managed_native` の受入は profile も binding も書かない。
+D28 の binding の書き手は、`pipeline_accept_goal` から呼ぶ `accept_runtime_goal_with_pipeline` の受入 tx 内 helper だけとする。製品の入口は認証済みのローカル control ingress であり、公開 Store API の `pipeline_accept_goal` を直接呼んでも §2.5 の検査を迂回できない。helper は外部から key・Task ID の組合せを受け付ける更新 API にせず、検証済み plan から受入が生成した対応を受け取る。Task 挿入、`goal_authority`、profile、全 binding、受入 ack と監査イベントは 1 つの `BEGIN IMMEDIATE` で commit する。途中で 1 行でも失敗すれば全体を rollback する。既存の request ID の再送は保存した ack を返すだけで、binding を作り直したり補充したりしない。`managed_native` の受入は profile も binding も書かない。
 
 API の一覧（B2 で作る。どれも spawn しない）: `pipeline_mode_inventory`（読み取り。epoch の前）、`pipeline_claim_run`、`pipeline_take_over`、`pipeline_begin_launch`（tx1）、`pipeline_record_running`（tx2）、`pipeline_record_launch_unknown`、`pipeline_record_exit`、`pipeline_finish_step`、`pipeline_record_limited`、`pipeline_record_commit`、`pipeline_adopt`、`pipeline_hold`、`pipeline_plan_next`、`pipeline_release_begin`、`pipeline_release_settle`、`pipeline_complete_goal`、`pipeline_cancel_run`、`pipeline_recover`、`pipeline_settle_limit_wait`（§2.6 の 4）、`pipeline_record_qualification`、読み取りの `pipeline_goal_view` / `pipeline_task_view`。step を launching / running から出す API（`pipeline_record_exit`・`pipeline_finish_step`・`pipeline_record_launch_unknown`・`pipeline_hold`・中断の記録など）は、その step が probe なら、同じ tx で上限待ちの記録を決着させる（§2.6）。
 
 ### 2.5 Goal plan の拡張
 
 `GoalPlan`（`runtime/goal.rs:57`）に、任意の `execution` を足す（`#[serde(default)]`）。`GoalDefinition` の canonical digest（`runtime/goal.rs:124`）は変えない。`execution` は `goal_execution_profiles.policy_sha256` で固定する。
+
+この受入入口は **B9 冒頭の D28** が担当する。`runtime/control.rs:672-678` の `cli_pipeline` の `CreateGoal` が無条件に返す `PipelineGoalAcceptanceUnavailable` を外し、`rrx goal --plan` から受入まで接続する。control は plan の `execution`、Project の admit 済み TestsProfile と `pipeline.clis` の CLI pin から `PipelineProfile` を組み立て、既存の `control_admission` と stopping の検査を保って `pipeline_accept_goal` を呼ぶ。`managed_native` は `execution` を持つ plan を拒否したままとする。実装時に master の `agent-execution.md` の「CreateGoal は Unavailable で pipeline Goal を公開しない」という文も、この受入経路を示す文に更新する。
 
 ```json
 "execution": {
@@ -455,21 +459,25 @@ API の一覧（B2 で作る。どれも spawn しない）: `pipeline_mode_inve
 }
 ```
 
-`cli_pipeline` の rrxd は、受入時（`accept_runtime_goal` `state/runtime/goals.rs:28` の同じトランザクション）に次を検査する。
+`cli_pipeline` の rrxd は、Store の受入 tx（`accept_runtime_goal_with_pipeline`、`state/runtime/goals.rs`）の中で次をすべて検査する。policy・scope の validator は reader（§6.2）と共有し、受入では plan、reader では保存済み Goal・Task・policy の事実を渡す。control の strict JSON による重複 JSON key・未知欄・decode 上限の検査は追加の層であり、Store の意味検証の代わりにはしない。型変換後にも検査できる下記の条件は、`pipeline_accept_goal` の直接呼出しにもすべて適用する。
 
 - `execution` がある。`managed_native` の rrxd は、`execution` がある plan を拒否する。
 - 全基準が `RequiredTasksVerified` である（`state/runtime/goals.rs:110-115` の検査に加える）。
 - plan の Task key は空でなく、一意である（既存の plan 検証に加え、受入時の `keys.insert` の衝突も拒否する）。`execution.task_scopes` の key 集合は Task key 集合と完全に一致し、各 Task にちょうど 1 つの key と scope がある。欠落・余分な key・重複 key は受入全体を拒否する。重複 JSON key は map への変換で潰す前に strict JSON で拒否する。key は大小文字・空白を正規化せず完全一致で扱う。
-- 各 scope は空でない配列で、1〜64 件の空でない相対 glob からなる。各 glob は 512 byte 以下、`..` と絶対パスを含まず、Executor と同じ glob の検証・コンパイルを通る。
+- 各 scope は空でない配列で、1〜64 件の空でない相対 glob からなる。各 glob は、`execution/pipeline/adoption.rs` の `glob_match` の先頭の妥当性検査から切り出す共通の `glob_valid()` を通る。512 byte 以下で、絶対パス、空の成分（`src//a`・末尾 `/`）、`.`・`..` の成分、`[`・`]`・`\` を拒否する（`.` の拒否も共通関数に加える）。受入・reader・`glob_match` の照合は同じ関数を使い、別の glob コンパイラは導入しない。
 - `max_fix_rounds` は 0〜2、`blocking_severity` は critical / high / medium / low のどれか、`max_limit_waits` は 0〜6（省略時 3）。
 - `executor` は `codex`、`reviewers` は `["claude"]` である。`agents` ではなく `pipeline.clis` で検証する（`runtime/goal.rs:189-198` をモードで分ける）。
 - Project に admit 済みの TestsProfile がある（`verification_profiles` の行）。
+
+Store は渡された `PipelineProfile` の body が plan の `execution` に一致し、TestsProfile の所属・body と digest、CLI pin の digest、以下の policy digest が受入対象と一致することも同じ tx で確認する。`policy_digest()` が回数の上限だけを検査する現状には依存しない。
 
 `policy_sha256` は次の 3 つを canonical な JSON にした sha256 とする: `execution`、TestsProfile の digest、CLI pin 設定の digest。
 
 **D28: plan key と Task の永続の対応**。受入の `keys: BTreeMap<key, TaskId>`（`state/runtime/goals.rs`）を捨てる前に、その対応と検証済み scope を `pipeline_task_bindings` へ Task ごとに 1 行保存する。配列の順序、DAG の順序、Task の title、生成 UUID の並びから key を推定しない。受入 tx の最後に、binding の Task ID 集合が、保存した Goal の DAG の nodes とその Goal・Project の Task 行の集合に完全一致し、key 集合が plan と policy の両方に完全一致し、各行の key・Task ID・scope が受入で生成した対応に一致することを確かめる。
 
-`goal_execution_profiles.binding_sha256` は、受入が生成した対応から計算する別の digest とする。入力は、形式識別子 `rrx.task-bindings.v1`、Goal ID、Project ID、`policy_sha256` と、Task ID の文字列表現の昇順にした全 `(task_id, plan_key, scope)` の配列を canonical な JSON にしたもの。scope は受入済みの配列をその順序で含める。保存した行を読み直した集合からも同じ digest を計算し、受入が生成した値との一致を commit 前に確かめる。これにより、key と scope の組を丸ごと他の Task と交換した場合も、policy 内の key と scope の照合だけで見逃さない。これは対応の完全性を検査する根拠であり、DB 全体を任意に書き換えられる攻撃者への署名ではない。
+加えて、各 binding の Task ID で保存済み Task 行を読み、`title`・`acceptance_criteria`・`workflow`・`risk` が、その binding の key に完全一致する plan の Task 定義と一致することを commit 前に検査する。この照合は plan の定義と保存した Task の内容を直接比較し、受入の `keys` map を使わない。受入時の対応生成の誤りを、同じ map の再利用だけで正しいと判定しない。
+
+`goal_execution_profiles.binding_sha256` は、受入が生成した対応から計算する別の digest とする。入力は、形式識別子 `rrx.task-bindings.v1`、Goal ID、Project ID、`policy_sha256` と、Task ID の文字列表現の昇順にした全 `(task_id, plan_key, scope)` の配列を canonical な JSON にしたもの。scope は受入済みの配列をその順序で含める。保存した行を読み直した集合からも同じ digest を計算し、受入が生成した値との一致を commit 前に確かめる。この digest が検出するのは、受入後の行の破損と reader の取得・照合の誤りである。同じ `keys` map の誤りが行と digest の双方に入れば検出できず、受入時には上記の Task 内容との独立した照合も必要とする。受入後に key と scope の組を他の Task と交換した fixture は元の digest で検出するが、DB 全体を任意に書き換えられる攻撃者への署名ではない。
 
 `binding_sha256` と生成した Task / Goal ID は、`PipelineProfile.body` や `execution` に混ぜず、`policy_sha256` の入力にも足さない。同じ execution・TestsProfile・CLI pin に対する policy digest は従来どおりである。`GoalDefinition` の canonical digest と共有 runtime 型 `Task` の body・serialize 形式も変えない。
 
@@ -1402,13 +1410,26 @@ fixture は、記録した終了コード・event の順序・固定フィール
 
 **D28 の scope の読み戻し**: `pipeline_executor_context`（`state/execution/pipeline.rs`）の `executor_scopes` は、現在の owner・Goal・run / step の cursor の検査と同じ読み取り tx で、run の Task ID を使って `(goal_id,task_id)` の binding を取得する。caller が渡す plan key や scope は使わない。次をすべて満たす場合だけ、その行の scope を返す。
 
+reader は、同じ tx で profile・Goal・Task・全 binding の行を取得する部分と、取得した事実を検査して対象 Task の scope を返す純粋な照合関数に分ける。照合関数は不整合 fixture で検査し、行の取得は実 DB に正常な複数 Goal / Project / Task を保存して本番 reader を呼ぶテストで検査する（F-k1・F-k2）。テスト用に trigger を外す接続は使わない。これにより SQL で作れない不整合も照合関数へ注入でき、別 Task を取得する SQL の誤りも実 DB 側で検出する。policy・scope の意味検証は §2.5 と共有し、glob は同じ `glob_valid()` に通す。
+
 - run は kind=task で、run・Task 行とその body・Goal の DAG・profile・binding の所属が一致し、対象 Task ID がその DAG に含まれる。binding の読取りは受入で使う Task 数・JSON bytes の上限内に制限し、上限超過も解決失敗にする。
 - binding 全体が Goal の Task 集合を過不足なく覆い、key が一意で、key 集合が保存済み `execution.task_scopes` と完全一致する。各行の key に完全一致する policy の scope と `scope_json` の配列が一致し、§2.5 の scope 検証を通る。
 - 全 binding から再計算した `binding_sha256` が、受入時の不変の profile の値と一致する。元の受入 epoch を照合し、引継ぎ後の現在の epoch への一致は要求しない。
 
 単一 Task の特例（`tasks == [task] && scopes.len() == 1` と先頭の値を使う実装）は廃止する。行・digest の欠落、不正な decode、所属・被覆・key・scope・digest の不一致はすべて `task_scope_unresolved` のまま fail-closed にする。別の Task の scope、全 scope の和集合、先頭要素、Task title や並び順への fallback はない。
 
-同じ解決を implement / fix の prompt の作成前、起動前、Executor の採用前と attempt の初期化前に行い、採用検査と §8.2 の指摘の scope 判定もこの対応から得た scope を使う。起動前の失敗は planned の step と run を held（`death_confirmed=true`）にし、起動も変更の採用もしない。終了後に発覚した場合も死亡の証拠を保持したまま step / run を held にし、rrx commit を作らない。多 Task の Goal の次の Task にも同じ規則を適用する。
+同じ解決を implement / fix の prompt の作成前と以下の 5 か所の消費者で行う。`runtime/pipeline/executor.rs:98-103,180-185,303-308` は `pipeline_executor_context` を介する 3 経路であり、`state/execution/pipeline/rounds.rs:67` と `state/execution/pipeline/review.rs:43` は直接の消費者である。採用検査・§8.2 の指摘の scope 判定・Reviewer prompt の data もこの対応から得た scope を使う。多 Task の次の Task にも同じ規則を適用する。
+
+| 経路（現 HEAD の消費者） | scope 解決失敗時の状態遷移 | 理由と止める処理 |
+|---|---|---|
+| Executor 起動前の preflight（`runtime/pipeline/executor.rs:98-103`） | step planned → held、run running → held。未起動なので `death_confirmed=true` | `task_scope_unresolved`。spawn しない |
+| Executor 採用（`runtime/pipeline/executor.rs:180-185`） | step exited / committed → held、run running → held。死亡の証拠を保持 | `task_scope_unresolved`。rrx commit を作らず、ref・採用状態を進めない |
+| attempt 初期化を tick から呼ぶ（`runtime/pipeline/executor.rs:303-308`） | run running → held。retry 元の interrupted / limited / abandoned の step は終端のまま保持し、新 attempt を作らない。planned の対象がある場合は planned → held | `task_scope_unresolved`。初期化を実行せず、Err を上へ伝えるだけで済ませない |
+| 同じ attempt 初期化を `recover --then retry` から呼ぶ | retry を拒否し run held を維持。元 step・version・回復記録・ack を進めない | `task_scope_unresolved`。作業領域を初期化せず、新 attempt を作らない |
+| round の文脈・fix prompt・scope 判定（`state/execution/pipeline/rounds.rs:67`） | 起動前の step は planned → held、終了後の未採用 step は exited / committed → held、run running → held。次 step の計画前で元 step が終端ならその状態を保持して run を held。未起動なら `death_confirmed=true`、終了後は死亡の証拠を保持 | `task_scope_unresolved`。prompt・次 round・spawn・採用を進めない |
+| Reviewer prompt の data（`state/execution/pipeline/review.rs:43`） | 起動前の review step planned → held、run running → held。未起動なので `death_confirmed=true` | `task_scope_unresolved`。Reviewer を起動しない |
+
+採用経路の理由の閉じた一覧（`runtime/pipeline/executor.rs:233-260`）には、既存の `agent_commit`・`scope_violation`・`protected_path`・`no_change`・`agent_failed`・`secret_detected`・`git_control_changed`・`git_driver_declared`・`ref_moved`・`output_evidence_changed`・`diff_too_large` に `task_scope_unresolved` を加える。これを `executor_validation_failed` に置き換えず、rejected にする一覧へも加えず、必ず hold に対応させる。review / round / 初期化の caller も理由を保って表の遷移を行う。
 
 再起動の引継ぎ・pause / resume・自動 retry・fix の round は binding とその digest を変更しない。`pipeline_recover --then retry` は、Task run について作業領域の初期化や新しい attempt の記録の前に同じ検査を行い、欠落・不一致なら `task_scope_unresolved` で拒否して held を維持する。recover は key の再割当てや scope の拡大・補充を認めない。`--then abandon-run` の死亡確認と journal の決着は従来どおり行え、binding を変更せず履歴として残す。対応を証明できない Goal を実行したければ、新しい plan の受入からやり直す。
 
@@ -1655,7 +1676,7 @@ blocking の指摘のうち、次をすべて満たすものだけを confirm �
 |---|---|---|---|---|
 | 定数 | `SCHEMA_VERSION` 11→12、`READ_INDEX_LAYOUT_VERSION`=11 を追加 | `state/mod.rs:32,189-193,202-307`、`rrx_writer_contract_version`（`state/mod.rs:135-141`） | 互換性（v12 の DB は旧バイナリが拒否する。仕様どおり） | §2.1 の 4 経路 |
 | 関数 | `validate_layout`（版による参照 layout の組立て） | `state/managed_binding/schema.rs:249-281` | 互換性 | §2.1。v10 と actual9 の参照は変えない |
-| 定数 | `PIPELINE_TABLES`（D28 の binding 表を追加。§7.1 の cleanup 表も保持）。`MUTABLE_TABLES` は変えない | `MUTABLE_TABLES` の消費者: `state/managed_binding/schema.rs:160,190`、`state/read_index_tests.rs:199`、`state/managed_binding/schema_tests.rs:32,318`、`state/execution/verification.rs:1149,1187`、`state/execution/tests.rs:370,413`、`state/execution/source_recovery.rs:594,633`、`state/runtime/tests.rs:29,65`、`state/execution/native_results_tests.rs:24,83` | テスト（writer guard の総数を数える `read_index_tests.rs:199`・`execution/tests.rs:413` に波及） | 総数の検査を `MUTABLE_TABLES` と `PIPELINE_TABLES` の合計にする。各表の guard と `install_schema` の衝突条件の登録も照合し、binding の PK・UNIQUE の保護漏れを検査する |
+| 定数 | 表名・衝突条件・epoch 列をまとめる定数 tuple 配列と、そこから導く `PIPELINE_TABLES`（D28 の binding 表を追加。§7.1 の cleanup 表も保持）。`MUTABLE_TABLES` は変えない | `pipeline::install_schema`（並行配列の `zip` と epoch の fallback を除く）。`MUTABLE_TABLES` の消費者: `state/managed_binding/schema.rs:160,190`、`state/read_index_tests.rs:199`、`state/managed_binding/schema_tests.rs:32,318`、`state/execution/verification.rs:1149,1187`、`state/execution/tests.rs:370,413`、`state/execution/source_recovery.rs:594,633`、`state/runtime/tests.rs:29,65`、`state/execution/native_results_tests.rs:24,83` | テスト（writer guard の総数を数える `read_index_tests.rs:199`・`execution/tests.rs:413` に波及） | 総数の検査を `MUTABLE_TABLES` と `PIPELINE_TABLES` の合計にする。tuple 配列と schema の表集合・長さ、各表の衝突条件と epoch 列を照合し、binding の PK・UNIQUE と `accepted_epoch` を検査する。既存の `pipeline_test_cleanup` の guard 数が変更前と同じであることも検査する |
 | DB | pipeline の表と trigger。D28 は `pipeline_task_bindings` と profile の `binding_sha256` 列 | `state/execution/pipeline.sql`、`pipeline::install_schema`、`state/managed_binding/schema.rs`、`state/sqlite_build_tests.rs` | 機能・認可・未リリース v12 の layout | §2.1〜§2.3。複合 FK・不変性・置換拒否と参照 layout を更新し、既存の cleanup 表の保護を維持する。リリース済み版からの移行は空の binding 表を作り、旧開発用 v12 の layout は拒否する |
 | 関数 | `RuntimeOwner::open`（モードを受け取り、`Store::open` と `begin_execution_epoch` の間で静止を確かめる） | `execution/owner.rs:270-279`。呼び出し元は daemon の起動と多数のテスト | 起動・互換性 | `open` は `managed_native` のまま残し、モード付きの入口を足す。パイプラインの行がない DB では確認が件数 0 で通り、挙動は変わらない |
 | 関数 | `quotas::windows` | `state/execution/quotas.rs:476-502`、呼び出し元 `:76,94,186` | なし（private → `pub(super)`。挙動は変えない） | パイプラインは読むだけ。`quota_windows` の書き手（`quotas.rs:83`、`native_phase/live_quota.rs:370`）は変えない |
@@ -1664,8 +1685,11 @@ blocking の指摘のうち、次をすべて満たすものだけを confirm �
 | 境界 | `control_admission` | `runtime/admission.rs:37-41`、`runtime/control.rs:641,667,711`、`runtime/service.rs:59,170`、`runtime/task_driver.rs:79`、`runtime/phase_supervisor.rs:1021-1322`、`runtime/installation.rs:110-251`、`runtime/project_control.rs:219` | 停止・応答時間（tick が spawn・短い Git 操作・採用の検査の間だけ保持する。回復の `abandon-run` は journal の ref の読取り 1 回を足す） | try_lock で取り、CLI の実行や終了待ちは外で行う。他の消費者の保持の仕方は変えない |
 | SQL | native の除外 | `state/runtime/driver/candidates.rs:49`、`claim.rs:365-369` | セキュリティ（経路の分離） | `NOT EXISTS goal_execution_profiles` |
 | 関数 | `reconcile_runtime_attention` | `state/runtime/service.rs:25,45-48,70` | 表示 | パイプラインの Goal の Task を除く |
-| 関数 | `accept_runtime_goal` / `accept_runtime_goal_with_pipeline` と tx 内の binding helper | `state/runtime/goals.rs` の `keys` 生成・Task 挿入・profile 挿入・ack、`runtime/goal.rs` の key 検証、control の strict JSON 入口 | 機能・認可・再送 | §2.4・§2.5。key 集合の完全一致、scope 検証、Task ごとの行と別 digest を同じ受入 tx で保存する。失敗は全体 rollback。native の受入と Task 型は変えない |
-| 関数 | `executor_scopes` / `pipeline_executor_context` とその消費者 | `state/execution/pipeline.rs`、`runtime/pipeline/executor.rs` の起動・採用・初期化、round の scope 判定（§8.2）、`pipeline_tick` の次 Task、recovery の preflight と retry | 認可・回復・AC-6 | §6.2。Task ID による解決と対応集合の検査を共通化し、単一 Task の特例を除く。欠落・入替え・不一致は起動と採用を止める。回復は binding を変更しない |
+| 関数 | `pipeline_accept_goal` / `accept_runtime_goal_with_pipeline` と tx 内の binding helper・共有 validator | `state/runtime/goals.rs` の `keys` 生成・Task 挿入・profile 挿入・ack、`runtime/goal.rs` の検証、control の strict JSON 入口、§6.2 の reader | 機能・認可・再送 | §2.4・§2.5 の全検査（key 集合の完全一致、scope の形・glob、`blocking_severity`、executor / reviewers 等）を Store 受入 tx で行う。strict JSON は追加の層。Task 内容と同じ key の plan 定義を `keys` map なしで独立照合し、行と別 digest を保存する。直接の Store API も F-k4 で検査し、失敗は全体 rollback。native の execution なしの受入と Task 型は変えない |
+| API | `CreateGoal` の pipeline 受入と `PipelineProfile` の組立て | `runtime/control.rs:672-678`、`runtime/goal.rs`、Project の admit 済み TestsProfile、`pipeline.clis`、`doc/design/master/agent-execution.md:62-64` | 機能・AC-2 | B9 冒頭で `PipelineGoalAcceptanceUnavailable` の無条件応答を外し、plan・TestsProfile・CLI pin から作った profile を Store へ渡す。`managed_native` の execution 付き拒否を維持する。master の未提供を示す文を実装と同時に更新する |
+| 関数 | `executor_scopes` / `pipeline_executor_context` と 5 か所の消費者 | `state/execution/pipeline.rs`、Executor preflight（`runtime/pipeline/executor.rs:98-103`）・採用（`:180-185`）・attempt 初期化（`:303-308`）、`state/execution/pipeline/rounds.rs:67`、`state/execution/pipeline/review.rs:43`。呼出し側の `pipeline_tick` の次 Task、recovery の preflight と retry | 認可・回復・AC-6 | §6.2 の経路別の表に従う。preflight / review / round は起動前の planned → held、採用は rrx commit なしで hold、tick の初期化は hold、recover retry の初期化は拒否。すべて `task_scope_unresolved` を保持し、採用の理由一覧にも追加する。回復は binding を変更しない |
+| 関数 | reader の行取得と純粋な照合関数 | `state/execution/pipeline.rs`、round / review の同じ reader、F-k1・F-k2 | 認可・検証 | §6.2。照合は不整合 fixture、取得は複数 Goal / Project / Task の実 DB で本番 reader を呼んで検査する。trigger を外す接続は使わず、取得 SQL の対象・所属・被覆を壊す mutation も検出する |
+| 関数 | 共有の `glob_valid()` | `execution/pipeline/adoption.rs` の `glob_match` の先頭、§2.5 の受入 validator、§6.2 の reader | 入力検証・照合 | 空の成分・`.` / `..`・未対応の bracket / escape を同じ規則で拒否する。F-k4 の不正例を受入・reader・照合に通す |
 | 関数 | `set_runtime_goal_lifecycle` | `state/runtime/goals.rs:361-516`、`runtime/control.rs:710-733` | 機能 | 違うモードの resume の拒否。commit の後に StepCustody へ停止を通知する（行の更新はパイプラインの tx が行う） |
 | 型 | `GoalPlan.execution`（任意） | `runtime/goal.rs:57,166-235`、`runtime/control.rs:29-33,638` | 互換性（省略したときは従来どおり） | `#[serde(default)]` |
 | API | `ControlAction::PipelineRecover` / `ProjectAdmitTests` | `runtime/control.rs:24-139,752-768`、`main.rs:142,487` | 機能・認可（OS UID・epoch） | 追加する。既存の `TaskRetry` は Unavailable のまま |
@@ -1763,10 +1787,16 @@ blocking の指摘のうち、次をすべて満たすものだけを confirm �
 | F-m1 | モードの切替の前に、もう一方の作業を 1 種類ずつ残す（native: open な Unit・pending の effect・cookie を持つ残存プロセス・Exhausted の観測（期限を過ぎたものを含む）。pipeline: held の run・unknown の step・開いた journal・waiting（期限を過ぎたものを含む）/ probing の上限待ちの記録） | rrxd は epoch を進めずに起動を失敗させ、何も書かない。片付けた後は起動する |
 | F-t1 | admit の後にテストの実行ファイルを差し替える / 同じ key の REPLACE で profile の body を変える | 起動せず rejected / held。合格として採用しない |
 | F-i1 | `INSERT OR REPLACE` で各表の主キー・UNIQUE・部分 UNIQUE に衝突させる（`recursive_triggers=false`）/ Agent の kind で provider が NULL の step を INSERT する | すべて拒否され、元の行が残る |
-| F-k1 | 2 Task の plan と、互いに区別できる scope を生成し、Task の順序・key の辞書順・生成 ID・保存と読み戻しの順序を変える property test。hard dependency を持つ 2 Task の偽 CLI 統合テストも行う | 各 Task ID から自分の key の scope だけが得られる。最初の run の release 後、追加の prompt なしで次の Task の Executor が自分の scope で起動し、自分の変更を採用できる（AC-6） |
-| F-k2 | binding 1 行の欠落、key だけ・scope だけの変更、2 行の key と scope の組の交換、余分な行、別 Goal / Project / Task ID、対応集合の digest の欠落・不一致を生成する property test。reader の不整合 fixture は元の受入の `binding_sha256` を保ち、壊した行から期待値を再生成しない | すべて `task_scope_unresolved`。起動前は step / run held、spawn 0 回。採用前なら commit / ref / 採用状態を進めない。単一 Task でも行なしを許さない。SQL で作れない不整合はテスト専用の読取り fixture で注入し、製品の trigger は緩めない |
+| F-k1 | 2 Task の plan と、互いに区別できる scope を生成し、Task の順序・key の辞書順・生成 ID・保存と読み戻しの順序を変える property test。key に `"`・`\`・非 ASCII・制御文字を含む例も作る。hard dependency を持つ 2 Task を control 入口から受け入れる偽 CLI 統合テストも行う | 特殊文字の key でも `json_each` と `json(NEW.scope_json) = je.value` の照合が通り、実 DB の本番 reader が各 Task ID から自分の key の scope だけを返す。最初の run の release 後、追加の prompt なしで次の Task の Executor が自分の scope で起動し、自分の変更を採用できる（AC-6） |
+| F-k2 | binding 1 行の欠落、key だけ・scope だけの変更、2 行の key と scope の組の交換、余分な行、別 Goal / Project / Task ID、対応集合の digest の欠落・不一致を生成する property test。§6.2 の純粋な照合関数に fixture を渡し、元の受入の `binding_sha256` を保って壊した行から期待値を再生成しない。行取得は複数 Goal / Project / Task の実 DB で本番 reader を呼んで別に検査する | 不整合はすべて `task_scope_unresolved`。単一 Task でも行なしを許さず、正常な DB では対象 Task の scope だけを返す。取得 SQL の対象・所属・全行の被覆を壊す mutation も検出する。以下の F-k2a〜F-k2f では共有 reader の失敗を各経路へ注入し、caller の遷移と理由を個別に検査する。製品の trigger は緩めない |
+| F-k2a | Executor preflight で scope 解決を失敗させる | planned step と run が `task_scope_unresolved` で held、`death_confirmed=true`、spawn 0 回 |
+| F-k2b | Executor 採用の exited / committed の各入口で scope 解決を失敗させる | step / run が `task_scope_unresolved` で held。`executor_validation_failed` や rejected にせず、rrx commit を作らず ref・採用状態を進めない |
+| F-k2c | tick 内の attempt 初期化で scope 解決を失敗させる | run が `task_scope_unresolved` で held、retry 元の終端 step は保持。planned の対象があれば held。作業領域の初期化・新 attempt・spawn は 0 回、Err の伝播だけで済ませない |
+| F-k2d | `recover --then retry` の attempt 初期化前に scope 解決を失敗させる | `task_scope_unresolved` で拒否して run held を維持。元 step・version・回復記録・ack を進めず、作業領域の初期化・新 attempt・spawn は 0 回 |
+| F-k2e | `state/execution/pipeline/rounds.rs:67` の文脈・fix prompt・scope 判定で scope 解決を失敗させる | 起動前なら planned → held、終了後の未採用 step は exited / committed → held、run も `task_scope_unresolved` で held。次 step の計画前で元 step が終端ならその状態を保持。死亡の証拠を保ち、次 round・prompt・spawn・採用を進めない |
+| F-k2f | `state/execution/pipeline/review.rs:43` の Reviewer prompt の data 作成で scope 解決を失敗させる | review step planned → held、run も `task_scope_unresolved` で held、`death_confirmed=true`、Reviewer の spawn 0 回 |
 | F-k3 | Task A と B それぞれに固有の許可パスを持つ scope を生成する property test。A が B だけに許されたパスを変更する場合と、A 自身の許可パスだけを変更する場合を対にし、implement・fix・再起動・自動 retry・recover retry で検査する | A が B の scope を得ることはない。前者は scope 違反で不採用、後者は採用できる。scope の入替えを伴う不整合なら F-k2 の held になる。retry / fix の後も受入時の binding と digest は不変 |
-| F-k4 | 受入に欠落 / 余分な scope key、重複 Task key、重複 JSON key、空 / 型違い / 件数・byte 上限超過 / 不正 glob の scope を渡す。binding の挿入途中または ack の前に失敗させ、同じ request ID を再送する | 不正な受入と途中失敗は Goal・Task・profile・binding・ack を全体 rollback。正常な再送は同じ ack と同じ対応を返し、再挿入・補充しない。scope の 1 / 64 件と 512 byte の境界も確認する |
+| F-k4 | `pipeline_accept_goal` の直接呼出しと control 入口の両方に、欠落 / 余分な scope key、重複 Task key、空 / 型違い / 件数・byte 上限超過の scope、不正 glob（`src//a`、`a/`、`[ab]`、`a\b`、`./src`）、不正な `blocking_severity`・回数・executor / reviewers・基準、未 admit の TestsProfile、plan と profile の不一致を渡す。重複 JSON key は map に変換する前の control 入力で検査する。binding 挿入途中・ack 前の失敗と同じ request ID の再送、生成時の `keys` を入れ替えて行と digest の双方を整合させる変異も検査する | Store 直呼びでも §2.5 の全検査を受入 tx で行い、不正な受入と途中失敗は Goal・Task・profile・binding・ack を全体 rollback。`keys` 入替えは title・acceptance_criteria・workflow・risk の異なる Task と plan の独立照合で拒否する。正常な再送は同じ ack と同じ対応を返し、再挿入・補充しない。scope の 1 / 64 件と 512 byte の境界、同じ不正 glob を reader と `glob_match` も拒否すること、native の execution 付き拒否も確認する |
 | F-k5 | binding の UPDATE / DELETE / PK と UNIQUE への REPLACE（`recursive_triggers=false`）、所属の違う Task の挿入と旧 epoch の挿入を行う。新 owner への引継ぎ後に正常な対応を読み、対応不明の Task run に recover retry / abandon-run を行う | SQL の不変性・FK・epoch の違反は拒否され、元の行が残る。引継ぎ後も受入時の対応を読める。retry は初期化も新 attempt も作らず拒否して held を維持し、abandon-run は既存の死亡確認と journal 決着の条件で行える。履歴は保持する |
 | F-k6 | 同じ execution・TestsProfile・CLI pin で ID の違う Goal を受け入れる。binding のない旧 pipeline Goal と native Goal の読み戻し・実行、v0 / v9 / v10 / v11 からの移行と旧開発用 v12 の layout を確認する | policy digest は同じで、対応集合の digest は ID の違いを反映する。旧 pipeline Goal は単一 Task でも fail-closed、旧開発用 layout は schema 検証で拒否。native の受入・実行・Task body の serialize は従来どおりで binding を要求しない。リリース済み版からの移行は成功する |
 | F-w1 | pin → profile の閉じた `match` と enum の構造を確認し、未登録 pin、既知 pin の prefix・suffix・大小文字違い、近似 pin `2.1.313 (Claude Code)` / `2.1.314` / `2.1.3140 (Claude Code)`、Codex provider の `2.1.314 (Claude Code)` を含む別 provider の pin に既知の success / limit 出力を渡す | 未知 pin の arm は decode 前に `other`。既知 arm は provider と exact pin から実装済み profile だけを選び、pin 単独から success を返さない。表の構造を確認し、列挙した非対応入力はすべて `other` となる |
@@ -1791,8 +1821,10 @@ F-w4 の last-output 全組合せ（success / limit / other × 欠落 / 有効 /
     - 採用・release・Goal 完了・回復の最終 tx の Goal の Running の検査を消す
     - `pipeline_tick` を呼ばないようにする
     - 受入 tx の binding 挿入または commit 前の被覆・生成した対応との照合を外す / ack の後に別 tx で保存する（F-k1・F-k4）
+    - §2.5 の検査を control だけに置いて Store から外す / plan と profile の一致を検査しない / `keys` を行と digest で同時に入れ替え、独立した Task 内容と plan の照合を外すか同じ map で置き換える（F-k4）
     - `executor_scopes` を先頭の scope・全 scope の和集合・Task の並び順での zip にする / 単一 Task の fallback を戻す / 次 Task に前 Task の scope を使う（F-k1〜F-k3）
-    - Executor の起動・採用・初期化・recover retry のいずれかで binding の検査を外す / retry で binding を補充する（F-k2・F-k3・F-k5）
+    - Executor preflight・採用・tick 初期化・recover retry 初期化・round・review の各経路で、binding の検査または `task_scope_unresolved` への理由の対応と hold / 拒否を 1 つずつ外す。採用だけを `executor_validation_failed` / rejected にする、初期化を単なる Err にする変異も含む（F-k2a〜F-k2f）。retry で binding を補充する（F-k3・F-k5）
+    - reader の行取得 SQL の Task / Goal / Project 条件を外す / 別 Task を取得する / 全 binding を対象の 1 行だけにする（F-k1・F-k2 の実 DB テスト）
     - rrx の Git の `GIT_CONFIG_GLOBAL` / `--no-filters` を外す
     - 秘密スキャンを prompt の書込みの前から外す
     - pin の完全一致を prefix / fallback にする / profile の成功条件から失敗・矛盾の拒否を外す / `last_output_invalid` で成功を返す（F-w1〜F-w4）
@@ -1805,7 +1837,7 @@ F-w4 の last-output 全組合せ（success / limit / other × 欠落 / 有効 /
   - 部分一致と存在の検査:
     - codex の途中 event の許可一覧を外して未知 event を許す / 完了 event が 1 回だけという検査を外す（F-w3）
     - `turn.started` が完了前にちょうど 1 回ある検査 / claude の `structured_output` が object である検査を外す（F-w3）
-    - scope の glob を前方一致にする
+    - scope の glob を前方一致にする / `glob_valid()` の空成分・`.`・bracket・escape の拒否を 1 つずつ外す / 受入・reader・照合のいずれかで共通の検査を外す（F-k4）
     - D28 の Task / key 集合の完全一致を部分集合や件数だけにする / Task ID と Goal・Project の所属の照合を外す / key の比較を prefix にする（F-k2・F-k4）
     - quote の照合を緩める（空を許す / 開始行を見ない）
     - `--help` の flag 検査を部分文字列にする
@@ -1814,6 +1846,7 @@ F-w4 の last-output 全組合せ（success / limit / other × 欠落 / 有効 /
   - 「この検査が保証する」と書いた箇所:
     - D28 の対応集合の digest 照合を外す / digest を Task ID を含まない key・scope の集合にする / 読み戻した行から期待 digest も作り直す（key と scope の組を丸ごと交換する F-k2 が落ちる）
     - binding の no_update / no_delete / 各一意制約の no_replace / epoch・所属の trigger と FK を 1 つずつ外す（F-k5）。policy digest に生成 ID や対応の digest を混ぜる（F-k6）
+    - tuple 配列から binding の衝突条件・`accepted_epoch` を落とす / 末尾の cleanup の登録・guard を落とす / schema との集合・長さの照合を外す（F-k5 と §13.1 の guard 数の回帰検査）
     - step / run / journal / 上限待ちの記録の trigger の各条件（epoch・遷移・完了の EXISTS・放棄の NOT EXISTS（step と journal）・1 process の EXISTS・上限待ちの EXISTS・期限の単調性・解除の `provider_outcome`）
     - 書込み API が `owner_epoch` を明示して書くこと（省略すると F-e1 の trigger 単独の拒否が落ちる）
     - 死亡確認の 5 条件の一つずつ
@@ -1834,13 +1867,13 @@ F-w4 の last-output 全組合せ（success / limit / other × 欠落 / 有効 /
 | B6 | `PipelineTestRunner`、Seatbelt、`ProjectAdmitTests`、profile の照合 | AC-3 | — | `workflow-engine.md` §17、`agent-execution.md` §5 |
 | B7 | Reviewer と VerdictDecoder、snapshot、秘密スキャン | AC-4 | — | `workflow-engine.md` §6、`agent-adapter.md` §7 |
 | B8 | ふるい分け、Confirmer、fix のループ、判定 | AC-5 | — | `workflow-engine.md` §6・§7 |
-| B9 | 冒頭に D28 の永続 binding（schema・受入・scope 解決・回復とテスト）を実装。その後 `pipeline_tick`、release の journal、次の Task、Goal run と Goal の完了、読み取り API | AC-6 | (1) D28 の F-k1〜F-k6 と mutation が通り、2 Task の固有 scope と次 Task の自動進行を確認。(2) release と pause / cancel の交差（F-d4）。(3) Paused / Cancelled の Goal が release も Completed もされない（F-d5）。(4) Goal run の view だけで recover の command を組み立てられる（F-g2）。(5) Goal/run status に pending cleanup の義務（run/seq/attempt）、失敗区分と rrx 導出パスを表示する | `goal-runtime.md` §6・§7・§14、`multi-project-runtime.md` §7、`architecture.md` の schema、`agent-execution.md` の scope |
+| B9 | 冒頭に D28 の受入入口（`GoalPlan.execution` の `#[serde(default)]`、control の Unavailable 解除と native の execution 付き拒否、plan・admit 済み TestsProfile・CLI pin からの `PipelineProfile` 組立て）と永続 binding（schema・受入 tx の共通 validator・scope 解決の全消費者・回復・テスト）を実装。その後 `pipeline_tick`、release の journal、次の Task、Goal run と Goal の完了、読み取り API | AC-2、AC-6 | (1) `rrx goal --plan` からの受入と Store 直呼びの F-k4、D28 の F-k1〜F-k6（F-k2a〜F-k2f を含む）と mutation が通り、2 Task の固有 scope と次 Task の自動進行を確認。(2) release と pause / cancel の交差（F-d4）。(3) Paused / Cancelled の Goal が release も Completed もされない（F-d5）。(4) Goal run の view だけで recover の command を組み立てられる（F-g2）。(5) Goal/run status に pending cleanup の義務（run/seq/attempt）、失敗区分と rrx 導出パスを表示する | `goal-runtime.md` §6・§7・§14、`multi-project-runtime.md` §7、`architecture.md` の schema、`agent-execution.md` の scope と CreateGoal が未提供とする文 |
 | B10 | 起動時の照合と復旧表、正常停止、pause / cancel、`pipeline recover` | AC-7、AC-8(c)(d)(e)(f) | review 境界で pause し、同じモードの pipeline Goal を resume すると review が進む | `goal-runtime.md` §14、`architecture.md` §9 |
 | B11 | 障害注入マトリクスの完了、オーナーが実 Mac で実行するチェックリストの script、受入の記録 | AC-1〜AC-8 | — | `doc/verification/issue-106-acceptance.md` |
 
 B10 設計入力: lifecycle Resume は Runtime config hash（`runtime/control.rs` の `policy_digest`）でなく、pipeline の受入済み policy（`PipelineProfile.policy_sha256`、`state/execution/pipeline.rs`）と照合する。
 
-D28 は **B9 の最初**に、B2 の schema / Store、B3 の受入、B5 の scope の消費者と B10 の retry の補修をまとめて実装・ローカル検証する。現コードの `executor_scopes` は単一 Task しか解決できず、受入も key → Task ID を永続化していないため、そのままでは §9 と AC-6 を満たさない。binding の被覆・不変性・別 digest・Task ID による読取りと回復時の拒否を成立させてから、複数 Task の自動進行を接続する。v12 の参照 layout と `PIPELINE_TABLES` / 衝突条件の全消費者（既存の cleanup 表を含む）を同時に確認し、§13 のマスター更新も実装 PR に含める。新しい Unit、Task 型の変更、policy digest の再定義は増やさない。
+D28 は **B9 の最初**に、未接続の pipeline Goal 受入入口と、B2 の schema / Store、B5 の scope の消費者、B7 / B8 の review / round と B10 の retry の補修をまとめて実装・ローカル検証する。`GoalPlan.execution`（`#[serde(default)]`）を追加し、`cli_pipeline` の `CreateGoal` の無条件の `PipelineGoalAcceptanceUnavailable` を外す。plan・admit 済み TestsProfile・CLI pin から `PipelineProfile` を作って Store へ接続し、`managed_native` の execution 付き拒否を維持する。master の `agent-execution.md` の「CreateGoal は未提供」の文も同じ実装で更新する。現コードはこの入口がなく、`executor_scopes` は単一 Task しか解決できず、受入も key → Task ID を永続化していないため、そのままでは AC-2 と §9・AC-6 を満たさない。§2.5 の全検査を reader と共有する validator で受入 tx 内に置き、strict JSON は control の追加の層とする。binding の被覆・Task 内容と plan の独立照合・不変性・別 digest・Task ID による読取りと、§6.2 の全経路の hold / 拒否を成立させてから、複数 Task の自動進行を接続する。v12 の参照 layout と、表名・衝突条件・epoch 列の定数 tuple 配列から導く `PIPELINE_TABLES` の全消費者（既存の cleanup 表の guard 数の維持を含む）を同時に確認し、§13 のマスター更新も実装 PR に含める。新しい Unit、Task 型の変更、policy digest の再定義は増やさない。
 
 D26 の追加作業は、製品の pin → profile 表・分類規則・実 pin の fixture を **B3 の補修**（F-w1〜F-w3）、Executor / Confirmer の成功形での last 欠落だけを `last_output_invalid` にする変更と、欠落時の limit 維持を含む上限待ちの消費者の回帰を **B4 / B5 の補修・確認**（F-w4・F-a7）、未対応 pin の exit evidence を **B4 の補修**、テスト専用の shape 記録器を **B7 の実 CLI harness の補修**（F-w5・F-w6）に置く。**B10 / B9 への設計入力**として、未実装の status view（`PipelineRunView`）に未対応 wire を表す閉じた field を設け、status がこれを表示しなければ落ちるテストを要求する。ローカルでこれらを実装・検証してから、**B11 の次の実 CLI pass** で 2 pin の対応と既存の Executor → test → Reviewer の採用を確認する。結果は §5.6.3 の (a) 両 profile を確認、(b) codex が合わず claude は未観測、(c) codex は合い claude が合わない、の 3 通りで、(b) は修正・ローカル再検証後にもう 1 窓が必要となり、(c) も再確認にもう 1 窓を要しうる。初期対応の照合には最大 2 窓が必要になりうることを計画に含め、各窓で D22 の gate と開始条件を満たす。成功条件は緩めず、2 窓で両 profile を確認できなければ受入は未完了とし、それ以上の窓は使わず、D26 の設計に戻すかオーナーの判断を仰ぐ。新しい製品 step や Unit は増やさず、最初の実 pass まではローカルで実装・検証を済ませる。実装時に `agent-adapter.md` の pin と分類規則、`agent-execution.md` の custody と上限待ちの説明を更新する。B11 の受入記録には、3 通りの結果と最大 2 窓の可能性、各 pass で観測済み・未観測の provider、実際の結果に加え、文書由来・実観測の shape 由来・合成した fixture 分岐を区別して記載する。
 
@@ -1848,7 +1881,7 @@ D26 の追加作業は、製品の pin → profile 表・分類規則・実 pin 
 
 | ID | 計画 | この設計 | 根拠 |
 |---|---|---|---|
-| D28 | plan key ごとの scope を各 Task に適用し、次の Task を自動実行する | B9 冒頭で受入 tx に不変の `pipeline_task_bindings` と別の `binding_sha256` を追加し、Task ID から検証する（§2・§6.2）。欠落・入替えは `task_scope_unresolved` で held。Task body への key 追加は採用せず、native と policy digest は変えない | 受入の key → Task ID は局所変数だけで、現実装は単一 Task に限定される。scope は認可境界なので推定を許さず、同じ tx の保存と対応集合の検証で多 Task と回復を支える |
+| D28 | plan key ごとの scope を各 Task に適用し、次の Task を自動実行する | B9 冒頭で `GoalPlan.execution`（`#[serde(default)]`）と control の pipeline 受入を接続し、plan・admit 済み TestsProfile・CLI pin から `PipelineProfile` を作る。native の execution 付き拒否を保ち、master の未提供の文も更新する。§2.5 の全検査は reader と共通の validator（glob は `glob_valid()`）で受入 tx 内に置き、strict JSON は追加の層とする。不変の `pipeline_task_bindings` と別の `binding_sha256` を保存し、受入時は `keys` に依らず Task 内容と plan を照合、読取り時は Task ID から行を取得して純粋な関数で照合する。5 か所の消費者の失敗は §6.2 の経路別に `task_scope_unresolved` で hold / retry 拒否。表名・衝突条件・epoch 列は定数 tuple 配列で管理する。Task body と policy digest は変えない | 現実装は CreateGoal が Unavailable で、key → Task ID も局所変数に留まり単一 Task に限定される。scope は認可境界なので入口から Store までの意味検証と全消費者の拒否を必要とする。digest は受入後の行の破損・reader の誤りを検出するもので、受入時の対応生成には独立照合を使う。特殊 key の JSON 比較と cleanup の guard も保護する（§2・§6.2・§13〜§15） |
 | D27 | 実観測した完全一致 pin を §5.6.4 の手順で追加する | `2.1.314 (Claude Code)` → `claude-result-v1` だけを追加し、`2.1.312 (Claude Code)` は維持する。オーナーの実 pass `20261030T160517Z`（HEAD `a06c5edd`）のスキャン済み shape・exit 0 を根拠に成功 fixture を合成し、success / limit / other と近似 pin・別 provider の負の対照を検査する。分類規則は変えず、limit は文書化された合成 shape（未観測）のままとする。独立レビューとローカル検証後の次の実 pass は、D26 の計画の第 2 窓とし、D22 の gate と開始条件を維持する。run の環境に渡す `DISABLE_AUTOUPDATER=1` は harness 自身の版確認にだけ作用する。製品の launcher と Q probe は `env_clear()` 後に `qualification::environment` の閉じた一覧だけを渡し、この変数は含まないため、製品が起動する claude プロセスの自動更新を無効にはしない。閉じた一覧は広げず、他の Claude セッションは updater が動かないよう停止しておく。run 中、後続の起動の前に版が変わった場合は、起動直前の再 hash（`before_launch`）が `launch_preflight_failed` として fail-closed に停止し、差し替えを許さず、その窓を消費する。最後の起動の後の変更は再 hash では検出されず、run 後の版の照合で検出し、その pass は受入の証跡に使わない。開始直前の完全一致確認と run 後の版の取得は、オーナーの手動手順とする。開始直前に `codex --version` と `claude --version` の出力がそれぞれ `codex-cli 0.164.0` と `2.1.314 (Claude Code)` に完全一致することを確認する。一方でも異なれば run の開始前に中止して窓を使わず、pin の判断をレビューへ戻す。run 後の取得は script の終了後、同じ端末で同じ `command -v` の解決先を使って `codex --version` と `claude --version` を実行する。script が記録した `codex-version.txt` と `claude-version.txt`（Q が認定した値）を比較の基準とし、それぞれが run 後の値と対応する pin（`codex-cli 0.164.0` と `2.1.314 (Claude Code)`）に完全一致することを確認する。B11 の受入記録には CLI ごとに、手動の開始前確認値・script の記録値・run 後の値の 3 値を明記し、一方でも一致しなければ、その pass は受入の証跡に使わない | Claude Code が auto-update し、文書化した 2.1.312 は既にインストールされていなかった。第 1 窓は codex が採用・test 合格、claude は未対応 pin のため製品の profile 分類器が封筒に適用されず rejected という結果 (c) だった。記録された `type`・`subtype`・`is_error`・`api_error_status`・`api_error`・`errors`・`modelUsage` のキーは成功条件と矛盾しないが、`structured_output` はキーの存在だけが観測され、型は未観測であり、fixture の `{}` は合成値である。完全な成功条件への適合は第 2 窓で確認する。完全一致 pin の追加で対応し、近似版や別 provider を許可せず、成功条件を維持する |
 | D26 | pin した版ごとに固定した分類規則を使う | provider と exact pin から閉じた wire profile を選ぶ。`codex-cli 0.164.0` → `codex-jsonl-v1`、`2.1.312 (Claude Code)` → `claude-result-v1` を初期対応に加え、未知 pin は `other` と exit evidence の `wire: "unmapped"` を残す。表示 API は今回追加せず、未実装の `PipelineRunView` への閉じた field と status の表示テストは B10 / B9 への設計入力にする。理由は `agent_failed` のままとする。Executor / Confirmer の last 欠落は、JSONL が success のときだけ `last_output_invalid` として other にする。limit / other は欠落で分類を変えず、issue も付けない。不正・上限超過・別名は従来どおり常に issue とし、終了コード `None` の limit 形も `other` にする。実 CLI harness は各 Agent の秘匿した shape と last-output の結果を記録し、適合は製品の `provider_outcome` だけで判断する。次の pass は (a) 両 profile を確認、(b) codex が合わず claude は未観測、(c) codex は合い claude が合わない、の 3 通りで、修正・再確認を含め最大 2 窓を要しうる。各窓で D22 の gate と開始条件を維持し、成功条件は緩めず、2 窓で両 profile を確認できなければ受入未完了とし、それ以上の窓は使わず、D26 の設計に戻すかオーナーの判断を仰ぐ。B11 の受入記録にも 3 通りと窓の可能性・実際の観測結果を残す。以後の実 pin の追加には実 pass の shape を要求する（§5.6） | fixture pin だけを受け付ける分類器では、Q を通った実 CLI も常に `other` となり、Executor の採用が `agent_failed` で止まる。success は文書化された形式、limit は未観測の合成 fixture を根拠に初期対応を作り、未知・矛盾・不完全な成功形を拒否して上限待ちの誤解除も防ぐ。codex が失敗すると claude は起動されず shape を取れないため、1 窓で両方を確認できるとは限らない。本文を持ち出さずに照合し、再確認の窓を計画に含める |
 | D25 | 起動直前に両 executable の全体を 5 秒以内に再 hash する | 5 秒の bound と全体の再 hash を維持し、dev profile の sha2 を `opt-level = 3` でビルドする（test profile も継承）。安全性の検査自体は変えない | 2026-10-29 の実 CLI 検証では、Q を通過して prepare を採用した後、implement が Agent の起動前に `launch_preflight_failed` で拒否された。オーナーの Mac で `executable_until` は未最適化だと codex（260 MB）が 13.2 秒、claude（236 MB）が 10.6 秒、sha2 の dev profile を `opt-level = 3` にするとそれぞれ 0.62 秒、0.56 秒だった。両 executable は共有の 5 秒の期限内に再 hash する。実 CLI harness と debug binary は dev profile を使い、release は既に最適化される。各計測値はそれぞれ 1 回の実行によるもので、負荷とページキャッシュの状態は記録しておらず、bound を超えた場合は意図した fail-closed の挙動として起動を拒否する |
