@@ -217,6 +217,7 @@ impl Lane {
         };
         let project: ProjectId = project;
         let plan = GoalPlan {
+            execution: None,
             definition: GoalDefinition {
                 title: "Goal".into(),
                 objective: "Explicit work".into(),

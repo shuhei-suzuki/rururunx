@@ -167,15 +167,6 @@ impl Runtime {
                 && matches!(step.state.as_str(), "exited" | "committed"),
             "Executor adoption state changed"
         );
-        if step.state == "exited" && step.body["provider_outcome"] == "limit" {
-            self.owner
-                .store
-                .lock()
-                .map_err(|_| anyhow::anyhow!("state poisoned"))?
-                .pipeline_record_limited(&self.owner, &cursor)?;
-            self.wake.notify_one();
-            return Ok(false);
-        }
         let result = async {
             let (project, scope, _) = self
                 .owner
@@ -183,6 +174,15 @@ impl Runtime {
                 .lock()
                 .map_err(|_| anyhow::anyhow!("state poisoned"))?
                 .pipeline_executor_context(&self.owner, &cursor)?;
+            if step.state == "exited" && step.body["provider_outcome"] == "limit" {
+                self.owner
+                    .store
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("state poisoned"))?
+                    .pipeline_record_limited(&self.owner, &cursor)
+                    .context("pipeline_progress_write_failed")?;
+                return Ok(false);
+            }
             let work = self.task_workspace(&run, &step, &project.root)?;
             let attempt = self.executor_attempt(&step)?;
             adoption::evidence(&step, &attempt)?;
@@ -220,13 +220,13 @@ impl Runtime {
                     &json!({"commit":step.result_commit,"tree":step.result_tree}),
                 )
                 .context("pipeline_progress_write_failed")?;
-            Ok::<_, anyhow::Error>(())
+            Ok::<_, anyhow::Error>(true)
         }
         .await;
         match result {
-            Ok(()) => {
+            Ok(adopted) => {
                 self.wake.notify_one();
-                Ok(true)
+                Ok(adopted)
             }
             Err(error) => {
                 if error.to_string() == "pipeline_progress_write_failed" {
@@ -257,6 +257,7 @@ impl Runtime {
                             "ref_moved",
                             "output_evidence_changed",
                             "diff_too_large",
+                            "task_scope_unresolved",
                         ]
                         .contains(&s.as_str())
                     })
@@ -293,21 +294,18 @@ impl Runtime {
         if !self.executor_ready()? {
             return Ok(false);
         }
-        let (run, step) = self.executor_snapshot(cursor)?;
-        ensure!(
-            matches!(step.kind.as_str(), "implement" | "fix")
-                && matches!(step.state.as_str(), "interrupted" | "limited" | "abandoned")
-                && step.body["death_confirmed"] == true,
-            "workspace death unconfirmed"
-        );
-        let (project, _, _) = self
+        let context = self
             .owner
             .store
             .lock()
             .map_err(|_| anyhow::anyhow!("state poisoned"))?
-            .pipeline_executor_context(&self.owner, cursor)?;
+            .pipeline_executor_initialization(&self.owner, cursor)?;
+        let Some((run, step, project, controls)) = context else {
+            self.wake.notify_one();
+            return Ok(false);
+        };
         let work = self.task_workspace(&run, &step, &project.root)?;
-        let controls = serde_json::from_value(step.body["executor_controls"].clone())?;
+        let controls = serde_json::from_value(controls)?;
         work.initialize(&controls).await?;
         Ok(true)
     }

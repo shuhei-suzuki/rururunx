@@ -295,6 +295,7 @@ fn review_failure_reason(error: &anyhow::Error) -> &'static str {
         return "review_snapshot_limit";
     }
     let reasons = [
+        "task_scope_unresolved",
         "verdict_schema",
         "review_envelope_mismatch",
         "review_model_mismatch",

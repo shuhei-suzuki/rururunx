@@ -456,7 +456,8 @@ async fn fixture_build(
     let digest =
         store.admit_verification_profile(project.id, project.version, owner.epoch, &admitted)?;
     let max_fix_rounds = inputs.as_ref().and_then(|i| i.max_fix_rounds);
-    let plan = GoalPlan {
+    let mut plan = GoalPlan {
+        execution: None,
         definition: GoalDefinition {
             title: "goal".into(),
             objective: "objective".into(),
@@ -480,6 +481,14 @@ async fn fixture_build(
         })],
         dependencies: vec![],
     };
+    let mut profile = fixture_profile(digest);
+    if let Some(max) = max_fix_rounds {
+        profile.body["max_fix_rounds"] = json!(max);
+        profile.policy_sha256 = profile.policy_digest()?;
+    }
+    if pipeline {
+        plan.execution = Some(profile.body.clone());
+    }
     let validated = plan.clone().validate(&config)?;
     let request = ControlRequest {
         request_id: Uuid::new_v4(),
@@ -491,11 +500,6 @@ async fn fixture_build(
             plan,
         },
     };
-    let mut profile = fixture_profile(digest);
-    if let Some(max) = max_fix_rounds {
-        profile.body["max_fix_rounds"] = json!(max);
-        profile.policy_sha256 = profile.policy_digest()?;
-    }
     let response = if pipeline {
         store.pipeline_accept_goal(&ingress, &request, &validated, &profile)?
     } else {
@@ -664,6 +668,8 @@ impl Fixture {
 #[cfg(target_os = "macos")]
 mod b4;
 mod b5;
+#[cfg(target_os = "macos")]
+mod b9;
 #[cfg(target_os = "macos")]
 fn fixture_profile(digest: String) -> PipelineProfile {
     let mut profile = PipelineProfile {

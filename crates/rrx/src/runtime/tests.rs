@@ -18,10 +18,10 @@ fn config() -> Config {
     c
 }
 
-/// Pipeline Goal acceptance returns a typed unavailable result without publication.
+/// Pipeline plans without execution fail acceptance without publishing a Goal or ack.
 #[tokio::test]
 #[cfg(target_os = "macos")]
-async fn b3_pipeline_goal_profile_required() {
+async fn f_k4_pipeline_goal_profile_required() {
     let dir = tempfile::tempdir().unwrap();
     let owner = RuntimeOwner::open_mode(
         &dir.path().join("state/state.db"),
@@ -47,14 +47,19 @@ async fn b3_pipeline_goal_profile_required() {
             plan: plan(),
         },
     };
-    let response = runtime.handle_control(&socket, request).await.unwrap();
-    assert!(matches!(
-        response,
-        ControlResponse::Unavailable {
-            reason: UnavailableReason::PipelineGoalAcceptanceUnavailable,
-            ..
-        }
-    ));
+    let mut request = request;
+    if let ControlAction::CreateGoal { plan, .. } = &mut request.action {
+        plan.tasks[0].executor = "codex".into();
+        plan.tasks[0].reviewers = vec!["claude".into()];
+    }
+    assert_eq!(
+        runtime
+            .handle_control(&socket, request)
+            .await
+            .unwrap_err()
+            .to_string(),
+        "pipeline execution required"
+    );
     assert!(
         owner
             .store
@@ -64,6 +69,17 @@ async fn b3_pipeline_goal_profile_required() {
             .unwrap()
             .is_empty()
     );
+    let db = rusqlite::Connection::open_with_flags(
+        dir.path().join("state/state.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let acks: u64 = db
+        .query_row("SELECT count(*) FROM runtime_control_acks", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(acks, 0);
 }
 
 /// A stale Q is visible in RuntimeStatus after the sweep currency check fails.
@@ -115,6 +131,7 @@ fn definition() -> GoalDefinition {
 }
 pub(super) fn plan() -> GoalPlan {
     GoalPlan {
+        execution: None,
         definition: definition(),
         tasks: vec![TaskDefinition {
             key: "one".into(),

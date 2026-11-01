@@ -190,6 +190,7 @@ impl Fixture {
             panic!("real Project routing");
         };
         let plan = GoalPlan {
+            execution: None,
             definition: GoalDefinition {
                 title: "Goal".into(),
                 objective: "Explicit work".into(),

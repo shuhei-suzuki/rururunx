@@ -146,6 +146,48 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 
+    /// Control framing rejects duplicate scope keys before typed maps can collapse them.
+    #[tokio::test]
+    async fn f_k4_control_duplicate_scope_keys() {
+        use crate::runtime::control::{ControlAction, ControlRequest};
+        let plan = serde_json::from_value(serde_json::json!({
+            "definition":{"title":"goal","objective":"objective","criteria":[{"id":"verified","description":"pass","evaluator":{"kind":"required_tasks_verified"}}],"constraints":[],"non_goals":[],"source_refs":[]},
+            "tasks":[{"key":"task","title":"task","acceptance_criteria":["pass"],"executor":"codex","reviewers":["claude"],"workflow":"STANDARD","risk":"R2"}],
+            "dependencies":[],"execution":{"max_fix_rounds":2,"blocking_severity":"high","task_scopes":{"task":["src/**"]}}
+        })).unwrap();
+        let request = ControlRequest {
+            request_id: uuid::Uuid::new_v4(),
+            instance: uuid::Uuid::new_v4().to_string(),
+            epoch: 1,
+            action: ControlAction::CreateGoal {
+                project: crate::domain::ProjectId::new(),
+                expected_project: 1,
+                plan,
+            },
+        };
+        let raw = serde_json::to_string(&request).unwrap();
+        for duplicate in [false, true] {
+            let mut bytes = if duplicate {
+                raw.replace(
+                    "\"task_scopes\":{\"task\":[\"src/**\"]}",
+                    "\"task_scopes\":{\"task\":[\"src/**\"],\"t\\u0061sk\":[\"tests/**\"]}",
+                )
+            } else {
+                raw.clone()
+            };
+            bytes.push('\n');
+            let (mut writer, reader) = tokio::io::duplex(8192);
+            writer.write_all(bytes.as_bytes()).await.unwrap();
+            let result =
+                receive::<ControlRequest>(&mut BufReader::new(reader), REQUEST_BYTES).await;
+            if duplicate {
+                assert_eq!(result.unwrap_err().to_string(), "strict JSON: DuplicateKey");
+            } else {
+                assert!(result.is_ok());
+            }
+        }
+    }
+
     #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
     #[serde(deny_unknown_fields)]
     struct Request {

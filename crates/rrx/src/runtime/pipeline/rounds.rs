@@ -41,7 +41,7 @@ impl Runtime {
         }
         let ctx = match self.round_context(&cursor) {
             // The Store held the planned re-test; nothing runs (§7.2).
-            Err(error) if error.to_string() == "tests_profile_changed" => {
+            Err(error) if store_hold_reason(&error).is_some() => {
                 self.wake.notify_one();
                 return Ok(false);
             }
@@ -72,9 +72,11 @@ impl Runtime {
             return Ok(None);
         }
         let mut ctx = match self.round_context(&cursor) {
-            Err(error) if error.to_string() == "tests_profile_changed" => {
+            Err(error) if store_hold_reason(&error).is_some() => {
                 self.wake.notify_one();
-                return Ok(Some(RoundDecision::Hold("tests_profile_changed")));
+                return Ok(Some(RoundDecision::Hold(
+                    store_hold_reason(&error).expect("held reason"),
+                )));
             }
             ctx => ctx?,
         };
@@ -134,6 +136,12 @@ impl Runtime {
             Ok::<_, anyhow::Error>(action)
         }.await;
         match result {
+            Err(error) if store_hold_reason(&error).is_some() => {
+                self.wake.notify_one();
+                Ok(Some(RoundDecision::Hold(
+                    store_hold_reason(&error).expect("held reason"),
+                )))
+            }
             Ok(action) => {
                 self.wake.notify_one();
                 Ok(Some(action))
@@ -208,7 +216,15 @@ impl Runtime {
         if !self.round_ready()? {
             return Ok(None);
         }
-        self.round_context(&cursor)?;
+        match self.round_context(&cursor) {
+            Err(error) if store_hold_reason(&error).is_some() => {
+                self.wake.notify_one();
+                return Ok(None);
+            }
+            result => {
+                result?;
+            }
+        }
         match self.prepare_confirm_input(&cursor).await {
             Ok((input, tree)) => {
                 let recorded = self
@@ -218,13 +234,17 @@ impl Runtime {
                     .map_err(|_| anyhow::anyhow!("state poisoned"))?
                     .pipeline_confirm_preflight(&self.owner, &cursor, &tree);
                 if let Err(error) = recorded {
-                    self.round_failure(&cursor, &error, false)?;
+                    if store_hold_reason(&error).is_none() {
+                        self.round_failure(&cursor, &error, false)?;
+                    }
                     return Ok(None);
                 }
                 Ok(Some(input))
             }
             Err(error) => {
-                self.round_failure(&cursor, &error, false)?;
+                if store_hold_reason(&error).is_none() {
+                    self.round_failure(&cursor, &error, false)?;
+                }
                 Ok(None)
             }
         }
@@ -241,12 +261,22 @@ impl Runtime {
         if !self.round_ready()? {
             return Ok(LaunchResult::Waiting);
         }
-        self.round_context(&cursor)?;
+        match self.round_context(&cursor) {
+            Err(error) if store_hold_reason(&error).is_some() => {
+                self.wake.notify_one();
+                return Ok(LaunchResult::Held);
+            }
+            result => {
+                result?;
+            }
+        }
         let prepared = self.prepare_confirm_input(&cursor).await;
         let (input, tree) = match prepared {
             Ok(input) => input,
             Err(error) => {
-                self.round_failure(&cursor, &error, false)?;
+                if store_hold_reason(&error).is_none() {
+                    self.round_failure(&cursor, &error, false)?;
+                }
                 return Ok(LaunchResult::Held);
             }
         };
@@ -257,7 +287,9 @@ impl Runtime {
             .map_err(|_| anyhow::anyhow!("state poisoned"))?
             .pipeline_confirm_preflight(&self.owner, &cursor, &tree);
         if let Err(error) = recorded {
-            self.round_failure(&cursor, &error, false)?;
+            if store_hold_reason(&error).is_none() {
+                self.round_failure(&cursor, &error, false)?;
+            }
             return Ok(LaunchResult::Held);
         }
         cursor.step_version += 1;
@@ -281,7 +313,13 @@ impl Runtime {
         if !self.round_ready()? {
             return Ok(false);
         }
-        let ctx = self.round_context(&cursor)?;
+        let ctx = match self.round_context(&cursor) {
+            Err(error) if store_hold_reason(&error).is_some() => {
+                self.wake.notify_one();
+                return Ok(false);
+            }
+            result => result?,
+        };
         ensure!(
             ctx.step.kind == "confirm" && ctx.step.state == "exited",
             "confirm_adoption_state"
@@ -346,9 +384,12 @@ impl Runtime {
                     Ok(()) => Ok(true),
                     // A Store-side size refusal takes the same named hold, never a bare error.
                     Err(error) if error.to_string() == "confirm_storage_limit" => {
-                        self.round_failure(&cursor, &error, true)?;
+                        if store_hold_reason(&error).is_none() {
+                            self.round_failure(&cursor, &error, true)?;
+                        }
                         Ok(false)
                     }
+                    Err(error) if store_hold_reason(&error).is_some() => Ok(false),
                     Err(error) => Err(error),
                 }
             }
@@ -361,7 +402,9 @@ impl Runtime {
                 Ok(false)
             }
             Err(error) => {
-                self.round_failure(&cursor, &error, true)?;
+                if store_hold_reason(&error).is_none() {
+                    self.round_failure(&cursor, &error, true)?;
+                }
                 Ok(false)
             }
         }
@@ -370,13 +413,26 @@ impl Runtime {
     /// Fix callers cannot substitute text for the stored confirmed-only or test-summary input.
     pub async fn launch_pipeline_fix(&self, cursor: PipelineCursor) -> Result<LaunchResult> {
         // launch_pipeline_executor acquires the boundary and the common launcher rechecks this input.
-        let ctx = self.round_context(&cursor)?;
+        let ctx = match self.round_context(&cursor) {
+            Err(error) if store_hold_reason(&error).is_some() => {
+                self.wake.notify_one();
+                return Ok(LaunchResult::Held);
+            }
+            result => result?,
+        };
         let input = self
             .owner
             .store
             .lock()
             .map_err(|_| anyhow::anyhow!("state poisoned"))?
-            .pipeline_fix_input(&self.owner, &cursor)?;
+            .pipeline_fix_input(&self.owner, &cursor);
+        let input = match input {
+            Err(error) if store_hold_reason(&error).is_some() => {
+                self.wake.notify_one();
+                return Ok(LaunchResult::Held);
+            }
+            result => result?,
+        };
         let prompt = rounds::fix_prompt(
             ctx.step.body["fix_nonce"]
                 .as_str()
@@ -455,4 +511,14 @@ fn test_body(ctx: &RoundContext, index: usize) -> Result<Value> {
         .get(index)
         .context("round_tests_incomplete")?;
     Ok(json!({"command_index":index,"command_id":command.id}))
+}
+
+fn store_hold_reason(error: &anyhow::Error) -> Option<&'static str> {
+    error
+        .chain()
+        .find_map(|cause| match cause.to_string().as_str() {
+            "task_scope_unresolved" => Some("task_scope_unresolved"),
+            "tests_profile_changed" => Some("tests_profile_changed"),
+            _ => None,
+        })
 }

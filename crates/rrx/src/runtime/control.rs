@@ -1,8 +1,9 @@
 //! Dedicated local controls. Public DTOs contain neither principal nor authority.
 use super::{Runtime, goal::GoalPlan};
 use crate::domain::{GoalId, GoalState, ProjectId, ProjectState, Scope, TaskId, TaskState};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, path::PathBuf, time::Duration};
 use tokio::net::UnixStream;
 use uuid::Uuid;
@@ -669,18 +670,45 @@ impl Runtime {
         if let Some(response) = self.handle_project(&request).await? {
             return Ok(response);
         }
-        if let ControlAction::CreateGoal { plan, .. } = &request.action {
-            if self.config.execution.mode == crate::config::ExecutionMode::CliPipeline {
-                return Ok(ControlResponse::Unavailable {
-                    request_id: request.request_id,
-                    reason: UnavailableReason::PipelineGoalAcceptanceUnavailable,
-                });
-            }
+        if let ControlAction::CreateGoal { project, plan, .. } = &request.action {
             ensure!(
                 !self.stopping.load(std::sync::atomic::Ordering::SeqCst),
                 "Runtime stopping; new Goal refused"
             );
             let validated = plan.clone().validate(&self.config)?;
+            let profile = if self.config.execution.mode == crate::config::ExecutionMode::CliPipeline
+            {
+                let body = validated
+                    .plan()
+                    .execution
+                    .clone()
+                    .context("pipeline execution required")?;
+                let config = self
+                    .config
+                    .pipeline
+                    .as_ref()
+                    .context("pipeline config missing")?;
+                crate::execution::pipeline::CliQualifier::current(&self.owner, config)?;
+                let tests_profile_digest = self
+                    .owner
+                    .store
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("state poisoned"))?
+                    .pipeline_tests_profile_digest(*project)?;
+                let mut profile = crate::state::pipeline::PipelineProfile {
+                    policy_sha256: String::new(),
+                    clis_sha256: format!(
+                        "{:x}",
+                        Sha256::digest(serde_json::to_vec(&serde_json::to_value(&config.clis)?)?)
+                    ),
+                    tests_profile_digest,
+                    body,
+                };
+                profile.policy_sha256 = profile.policy_digest()?;
+                Some(profile)
+            } else {
+                None
+            };
             let digest = self.policy_digest()?;
             // Same admission boundary as shutdown, retained through actual publication.
             let _admission = self.control_admission.lock().await;
@@ -699,12 +727,18 @@ impl Runtime {
                         .map_err(|_| anyhow::anyhow!("test admission observer closed"))?;
                 }
             }
-            let response = self
-                .owner
-                .store
-                .lock()
-                .map_err(|_| anyhow::anyhow!("state poisoned"))?
-                .accept_runtime_goal(&ingress, &request, &validated, &digest)?;
+            let response = {
+                let mut store = self
+                    .owner
+                    .store
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("state poisoned"))?;
+                if let Some(profile) = profile {
+                    store.pipeline_accept_goal(&ingress, &request, &validated, &profile)?
+                } else {
+                    store.accept_runtime_goal(&ingress, &request, &validated, &digest)?
+                }
+            };
             self.wake.notify_one();
             return Ok(response);
         }

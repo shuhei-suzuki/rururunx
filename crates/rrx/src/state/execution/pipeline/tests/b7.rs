@@ -137,7 +137,7 @@ impl ReviewFixture {
         );
         result
     }
-    async fn exited(&self) {
+    pub(super) async fn exited(&self) {
         let LaunchResult::Started(custody) = self.launch().await else {
             panic!("review did not start: {:?}", self.step());
         };
@@ -159,7 +159,7 @@ impl ReviewFixture {
             .await
             .unwrap()
     }
-    async fn close(self) {
+    pub(super) async fn close(self) {
         self.runtime.shutdown().await.unwrap();
         let steps = self
             .f

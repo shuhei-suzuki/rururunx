@@ -5,6 +5,7 @@ use crate::execution::pipeline::{
     step_arguments, test_support::FakeCli,
 };
 use std::{os::unix::fs::PermissionsExt, path::PathBuf, sync::Arc};
+mod d28;
 
 struct Harness {
     f: Fixture,

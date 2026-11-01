@@ -22,27 +22,6 @@ fn b5_store_issue_guard() {
     }
 }
 
-/// Scope resolution never guesses a binding between multiple plan keys and Task identities.
-#[test]
-fn b5_scope_binding() {
-    let task = TaskId::new();
-    let other = TaskId::new();
-    let policy = json!({"task_scopes":{"operator-key":["src/**"]}});
-    assert_eq!(
-        executor_scopes(&policy, &[task], task).unwrap(),
-        vec!["src/**"]
-    );
-    assert!(executor_scopes(&policy, &[task, other], task).is_err());
-    assert!(
-        executor_scopes(
-            &json!({"task_scopes":{"one":["src/**"],"two":["tests/**"]}}),
-            &[task],
-            task
-        )
-        .is_err()
-    );
-}
-
 #[cfg(target_os = "macos")]
 async fn exited_with_issue(kind: &str) -> (Fixture, String) {
     let f = fixture().await;
@@ -98,7 +77,7 @@ async fn b5_adopt_api_issue() {
 }
 
 #[cfg(target_os = "macos")]
-async fn prepare_fixture() -> (Fixture, std::sync::Arc<Runtime>, String) {
+pub(super) async fn prepare_fixture() -> (Fixture, std::sync::Arc<Runtime>, String) {
     prepare_fixture_with_file(false).await
 }
 #[cfg(target_os = "macos")]
@@ -577,7 +556,7 @@ async fn b5_dirty_launch_caller() {
 }
 
 #[cfg(target_os = "macos")]
-async fn executor_exited_fixture() -> (Fixture, std::sync::Arc<Runtime>, String) {
+pub(super) async fn executor_exited_fixture() -> (Fixture, std::sync::Arc<Runtime>, String) {
     executor_exited_with_output(
         "{\"type\":\"turn.started\"}\n{\"type\":\"turn.completed\"}\n",
         "0\n",

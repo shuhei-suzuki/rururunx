@@ -56,6 +56,7 @@ impl Fixture {
                 project: project.id,
                 expected_project: project.version,
                 plan: GoalPlan {
+                    execution: None,
                     definition: GoalDefinition {
                         title: "read only".into(),
                         objective: "retain immutable pins".into(),

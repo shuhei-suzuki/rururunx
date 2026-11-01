@@ -3,12 +3,31 @@ CREATE TABLE goal_execution_profiles (
  goal_id TEXT PRIMARY KEY NOT NULL, project_id TEXT NOT NULL,
  profile TEXT NOT NULL CHECK(profile='cli_pipeline'),
  policy_sha256 TEXT NOT NULL CHECK(length(policy_sha256)=64 AND policy_sha256 NOT GLOB '*[^0-9a-f]*'),
+ binding_sha256 TEXT NOT NULL CHECK(length(binding_sha256)=64 AND binding_sha256 NOT GLOB '*[^0-9a-f]*'),
  tests_profile_digest TEXT NOT NULL CHECK(length(tests_profile_digest)=64),
  accepted_epoch INTEGER NOT NULL CHECK(typeof(accepted_epoch)='integer' AND accepted_epoch>0),
  body TEXT NOT NULL CHECK(json_valid(body) AND length(CAST(body AS BLOB))<=65536),
  FOREIGN KEY(goal_id,project_id) REFERENCES goals(id,project_id),
  FOREIGN KEY(project_id,tests_profile_digest) REFERENCES verification_profiles(project_id,digest)
 );
+
+CREATE TABLE pipeline_task_bindings (
+ goal_id TEXT NOT NULL REFERENCES goal_execution_profiles(goal_id),
+ task_id TEXT NOT NULL, project_id TEXT NOT NULL,
+ plan_key TEXT NOT NULL COLLATE BINARY CHECK(length(plan_key)>0),
+ scope_json TEXT NOT NULL CHECK(json_valid(scope_json) AND json_type(scope_json) IS 'array'
+   AND json_array_length(scope_json) BETWEEN 1 AND 64 AND length(CAST(scope_json AS BLOB))<=65536),
+ accepted_epoch INTEGER NOT NULL CHECK(typeof(accepted_epoch)='integer' AND accepted_epoch>0),
+ PRIMARY KEY(goal_id,task_id), UNIQUE(goal_id,plan_key),
+ FOREIGN KEY(task_id,goal_id,project_id) REFERENCES tasks(id,goal_id,project_id)
+);
+CREATE TRIGGER pipeline_task_bindings_insert BEFORE INSERT ON pipeline_task_bindings
+WHEN NOT EXISTS(SELECT 1 FROM goal_execution_profiles p JOIN tasks t
+ ON t.id=NEW.task_id AND t.goal_id=NEW.goal_id AND t.project_id=NEW.project_id
+ WHERE p.goal_id=NEW.goal_id AND p.project_id=NEW.project_id AND p.accepted_epoch=NEW.accepted_epoch
+ AND (SELECT count(*) FROM json_each(p.body,'$.task_scopes') je
+      WHERE je.key = NEW.plan_key COLLATE BINARY AND json(NEW.scope_json) = je.value)=1)
+BEGIN SELECT RAISE(ABORT,'pipeline binding scope mismatch'); END;
 
 CREATE TABLE pipeline_runs (
  id TEXT PRIMARY KEY NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('task','goal')),

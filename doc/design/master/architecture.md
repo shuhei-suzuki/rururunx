@@ -459,15 +459,19 @@ TaskDag::hard_order returns deterministic hard ordering only. Managed readiness
 and verified completion authority remain pending.
 Snapshot revision checks reject stale writers.
 
-Pipeline storage has eight separate tables: `goal_execution_profiles`,
+Pipeline storage has ten separate tables: `goal_execution_profiles`, `pipeline_task_bindings`,
 `pipeline_runs`, `pipeline_steps`, `pipeline_recoveries`, `pipeline_ref_journal`,
-`pipeline_qualifications`, `pipeline_goal_completions`, and `pipeline_limit_wait`.
+`pipeline_qualifications`, `pipeline_goal_completions`, `pipeline_limit_wait`, and `pipeline_test_cleanup`.
 Its installer runs after the existing writer guards; historical mutable-table
 inventories remain separate. Fresh, unprotected, binding, and indexed databases
 upgrade in one immediate transaction with complete catalog validation before commit.
 Run, step, ref-journal, and provider-wait writes carry the current epoch and an
-independent row version. All eight tables reject replacement and deletion;
+independent row version. All ten tables reject replacement and deletion;
 provenance records also reject updates. Store operations perform no process or Git I/O.
+The table names, collision predicates and epoch columns come from one tuple registry
+checked against the installed schema. Task bindings retain exact plan keys and scopes
+with the original acceptance epoch and a separate immutable binding-set digest.
+Cleanup obligations keep their independent maintenance guards.
 Pipeline rowids must be positive after insertion; the replacement guard never
 collides with the bundled SQLite's negative implicit-rowid sentinel. Process steps
 enter exited with complete death evidence and confirmation in the same write;

@@ -19,6 +19,7 @@ impl Store {
                 && step.step_base == run.head_commit,
             "review_context_changed"
         );
+        let scopes = executor_scopes(&tx, &run)?;
         let project: Project = read_tx(&tx, "projects", &run.project_id.to_string())?
             .context("review Project missing")?;
         let task: Task = read_tx(
@@ -39,8 +40,6 @@ impl Store {
         let policy: Value = serde_json::from_str(&policy)?;
         let threshold: ReviewSeverity = serde_json::from_value(policy["blocking_severity"].clone())
             .context("review policy missing")?;
-        let goal = pipeline_goal(&tx, &run, true)?;
-        let scopes = executor_scopes(&policy, &goal.dag.nodes, task.id)?;
         let data = json!({"title":task.title,"acceptance_criteria":task.acceptance_criteria,"scope":scopes});
         tx.commit()?;
         Ok((project, data, threshold))

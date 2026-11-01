@@ -60,8 +60,11 @@ probe descendants are outside the durable mode cookie inventory.
 The pipeline sweep does not yet schedule Executor steps and never enters native reconciliation
 or admission. A stale Q ends the sweep and appears as
 `pipeline_qualification_error` in RuntimeStatus. The pipeline CreateGoal control
-returns typed `PipelineGoalAcceptanceUnavailable` (pipeline Goal acceptance is
-not available yet) without publishing pipeline Goals.
+requires an execution policy and builds its profile from the plan, admitted Project
+TestsProfile and configured CLI pins. It checks current qualification and accepts
+the Goal, Tasks, immutable profile, Task bindings and ack in one transaction.
+Plans without execution fail acceptance without publication. Native Goals reject
+execution policies. `PipelineGoalAcceptanceUnavailable` remains a reserved wire value.
 Native S is unchanged.
 
 Pipeline Executor entry points perform prepare, launch preflight, adoption and
@@ -118,9 +121,29 @@ failures retain fixed actionable reasons, with an opaque fallback for unknown er
 Prepare never removes pre-existing artifacts. Complete recovered task worktrees
 are verified before adoption, partial materialization is held, and absent recovered
 materialization is interrupted. Retry reset/clean is restricted to the recorded
-private Task worktree and saved control image. A single Task and a single accepted
-scope key have an unambiguous binding. Multiple Task/key bindings are refused
-until Goal acceptance retains their correspondence.
+private Task worktree and the adopted prepare control image. Acceptance retains
+each exact plan key, Task ID and scope in immutable `pipeline_task_bindings` rows.
+The profile stores a separate digest over all bindings, including Goal, Project
+and Task identities; the policy digest remains independent of generated IDs.
+Acceptance independently compares stored Task content to its keyed plan definition.
+A bounded reader fetches the Goal, profile, Tasks and every binding in one transaction;
+a pure matcher checks ownership, complete DAG/key coverage, scope validity, original
+acceptance epoch and the binding digest before returning only the selected Task scope.
+Special keys use binary comparison through `json_each`, without JSON path interpolation.
+Acceptance, reading and path matching share the same bounded relative glob grammar.
+
+Unresolved scope holds Executor preflight/adoption and planned/exited Reviewer steps
+with `task_scope_unresolved`, preserving existing death evidence. Round consumers
+commit that hold before returning an error; Runtime does not repeat the hold.
+An adopted Executor that cannot plan its re-test gets a held test with the admitted
+first command ID. An invalid TestsProfile takes precedence as `tests_profile_changed`.
+Attempt initialisation checks the latest attempt before filesystem I/O; terminal
+history is retained and a planned retry attempt is inserted and held when necessary.
+Store recovery checks scope immediately after its recovery snapshot and before
+ack/history/attempt writes. Retry refuses unresolved scope; abandonment retains
+the existing death and journal requirements. Recovery, takeover and fix rounds
+do not change bindings. Automatic tick, release and next-Task scheduling remain
+unconnected.
 
 The six functions delegate to their corresponding original methods. Tokio
 output/status spawn synchronously before returning the future. Stdio defaults,

@@ -8,6 +8,7 @@ use std::fmt::Write as _;
 
 fn plan(count: usize) -> GoalPlan {
     GoalPlan {
+        execution: None,
         definition: GoalDefinition {
             title: "Recorded facts".into(),
             objective: "Observe accepted work".into(),

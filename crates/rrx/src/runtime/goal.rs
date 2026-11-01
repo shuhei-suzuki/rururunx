@@ -55,6 +55,8 @@ pub struct PlanDependency {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GoalPlan {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution: Option<serde_json::Value>,
     pub definition: GoalDefinition,
     pub tasks: Vec<TaskDefinition>,
     pub dependencies: Vec<PlanDependency>,
@@ -65,6 +67,14 @@ pub struct ValidatedGoalPlan {
     definition_sha256: String,
 }
 impl ValidatedGoalPlan {
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn store_test_plan(plan: GoalPlan) -> Self {
+        let definition_sha256 = plan.definition.canonical_digest().expect("test definition");
+        Self {
+            plan,
+            definition_sha256,
+        }
+    }
     pub fn plan(&self) -> &GoalPlan {
         &self.plan
     }
@@ -186,15 +196,28 @@ impl GoalPlan {
                 "Task needs explicit acceptance criteria"
             );
             texts(&task.reviewers, MAX_CRITERIA)?;
-            ensure!(
-                config.agents.contains_key(&task.executor),
-                "Task executor not configured"
-            );
-            for reviewer in &task.reviewers {
+            if config.execution.mode == crate::config::ExecutionMode::CliPipeline {
                 ensure!(
-                    config.agents.contains_key(reviewer),
-                    "Task reviewer not configured"
+                    config.pipeline.is_some()
+                        && task.executor == "codex"
+                        && task.reviewers == ["claude"],
+                    "pipeline Task providers not configured"
                 );
+            } else {
+                ensure!(
+                    self.execution.is_none(),
+                    "native Goal cannot carry execution"
+                );
+                ensure!(
+                    config.agents.contains_key(&task.executor),
+                    "Task executor not configured"
+                );
+                for reviewer in &task.reviewers {
+                    ensure!(
+                        config.agents.contains_key(reviewer),
+                        "Task reviewer not configured"
+                    );
+                }
             }
             let risk = match task.risk {
                 RiskClass::R0 => 0,

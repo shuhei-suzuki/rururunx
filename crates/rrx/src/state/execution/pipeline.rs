@@ -3,22 +3,75 @@ use super::*;
 use crate::execution::RuntimeOwner;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+mod bindings;
+use bindings::executor_scopes;
+pub(in crate::state) use bindings::{accept_bindings, validate_acceptance};
 mod review;
 mod rounds;
 pub(crate) use rounds::source_review as round_source_review;
 pub(crate) use rounds::{RoundContext, round_action, round_fix_input};
 
-pub const PIPELINE_TABLES: &[&str] = &[
-    "goal_execution_profiles",
-    "pipeline_runs",
-    "pipeline_steps",
-    "pipeline_recoveries",
-    "pipeline_ref_journal",
-    "pipeline_qualifications",
-    "pipeline_goal_completions",
-    "pipeline_limit_wait",
-    "pipeline_test_cleanup",
+const PIPELINE_TABLE_SPECS: &[(&str, &str, Option<&str>)] = &[
+    (
+        "goal_execution_profiles",
+        "goal_id=NEW.goal_id",
+        Some("accepted_epoch"),
+    ),
+    (
+        "pipeline_task_bindings",
+        "(goal_id=NEW.goal_id AND task_id=NEW.task_id) OR (goal_id=NEW.goal_id AND plan_key=NEW.plan_key COLLATE BINARY)",
+        Some("accepted_epoch"),
+    ),
+    (
+        "pipeline_runs",
+        "id=NEW.id OR (kind='task' AND NEW.kind='task' AND task_id=NEW.task_id) OR (kind='goal' AND NEW.kind='goal' AND goal_id=NEW.goal_id) OR worktree=NEW.worktree OR branch=NEW.branch",
+        Some("owner_epoch"),
+    ),
+    (
+        "pipeline_steps",
+        "(run_id=NEW.run_id AND seq=NEW.seq AND attempt=NEW.attempt) OR (run_id=NEW.run_id AND state IN ('planned','launching','running','exited','committed') AND NEW.state IN ('planned','launching','running','exited','committed'))",
+        Some("owner_epoch"),
+    ),
+    (
+        "pipeline_recoveries",
+        "id=NEW.id OR request_id=NEW.request_id",
+        Some("accepted_epoch"),
+    ),
+    (
+        "pipeline_ref_journal",
+        "id=NEW.id OR (kind='goal_create' AND NEW.kind='goal_create' AND goal_id=NEW.goal_id) OR (kind='task_release' AND NEW.kind='task_release' AND run_id=NEW.run_id) OR (state IN ('pending','held') AND NEW.state IN ('pending','held') AND ref_name=NEW.ref_name)",
+        Some("owner_epoch"),
+    ),
+    (
+        "pipeline_qualifications",
+        "owner_epoch=NEW.owner_epoch AND subject=NEW.subject",
+        Some("owner_epoch"),
+    ),
+    (
+        "pipeline_goal_completions",
+        "goal_id=NEW.goal_id OR goal_check_run=NEW.goal_check_run",
+        Some("completed_epoch"),
+    ),
+    (
+        "pipeline_limit_wait",
+        "singleton=NEW.singleton",
+        Some("owner_epoch"),
+    ),
+    (
+        "pipeline_test_cleanup",
+        "run_id=NEW.run_id AND seq=NEW.seq AND attempt=NEW.attempt",
+        None,
+    ),
 ];
+pub const PIPELINE_TABLES: &[&str] = &{
+    let mut names = [""; PIPELINE_TABLE_SPECS.len()];
+    let mut index = 0;
+    while index < names.len() {
+        names[index] = PIPELINE_TABLE_SPECS[index].0;
+        index += 1;
+    }
+    names
+};
 
 #[cfg(all(test, target_os = "macos"))]
 thread_local! { static WAIT_CLOCK: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) }; }
@@ -43,18 +96,15 @@ fn with_pipeline_clock<T>(now: i64, run: impl FnOnce() -> T) -> T {
 
 pub(in crate::state) fn install_schema(tx: &Transaction<'_>) -> Result<()> {
     tx.execute_batch(include_str!("pipeline.sql"))?;
-    let collisions = [
-        "goal_id=NEW.goal_id",
-        "id=NEW.id OR (kind='task' AND NEW.kind='task' AND task_id=NEW.task_id) OR (kind='goal' AND NEW.kind='goal' AND goal_id=NEW.goal_id) OR worktree=NEW.worktree OR branch=NEW.branch",
-        "(run_id=NEW.run_id AND seq=NEW.seq AND attempt=NEW.attempt) OR (run_id=NEW.run_id AND state IN ('planned','launching','running','exited','committed') AND NEW.state IN ('planned','launching','running','exited','committed'))",
-        "id=NEW.id OR request_id=NEW.request_id",
-        "id=NEW.id OR (kind='goal_create' AND NEW.kind='goal_create' AND goal_id=NEW.goal_id) OR (kind='task_release' AND NEW.kind='task_release' AND run_id=NEW.run_id) OR (state IN ('pending','held') AND NEW.state IN ('pending','held') AND ref_name=NEW.ref_name)",
-        "owner_epoch=NEW.owner_epoch AND subject=NEW.subject",
-        "goal_id=NEW.goal_id OR goal_check_run=NEW.goal_check_run",
-        "singleton=NEW.singleton",
-        "run_id=NEW.run_id AND seq=NEW.seq AND attempt=NEW.attempt",
-    ];
-    for (table, collision) in PIPELINE_TABLES.iter().zip(collisions) {
+    let actual = tx.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND (name GLOB 'pipeline_*' OR name='goal_execution_profiles')")?
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<std::collections::BTreeSet<_>>>()?;
+    ensure!(
+        actual.len() == PIPELINE_TABLE_SPECS.len()
+            && actual == PIPELINE_TABLES.iter().map(|s| s.to_string()).collect(),
+        "pipeline table registry mismatch"
+    );
+    for &(table, collision, epoch) in PIPELINE_TABLE_SPECS {
         // BEFORE INSERT sees an unspecified rowid for implicit allocation (-1 in
         // bundled SQLite, pinned by b2_fix2_implicit_rowid). Check positivity AFTER
         // allocation so that this sentinel can never collide with a stored row.
@@ -66,26 +116,21 @@ pub(in crate::state) fn install_schema(tx: &Transaction<'_>) -> Result<()> {
         for action in ["INSERT", "UPDATE", "DELETE"] {
             tx.execute_batch(&format!("CREATE TRIGGER writer_{table}_{action} BEFORE {action} ON {table} WHEN rrx_writer_contract_version()<>12 BEGIN SELECT RAISE(ABORT,'incompatible rrx writer contract'); END;"))?;
         }
-        if *table == "pipeline_test_cleanup" {
-            continue; // Run ownership fences its independent maintenance writes below.
-        }
+        let Some(epoch) = epoch else {
+            continue; // Run ownership fences independent cleanup maintenance below.
+        };
         if matches!(
-            *table,
+            table,
             "pipeline_runs" | "pipeline_steps" | "pipeline_ref_journal" | "pipeline_limit_wait"
         ) {
             for action in ["INSERT", "UPDATE"] {
                 tx.execute_batch(&format!("CREATE TRIGGER {table}_epoch_{action} BEFORE {action} ON {table} WHEN NEW.owner_epoch IS NOT (SELECT epoch FROM runtime_epoch WHERE singleton=1) BEGIN SELECT RAISE(ABORT,'pipeline owner retired'); END;"))?;
             }
         } else {
-            let epoch = match *table {
-                "goal_execution_profiles" | "pipeline_recoveries" => "accepted_epoch",
-                "pipeline_goal_completions" => "completed_epoch",
-                _ => "owner_epoch",
-            };
             tx.execute_batch(&format!("CREATE TRIGGER {table}_epoch_INSERT BEFORE INSERT ON {table} WHEN NEW.{epoch} IS NOT (SELECT epoch FROM runtime_epoch WHERE singleton=1) BEGIN SELECT RAISE(ABORT,'pipeline record owner retired'); END;
                 CREATE TRIGGER {table}_no_update BEFORE UPDATE ON {table} BEGIN SELECT RAISE(ABORT,'pipeline record immutable'); END;"))?;
         }
-        if matches!(*table, "pipeline_steps" | "pipeline_recoveries") {
+        if matches!(table, "pipeline_steps" | "pipeline_recoveries") {
             for action in ["INSERT", "UPDATE"] {
                 tx.execute_batch(&format!("CREATE TRIGGER {table}_run_epoch_{action} BEFORE {action} ON {table} WHEN (SELECT owner_epoch FROM pipeline_runs WHERE id=NEW.run_id) IS NOT (SELECT epoch FROM runtime_epoch WHERE singleton=1) BEGIN SELECT RAISE(ABORT,'pipeline run owner retired'); END;"))?;
             }
@@ -747,6 +792,14 @@ fn takeover_rows(c: &Connection) -> Result<PipelineTakeover> {
 
 impl Store {
     /// Preserve the existing ingress and accepted-definition transaction.
+    pub(crate) fn pipeline_tests_profile_digest(&self, project: ProjectId) -> Result<String> {
+        let (digest, body): (String, String) = self.connection.query_row(
+            "SELECT digest,body FROM verification_profiles WHERE project_id=?1 AND length(CAST(body AS BLOB))<=1048576",
+            [project.to_string()], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        decode_tests_profile(&digest, &body)?;
+        Ok(digest)
+    }
+
     pub fn pipeline_accept_goal(
         &mut self,
         ingress: &crate::runtime::control::HumanIngress,
@@ -1947,6 +2000,9 @@ impl Store {
             return Ok(response);
         }
         let (mut run, mut step, journal) = recovery_rows(&tx, owner, request)?;
+        if request.then_action == "retry" && run.kind == "task" {
+            executor_scopes(&tx, &run)?;
+        }
         if step.cookie.is_some() {
             ensure!(
                 evidence.discovery_complete && evidence.matching_processes == 0,
@@ -2126,24 +2182,86 @@ impl Store {
         pipeline_owner_current(&tx, owner)?;
         let (run, step) = cursor_rows(&tx, owner, cursor, true)?;
         require_last_step(&tx, &step)?;
-        let project: Project = read_tx(&tx, "projects", &run.project_id.to_string())?
-            .context("pipeline Project missing")?;
-        let policy: String = tx.query_row(
-            "SELECT body FROM goal_execution_profiles WHERE goal_id=?1",
-            [run.goal_id.to_string()],
-            |r| r.get(0),
-        )?;
-        let policy: Value = serde_json::from_str(&policy)?;
-        let goal = pipeline_goal(&tx, &run, true)?;
-        let scopes = executor_scopes(
-            &policy,
-            &goal.dag.nodes,
-            run.task_id.context("Executor requires Task")?,
-        )?;
-        let controls: Option<String> = tx.query_row("SELECT json_extract(body,'$.adoption.controls') FROM pipeline_steps WHERE run_id=?1 AND kind='prepare' AND state='adopted'", [&run.id], |r| r.get(0)).optional()?.flatten();
-        let controls = controls.map(|s| serde_json::from_str(&s)).transpose()?;
+        let context = executor_context(&tx, &run)?;
         tx.commit()?;
-        Ok((project, scopes, controls))
+        Ok(context)
+    }
+
+    /// Resolve the latest attempt before touching the workspace and retain a recoverable hold on failure.
+    pub(crate) fn pipeline_executor_initialization(
+        &mut self,
+        owner: &RuntimeOwner,
+        cursor: &PipelineCursor,
+    ) -> Result<Option<(PipelineRun, PipelineStep, Project, Value)>> {
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        pipeline_owner_current(&tx, owner)?;
+        let (mut run, source) = cursor_rows(&tx, owner, cursor, true)?;
+        ensure!(
+            run.state == "running" && matches!(source.kind.as_str(), "implement" | "fix"),
+            "workspace initialization source changed"
+        );
+        let mut latest = tx.query_row(&format!("SELECT {STEP_COLUMNS} FROM pipeline_steps WHERE run_id=?1 ORDER BY seq DESC,attempt DESC LIMIT 1"), [&run.id], step_row)?;
+        ensure!(
+            latest.seq == source.seq
+                && latest.kind == source.kind
+                && matches!(
+                    latest.state.as_str(),
+                    "planned" | "interrupted" | "limited" | "abandoned"
+                ),
+            "workspace initialization attempt changed"
+        );
+        let death = if latest.state == "planned" {
+            ensure!(
+                latest.attempt > 1,
+                "workspace initialization requires retry"
+            );
+            read_step(&tx, &run.id, latest.seq, latest.attempt - 1)?
+        } else {
+            latest.clone()
+        };
+        ensure!(
+            matches!(
+                death.state.as_str(),
+                "interrupted" | "limited" | "abandoned"
+            ) && death.body["death_confirmed"] == true,
+            "workspace death unconfirmed"
+        );
+        // Use the latest cursor, including an already planned recovery attempt.
+        require_last_step(&tx, &latest)?;
+        let context = executor_context(&tx, &run);
+        if context
+            .as_ref()
+            .is_err_and(|e| e.to_string() == "task_scope_unresolved")
+        {
+            if latest.state != "planned" {
+                ensure!(latest.attempt < 16, "attempt_limit");
+                let mut next = latest.clone();
+                next.attempt += 1;
+                next.version = 0;
+                next.state = "planned".into();
+                next.cookie = None;
+                next.pid = None;
+                next.birth = None;
+                next.result_commit = None;
+                next.result_tree = None;
+                next.body = json!({});
+                insert_step(&tx, owner, &next)?;
+                latest = read_step(&tx, &run.id, next.seq, next.attempt)?;
+            }
+            latest.state = "held".into();
+            latest.body["reason"] = json!("task_scope_unresolved");
+            latest.body["death_confirmed"] = json!(true);
+            write_step(&tx, owner, &latest)?;
+            held(&tx, owner, &mut run, &latest, "task_scope_unresolved")?;
+            tx.commit()?;
+            return Ok(None);
+        }
+        let (project, _, controls) = context?;
+        let controls = controls.context("git_control_changed")?;
+        tx.commit()?;
+        Ok(Some((run, latest, project, controls)))
     }
 
     /// Pre-spawn control inventory is fenced by the same owner, Goal and versions as launch.
@@ -2894,29 +3012,16 @@ fn planner_may_plan(run: &PipelineRun, previous: &PipelineStep, next: &PipelineS
     }
 }
 
-fn executor_scopes(policy: &Value, tasks: &[TaskId], task: TaskId) -> Result<Vec<String>> {
-    let scopes = policy["task_scopes"]
-        .as_object()
-        .context("task_scope_unresolved")?;
-    // A single Task and a single operator key are unambiguous. Multiple keys require
-    // a durable plan-key binding, which existing Goal acceptance does not retain.
-    ensure!(
-        tasks == [task] && scopes.len() == 1,
-        "task_scope_unresolved"
-    );
-    let scope = scopes.values().next().context("task_scope_unresolved")?;
-    let scope: Vec<String> =
-        serde_json::from_value(scope.clone()).context("task_scope_unresolved")?;
-    ensure!(
-        !scope.is_empty()
-            && scope.len() <= 64
-            && scope.iter().all(|s| !s.is_empty()
-                && s.len() <= 512
-                && !s.starts_with('/')
-                && !s.split('/').any(|p| p == "..")),
-        "task_scope_unresolved"
-    );
-    Ok(scope)
+fn executor_context(
+    tx: &Transaction<'_>,
+    run: &PipelineRun,
+) -> Result<(Project, Vec<String>, Option<Value>)> {
+    let project: Project = read_tx(tx, "projects", &run.project_id.to_string())?
+        .context("pipeline Project missing")?;
+    let scopes = executor_scopes(tx, run)?;
+    let controls: Option<String> = tx.query_row("SELECT json_extract(body,'$.adoption.controls') FROM pipeline_steps WHERE run_id=?1 AND kind='prepare' AND state='adopted'", [&run.id], |r| r.get(0)).optional()?.flatten();
+    let controls = controls.map(|s| serde_json::from_str(&s)).transpose()?;
+    Ok((project, scopes, controls))
 }
 
 #[cfg(test)]

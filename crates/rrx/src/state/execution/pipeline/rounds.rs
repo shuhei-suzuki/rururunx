@@ -42,6 +42,7 @@ fn context(
                     && step.result_commit.as_ref() == Some(&run.head_commit))),
         "round_context_changed"
     );
+    let scopes = executor_scopes(tx, &run)?;
     let project =
         read_tx(tx, "projects", &run.project_id.to_string())?.context("round Project missing")?;
     let task: Task = read_tx(
@@ -63,8 +64,6 @@ fn context(
     let threshold = serde_json::from_value(policy["blocking_severity"].clone())?;
     let max: u32 = serde_json::from_value(policy["max_fix_rounds"].clone())?;
     ensure!(max <= 2 && run.round <= max, "round_policy_invalid");
-    let goal = pipeline_goal(tx, &run, true)?;
-    let scopes = executor_scopes(&policy, &goal.dag.nodes, task.id)?;
     let data =
         json!({"title":task.title,"acceptance_criteria":task.acceptance_criteria,"scope":scopes});
     let mut query = tx.prepare("SELECT * FROM pipeline_steps WHERE run_id=?1 AND (state='adopted' OR (seq=?2 AND attempt=?3)) ORDER BY seq,attempt")?;
@@ -364,8 +363,75 @@ fn checked_context<'c>(
             tx.commit()?;
             Err(error)
         }
+        Err(error) if error.to_string() == "task_scope_unresolved" => {
+            let reason = hold_scope_unresolved(&tx, owner, cursor)?;
+            tx.commit()?;
+            bail!(reason)
+        }
         Err(error) => Err(error),
     }
+}
+
+fn hold_scope_unresolved(
+    tx: &Transaction<'_>,
+    owner: &RuntimeOwner,
+    cursor: &PipelineCursor,
+) -> Result<&'static str> {
+    let (mut run, mut step) = cursor_rows(tx, owner, cursor, true)?;
+    if step.state == "adopted" && matches!(step.kind.as_str(), "implement" | "fix") {
+        let profile = match admitted_profile(tx, run.goal_id) {
+            Ok(profile) => profile,
+            Err(_) => {
+                hold_profile_changed(tx, owner, cursor)?;
+                return Ok("tests_profile_changed");
+            }
+        };
+        let command = profile
+            .proposal
+            .commands
+            .first()
+            .context("tests_profile_changed")?;
+        let next = PipelineStep {
+            run_id: run.id.clone(),
+            seq: step.seq + 1,
+            attempt: 1,
+            kind: "test".into(),
+            provider: None,
+            owner_epoch: owner.epoch,
+            round: run.round,
+            state: "planned".into(),
+            version: 0,
+            cookie: None,
+            pid: None,
+            birth: None,
+            step_base: run.head_commit.clone(),
+            input_sha256: crate::execution::verification::hash(b""),
+            result_commit: None,
+            result_tree: None,
+            body: json!({"command_index":0,"command_id":command.id}),
+        };
+        insert_step(tx, owner, &next)?;
+        step = read_step(tx, &run.id, next.seq, next.attempt)?;
+        if step.state == "held" {
+            ensure!(
+                step.body["reason"] == "tests_profile_changed",
+                "round_context_changed"
+            );
+            return Ok("tests_profile_changed");
+        }
+    }
+    ensure!(
+        matches!(step.state.as_str(), "planned" | "exited" | "committed"),
+        "round_context_changed"
+    );
+    if step.state == "planned" {
+        step.body["death_confirmed"] = json!(true);
+    }
+    step.state = "held".into();
+    step.body["reason"] = json!("task_scope_unresolved");
+    write_step(tx, owner, &step)?;
+    held(tx, owner, &mut run, &step, "task_scope_unresolved")?;
+    Ok("task_scope_unresolved")
 }
 
 impl Store {

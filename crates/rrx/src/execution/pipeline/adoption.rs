@@ -441,13 +441,16 @@ fn explicit(glob: &str, path: &str) -> bool {
             .all(|part| glob.split('/').any(|g| g == part))
 }
 /// Whole-path component matching; unsupported bracket/escape syntax refuses safely.
+pub(crate) fn glob_valid(glob: &str) -> bool {
+    !glob.is_empty()
+        && glob.len() <= 512
+        && !glob.starts_with('/')
+        && !glob.split('/').any(|p| matches!(p, "." | ".." | ""))
+        && !glob.contains(['[', ']', '\\'])
+}
+
 pub(crate) fn glob_match(glob: &str, path: &str) -> bool {
-    if glob.is_empty()
-        || glob.len() > 512
-        || glob.starts_with('/')
-        || glob.split('/').any(|p| p == ".." || p.is_empty())
-        || glob.contains(['[', ']', '\\'])
-    {
+    if !glob_valid(glob) {
         return false;
     }
     fn component(pattern: &[u8], text: &[u8]) -> bool {

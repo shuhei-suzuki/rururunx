@@ -274,6 +274,7 @@ fn rows(state: &Path) -> Vec<(String, Vec<Vec<String>>)> {
 }
 fn plan() -> GoalPlan {
     GoalPlan {
+        execution: None,
         definition: GoalDefinition {
             title: "Explicit graph".into(),
             objective: "Do only approved work".into(),

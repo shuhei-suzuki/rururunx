@@ -67,6 +67,7 @@ fn config(plans: &[GoalSpec]) -> Config {
 
 fn plan(objective: &str, tasks: &[Planned]) -> GoalPlan {
     GoalPlan {
+        execution: None,
         definition: GoalDefinition {
             title: objective.into(),
             objective: objective.into(),

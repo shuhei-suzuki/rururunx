@@ -104,6 +104,20 @@ impl Store {
             "Project control currency changed"
         );
         let plan = validated.plan();
+        if let Some(profile) = pipeline {
+            crate::state::pipeline::validate_acceptance(
+                &tx,
+                *project,
+                plan,
+                profile,
+                policy_sha256,
+            )?;
+        } else {
+            ensure!(
+                plan.execution.is_none(),
+                "native Goal cannot carry execution"
+            );
+        }
         // The validated definition is immutable content. Native evaluation never consumes its booleans as evidence.
         let d = &plan.definition;
         ensure!(
@@ -147,7 +161,10 @@ impl Store {
             task.reviewers = definition.reviewers.clone();
             task.workflow = definition.workflow;
             task.risk = definition.risk;
-            keys.insert(definition.key.clone(), task.id);
+            ensure!(
+                keys.insert(definition.key.clone(), task.id).is_none(),
+                "duplicate plan Task key"
+            );
             goal.dag.nodes.push(task.id);
             tasks.push(task);
         }
@@ -203,20 +220,7 @@ impl Store {
         )?;
         tx.execute("INSERT INTO goal_authority(goal_id,project_id,definition_sha256,accepted_epoch,ingress_uid,policy_sha256,version) VALUES(?1,?2,?3,?4,?5,?6,1)",params![goal.id.to_string(),project.to_string(),validated.definition_sha256(),epoch,uid,policy_sha256])?;
         if let Some(profile) = pipeline {
-            ensure!(
-                profile.policy_sha256 == policy_sha256 && profile.policy_digest()? == policy_sha256,
-                "pipeline accepted policy mismatch"
-            );
-            // Unreachable defense through public ingress: ValidatedGoalPlan has
-            // private immutable fields and GoalPlan::validate rejects empty criteria.
-            ensure!(
-                !d.criteria.is_empty()
-                    && d.criteria
-                        .iter()
-                        .all(|c| c.evaluator == CriterionEvaluator::RequiredTasksVerified),
-                "pipeline requires verified Task criteria"
-            );
-            tx.execute("INSERT INTO goal_execution_profiles(goal_id,project_id,profile,policy_sha256,tests_profile_digest,accepted_epoch,body) VALUES(?1,?2,'cli_pipeline',?3,?4,?5,?6)",params![goal.id.to_string(),project.to_string(),profile.policy_sha256,profile.tests_profile_digest,epoch,serde_json::to_string(&profile.body)?])?;
+            crate::state::pipeline::accept_bindings(&tx, &goal, plan, profile, &keys, epoch)?;
         }
         let response = ControlResponse::GoalAccepted {
             goal: goal.id,
