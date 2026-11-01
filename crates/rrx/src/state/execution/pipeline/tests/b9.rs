@@ -521,38 +521,36 @@ async fn f_k4_store_and_control_acceptance() {
 /// Control pin currency and pipeline configuration are checked independently of native agents.
 #[tokio::test]
 async fn f_k4_control_pins() {
-    let f = fixture().await;
-    let (stream, _peer) = tokio::net::UnixStream::pair().unwrap();
-    let mut config = f.config.clone();
-    config.agents.clear();
-    CliQualifier::current(&f.owner, config.pipeline.as_ref().unwrap()).unwrap();
-    let runtime = Runtime::new(f.owner.clone(), config.clone()).unwrap();
-    assert!(matches!(
-        runtime
-            .handle_control(&stream, request(&f, plan(&f)))
-            .await
-            .unwrap(),
-        ControlResponse::GoalAccepted { .. }
-    ));
-    runtime.shutdown().await.unwrap();
-    config
-        .pipeline
-        .as_mut()
-        .unwrap()
-        .clis
-        .codex
-        .version
-        .push_str("changed");
-    let runtime = Runtime::new(f.owner.clone(), config).unwrap();
-    let before = counts(&f);
-    assert!(
-        runtime
-            .handle_control(&stream, request(&f, plan(&f)))
-            .await
-            .is_err()
-    );
-    assert_eq!(counts(&f), before);
-    runtime.shutdown().await.unwrap();
+    for mismatch in [false, true] {
+        let f = fixture().await;
+        let (stream, _peer) = tokio::net::UnixStream::pair().unwrap();
+        let mut config = f.config.clone();
+        config.agents.clear();
+        CliQualifier::current(&f.owner, config.pipeline.as_ref().unwrap()).unwrap();
+        if mismatch {
+            config
+                .pipeline
+                .as_mut()
+                .unwrap()
+                .clis
+                .codex
+                .version
+                .push_str("changed");
+        }
+        let runtime = Runtime::new(f.owner.clone(), config).unwrap();
+        let before = counts(&f);
+        let result = runtime.handle_control(&stream, request(&f, plan(&f))).await;
+        if mismatch {
+            assert!(result.is_err());
+            assert_eq!(counts(&f), before);
+        } else {
+            assert!(matches!(
+                result.unwrap(),
+                ControlResponse::GoalAccepted { .. }
+            ));
+        }
+        runtime.shutdown().await.unwrap();
+    }
 }
 
 /// Binding SQL guards reject mutation and replacement while retaining the accepted rows.
