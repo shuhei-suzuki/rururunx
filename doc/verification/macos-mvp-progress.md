@@ -15,13 +15,40 @@ No real end-to-end workflow, PR, restart or concurrency acceptance is claimed.
 The current increment connects compact pipeline observations to authenticated
 Goal status and CLI text/JSON output. It adds scoped run/cleanup counts and
 sanitized global wait metadata. Dispatch remains unavailable. Two regression
-controls are written but have not executed; independent review is pending.
+controls are written but have not executed; independent review is blocked.
 `cargo fmt --all -- --check` and `git diff --check` pass for this increment.
 See `doc/design/issue-114-pipeline-status-design.md` for the exact partial scope.
 
 Installed versions observed: `codex-cli 0.170.0`, `2.1.330 (Claude Code)`.
 The historical real-CLI wire pins in Plan B are older; this observation does not
 qualify the installed versions. Do not silently extend the accepted pin table.
+
+Implementation checkpoint: `c9a75813c4e63afd7222aba5a9a83c31e470bc0b`.
+The working tree is clean after its local commit. No push was attempted because
+the required local checks and reviews are incomplete.
+
+### Independent review attempt
+
+The fixed review runner was invoked for Opus/design/round 1, model
+`claude-opus-5-5`, high effort, maximum 180 seconds, against the clean checkpoint.
+The prompt was inside `.rrx/mvp/`; its SHA256 was
+`bd25e89e6798ee8311677e28d87e88e089436d9db0eb7f236c509db57d955e3e`
+and its size was 1935 bytes. An attempted-send record is retained under
+`.rrx/mvp/test-results/`.
+
+Result: exit 3, `precondition: [Errno 1] Operation not permitted: 'ps'`.
+The runner created its prompt and empty stdout/stderr files, but no manifest,
+state, exit or review body. Inspection of its launch ordering places the failed
+supervisor identity check before CLI argv construction and child creation; no
+model request or reviewer subprocess was launched. This is not approval. Do not
+replace the runner with a path that skips its identity check. Source/security
+reviews are also pending; repeating their known failing prerequisite would add
+no evidence. Revalidate the environment and normal review restart rules before
+launching again.
+
+The retained attempt is in the configured nonagon-review cache under
+`rrx-i114-design-r1-20261123`. No background reviewer or product daemon was
+started by this attempt.
 
 ## Fixed source inventory
 
@@ -113,3 +140,10 @@ Cleanup is pending for this active worktree, its Cargo outputs and `.rrx/mvp/`.
 Preserve necessary records and verify commits/merge before removing it. The
 primary clone and historical worktree registrations belong to other work and
 must not be pruned as part of this task.
+
+Explicit cleanup of this task's empty `.rrx/mvp/probe`, `targetV46Hqd` and
+`targetu25OGd` directories was attempted through the formal elevated path and
+also failed with EPERM. Those paths remain. `target/` contains approximately
+21 MiB of this task's failed compilation output. The active source worktree must
+remain until its changes are verified and incorporated; do not force-remove it.
+No Docker resources were created/deleted; reclaimed Docker capacity: 0.
