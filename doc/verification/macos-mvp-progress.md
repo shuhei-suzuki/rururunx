@@ -221,3 +221,26 @@ probe, and connection to the local Docker Unix socket. Direct GitHub access
 still failed DNS resolution. No new Cargo build, review, Docker work or external
 write was started. Resume the fixed-revision Rust checks and independent review
 when their prerequisites work, before relying on D28 for scheduling.
+
+### First compiled tests at `8b0c2f86`
+
+On 2026-11-24 JST the operator ran the status projection unit test in the
+ordinary macOS terminal. Cargo compiled `rrx` and its dependencies in 1m38s.
+The test passed (1 passed, 0 failed). The clean worktree was subsequently
+confirmed at `8b0c2f86ff354369173d3864684e23719efe010d`. The Codex session reused
+the resulting Cargo test binary and independently reproduced the unit result.
+
+Each invocation below used `env -u GITHUB_TOKEN -u GH_TOKEN
+-u GH_ENTERPRISE_TOKEN -u GITHUB_ENTERPRISE_TOKEN`.
+
+| Command | Result |
+| --- | --- |
+| `cargo test --locked --offline -p rrx --lib status_scopes_rows_and_omits_raw_bodies` | PASS in the host terminal and in Codex (1 test each). |
+| `cargo test --locked --offline -p rrx --lib state::execution::pipeline::bindings::tests` | PASS in Codex (5 tests). Covers scope matching, mismatched scope, policy and glob boundaries, and Task content checks. |
+| `cargo test --locked --offline -p rrx --lib b9_goal_status_reports_pipeline_hold` | FAIL in Codex (0 passed, 1 failed). The fixture stopped at startup before the Goal status assertions. Its retained state DB records `refused` at `version_probe` for both synthetic CLIs and `qualified` for `platform` and `mode_quiescence`. No assertion about the status behavior was reached. Host execution of this test is pending. |
+
+The sandbox still refused `/bin/ps`. Independent review, full local CI and the
+real provider CLI workflow remain pending. The test binary and the failed
+fixture's files are retained for verification and cleanup. This was a local
+test run with synthetic CLI fixtures. No provider request or Docker resource
+was created.
