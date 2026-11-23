@@ -147,3 +147,18 @@ also failed with EPERM. Those paths remain. `target/` contains approximately
 21 MiB of this task's failed compilation output. The active source worktree must
 remain until its changes are verified and incorporated; do not force-remove it.
 No Docker resources were created/deleted; reclaimed Docker capacity: 0.
+
+### Host/session distinction confirmed by the operator
+
+In the ordinary host terminal, the operator successfully ran `ps`, removed the
+empty `.rrx/mvp/probe` directory and read GitHub's main ref. The returned main
+SHA still equals `b18cbf016a232b4e58fd503cf1f9c3a3912eeb2e`.
+The probe no longer remains; the other recorded temporary directories still do.
+The agent's formal elevated path was checked again afterward: `ps` still returns
+EPERM and the same GitHub read still fails DNS resolution. These paired results
+locate the observed restriction to this session's command execution environment,
+not a general inability of the host terminal to perform the operations. The exact
+policy/runtime cause is not diagnosed. No policy, hook or authentication change
+was made. Review launch was not repeated; its required process-identity check
+remains unavailable. Recreate/refresh the session execution environment before
+revalidating checks. Application restart is a diagnostic step, not a proven fix.
