@@ -8,6 +8,7 @@ pub(crate) mod installation;
 pub(crate) mod phase_effect_admission;
 mod phase_handoffs;
 mod phase_jobs;
+mod pipeline;
 mod project_control;
 #[cfg(test)]
 pub(crate) use phase_jobs::{
@@ -26,6 +27,12 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PipelineCleanupOutcome {
+    Complete,
+    BoundaryBusy,
+}
+
 pub struct Runtime {
     owner: Arc<RuntimeOwner>,
     config: Config,
@@ -40,8 +47,11 @@ pub struct Runtime {
     started: AtomicBool,
     running: Arc<AtomicBool>,
     stopping: Arc<AtomicBool>,
+    pipeline_qualification_error: std::sync::Mutex<Option<String>>,
     wake: Arc<tokio::sync::Notify>,
     control_admission: Arc<tokio::sync::Mutex<()>>,
+    /// Only one maintenance sweep may remove a given attempt at a time.
+    pipeline_cleanup_sweep: tokio::sync::Mutex<()>,
     /// S3 D5: Projects whose bounded preflight has not yet joined.
     project_preflights: Arc<std::sync::Mutex<std::collections::BTreeSet<crate::domain::ProjectId>>>,
     #[cfg(test)]
@@ -54,6 +64,10 @@ impl Runtime {
     /// Retains the existing owner, never opens another epoch or starts an Agent.
     pub fn new(owner: Arc<RuntimeOwner>, config: Config) -> Result<Self> {
         config.validate()?;
+        anyhow::ensure!(
+            owner.execution_mode() == config.execution.mode,
+            "Runtime owner execution mode mismatch"
+        );
         let drivers = driver::DriverRegistry::new(&owner);
         owner.attach_runtime_drivers(&drivers)?;
         let running = Arc::new(AtomicBool::new(false));
@@ -94,8 +108,10 @@ impl Runtime {
             started: AtomicBool::new(false),
             running,
             stopping,
+            pipeline_qualification_error: std::sync::Mutex::new(None),
             wake: Arc::new(tokio::sync::Notify::new()),
             control_admission,
+            pipeline_cleanup_sweep: tokio::sync::Mutex::new(()),
             project_preflights: Arc::default(),
             #[cfg(test)]
             goal_admission_pause: std::sync::Mutex::new(None),

@@ -8,6 +8,7 @@ use std::fmt::Write as _;
 
 fn plan(count: usize) -> GoalPlan {
     GoalPlan {
+        execution: None,
         definition: GoalDefinition {
             title: "Recorded facts".into(),
             objective: "Observe accepted work".into(),
@@ -845,6 +846,9 @@ async fn recorded_new_cli_refuses_old_service_without_downgrade_or_writes() {
     f.child = Some(
         rrx_spawn_hygiene::spawn_std({
             let mut command = Command::new(binary);
+            command.env_clear().envs(rrx::cli::daemon::environment(
+                rrx::config::ExecutionMode::ManagedNative,
+            ));
             command
                 .arg("--state")
                 .arg(&f.state)

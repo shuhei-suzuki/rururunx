@@ -127,6 +127,40 @@ Fields:
 
 ## 7. Review contract
 
+The CLI pipeline's Reviewer runs in a newly rebuilt, read-only commit snapshot, with
+the diff and Task text framed as untrusted data using a unique step nonce. Its fixed
+Claude argv permits only `Read,Grep,Glob`, explicitly refuses execution, write, web
+and delegation tools, supplies an empty strict MCP configuration, disables slash
+commands, sets `--setting-sources ""`, and disables session persistence with
+`--no-session-persistence`. Qualification requires that flag and checks that the pinned CLI
+accepts the empty settings-source value. The environment is assembled from the
+pipeline allowlist; the prompt is delivered over stdin through shared process custody.
+The Reviewer receives `GIT_CONFIG_COUNT=1`, `GIT_CONFIG_KEY_0=safe.bareRepository`,
+`GIT_CONFIG_VALUE_0=explicit`, and `GIT_CONFIG_NOSYSTEM=1`. Snapshot directories shaped
+like bare repositories are also refused before launch. Snapshot file contents are
+explicitly marked as untrusted data in the prompt.
+
+`result.json` is bounded to 1 MiB. Strict JSON decoding enforces depth 8, 4,096 nodes,
+64 KiB strings and duplicate-key rejection before conversion to inner DTOs with
+`deny_unknown_fields`. The inner schema checks enums, finding IDs, lengths and line
+ranges. A successful outer envelope must identify the configured main model in its
+`modelUsage` object keys and contain `structured_output`. Missing modelUsage or a
+missing pinned key holds with `review_model_mismatch`; other model keys and unknown
+outer fields are retained as scanned diagnostics only.
+
+The prompt, retained result, all stderr bytes (including discarded prefixes), and
+every decoded string saved in the review step are secret-scanned. Raw artifacts remain
+private and become mode 0400. Detected secrets hold the step without storing an excerpt.
+Bounded raw scanning decodes Unicode escapes even when JSON parsing will fail. The Store
+binds decoded verdict evidence to the retained result via the stdout receipt SHA-256.
+Executor prompts up to 512 KiB use the same bounded escape-decoding scan; larger
+prompts reach launch preflight and are rejected before prompt storage or CLI entry.
+Review prompts above 512 KiB hold before scanning or launch with
+`review_prompt_too_large`. Stream scan failures hold with `secret_scan_failed` and
+retain only the `scan_failed` marker.
+Snapshot contents are compared with the target commit before launch and after confirmed
+death. Unsupported snapshot entries such as symlinks are refused before launch.
+
 Input should include only the context needed for the review:
 
 - task/phase
@@ -184,6 +218,87 @@ A generic adapter should be possible for tools that support:
 - optional structured response parser
 
 Generic adapters may have fewer capabilities than first-party adapters.
+
+The separate `execution::pipeline::CliQualifier` does not use `GenericCliAdapter`.
+Runtime-only `execution.mode` defaults to `managed_native`. Default execution and
+absent pipeline settings are omitted from serialization to preserve the native
+policy digest. Project overlays cannot set either section. Pipeline settings
+accept executable paths, exact version pins, models, Codex effort (`low`, `medium`,
+`high`, `xhigh`), dedicated `CODEX_HOME`, extra PATH directories and a work root;
+command templates are fixed in code.
+
+For `cli_pipeline`, startup Q records platform, pre-epoch mode quiescence and
+Codex/Claude observations. Only the qualifier and mode-aware owner startup can
+produce sealed qualification records. Pipeline claim and launch APIs require a
+`CliPipeline` owner and all four qualified subjects in its epoch. CLI checks cover
+native Mach-O realpath/SHA-256, exact trimmed version, exact help option tokens and
+successful `login status` / `--setting-sources "" auth status`. Operators configure
+the native binary itself; npm Codex uses
+`…/node_modules/@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/bin/codex`.
+Interpreter scripts cannot pin the image and refuse Q. Codex config permits only
+string `model` and `model_reasoning_effort`; other keys refuse Q.
+
+Probe commands clear the environment. Each probe starts its five-second
+observation deadline immediately after spawn on a blocking worker,
+capped by a 35-second overall
+CLI qualification observation deadline covering image/config reads and all probes,
+with 64 KiB combined output per probe requesting help (argv contains `--help`)
+and four KiB for other probes. Nonblocking open and descriptor checks refuse
+special files. Launch uses
+`rrx-spawn-hygiene` with retained process-group custody. Probe cleanup reuses the
+adapter's macOS EPERM resolver/inspector on a blocking worker retaining the
+unreaped leader. Only confirmed all-dead inspection resolves EPERM;
+live/unknown/inspection-error observations refuse Q. Worker handle and custody
+remain retained across the observation deadline; cleanup and direct reap finish
+before Q publication or another probe. Shared native signal/reap behavior is
+unchanged. No Store mutex, SQLite transaction or control guard spans a probe.
+
+Idle currency checks read current-epoch rows and the config digest.
+`CliQualifier::before_launch` rechecks images, Codex config, directory separation
+and PATH integrity outside Store transactions, between launch-intent commit and
+spawn. Claude receives differential parser-only `--setting-sources bogus --help`
+and `--setting-sources "" --help` probes: invalid values must exit non-zero or
+report a parser error on stderr; stdout (help text) is never evidence of rejection,
+and the empty value must succeed. Help that bypasses value validation
+refuses with `setting_sources_validation_unproven`. Q sends no `-p` or Agent prompt.
+
+The output classifiers accept complete structured output and fail closed on
+missing, malformed, duplicate-key, overflowed or unrecognized-version output.
+Provider and exact trimmed version select a closed wire profile; unknown pins
+return `other` before decoding and custody records `wire: "unmapped"` in exit
+evidence. Qualification does not imply wire compatibility.
+
+| Provider | Exact pin | Profile |
+| --- | --- | --- |
+| codex | `rrx-fixture-codex-v1`, `codex-cli 0.164.0` | `codex-jsonl-v1` |
+| claude | `rrx-fixture-claude-v1`, `2.1.312 (Claude Code)`, `2.1.314 (Claude Code)` | `claude-result-v1` |
+
+Both profiles require an observed exit code and complete bounded strict JSON,
+rejecting duplicate keys. Codex success requires exit 0, exactly one
+`turn.started` before exactly one final `turn.completed`, no failure events,
+and only `thread.started`, `turn.started`, `item.started`, `item.updated`, or
+`item.completed` in between. Its fixed limit is a final `error` or `turn.failed`
+with `error.code=rate_limit_exceeded` and `error.message=Rate limit reached`.
+Claude success requires exit 0, `type=result`, `subtype=success`,
+`is_error=false` and object `structured_output`; `api_error` and
+`api_error_status` must be absent or null, and any `errors` must be an empty
+string array. Its fixed limit requires `type=result`, `is_error=true`,
+`api_error.status=429` and `result=Rate limit exceeded` exactly. All other
+observations are `other`. Shared decoder budgets are 1 MiB/frame, depth 16,
+32768 nodes, 256 KiB/string, 1 MiB total decoded strings, and 4096 entries per
+object or array; Codex JSONL has a separate 16 MiB capture bound.
+`codex-cli 0.164.0` has a product-classified success from an owner-authorized
+pass. `2.1.314 (Claude Code)` has a recorded envelope whose projected fields do
+not contradict the success rule; the `structured_output` type is unobserved
+and the fixture body is synthetic, pending confirmation by the next
+owner-authorized pass. `2.1.312 (Claude Code)` has documentation-based synthetic
+fixtures only. Limit
+fixtures are documentation-based synthetic shapes; real limit behavior is
+unobserved. Future real pins require
+owner-authorized pass shapes and independent review. Native file-controlled executables in
+`crates/rrx/tests/support/pipeline_cli.*` implement probes and validate full step
+argv, including empty arguments. Fixed step templates and the scheduler are not
+installed as production execution paths.
 
 ## 11. MVP adapters
 

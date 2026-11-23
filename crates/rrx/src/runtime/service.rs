@@ -20,6 +20,23 @@ impl Drop for Running {
 }
 
 impl Runtime {
+    pub(super) fn check_pipeline_currency(&self) -> Result<()> {
+        let result = crate::execution::pipeline::CliQualifier::current(
+            &self.owner,
+            self.config
+                .pipeline
+                .as_ref()
+                .expect("validated pipeline config"),
+        );
+        if result.is_err() {
+            *self
+                .pipeline_qualification_error
+                .lock()
+                .map_err(|_| anyhow::anyhow!("pipeline status poisoned"))? =
+                Some("pipeline_qualification_stale".into());
+        }
+        result
+    }
     pub(super) fn observe_task_drivers(&self) -> Result<usize> {
         #[cfg(test)]
         {
@@ -56,7 +73,36 @@ impl Runtime {
     /// Start exactly once on the existing owner. Missing native binding stays a
     /// named durable hold; the service does not instantiate another owner epoch.
     pub async fn start(self: &Arc<Self>) -> Result<()> {
+        if self.config.execution.mode == crate::config::ExecutionMode::CliPipeline {
+            ensure!(
+                !self.started.load(Ordering::SeqCst),
+                "Runtime already started"
+            );
+            crate::execution::pipeline::CliQualifier::qualify(
+                &self.owner,
+                self.config
+                    .pipeline
+                    .as_ref()
+                    .expect("validated pipeline config"),
+            )
+            .await?;
+        }
+        self.start_qualified_service().await
+    }
+
+    /// Starts the service only after current-epoch qualification has completed.
+    pub(crate) async fn start_qualified_service(self: &Arc<Self>) -> Result<()> {
+        if self.config.execution.mode == crate::config::ExecutionMode::CliPipeline {
+            self.check_pipeline_currency()?;
+        }
         let _admission = self.control_admission.lock().await;
+        if self.config.execution.mode == crate::config::ExecutionMode::CliPipeline {
+            self.owner
+                .store
+                .lock()
+                .map_err(|_| anyhow::anyhow!("state poisoned"))?
+                .pipeline_take_over_test_cleanup(&self.owner)?;
+        }
         ensure!(
             !self.stopping.load(Ordering::SeqCst),
             "Runtime already stopping"
@@ -81,6 +127,18 @@ impl Runtime {
                 super::stop::park::wait(runtime.owner.state_path());
                 if runtime.stopping.load(Ordering::SeqCst) {
                     return Ok(());
+                }
+                if runtime.config.execution.mode == crate::config::ExecutionMode::CliPipeline {
+                    runtime.check_pipeline_currency()?;
+                    if runtime.sweep_pipeline_test_cleanup().await.is_err() {
+                        eprintln!("test cleanup sweep failed: class=cleanup_sweep");
+                    }
+                    // B3 installs startup only. B9 supplies pipeline_tick here;
+                    // this mode cannot enter any native admission/reconciliation.
+                    let wake = runtime.wake.clone();
+                    drop(runtime);
+                    tokio::select! { () = wake.notified() => {}, () = tokio::time::sleep(Duration::from_millis(250)) => {} }
+                    continue;
                 }
                 let (next, more) = runtime
                     .owner

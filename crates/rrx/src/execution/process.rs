@@ -1,7 +1,6 @@
 //! Owned-child hygiene, without process census or a descendant-death claim.
 use anyhow::{Context, Result, ensure};
 use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, waitid};
-#[cfg(test)]
 use std::process::Stdio;
 use std::{process::ExitStatus, time::Duration};
 use tokio::{
@@ -279,6 +278,32 @@ impl OwnedProcess {
             group_error,
         })
     }
+    /// Resolve zombie-only macOS groups with the startup-probe inspector before reaping.
+    pub(crate) async fn stop_and_reap_probe(self) -> Result<ProcessReceipt> {
+        self.stop_and_reap_probe_with_kill(kill_process_group).await
+    }
+    async fn stop_and_reap_probe_with_kill(
+        self,
+        kill: impl FnOnce(Pid, Signal) -> std::result::Result<(), rustix::io::Errno> + Send + 'static,
+    ) -> Result<ProcessReceipt> {
+        // Inspection may block; retain unreaped custody in the worker until it finishes.
+        let (mut child, cleanup) = tokio::task::spawn_blocking(move || {
+            let cleanup = signal_probe_group(&self, kill, inspect_probe_group);
+            (self, cleanup)
+        })
+        .await
+        .context("owned probe cleanup worker failed")?;
+        let group_error = cleanup.err().map(|e| format!("{e:#}"));
+        if group_error.is_some() {
+            let _ = child.child.start_kill();
+        }
+        let status = tokio::time::timeout(Duration::from_secs(10), child.child.wait()).await??;
+        child.unreaped = false;
+        Ok(ProcessReceipt {
+            status,
+            group_error,
+        })
+    }
 }
 impl Drop for OwnedProcess {
     fn drop(&mut self) {
@@ -344,6 +369,494 @@ pub(crate) async fn capture_child(mut child: OwnedProcess) -> Result<CommandCapt
         stdout: out,
         receipt,
     })
+}
+
+/// Signal only an unreaped owned group; EPERM requires confirmed-dead inspection.
+fn resolve_probe_signal(
+    owned: &OwnedProcess,
+    signal: std::result::Result<(), rustix::io::Errno>,
+    inspect: impl FnOnce() -> std::io::Result<bool>,
+) -> Result<()> {
+    ensure!(owned.unreaped, "probe child has already been reaped");
+    #[cfg(any(target_os = "macos", test))]
+    let result = crate::adapter::resolve_macos_signal_result(signal, inspect);
+    #[cfg(not(any(target_os = "macos", test)))]
+    let result: std::io::Result<()> = {
+        let _ = inspect;
+        match signal {
+            Ok(()) | Err(rustix::io::Errno::SRCH) => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    };
+    result.context("signal probe unreaped process group")
+}
+fn signal_probe_group(
+    owned: &OwnedProcess,
+    kill: impl FnOnce(Pid, Signal) -> std::result::Result<(), rustix::io::Errno>,
+    inspect: impl FnOnce(Pid) -> std::io::Result<bool>,
+) -> Result<()> {
+    ensure!(owned.unreaped, "probe child has already been reaped");
+    let result = kill(owned.pid, Signal::KILL);
+    resolve_probe_signal(owned, result, || inspect(owned.pid))
+}
+fn inspect_probe_group(pid: Pid) -> std::io::Result<bool> {
+    #[cfg(target_os = "macos")]
+    {
+        crate::adapter::macos_group_is_dead(pid)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = pid;
+        Ok(false)
+    }
+}
+
+/// Startup probes retain unreaped custody until cleanup and direct wait finish.
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) async fn capture_probe(command: Command) -> Result<(ProcessReceipt, Vec<u8>, Vec<u8>)> {
+    capture_probe_until(
+        command,
+        Duration::from_secs(5),
+        tokio::time::Instant::now() + Duration::from_secs(5),
+        4096,
+    )
+    .await
+}
+pub(crate) async fn capture_probe_until(
+    command: Command,
+    bound: Duration,
+    overall: tokio::time::Instant,
+    output_limit: usize,
+) -> Result<(ProcessReceipt, Vec<u8>, Vec<u8>)> {
+    capture_probe_until_with_kill(
+        command,
+        bound,
+        overall,
+        output_limit,
+        |pid, signal, kill| kill(pid, signal),
+    )
+    .await
+}
+type ProbeKill = fn(Pid, Signal) -> std::result::Result<(), rustix::io::Errno>;
+
+async fn capture_probe_until_with_kill(
+    command: Command,
+    bound: Duration,
+    overall: tokio::time::Instant,
+    output_limit: usize,
+    kill: impl FnOnce(Pid, Signal, ProbeKill) -> std::result::Result<(), rustix::io::Errno>
+    + Send
+    + 'static,
+) -> Result<(ProcessReceipt, Vec<u8>, Vec<u8>)> {
+    // Keep the platform defaults in one place; EPERM tests replace only the
+    // signal outcome while exercising this same kill/inspection wiring.
+    capture_probe_with_cleanup(command, bound, overall, output_limit, move |owned| {
+        signal_probe_group(
+            owned,
+            |pid, signal| kill(pid, signal, kill_process_group),
+            inspect_probe_group,
+        )
+    })
+    .await
+}
+async fn capture_probe_with_cleanup(
+    command: Command,
+    bound: Duration,
+    overall: tokio::time::Instant,
+    output_limit: usize,
+    cleanup: impl FnOnce(&OwnedProcess) -> Result<()> + Send + 'static,
+) -> Result<(ProcessReceipt, Vec<u8>, Vec<u8>)> {
+    capture_probe_with_spawn(
+        command,
+        bound,
+        overall,
+        output_limit,
+        OwnedProcess::spawn,
+        cleanup,
+    )
+    .await
+}
+async fn capture_probe_with_spawn(
+    mut command: Command,
+    bound: Duration,
+    overall: tokio::time::Instant,
+    output_limit: usize,
+    spawn: impl FnOnce(Command) -> Result<OwnedProcess> + Send + 'static,
+    cleanup: impl FnOnce(&OwnedProcess) -> Result<()> + Send + 'static,
+) -> Result<(ProcessReceipt, Vec<u8>, Vec<u8>)> {
+    ensure!(
+        tokio::time::Instant::now() < overall,
+        "probe timed out before spawn"
+    );
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // Spawn includes synchronous platform hygiene and fork/exec contention. Do
+    // not block an async worker or charge that wait to the child's observation
+    // budget. Stamp the deadline in the worker, not after its join is scheduled:
+    // the child is already running while that join waits to be polled.
+    let (mut child, deadline) = tokio::task::spawn_blocking(move || {
+        ensure!(
+            tokio::time::Instant::now() < overall,
+            "probe timed out before spawn"
+        );
+        let child = spawn(command)?;
+        let deadline = (tokio::time::Instant::now() + bound).min(overall);
+        Ok::<_, anyhow::Error>((child, deadline))
+    })
+    .await
+    .context("probe spawn worker failed")??;
+    let stdout = child.child.stdout.take().context("probe stdout missing")?;
+    let stderr = child.child.stderr.take().context("probe stderr missing")?;
+    let readers = async {
+        tokio::try_join!(
+            bounded_read(stdout, output_limit),
+            bounded_read(stderr, output_limit)
+        )
+    };
+    tokio::pin!(readers);
+    let mut bytes = None;
+    let observed = tokio::time::timeout_at(deadline, async {
+        tokio::select! {
+            read = &mut readers => { bytes = Some(read?); child.exited().await?; },
+            exit = child.exited() => { exit?; }
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await;
+    // No cleanup await is inside the observation timeout. A timeout while the
+    // inspector runs retains this handle and collects its custody/result first.
+    let mut worker = tokio::task::spawn_blocking(move || {
+        let result = cleanup(&child);
+        (child, result)
+    });
+    let (joined, cleanup_timed_out) = match tokio::time::timeout_at(deadline, &mut worker).await {
+        Ok(result) => (result, false),
+        Err(_) => (worker.await, true),
+    };
+    let (mut child, cleanup) = joined.context("probe cleanup worker failed")?;
+    let group_error = cleanup.err().map(|e| format!("{e:#}"));
+    if group_error.is_some() {
+        let _ = child.child.start_kill();
+    }
+    let status = tokio::time::timeout(Duration::from_secs(10), child.child.wait()).await??;
+    child.unreaped = false;
+    let receipt = ProcessReceipt {
+        status,
+        group_error,
+    };
+    ensure!(
+        receipt.group_error.is_none(),
+        "probe group cleanup failed: {:?}",
+        receipt.group_error
+    );
+    observed.context("probe timed out")??;
+    ensure!(!cleanup_timed_out, "probe timed out during cleanup");
+    let (out, err) = match bytes {
+        Some(bytes) => bytes,
+        None => tokio::time::timeout_at(
+            deadline.min(tokio::time::Instant::now() + Duration::from_secs(2)),
+            &mut readers,
+        )
+        .await
+        .context("probe drain incomplete")??,
+    };
+    ensure!(
+        out.len() + err.len() <= output_limit,
+        "probe output exceeded its bound"
+    );
+    Ok((receipt, out, err))
+}
+
+#[cfg(test)]
+mod probe_tests {
+    use super::*;
+
+    /// Verified owned cleanup accepts only zombie-confirmed EPERM and still reaps on refusal.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn b5_owned_probe_cleanup() {
+        for live in [false, true] {
+            let command = if live {
+                let mut command = Command::new("/bin/sleep");
+                command.arg("10");
+                command
+            } else {
+                Command::new("/usr/bin/true")
+            };
+            let child = OwnedProcess::spawn(command).unwrap();
+            let pid = child.pid;
+            if !live {
+                child.exited().await.unwrap();
+            }
+            let receipt = child
+                .stop_and_reap_probe_with_kill(|_, _| Err(rustix::io::Errno::PERM))
+                .await
+                .unwrap();
+            assert_eq!(
+                receipt.group_error.is_some(),
+                live,
+                "cleanup: {:?}",
+                receipt.group_error
+            );
+            assert_eq!(receipt.status.success(), !live);
+            assert_eq!(
+                waitid(
+                    WaitId::Pid(pid),
+                    WaitIdOptions::EXITED | WaitIdOptions::NOHANG
+                )
+                .unwrap_err(),
+                rustix::io::Errno::CHILD
+            );
+        }
+    }
+
+    /// The default probe inspector refuses live-group EPERM and accepts confirmed-dead EPERM.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn b3_probe_default_signal_wiring() {
+        for live in [false, true] {
+            let pid = std::sync::Arc::new(std::sync::atomic::AtomicI32::new(0));
+            let observed_pid = pid.clone();
+            let mut command = if live {
+                let mut command = Command::new("/bin/sleep");
+                command.arg("10");
+                command
+            } else {
+                Command::new("/usr/bin/true")
+            };
+            command.env_clear();
+            let result = capture_probe_until_with_kill(
+                command,
+                Duration::from_millis(500),
+                tokio::time::Instant::now() + Duration::from_secs(5),
+                4096,
+                move |pid, signal, kill| {
+                    assert_eq!(signal, Signal::KILL);
+                    observed_pid.store(
+                        pid.as_raw_nonzero().get(),
+                        std::sync::atomic::Ordering::SeqCst,
+                    );
+                    if !live {
+                        match kill(pid, signal) {
+                            Ok(()) | Err(rustix::io::Errno::SRCH) => {}
+                            Err(error) => return Err(error),
+                        }
+                    }
+                    Err(rustix::io::Errno::PERM)
+                },
+            )
+            .await;
+            if live {
+                assert!(
+                    result
+                        .err()
+                        .expect("live-group EPERM must refuse")
+                        .to_string()
+                        .contains("probe group cleanup failed")
+                );
+            } else {
+                assert!(result.unwrap().0.status.success());
+            }
+            let pid = Pid::from_raw(pid.load(std::sync::atomic::Ordering::SeqCst)).unwrap();
+            assert_eq!(
+                waitid(
+                    WaitId::Pid(pid),
+                    WaitIdOptions::EXITED | WaitIdOptions::NOHANG
+                )
+                .unwrap_err(),
+                rustix::io::Errno::CHILD
+            );
+        }
+    }
+
+    /// Blocking launch preparation neither spends child observation time nor stalls async work.
+    #[tokio::test]
+    async fn b3_q_probe_deadlines() {
+        let (entered, ready) = tokio::sync::oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let probe = capture_probe_with_spawn(
+            Command::new("/usr/bin/true"),
+            Duration::from_millis(500),
+            tokio::time::Instant::now() + Duration::from_secs(5),
+            4096,
+            move |command| {
+                entered.send(()).unwrap();
+                released.recv_timeout(Duration::from_secs(3)).unwrap();
+                OwnedProcess::spawn(command)
+            },
+            |child| signal_probe_group(child, kill_process_group, |_| Ok(true)),
+        );
+        let observer = async {
+            ready.await.unwrap();
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            release.send(()).unwrap();
+        };
+        let (result, ()) = tokio::join!(probe, observer);
+        let (receipt, _, _) = result.unwrap();
+        assert!(receipt.status.success());
+    }
+
+    /// Both the child's own bound and the overall CLI deadline stop observation and reap.
+    #[tokio::test]
+    async fn b3_probe_observation_bounds() {
+        for (bound, overall) in [
+            (Duration::from_millis(500), Duration::from_secs(5)),
+            (Duration::from_secs(5), Duration::from_millis(500)),
+        ] {
+            let started = std::time::Instant::now();
+            let pid = std::sync::Arc::new(std::sync::atomic::AtomicI32::new(0));
+            let observed_pid = pid.clone();
+            let mut command = Command::new("/bin/sleep");
+            command.arg("10");
+            let result = capture_probe_with_spawn(
+                command,
+                bound,
+                tokio::time::Instant::now() + overall,
+                4096,
+                OwnedProcess::spawn,
+                move |child| {
+                    observed_pid.store(
+                        child.pid.as_raw_nonzero().get(),
+                        std::sync::atomic::Ordering::SeqCst,
+                    );
+                    signal_probe_group(child, kill_process_group, |_| Ok(true))
+                },
+            )
+            .await;
+            assert!(
+                result
+                    .err()
+                    .expect("sleep must time out")
+                    .to_string()
+                    .contains("probe timed out")
+            );
+            assert!(started.elapsed() < Duration::from_secs(3));
+            let pid = Pid::from_raw(pid.load(std::sync::atomic::Ordering::SeqCst)).unwrap();
+            assert_eq!(
+                waitid(
+                    WaitId::Pid(pid),
+                    WaitIdOptions::EXITED | WaitIdOptions::NOHANG
+                )
+                .unwrap_err(),
+                rustix::io::Errno::CHILD
+            );
+        }
+    }
+
+    /// A deadline during blocking cleanup cannot release custody before its result and reap.
+    #[tokio::test]
+    async fn b3_probe_cleanup_deadline() {
+        let completed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done = completed.clone();
+        let pid = std::sync::Arc::new(std::sync::atomic::AtomicI32::new(0));
+        let observed_pid = pid.clone();
+        let started = std::time::Instant::now();
+        let result = capture_probe_with_cleanup(
+            Command::new("/usr/bin/true"),
+            Duration::from_millis(500),
+            tokio::time::Instant::now() + Duration::from_millis(500),
+            4096,
+            move |owned| {
+                observed_pid.store(
+                    owned.pid.as_raw_nonzero().get(),
+                    std::sync::atomic::Ordering::SeqCst,
+                );
+                std::thread::sleep(Duration::from_millis(700));
+                let result = resolve_probe_signal(owned, Err(rustix::io::Errno::PERM), || Ok(true));
+                done.store(true, std::sync::atomic::Ordering::SeqCst);
+                result
+            },
+        )
+        .await;
+        assert!(
+            result
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("probe timed out during cleanup")
+        );
+        assert!(started.elapsed() >= Duration::from_millis(700));
+        assert!(completed.load(std::sync::atomic::Ordering::SeqCst));
+        let pid =
+            rustix::process::Pid::from_raw(pid.load(std::sync::atomic::Ordering::SeqCst)).unwrap();
+        assert_eq!(
+            rustix::process::waitid(
+                rustix::process::WaitId::Pid(pid),
+                rustix::process::WaitIdOptions::EXITED | rustix::process::WaitIdOptions::NOHANG
+            )
+            .unwrap_err(),
+            rustix::io::Errno::CHILD
+        );
+    }
+
+    /// A live-group EPERM on the actual probe cleanup path refuses its result after reaping.
+    #[tokio::test]
+    async fn b3_probe_live_group_refused() {
+        let error = capture_probe_with_cleanup(
+            Command::new("/usr/bin/true"),
+            Duration::from_secs(5),
+            tokio::time::Instant::now() + Duration::from_secs(5),
+            4096,
+            |owned| resolve_probe_signal(owned, Err(rustix::io::Errno::PERM), || Ok(false)),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(
+            error.to_string().contains("probe group cleanup failed"),
+            "{error:#}"
+        );
+    }
+    /// The production signal wiring preserves the kill result and the supplied inspector.
+    #[tokio::test]
+    async fn b3_probe_signal_wiring() {
+        for (signal, dead, accepted) in [
+            (Err(rustix::io::Errno::PERM), true, true),
+            (Err(rustix::io::Errno::PERM), false, false),
+            (Err(rustix::io::Errno::ACCESS), true, false),
+        ] {
+            let error = capture_probe_with_cleanup(
+                Command::new("/usr/bin/true"),
+                Duration::from_secs(5),
+                tokio::time::Instant::now() + Duration::from_secs(5),
+                4096,
+                move |owned| {
+                    signal_probe_group(
+                        owned,
+                        |pid, kind| {
+                            assert_eq!(pid, owned.pid);
+                            assert_eq!(kind, Signal::KILL);
+                            signal
+                        },
+                        |pid| {
+                            assert_eq!(pid, owned.pid);
+                            Ok(dead)
+                        },
+                    )
+                },
+            )
+            .await;
+            assert_eq!(error.is_ok(), accepted, "{:?}", error.err());
+        }
+    }
+
+    /// Only confirmed dead groups resolve EPERM; every uncertain observation refuses.
+    #[test]
+    fn b3_probe_macos_signal_resolution() {
+        use crate::adapter::resolve_macos_signal_result as resolve;
+        use rustix::io::Errno;
+        assert!(resolve(Err(Errno::PERM), || Ok(true)).is_ok());
+        assert!(resolve(Err(Errno::PERM), || Ok(false)).is_err());
+        for kind in [
+            std::io::ErrorKind::InvalidData,
+            std::io::ErrorKind::TimedOut,
+        ] {
+            assert!(resolve(Err(Errno::PERM), || Err(std::io::Error::from(kind))).is_err());
+        }
+        assert!(resolve(Err(Errno::ACCESS), || Ok(true)).is_err());
+    }
 }
 
 pub(crate) async fn capture_scoped(

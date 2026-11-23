@@ -46,6 +46,9 @@ impl Fixture {
     }
     fn command(&self) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_rrx"));
+        command.env_clear().envs(rrx::cli::daemon::environment(
+            rrx::config::ExecutionMode::ManagedNative,
+        ));
         command
             .arg("--state")
             .arg(&self.state)
@@ -271,6 +274,7 @@ fn rows(state: &Path) -> Vec<(String, Vec<Vec<String>>)> {
 }
 fn plan() -> GoalPlan {
     GoalPlan {
+        execution: None,
         definition: GoalDefinition {
             title: "Explicit graph".into(),
             objective: "Do only approved work".into(),

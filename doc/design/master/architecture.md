@@ -362,6 +362,16 @@ The result may be resume, reconnect, retry, fail, or human escalation.
 
 ## 10. Safety boundaries
 
+Pipeline Executor progress is serialized with controls under `control_admission`.
+Store commit/adoption APIs recheck owner epoch, Goal Running and run/step versions;
+process results additionally require certified death and an issue-free exit.
+Limited results also require this certification and an Agent step kind. Last-message
+evidence is opened without following symlinks and sealed through its verified descriptor.
+Retained Executor stdout, stderr and last-message bytes are re-read against their
+recorded lengths and SHA-256 before adoption. Scope, regular-file, binary, size,
+Git control and secret checks precede commit publication. An unresolved accepted
+Task scope is refused rather than inferred from a Task title or version.
+
 rururunx must not:
 
 - bypass native agent permission controls
@@ -544,7 +554,7 @@ numbers and PIDs are metadata, not global identity. Goal snapshots preserve expl
 criteria/DAG data; task workflow and process state are separate from phase.
 
 SQLite (bundled via rusqlite) stores indexed ownership columns with JSON snapshots.
-`PRAGMA user_version = 3` marks the current snapshot format and
+`PRAGMA user_version = 12` marks the current snapshot format and
 `application_id = 0x52525831` identifies rrx databases. Tagged v1/v2 databases upgrade
 atomically through ordered v2/v3 markers; Project blocked_reason defaults to None,
 v3 adds authoritative Task Workflow records, and SQL
@@ -560,6 +570,24 @@ edges, duplicate ordered pairs and hard cycles; advisory cycles are permitted.
 TaskDag::hard_order returns deterministic hard ordering only. Managed readiness
 and verified completion authority remain pending.
 Snapshot revision checks reject stale writers.
+
+Pipeline storage has ten separate tables: `goal_execution_profiles`, `pipeline_task_bindings`,
+`pipeline_runs`, `pipeline_steps`, `pipeline_recoveries`, `pipeline_ref_journal`,
+`pipeline_qualifications`, `pipeline_goal_completions`, `pipeline_limit_wait`, and `pipeline_test_cleanup`.
+Its installer runs after the existing writer guards; historical mutable-table
+inventories remain separate. Fresh, unprotected, binding, and indexed databases
+upgrade in one immediate transaction with complete catalog validation before commit.
+Run, step, ref-journal, and provider-wait writes carry the current epoch and an
+independent row version. All ten tables reject replacement and deletion;
+provenance records also reject updates. Store operations perform no process or Git I/O.
+The table names, collision predicates and epoch columns come from one tuple registry
+checked against the installed schema. Task bindings retain exact plan keys and scopes
+with the original acceptance epoch and a separate immutable binding-set digest.
+Cleanup obligations keep their independent maintenance guards.
+Pipeline rowids must be positive after insertion; the replacement guard never
+collides with the bundled SQLite's negative implicit-rowid sentinel. Process steps
+enter exited with complete death evidence and confirmation in the same write;
+exited or committed steps cannot acquire confirmation later.
 
 Snapshot mutations and their scoped audit events commit in the same immediate
 transaction. Audit sequences are monotonic and SQL triggers reject UPDATE/DELETE/REPLACE and
@@ -582,6 +610,45 @@ format evolve together; typed snapshots reject unknown fields instead of droppin
 them during read/write. Free-form extension payloads retain their fields.
 
 ## 14. Scoped Git/worktree implementation
+
+The CLI pipeline uses `execution::pipeline::PipelineGit`, separate from the native
+`WorktreeManager`. Every call uses spawn hygiene, a cleared environment with
+global/system Git configuration and system attributes disabled, fixed hook and
+automatic-maintenance overrides, bounded output and a ten-second observation
+deadline. Repository configuration and tree/worktree attributes are inspected for
+drivers before checkout, reset, status or adoption. Gitlinks in trees or the Task index,
+index `assume-unchanged`/`skip-worktree` flags and the `binary`
+and `ident` attributes are refused; attribute filenames use ASCII and Unicode upper-then-lower
+folding. All status calls ignore submodules and recursion is disabled.
+Global attribute/ignore files are redirected to `/dev/null` and lazy fetching is disabled.
+Diff commands force text and disable external diff and text conversion; hunk additions
+are distinguished from file headers. Blob hashing uses `--no-filters` on captured bytes.
+Inspection combines local configuration with worktree configuration only when
+`extensions.worktreeConfig` is enabled in the common local configuration. Read
+failures refuse the operation; the control inventory always covers `config.worktree`.
+
+Prepare consumes the durable Goal-creation journal, creates an absent Task branch
+and registered private worktree with `--no-checkout`, inspects that Task context's
+conditional configuration and attributes, then checks out and verifies symbolic HEAD,
+base and clean state. Project working files are not scanned during prepare; selected
+tree attributes and common `info/attributes` are inspected instead.
+Partial artifacts are held and retained; an absent recovered prepare is interrupted.
+Executor retry initialization resets and cleans only the bound private Task
+worktree after certified death and a matching control inventory. Commit objects
+are assembled using a temporary index and fixed rrx identity. The Store records
+the SHA and tree before branch ref-CAS and index refresh; adoption requires the
+recorded commit's tree/parent and a matching clean checkout. Trailers never grant
+adoption authority. Symbolic Task and Goal refs are refused, ref-CAS uses `--no-deref`,
+and unrelated ref movement is held. Protected paths include Git metadata, instruction
+overrides and MCP configuration, with ASCII and Unicode upper-then-lower folding unless scoped
+explicitly, and `.gitignore` changes are refused regardless of scope; build/clean checks refuse
+ignored protected components without counting ordinary
+ignored output as changes or drift. Executable file mode follows the owner execute bit. Diff evidence is synced
+and sealed to 0400 in a same-directory temporary file, then atomically renamed; exited
+recovery rebuilds missing or incomplete artifacts. Committed recovery verifies the retained
+diff length, digest and readonly mode before ref publication. Secret-bearing blobs and commits can
+remain as unreferenced loose objects after refusal. Git output limits and deadlines can
+hold large or partially materialized worktrees for operator recovery.
 
 `git::WorktreeManager` creates independent task worktrees and attached branches,
 checks exact canonical Project root/worktree top-level and common-dir, rejects

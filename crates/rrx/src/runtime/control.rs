@@ -1,8 +1,9 @@
 //! Dedicated local controls. Public DTOs contain neither principal nor authority.
 use super::{Runtime, goal::GoalPlan};
 use crate::domain::{GoalId, GoalState, ProjectId, ProjectState, Scope, TaskId, TaskState};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, path::PathBuf, time::Duration};
 use tokio::net::UnixStream;
 use uuid::Uuid;
@@ -22,6 +23,11 @@ pub enum GoalControl {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ControlAction {
+    ProjectAdmitTests {
+        project: ProjectId,
+        expected_project: u64,
+        profile: crate::execution::verification::TestsProfile,
+    },
     ResolveProject {
         selector: Option<String>,
         cwd: PathBuf,
@@ -212,6 +218,10 @@ pub struct ControlRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "outcome", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ControlResponse {
+    ProjectTestsAdmitted {
+        project: ProjectId,
+        digest: String,
+    },
     /// Sanitized refusal; rejected raw frames and internal errors are never echoed.
     Rejected {
         request_id: Option<Uuid>,
@@ -339,6 +349,7 @@ pub enum ControlResponse {
         epoch: u64,
         operational: bool,
         service_running: bool,
+        pipeline_qualification_error: Option<String>,
         requested_global_sessions: usize,
         requested_tasks_per_project: usize,
     },
@@ -389,6 +400,8 @@ pub struct WorkflowWait {
 pub enum UnavailableReason {
     TaskDriverUnavailable,
     PlanningUnavailable,
+    /// Pipeline Goal acceptance is not available yet.
+    PipelineGoalAcceptanceUnavailable,
     NativeBindingUnavailable,
     NativeContinuationUnavailable,
     FreshBootstrapRecoveryUnavailable,
@@ -436,7 +449,7 @@ async fn canonical_directory(path: PathBuf) -> Result<PathBuf> {
 }
 
 /// Constructed solely from the actual accepted socket, never Deserialize/Clone/public constructor.
-pub(crate) struct HumanIngress {
+pub struct HumanIngress {
     uid: u32,
     instance: String,
     epoch: u64,
@@ -445,7 +458,7 @@ impl HumanIngress {
     pub(crate) fn identity(&self) -> (&str, u64, u32) {
         (&self.instance, self.epoch, self.uid)
     }
-    fn from_connection(runtime: &Runtime, stream: &UnixStream) -> Result<Self> {
+    pub(crate) fn from_connection(runtime: &Runtime, stream: &UnixStream) -> Result<Self> {
         let uid = stream.peer_cred()?.uid();
         ensure!(
             uid == rustix::process::getuid().as_raw(),
@@ -618,6 +631,33 @@ impl Runtime {
     ) -> Result<ControlResponse> {
         let ingress = HumanIngress::from_connection(self, accepted)?;
         ingress.check(&request)?;
+        if let ControlAction::ProjectAdmitTests {
+            project,
+            expected_project,
+            profile,
+        } = &request.action
+        {
+            let _admission = self.control_admission.lock().await;
+            ensure!(
+                !self.stopping.load(std::sync::atomic::Ordering::SeqCst),
+                "Runtime stopping; test admission refused"
+            );
+            let sources = std::sync::Arc::new(
+                crate::execution::workflow_source::ManagedWorkflowSources::new(
+                    self.owner.clone(),
+                    self.config.clone(),
+                )?,
+            );
+            let verifier =
+                crate::execution::verification::ManagedVerifier::new(self.owner.clone(), sources)?;
+            let digest = verifier
+                .admit_tests(*project, *expected_project, profile.clone())
+                .await?;
+            return Ok(ControlResponse::ProjectTestsAdmitted {
+                project: *project,
+                digest,
+            });
+        }
         if let ControlAction::ResolveProject { selector, cwd } = &request.action {
             let selected = self.resolve_project_route(selector.as_deref(), cwd).await?;
             return Ok(ControlResponse::ProjectResolved {
@@ -630,12 +670,45 @@ impl Runtime {
         if let Some(response) = self.handle_project(&request).await? {
             return Ok(response);
         }
-        if let ControlAction::CreateGoal { plan, .. } = &request.action {
+        if let ControlAction::CreateGoal { project, plan, .. } = &request.action {
             ensure!(
                 !self.stopping.load(std::sync::atomic::Ordering::SeqCst),
                 "Runtime stopping; new Goal refused"
             );
             let validated = plan.clone().validate(&self.config)?;
+            let profile = if self.config.execution.mode == crate::config::ExecutionMode::CliPipeline
+            {
+                let body = validated
+                    .plan()
+                    .execution
+                    .clone()
+                    .context("pipeline execution required")?;
+                let config = self
+                    .config
+                    .pipeline
+                    .as_ref()
+                    .context("pipeline config missing")?;
+                crate::execution::pipeline::CliQualifier::current(&self.owner, config)?;
+                let tests_profile_digest = self
+                    .owner
+                    .store
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("state poisoned"))?
+                    .pipeline_tests_profile_digest(*project)?;
+                let mut profile = crate::state::pipeline::PipelineProfile {
+                    policy_sha256: String::new(),
+                    clis_sha256: format!(
+                        "{:x}",
+                        Sha256::digest(serde_json::to_vec(&serde_json::to_value(&config.clis)?)?)
+                    ),
+                    tests_profile_digest,
+                    body,
+                };
+                profile.policy_sha256 = profile.policy_digest()?;
+                Some(profile)
+            } else {
+                None
+            };
             let digest = self.policy_digest()?;
             // Same admission boundary as shutdown, retained through actual publication.
             let _admission = self.control_admission.lock().await;
@@ -654,12 +727,18 @@ impl Runtime {
                         .map_err(|_| anyhow::anyhow!("test admission observer closed"))?;
                 }
             }
-            let response = self
-                .owner
-                .store
-                .lock()
-                .map_err(|_| anyhow::anyhow!("state poisoned"))?
-                .accept_runtime_goal(&ingress, &request, &validated, &digest)?;
+            let response = {
+                let mut store = self
+                    .owner
+                    .store
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("state poisoned"))?;
+                if let Some(profile) = profile {
+                    store.pipeline_accept_goal(&ingress, &request, &validated, &profile)?
+                } else {
+                    store.accept_runtime_goal(&ingress, &request, &validated, &digest)?
+                }
+            };
             self.wake.notify_one();
             return Ok(response);
         }
@@ -755,6 +834,11 @@ impl Runtime {
                 epoch: self.owner.epoch(),
                 operational: false,
                 service_running: self.service_running(),
+                pipeline_qualification_error: self
+                    .pipeline_qualification_error
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("pipeline status poisoned"))?
+                    .clone(),
                 requested_global_sessions: self.config.scheduler.global_max_sessions,
                 requested_tasks_per_project: crate::config::MVP_PROJECT_TASKS,
             },

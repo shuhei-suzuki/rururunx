@@ -1,0 +1,803 @@
+use super::*;
+use crate::execution::pipeline::{CliQualifier, LaunchResult};
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+pub(super) struct ScopeFailure;
+impl ScopeFailure {
+    pub(super) fn after(reads: usize) -> Self {
+        super::super::bindings::SCOPE_FAIL_AFTER.with(|v| v.set(Some(reads)));
+        Self
+    }
+    pub(super) fn new() -> Self {
+        super::super::bindings::SCOPE_FAILURE.with(|v| v.set(true));
+        Self
+    }
+}
+impl Drop for ScopeFailure {
+    fn drop(&mut self) {
+        super::super::bindings::SCOPE_FAILURE.with(|v| v.set(false));
+        super::super::bindings::SCOPE_FAIL_AFTER.with(|v| v.set(None));
+    }
+}
+
+fn counts(f: &Fixture) -> Vec<u64> {
+    let store = f.store();
+    [
+        "goals",
+        "tasks",
+        "goal_execution_profiles",
+        "pipeline_task_bindings",
+        "runtime_control_acks",
+        "pipeline_recoveries",
+    ]
+    .iter()
+    .map(|table| {
+        store
+            .connection
+            .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+            .unwrap()
+    })
+    .collect()
+}
+fn assert_hold(f: &Fixture, id: &str, reason: &str) -> PipelineStep {
+    let view = f.store().pipeline_goal_view(f.goal).unwrap();
+    let run = view.runs.iter().find(|r| r.id == id).unwrap();
+    let step = view.steps.last().unwrap();
+    assert_eq!(run.state, "held");
+    assert_eq!(step.state, "held");
+    assert_eq!(run.body["held"]["reason"], reason);
+    assert_eq!(step.body["reason"], reason);
+    step.clone()
+}
+fn plan(f: &Fixture) -> GoalPlan {
+    f.validated.plan().clone()
+}
+fn request(f: &Fixture, plan: GoalPlan) -> ControlRequest {
+    ControlRequest {
+        request_id: Uuid::new_v4(),
+        instance: f.owner.instance.clone(),
+        epoch: f.owner.epoch,
+        action: ControlAction::CreateGoal {
+            project: f.project,
+            expected_project: 1,
+            plan,
+        },
+    }
+}
+fn profile(f: &Fixture, plan: &GoalPlan) -> PipelineProfile {
+    let mut profile = f.profile.clone();
+    if let Some(body) = &plan.execution {
+        profile.body = body.clone();
+    }
+    profile.policy_sha256 = profile.policy_digest().unwrap_or_else(|_| "0".repeat(64));
+    profile
+}
+
+/// Real database fetching preserves exact special keys and isolates Tasks, Goals and Projects.
+#[tokio::test]
+async fn f_k1_f_k2_real_db_fetch() {
+    let f = fixture().await;
+    let other = fixture_with_owner(true, Some(f.owner.clone())).await;
+    let runtime = Runtime::new(f.owner.clone(), f.config.clone()).unwrap();
+    let (stream, _peer) = tokio::net::UnixStream::pair().unwrap();
+    for keys in [["z", "a"], ["quote\"\\é\n", " spaced "]] {
+        let mut plan = plan(&f);
+        let mut second = plan.tasks[0].clone();
+        plan.tasks[0].key = keys[0].into();
+        plan.tasks[0].title = "first".into();
+        second.key = keys[1].into();
+        second.title = "second".into();
+        second.acceptance_criteria = vec!["different result".into()];
+        second.risk = RiskClass::R3;
+        plan.tasks.push(second);
+        plan.dependencies = vec![PlanDependency {
+            prerequisite: keys[0].into(),
+            dependent: keys[1].into(),
+            hard: true,
+        }];
+        plan.execution.as_mut().unwrap()["task_scopes"] =
+            json!({keys[0]:["src/first/**"],keys[1]:["src/second/**"]});
+        let req = request(&f, plan);
+        let first = runtime.handle_control(&stream, req.clone()).await.unwrap();
+        let replay = runtime.handle_control(&stream, req).await.unwrap();
+        assert_eq!(
+            serde_json::to_value(&first).unwrap(),
+            serde_json::to_value(replay).unwrap()
+        );
+        let ControlResponse::GoalAccepted { goal, .. } = first else {
+            panic!("not accepted")
+        };
+        let mut store = f.store();
+        let tasks = store.tasks(f.project, Some(goal)).unwrap();
+        for task in tasks.iter().rev() {
+            let mut run = read_run_fixture(&f);
+            run.goal_id = goal;
+            run.task_id = Some(task.id);
+            let tx = store.connection.transaction().unwrap();
+            let scopes = executor_scopes(&tx, &run).unwrap();
+            assert_eq!(
+                scopes,
+                vec![if task.title == "first" {
+                    "src/first/**"
+                } else {
+                    "src/second/**"
+                }]
+            );
+        }
+        let mut run = read_run_fixture(&other);
+        let tx = store.connection.transaction().unwrap();
+        assert_eq!(executor_scopes(&tx, &run).unwrap(), vec!["src/**"]);
+        run.task_id = Some(tasks[0].id);
+        assert_eq!(
+            executor_scopes(&tx, &run).unwrap_err().to_string(),
+            "task_scope_unresolved"
+        );
+    }
+    runtime.shutdown().await.unwrap();
+}
+
+fn read_run_fixture(f: &Fixture) -> PipelineRun {
+    PipelineRun {
+        id: Uuid::new_v4().to_string(),
+        kind: "task".into(),
+        task_id: Some(f.task),
+        goal_id: f.goal,
+        project_id: f.project,
+        owner_epoch: f.owner.epoch,
+        version: 1,
+        state: "running".into(),
+        round: 0,
+        base_commit: "a".repeat(40),
+        head_commit: "a".repeat(40),
+        worktree: Some("/pipeline/fixture".into()),
+        branch: Some("rrx/fixture".into()),
+        body: json!({}),
+    }
+}
+
+/// Executor preflight holds unresolved scope before creating an attempt or spawning a CLI.
+#[tokio::test]
+async fn f_k2a_preflight() {
+    let (f, runtime, id) = super::b5::prepare_fixture().await;
+    assert!(runtime.prepare_pipeline_task(f.cursor(&id)).await.unwrap());
+    let view = f.store().pipeline_goal_view(f.goal).unwrap();
+    let mut step = planned(&id, 2, 1, "implement");
+    step.step_base = view.runs[0].head_commit.clone();
+    step.input_sha256 = crate::execution::verification::hash(b"implement\n");
+    let cursor = f.cursor(&id);
+    f.store()
+        .pipeline_plan_next(&f.owner, &cursor, &step, true)
+        .unwrap();
+    let failure = ScopeFailure::new();
+    assert!(matches!(
+        runtime
+            .launch_pipeline_executor(f.cursor(&id), b"implement\n".to_vec())
+            .await
+            .unwrap(),
+        LaunchResult::Held
+    ));
+    assert_eq!(
+        assert_hold(&f, &id, "task_scope_unresolved").body["death_confirmed"],
+        true
+    );
+    assert!(
+        !f.config
+            .pipeline
+            .as_ref()
+            .unwrap()
+            .work_root
+            .join("runs")
+            .join(&id)
+            .join("2-1")
+            .exists()
+    );
+    drop(failure);
+    runtime.shutdown().await.unwrap();
+}
+
+/// Exited and committed Executor adoption retain death evidence and refuse scope resolution failures.
+#[tokio::test]
+async fn f_k2b_adoption() {
+    for committed in [false, true] {
+        let (f, runtime, id) = super::b5::executor_exited_fixture().await;
+        let before = f.store().pipeline_goal_view(f.goal).unwrap();
+        if committed {
+            let step = before.steps.last().unwrap();
+            let cursor = f.cursor(&id);
+            f.store()
+                .pipeline_record_commit(
+                    &f.owner,
+                    &cursor,
+                    &"b".repeat(40),
+                    &"c".repeat(40),
+                    &json!({}),
+                )
+                .unwrap();
+            assert_eq!(step.state, "exited");
+        }
+        let failure = ScopeFailure::new();
+        assert!(
+            !runtime
+                .adopt_pipeline_executor(f.cursor(&id))
+                .await
+                .unwrap()
+        );
+        let step = assert_hold(&f, &id, "task_scope_unresolved");
+        assert_eq!(
+            step.body["death_evidence"],
+            before.steps.last().unwrap().body["death_evidence"]
+        );
+        assert_eq!(
+            f.store().pipeline_goal_view(f.goal).unwrap().runs[0].head_commit,
+            before.runs[0].head_commit
+        );
+        drop(failure);
+        runtime.shutdown().await.unwrap();
+    }
+}
+
+async fn terminal() -> (Fixture, Arc<Runtime>, String) {
+    let (f, runtime, id) = super::b5::executor_exited_fixture().await;
+    let cursor = f.cursor(&id);
+    f.store()
+        .pipeline_record_interrupted(&f.owner, &cursor, &death())
+        .unwrap();
+    (f, runtime, id)
+}
+
+/// Initialisation holds the latest attempt before workspace I/O and recovery can initialise from prepare controls.
+#[tokio::test]
+async fn f_k2c_initialisation() {
+    for already_planned in [false, true] {
+        for action in ["retry", "abandon_run"] {
+            let (f, runtime, id) = terminal().await;
+            let original = f
+                .store()
+                .pipeline_goal_view(f.goal)
+                .unwrap()
+                .steps
+                .last()
+                .unwrap()
+                .clone();
+            let source_cursor = f.cursor(&id);
+            if already_planned {
+                let mut next = planned(&id, original.seq, original.attempt + 1, "implement");
+                next.step_base = original.step_base.clone();
+                next.input_sha256 = original.input_sha256.clone();
+                let cursor = f.cursor(&id);
+                f.store()
+                    .pipeline_plan_next(&f.owner, &cursor, &next, true)
+                    .unwrap();
+            }
+            let failure = ScopeFailure::new();
+            assert!(
+                !runtime
+                    .initialize_pipeline_executor(&source_cursor)
+                    .await
+                    .unwrap()
+            );
+            let held = assert_hold(&f, &id, "task_scope_unresolved");
+            assert_eq!(held.attempt, original.attempt + 1);
+            assert_eq!(held.body["death_confirmed"], true);
+            let view = f.store().pipeline_goal_view(f.goal).unwrap();
+            assert_eq!(
+                view.steps
+                    .iter()
+                    .find(|s| s.seq == original.seq && s.attempt == original.attempt)
+                    .unwrap(),
+                &original
+            );
+            drop(failure);
+            let request = recovery(&f, &id, action);
+            let response = f
+                .store()
+                .pipeline_recover(&f.owner, &f.ingress, &request, &recovery_evidence())
+                .unwrap();
+            if action == "retry" {
+                let mut abandoned_cursor = request.cursor.clone();
+                abandoned_cursor.run_version = response.run_version;
+                abandoned_cursor.step_version = response.step_version;
+                assert!(
+                    runtime
+                        .initialize_pipeline_executor(&abandoned_cursor)
+                        .await
+                        .unwrap()
+                );
+                let cursor = f.cursor(&id);
+                let (_, _, controls) = f
+                    .store()
+                    .pipeline_executor_context(&f.owner, &cursor)
+                    .unwrap();
+                let controls = controls.unwrap();
+                let view = f.store().pipeline_goal_view(f.goal).unwrap();
+                let run = &view.runs[0];
+                let config = f.config.pipeline.as_ref().unwrap();
+                let fake = crate::execution::pipeline::test_support::FakeCli {
+                    directory: config.clis.codex.executable.parent().unwrap().into(),
+                    cli: config.clis.codex.clone(),
+                };
+                let work = Path::new(run.worktree.as_ref().unwrap());
+                let attempt = config
+                    .work_root
+                    .join("runs")
+                    .join(&id)
+                    .join(format!("{}-{}", cursor.seq, cursor.attempt));
+                let args = crate::execution::pipeline::step_arguments(
+                    crate::execution::pipeline::PipelineRole::Implement,
+                    &fake.cli,
+                    work,
+                    &attempt,
+                    "",
+                )
+                .unwrap();
+                fake.expect_arguments(&args.iter().map(String::as_str).collect::<Vec<_>>());
+                runtime.wait_pipeline_test_boundary().await;
+                let LaunchResult::Started(custody) = runtime
+                    .launch_pipeline_executor(cursor, b"Implement the accepted Task.\n".to_vec())
+                    .await
+                    .unwrap()
+                else {
+                    panic!("retry preflight did not launch")
+                };
+                custody.wait().await.unwrap();
+                let step = f
+                    .store()
+                    .pipeline_goal_view(f.goal)
+                    .unwrap()
+                    .steps
+                    .last()
+                    .unwrap()
+                    .clone();
+                assert_eq!(step.body["executor_controls"], controls);
+            }
+            runtime.shutdown().await.unwrap();
+        }
+    }
+}
+
+/// Store retry rejects unresolved bindings before ack, recovery history or attempt writes.
+#[tokio::test]
+async fn f_k2d_store_retry() {
+    let f = fixture().await;
+    let id = f.claim();
+    f.unknown(&id);
+    let request = recovery(&f, &id, "retry");
+    let before = f.store().pipeline_goal_view(f.goal).unwrap();
+    let before_counts = counts(&f);
+    let failure = ScopeFailure::new();
+    let error = f
+        .store()
+        .pipeline_recover(&f.owner, &f.ingress, &request, &recovery_evidence())
+        .unwrap_err();
+    assert_eq!(error.to_string(), "task_scope_unresolved");
+    assert_eq!(counts(&f), before_counts);
+    assert_eq!(f.store().pipeline_goal_view(f.goal).unwrap(), before);
+    drop(failure);
+    let response = f
+        .store()
+        .pipeline_recover(&f.owner, &f.ingress, &request, &recovery_evidence())
+        .unwrap();
+    let failure = ScopeFailure::new();
+    assert_eq!(
+        f.store()
+            .pipeline_recover(&f.owner, &f.ingress, &request, &recovery_evidence())
+            .unwrap(),
+        response
+    );
+    drop(failure);
+}
+
+/// Reviewer preparation, launch and adoption hold unresolved scopes without changing verdict stage.
+#[tokio::test]
+async fn f_k2f_reviewer() {
+    let output = r#"{"type":"result","subtype":"success","is_error":false,"modelUsage":{"PINNED_MODEL":{}},"structured_output":{"schema":"rrx.review.v1","verdict":"approve","summary":"safe","findings":[]}}"#;
+    for entry in ["prepare", "launch", "adopt"] {
+        let h = super::b7::ReviewFixture::new(output).await;
+        if entry == "adopt" {
+            h.exited().await;
+        }
+        let before = h.f.store().pipeline_goal_view(h.f.goal).unwrap();
+        let failure = ScopeFailure::new();
+        match entry {
+            "prepare" => assert!(
+                h.runtime
+                    .prepare_pipeline_review(h.f.cursor(&h.id))
+                    .await
+                    .unwrap()
+                    .is_none()
+            ),
+            "launch" => assert!(matches!(
+                h.runtime
+                    .launch_pipeline_review(h.f.cursor(&h.id))
+                    .await
+                    .unwrap(),
+                LaunchResult::Held
+            )),
+            _ => assert!(
+                !h.runtime
+                    .adopt_pipeline_round_review(h.f.cursor(&h.id))
+                    .await
+                    .unwrap()
+            ),
+        }
+        let held = assert_hold(&h.f, &h.id, "task_scope_unresolved");
+        assert_eq!(held.body["round_result_validated"], Value::Null);
+        if entry == "adopt" {
+            assert_eq!(
+                held.body["death_evidence"],
+                before.steps.last().unwrap().body["death_evidence"]
+            );
+        } else {
+            assert_eq!(held.body["death_confirmed"], true);
+            assert!(!h.attempt.exists());
+        }
+        drop(failure);
+        h.close().await;
+    }
+}
+
+/// Invalid typed Store plans and control requests roll back the entire acceptance.
+#[tokio::test]
+async fn f_k4_store_and_control_acceptance() {
+    let f = fixture().await;
+    let runtime = Runtime::new(f.owner.clone(), f.config.clone()).unwrap();
+    let (stream, _peer) = tokio::net::UnixStream::pair().unwrap();
+    for mutation in 0..19 {
+        let mut plan = plan(&f);
+        match mutation {
+            0 => plan.execution = None,
+            1 => plan.execution.as_mut().unwrap()["task_scopes"] = json!({}),
+            2 => plan.execution.as_mut().unwrap()["task_scopes"]["extra"] = json!(["src/**"]),
+            3 => plan.tasks.push(plan.tasks[0].clone()),
+            4 => plan.tasks[0].key.clear(),
+            5 => plan.execution.as_mut().unwrap()["task_scopes"]["task"] = json!([]),
+            6 => plan.execution.as_mut().unwrap()["task_scopes"]["task"] = json!("src/**"),
+            7 => plan.execution.as_mut().unwrap()["task_scopes"]["task"] = json!(vec!["a"; 65]),
+            8 => plan.execution.as_mut().unwrap()["task_scopes"]["task"] = json!(["a".repeat(513)]),
+            9 => plan.execution.as_mut().unwrap()["task_scopes"]["task"] = json!(["src//a"]),
+            10 => plan.execution.as_mut().unwrap()["blocking_severity"] = json!("info"),
+            11 => plan.execution.as_mut().unwrap()["max_fix_rounds"] = json!(3),
+            12 => plan.execution.as_mut().unwrap()["max_limit_waits"] = json!(7),
+            13 => plan.tasks[0].executor = "other".into(),
+            14 => plan.tasks[0].reviewers = vec![],
+            15 => {
+                plan.definition.criteria[0].evaluator = CriterionEvaluator::Human {
+                    goal_pack_input: false,
+                }
+            }
+            16 => plan.execution.as_mut().unwrap()["task_scopes"]["task"] = json!([1]),
+            17 => plan.execution.as_mut().unwrap()["task_scopes"]["task"] = json!(["./src"]),
+            _ => plan.execution.as_mut().unwrap()["task_scopes"]["task"] = json!(["a\\b"]),
+        }
+        let profile = profile(&f, &plan);
+        let req = request(&f, plan.clone());
+        let unchecked = ValidatedGoalPlan::store_test_plan(plan);
+        let before = counts(&f);
+        assert!(
+            f.store()
+                .pipeline_accept_goal(&f.ingress, &req, &unchecked, &profile)
+                .is_err(),
+            "Store {mutation}"
+        );
+        assert_eq!(counts(&f), before);
+        assert!(
+            runtime.handle_control(&stream, req).await.is_err(),
+            "control {mutation}"
+        );
+        assert_eq!(counts(&f), before);
+    }
+    for field in ["policy", "tests", "clis", "plan"] {
+        let plan = plan(&f);
+        let mut profile = profile(&f, &plan);
+        match field {
+            "policy" => profile.policy_sha256 = "0".repeat(64),
+            "tests" => {
+                profile.tests_profile_digest = "0".repeat(64);
+                profile.policy_sha256 = profile.policy_digest().unwrap();
+            }
+            "clis" => profile.clis_sha256 = "INVALID".into(),
+            _ => {
+                profile.body["task_scopes"]["task"] = json!(["tests/**"]);
+                profile.policy_sha256 = profile.policy_digest().unwrap();
+            }
+        }
+        let before = counts(&f);
+        assert!(
+            f.store()
+                .pipeline_accept_goal(
+                    &f.ingress,
+                    &request(&f, plan.clone()),
+                    &ValidatedGoalPlan::store_test_plan(plan),
+                    &profile
+                )
+                .is_err()
+        );
+        assert_eq!(counts(&f), before);
+    }
+    runtime.shutdown().await.unwrap();
+}
+
+/// Control pin currency and pipeline configuration are checked independently of native agents.
+#[tokio::test]
+async fn f_k4_control_pins() {
+    for mismatch in [false, true] {
+        let f = fixture().await;
+        let (stream, _peer) = tokio::net::UnixStream::pair().unwrap();
+        let mut config = f.config.clone();
+        config.agents.clear();
+        CliQualifier::current(&f.owner, config.pipeline.as_ref().unwrap()).unwrap();
+        if mismatch {
+            config
+                .pipeline
+                .as_mut()
+                .unwrap()
+                .clis
+                .codex
+                .version
+                .push_str("changed");
+        }
+        let runtime = Runtime::new(f.owner.clone(), config).unwrap();
+        let before = counts(&f);
+        let result = runtime.handle_control(&stream, request(&f, plan(&f))).await;
+        if mismatch {
+            assert!(result.is_err());
+            assert_eq!(counts(&f), before);
+        } else {
+            assert!(matches!(
+                result.unwrap(),
+                ControlResponse::GoalAccepted { .. }
+            ));
+        }
+        runtime.shutdown().await.unwrap();
+    }
+}
+
+/// Binding SQL guards reject mutation and replacement while retaining the accepted rows.
+#[tokio::test]
+async fn f_k5_binding_guards() {
+    let f = fixture().await;
+    let store = f.store();
+    let original: String = store
+        .connection
+        .query_row(
+            "SELECT scope_json FROM pipeline_task_bindings WHERE goal_id=?1",
+            [f.goal.to_string()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    store
+        .connection
+        .pragma_update(None, "recursive_triggers", false)
+        .unwrap();
+    for sql in [
+        "UPDATE pipeline_task_bindings SET plan_key='other'",
+        "DELETE FROM pipeline_task_bindings",
+        "INSERT OR REPLACE INTO pipeline_task_bindings SELECT * FROM pipeline_task_bindings",
+        "INSERT OR REPLACE INTO pipeline_task_bindings(goal_id,task_id,project_id,plan_key,scope_json,accepted_epoch) SELECT goal_id,'00000000-0000-0000-0000-000000000001',project_id,plan_key,scope_json,accepted_epoch FROM pipeline_task_bindings",
+        "INSERT INTO pipeline_task_bindings(goal_id,task_id,project_id,plan_key,scope_json,accepted_epoch) SELECT goal_id,'00000000-0000-0000-0000-000000000001',project_id,'foreign',scope_json,accepted_epoch-1 FROM pipeline_task_bindings",
+        "UPDATE goal_execution_profiles SET binding_sha256=printf('%064d',0)",
+    ] {
+        assert!(store.connection.execute(sql, []).is_err(), "{sql}");
+    }
+    assert_eq!(
+        store
+            .connection
+            .query_row(
+                "SELECT scope_json FROM pipeline_task_bindings WHERE goal_id=?1",
+                [f.goal.to_string()],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
+        original
+    );
+    let cleanup_guards:u64=store.connection.query_row("SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND tbl_name='pipeline_test_cleanup'",[],|r|r.get(0)).unwrap();
+    assert_eq!(cleanup_guards, 10);
+    let tables: BTreeSet<String>=store.connection.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND (name GLOB 'pipeline_*' OR name='goal_execution_profiles')").unwrap().query_map([],|r|r.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+    assert_eq!(tables.len(), PIPELINE_TABLE_SPECS.len());
+    assert_eq!(
+        tables,
+        PIPELINE_TABLES.iter().map(|s| s.to_string()).collect()
+    );
+}
+
+/// Acceptance rolls back earlier bindings when a later binding or the ack cannot be written.
+#[tokio::test]
+async fn f_k4_acceptance_atomicity() {
+    for fail_binding in [false, true] {
+        let f = fixture().await;
+        let mut plan = plan(&f);
+        plan.tasks[0].key = "a".into();
+        let mut second = plan.tasks[0].clone();
+        second.key = "z".into();
+        second.title = "distinct task".into();
+        plan.tasks.push(second);
+        plan.execution.as_mut().unwrap()["task_scopes"] =
+            json!({"a":["src/a/**"],"z":["src/z/**"]});
+        let profile = profile(&f, &plan);
+        let validated = plan.clone().validate(&f.config).unwrap();
+        let req = request(&f, plan);
+        let before = counts(&f);
+        if fail_binding {
+            f.store().connection.execute_batch("CREATE TRIGGER d28_injected_failure BEFORE INSERT ON pipeline_task_bindings WHEN NEW.plan_key='z' BEGIN SELECT RAISE(ABORT,'injected binding failure'); END;").unwrap();
+        } else {
+            f.store()
+                .connection
+                .authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+                    AuthAction::Insert {
+                        table_name: "runtime_control_acks",
+                    } => Authorization::Deny,
+                    _ => Authorization::Allow,
+                }));
+        }
+        assert!(
+            f.store()
+                .pipeline_accept_goal(&f.ingress, &req, &validated, &profile)
+                .is_err()
+        );
+        assert_eq!(counts(&f), before);
+        if fail_binding {
+            f.store()
+                .connection
+                .execute_batch("DROP TRIGGER d28_injected_failure")
+                .unwrap();
+        } else {
+            f.store()
+                .connection
+                .authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        }
+        let first = f
+            .store()
+            .pipeline_accept_goal(&f.ingress, &req, &validated, &profile)
+            .unwrap();
+        let saved = counts(&f);
+        assert_eq!(
+            serde_json::to_value(first).unwrap(),
+            serde_json::to_value(
+                f.store()
+                    .pipeline_accept_goal(&f.ingress, &req, &validated, &profile)
+                    .unwrap()
+            )
+            .unwrap()
+        );
+        assert_eq!(counts(&f), saved);
+    }
+}
+
+/// Corrupt, foreign and unadmitted TestsProfiles cannot be accepted through Store or control.
+#[tokio::test]
+async fn f_k4_tests_profile_integrity() {
+    let f = fixture().await;
+    let other = fixture_with_owner(true, Some(f.owner.clone())).await;
+    let mut foreign = f.profile.clone();
+    foreign.tests_profile_digest = other.profile.tests_profile_digest.clone();
+    foreign.policy_sha256 = foreign.policy_digest().unwrap();
+    let req = request(&f, plan(&f));
+    let before = counts(&f);
+    assert!(
+        f.store()
+            .pipeline_accept_goal(&f.ingress, &req, &f.validated, &foreign)
+            .is_err()
+    );
+    assert_eq!(counts(&f), before);
+    f.store().connection.execute("INSERT OR REPLACE INTO verification_profiles(project_id,digest,body) SELECT project_id,digest,body || ' ' FROM verification_profiles WHERE project_id=?1",[f.project.to_string()]).unwrap();
+    assert!(
+        f.store()
+            .pipeline_accept_goal(&f.ingress, &req, &f.validated, &f.profile)
+            .is_err()
+    );
+    let runtime = Runtime::new(f.owner.clone(), f.config.clone()).unwrap();
+    let (stream, _peer) = tokio::net::UnixStream::pair().unwrap();
+    assert!(runtime.handle_control(&stream, req).await.is_err());
+    assert_eq!(counts(&f), before);
+    runtime.shutdown().await.unwrap();
+}
+
+/// Native acceptance refuses execution policies and never creates pipeline records.
+#[tokio::test]
+async fn f_k4_native_execution_refused() {
+    let f = fixture_mode(false).await;
+    let mut plan = plan(&f);
+    plan.execution = Some(f.profile.body.clone());
+    assert!(plan.clone().validate(&f.config).is_err());
+    let req = request(&f, plan.clone());
+    let before = counts(&f);
+    assert!(
+        f.store()
+            .accept_runtime_goal(
+                &f.ingress,
+                &req,
+                &ValidatedGoalPlan::store_test_plan(plan),
+                &"a".repeat(64)
+            )
+            .is_err()
+    );
+    assert_eq!(counts(&f), before);
+}
+
+/// Takeover retains original binding epochs and retry refuses unresolved scope while abandonment remains available.
+#[tokio::test]
+async fn f_k5_takeover_and_recovery() {
+    let f = fixture().await;
+    let id = f.claim();
+    f.unknown(&id);
+    let state = f.owner.state_path().to_path_buf();
+    let config = f.config.clone();
+    let mut run = read_run_fixture(&f);
+    let goal = f.goal;
+    let task = f.task;
+    let original: String = f
+        .store()
+        .connection
+        .query_row(
+            "SELECT binding_sha256 FROM goal_execution_profiles WHERE goal_id=?1",
+            [goal.to_string()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    drop(f.ingress);
+    let released = Arc::downgrade(&f.owner);
+    drop(f.owner);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while released.upgrade().is_some() {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::task::yield_now().await;
+    }
+    let owner = RuntimeOwner::open_mode(&state, crate::config::ExecutionMode::CliPipeline).unwrap();
+    let runtime = Runtime::new(owner.clone(), config).unwrap();
+    let (stream, _peer) = tokio::net::UnixStream::pair().unwrap();
+    let ingress = HumanIngress::from_connection(&runtime, &stream).unwrap();
+    {
+        let mut store = owner.store.lock().unwrap();
+        let expected = store.pipeline_takeover_view().unwrap();
+        store.pipeline_take_over(&owner, &expected).unwrap();
+        run.owner_epoch = owner.epoch;
+        let tx = store.connection.transaction().unwrap();
+        assert_eq!(executor_scopes(&tx, &run).unwrap(), vec!["src/**"]);
+        tx.commit().unwrap();
+        let view = store.pipeline_task_view(goal, task).unwrap();
+        let last = view.steps.last().unwrap();
+        let cursor = PipelineCursor {
+            run_id: id,
+            run_version: view.runs[0].version,
+            seq: last.seq,
+            attempt: last.attempt,
+            step_version: last.version,
+            wait_version: view.provider_wait.as_ref().map(|w| w.version),
+        };
+        let mut req = PipelineRecoveryRequest {
+            request_id: Uuid::new_v4(),
+            cursor,
+            then_action: "retry".into(),
+            reason: "operator".into(),
+        };
+        let failure = ScopeFailure::new();
+        assert_eq!(
+            store
+                .pipeline_recover(&owner, &ingress, &req, &recovery_evidence())
+                .unwrap_err()
+                .to_string(),
+            "task_scope_unresolved"
+        );
+        assert_eq!(store.pipeline_task_view(goal, task).unwrap(), view);
+        req.then_action = "abandon_run".into();
+        store
+            .pipeline_recover(&owner, &ingress, &req, &recovery_evidence())
+            .unwrap();
+        assert_eq!(
+            store.pipeline_task_view(goal, task).unwrap().runs[0].state,
+            "abandoned"
+        );
+        let current: String = store
+            .connection
+            .query_row(
+                "SELECT binding_sha256 FROM goal_execution_profiles WHERE goal_id=?1",
+                [goal.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(current, original);
+        drop(failure);
+    }
+    runtime.shutdown().await.unwrap();
+}

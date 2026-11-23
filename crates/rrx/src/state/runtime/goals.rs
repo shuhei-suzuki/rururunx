@@ -32,6 +32,16 @@ impl Store {
         validated: &ValidatedGoalPlan,
         policy_sha256: &str,
     ) -> Result<ControlResponse> {
+        self.accept_runtime_goal_with_pipeline(ingress, request, validated, policy_sha256, None)
+    }
+    pub(in crate::state) fn accept_runtime_goal_with_pipeline(
+        &mut self,
+        ingress: &HumanIngress,
+        request: &ControlRequest,
+        validated: &ValidatedGoalPlan,
+        policy_sha256: &str,
+        pipeline: Option<&crate::state::pipeline::PipelineProfile>,
+    ) -> Result<ControlResponse> {
         let ControlAction::CreateGoal {
             project,
             expected_project,
@@ -49,7 +59,11 @@ impl Store {
             policy_sha256.len() == 64 && policy_sha256.bytes().all(|b| b.is_ascii_hexdigit()),
             "policy digest invalid"
         );
-        let encoded = serde_json::to_vec(request)?;
+        let encoded = if let Some(profile) = pipeline {
+            serde_json::to_vec(&(request, profile))?
+        } else {
+            serde_json::to_vec(request)?
+        };
         ensure!(
             encoded.len() <= 1024 * 1024,
             "control request exceeds bound"
@@ -90,6 +104,20 @@ impl Store {
             "Project control currency changed"
         );
         let plan = validated.plan();
+        if let Some(profile) = pipeline {
+            crate::state::pipeline::validate_acceptance(
+                &tx,
+                *project,
+                plan,
+                profile,
+                policy_sha256,
+            )?;
+        } else {
+            ensure!(
+                plan.execution.is_none(),
+                "native Goal cannot carry execution"
+            );
+        }
         // The validated definition is immutable content. Native evaluation never consumes its booleans as evidence.
         let d = &plan.definition;
         ensure!(
@@ -133,7 +161,10 @@ impl Store {
             task.reviewers = definition.reviewers.clone();
             task.workflow = definition.workflow;
             task.risk = definition.risk;
-            keys.insert(definition.key.clone(), task.id);
+            ensure!(
+                keys.insert(definition.key.clone(), task.id).is_none(),
+                "duplicate plan Task key"
+            );
             goal.dag.nodes.push(task.id);
             tasks.push(task);
         }
@@ -188,6 +219,9 @@ impl Store {
             [sequence],
         )?;
         tx.execute("INSERT INTO goal_authority(goal_id,project_id,definition_sha256,accepted_epoch,ingress_uid,policy_sha256,version) VALUES(?1,?2,?3,?4,?5,?6,1)",params![goal.id.to_string(),project.to_string(),validated.definition_sha256(),epoch,uid,policy_sha256])?;
+        if let Some(profile) = pipeline {
+            crate::state::pipeline::accept_bindings(&tx, &goal, plan, profile, &keys, epoch)?;
+        }
         let response = ControlResponse::GoalAccepted {
             goal: goal.id,
             version: goal.version,
@@ -207,7 +241,11 @@ impl Store {
     }
 }
 
-pub(super) fn current_goal(tx: &Transaction<'_>, project: ProjectId, id: GoalId) -> Result<Goal> {
+pub(in crate::state) fn current_goal(
+    tx: &Transaction<'_>,
+    project: ProjectId,
+    id: GoalId,
+) -> Result<Goal> {
     let size: usize = tx.query_row(
         "SELECT length(CAST(body AS BLOB)) FROM goals WHERE id=?1 AND project_id=?2",
         params![id.to_string(), project.to_string()],
@@ -421,6 +459,12 @@ impl Store {
                 GoalState::Failed
             }
             GoalControl::Resume => {
+                let pipeline: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM goal_execution_profiles WHERE goal_id=?1)",
+                    [id.to_string()],
+                    |r| r.get(0),
+                )?;
+                ensure!(!pipeline, "ExecutionModeMismatch");
                 ensure!(
                     matches!(
                         goal.state,
