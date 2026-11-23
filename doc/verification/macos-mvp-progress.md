@@ -186,3 +186,38 @@ probe under `target/debug/build/`. An `rmdir` of that probe returned `EPERM`.
 No Docker storage was allocated or reclaimed. The next evidence needed is a
 clean run of the two Rust tests in `issue-114-test-map.md` and a successful
 process-identity check before restarting the fixed-revision review.
+
+### D28 storage checks and B9 wiring at `e4b78ad7`
+
+On 2026-11-23 UTC the worktree was clean at
+`e4b78ad754747dfedff0cb2955ef464642058be4`. Ran
+`python3 -I .rrx/mvp/test-results/d28-schema-check.py` with SQLite 3.54.0. The
+in-memory database loaded the checked-in base, runtime, verification and pipeline
+SQL schemas with foreign keys enabled. Two Tasks retained their distinct scopes.
+The pipeline insert trigger rejected six invalid bindings covering another
+Goal, another Project, a mismatched Project, a stale epoch, a case-mismatched
+key and a swapped scope. Table uniqueness rejected Task and key reuse in two
+additional cases. Stored bindings matched the original pair after the rejected
+inserts. Script SHA256:
+`0e2d4c6fecd975bef8dd4537c9094b5d9582264e65b887c6ec73b512d996a55f`.
+
+This is evidence for the checked-in SQL DDL. The Rust `install_schema`-generated
+guards, ingress and Store accept transaction, digest readback and executor
+effects still need the compiled B9 tests, including
+`f_k4_acceptance_atomicity`, `f_k5_binding_guards` and `f_k2a_preflight`.
+
+Source inspection against #106 sections 3.1, 9 and 10 identifies the next
+missing B9 wiring:
+
+| Boundary | Evidence and remaining work |
+| --- | --- |
+| Daemon sweep | `runtime/service.rs` checks qualification and sweeps test cleanup in pipeline mode, then waits. It does not call a pipeline tick. `runtime/pipeline/executor.rs` and `rounds.rs` already expose individual steps that acquire `control_admission` themselves. A tick holding that lock must use operations under the existing guard rather than reacquire it. |
+| Task release | `pipeline_release_begin` and `pipeline_release_settle` exist in the Store. The production `pipeline_release_settle` caller in `runtime/pipeline/executor.rs` settles the initial `goal_create` journal while preparing a Task. There is no production caller for `pipeline_release_begin` to begin `task_release` after approval. |
+| Continuation and Goal criteria | The Store has `pipeline_claim_run` and `pipeline_complete_goal`. Neither is called from the production daemon. The next Task after release and the final Goal test run still need daemon-level verification. |
+| Task readout | `GoalStatus` reaches the scoped aggregate projection. `GoalTasks` still uses `runtime_goal_task_page` without a pipeline step projection for effective Task states. |
+
+The environment recheck still denied `ps`, `rmdir` of the recorded empty Cargo
+probe, and connection to the local Docker Unix socket. Direct GitHub access
+still failed DNS resolution. No new Cargo build, review, Docker work or external
+write was started. Resume the fixed-revision Rust checks and independent review
+when their prerequisites work, before relying on D28 for scheduling.
