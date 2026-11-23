@@ -162,3 +162,27 @@ policy/runtime cause is not diagnosed. No policy, hook or authentication change
 was made. Review launch was not repeated; its required process-identity check
 remains unavailable. Recreate/refresh the session execution environment before
 revalidating checks. Application restart is a diagnostic step, not a proven fix.
+
+### Session recheck at `d846ca8e`
+
+On 2026-11-23 UTC the resumed worktree was clean at
+`d846ca8e4dd5483649c9bdbebf7a29c3ec118469`. Only verification documents differ
+from the implementation checkpoint `c9a75813`. The host reported Darwin arm64,
+Rust/Cargo 1.91.1, Codex CLI 0.171.0 and Claude Code 2.1.330. This version
+inventory does not qualify either CLI for Plan B.
+
+| Check | Result |
+| --- | --- |
+| `git diff --check 72ef74c4 HEAD`; `cargo fmt --all -- --check` | PASS |
+| `cargo test --locked --offline -p rrx --lib state::execution::pipeline` with the four GitHub token variables removed | NOT RUN, 0 tests. Exit 101 during dependency compilation. Rust could not remove temporary archive directories (`EPERM`). |
+| `python3 -I` with in-memory SQLite, using the four SELECT statements and the fixture schema extracted from `status.rs` | PASS for matching and mismatched profile scopes, scoped run and cleanup counts, wait columns and absence of writes. Removing either scope predicate from each of the three scoped SELECTs changed the expected result in all six controls. This covers SQL only. The Rust integration and call-site mutation checks are pending. |
+| `ps -p $$ -o pid= -o comm=` | `EPERM` in both execution modes. Independent design, source and security reviews remain NOT RUN. No reviewer was launched. |
+| `git ls-remote --exit-code origin refs/heads/main refs/heads/feature/issue-114-codex-mvp` | GitHub DNS resolution failed in both execution modes. The connector comparison showed main still at `b18cbf016a232b4e58fd503cf1f9c3a3912eeb2e`, which is an ancestor of the checkpoint. Issue #114 is open. Branch and PR searches returned no match for the feature branch. |
+| `docker version --format '{{.Server.Version}}'` | Docker socket access was denied. The required macOS/Linux `scripts/local-ci.sh` remains NOT RUN. No container or VM was started. |
+
+The worktree and its ignored `target/` remain active. The test retry left
+temporary archive directories under `target/debug/deps/` and an empty build
+probe under `target/debug/build/`. An `rmdir` of that probe returned `EPERM`.
+No Docker storage was allocated or reclaimed. The next evidence needed is a
+clean run of the two Rust tests in `issue-114-test-map.md` and a successful
+process-identity check before restarting the fixed-revision review.
