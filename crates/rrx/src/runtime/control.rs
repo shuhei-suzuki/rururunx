@@ -295,6 +295,9 @@ pub enum ControlResponse {
         /// Present only with `ProjectLimitUnsupported`: the stored limit.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         project_limit_stored: Option<usize>,
+        /// Sanitized pipeline observations; never a launch or completion grant.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pipeline: Option<PipelineGoalStatus>,
     },
     GoalLifecycleChanged {
         goal: GoalId,
@@ -379,6 +382,25 @@ pub struct TaskFacts {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workflow_wait: Option<WorkflowWait>,
 }
+
+/// Compact observation of one accepted pipeline Goal, not its raw persistence model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PipelineGoalStatus {
+    pub runs: std::collections::BTreeMap<String, u64>,
+    pub pending_cleanup: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_wait: Option<PipelineWaitStatus>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PipelineWaitStatus {
+    pub state: String,
+    pub version: u64,
+    pub not_before: i64,
+    pub backoff_ms: i64,
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkflowWaitKind {
@@ -398,6 +420,10 @@ pub struct WorkflowWait {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UnavailableReason {
+    /// The pipeline has not installed automatic progression; status is observation only.
+    PipelineContinuationUnavailable,
+    PipelineHeld,
+    PipelineProviderWait,
     TaskDriverUnavailable,
     PlanningUnavailable,
     /// Pipeline Goal acceptance is not available yet.

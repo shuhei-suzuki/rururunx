@@ -1,0 +1,115 @@
+# macOS practical MVP execution record
+
+## Objective and acceptance
+
+Make rrx supervise real Codex CLI implementation and independent Claude Code CLI
+review through tests, fixes, PR creation and CI. Persist explicit Goal criteria,
+Task dependencies, execution history and recovery. Demonstrate automatic Task
+continuation and two isolated Projects, then a 48-hour window covering at least
+five real Issues. These observations do not close full MVP Issue #16, whose
+four-Project, review, ownership and other acceptance obligations remain intact.
+
+Current phase: Phase 0 / first B9 observation increment implemented, unqualified.
+No real end-to-end workflow, PR, restart or concurrency acceptance is claimed.
+
+The current increment connects compact pipeline observations to authenticated
+Goal status and CLI text/JSON output. It adds scoped run/cleanup counts and
+sanitized global wait metadata. Dispatch remains unavailable. Two regression
+controls are written but have not executed; independent review is pending.
+`cargo fmt --all -- --check` and `git diff --check` pass for this increment.
+See `doc/design/issue-114-pipeline-status-design.md` for the exact partial scope.
+
+Installed versions observed: `codex-cli 0.170.0`, `2.1.330 (Claude Code)`.
+The historical real-CLI wire pins in Plan B are older; this observation does not
+qualify the installed versions. Do not silently extend the accepted pin table.
+
+## Fixed source inventory
+
+- GitHub main and the saved origin/main both resolve to
+  `b18cbf016a232b4e58fd503cf1f9c3a3912eeb2e`.
+- The primary checkout is older and has a pre-existing deleted
+  `rust-toolchain.toml` and untracked `test-results/`. Preserve both.
+- Existing unpublished Plan B work ends at
+  `fca67bd27cd925c91172e03d9ab9ab77cc985a54` on `feature/issue-106`.
+  There are 125 commits on that branch not contained in main.
+- Integration branch: `feature/issue-114-codex-mvp`.
+- Worktree: `worktree/issue-114-codex-mvp`.
+- Integration commit: `72ef74c4a045c87fcb73bb783f93eb37b5b4f1b4`.
+  This merge incorporates existing assets; it is not newly implemented or
+  independently verified functionality.
+
+| Area | Actual source status | Missing production evidence / work |
+| --- | --- | --- |
+| Native adapters #5/#6, Driver #95 | Existing custody, native supervision and Driver | `workflow/driven_settled.rs` stops at Commit with SC-N; full workflow unproven |
+| CLI subprocess #106 | Unmerged qualification, launch/custody, worktree/adoption, sandboxed tests, review/confirmation/fix APIs | Daemon service explicitly leaves `pipeline_tick` for B9; APIs alone do not execute a Goal |
+| Review #9 / verification #12 | Native formal gates and Plan B components have separate contracts | Full native formal acceptance remains open; preserve failures and immutable review revisions |
+| GitHub #13 | Existing orchestration contracts | Plan B release integrates a Goal branch; it does not create a GitHub PR |
+| Daemon #81 | Merged local service/control API | Closure of the daemon issue does not establish autonomous workflow completion |
+| Goal #22/#23/#24 | Persistence, explicit plans, DAG validation and CLI/control foundations | Automatic decomposition, pipeline progression, criteria evaluation and restart acceptance unproven |
+| Recovery #14/#96 | Existing refusal/ownership fences and planned recovery | Unknown results must remain held; no blind replay or inferred process death |
+| Multi-project #27 | Registry and existing concurrency contracts | Two real isolated Projects, then #16 four-Project evidence still required |
+
+## Execution order
+
+1. Prefer reusing #106 CLI subprocess components for the macOS path. This is a
+   working implementation choice, not qualification of that path. Do not complete
+   both native and subprocess implementations before obtaining real evidence.
+2. Complete B9 status, typed tick/release and deterministic next-Task/Goal checks;
+   verify the existing D28 scope-binding increment before relying on it.
+3. Complete B10 lifecycle and exact-attempt recovery through the owning daemon.
+4. Complete B11 real CLI qualification and single-Task implementation, independent
+   review, fix/review and test acceptance. Existing CLI version pins are not
+   automatically valid for currently installed versions.
+5. Integrate Issue ingestion, PR creation and CI under #13. Reconcile unknown
+   external outcomes before repeating a write. Stop before automatic merge.
+6. Demonstrate multi-Task Goal continuation and restart, two-Project isolation,
+   then the 48-hour/five-Issue dogfood window. Report counts, time, usage,
+   interventions, failure/recovery and remaining #16 obligations.
+
+Inkling #116 is deferred. #113/#114/#115 track the Codex Executor / Claude
+Reviewer priority separately from their historical Inkling comparison criteria.
+Do not check off those historical criteria without evidence or rewrite the
+approved safety contracts. Additional adapters, apps and commercial features
+are outside this critical path.
+
+## Verification and environment blockers
+
+At integration SHA `72ef74c4`, attempted:
+
+```sh
+env -u GITHUB_TOKEN -u GH_TOKEN -u GH_ENTERPRISE_TOKEN -u GITHUB_ENTERPRISE_TOKEN cargo test --locked --workspace --no-fail-fast --offline
+```
+
+Result: NOT RUN (build failed before tests). Cargo/rustc cannot remove their
+temporary archive directories: `Operation not permitted (os error 1)`.
+A newly created `.rrx/mvp/probe` directory also cannot be removed with `rmdir`.
+The same failure persisted through the formal elevated command path. No test
+failure is waived; no source assertion failure has been diagnosed by this run.
+
+`git fetch origin` failed with `Could not resolve host: github.com`, including
+through the formal elevated path. The GitHub connector can read repository
+metadata; its main SHA was compared with the saved origin/main. This comparison
+does not replace a fresh fetch for final merge validation.
+
+No new Docker, VM, database or daemon resources have been started. No independent
+review or PR has been completed. The 48-hour operation window has not started.
+
+## Resume
+
+1. Read this record and inspect the branch/worktree; retain the primary checkout's
+   pre-existing changes. Check GitHub Issue and PR state after interrupted writes.
+2. Restore the execution environment's ability to remove its own temporary
+   directories and resolve GitHub. Do not change hooks, permission policies,
+   authentication or safety contracts to work around refusal.
+3. Run local checks on a clean fixed HEAD; keep logs under `.rrx/mvp/` and record
+   only sanitized commands, SHAs, counts and outcomes here. Complete the required
+   local-ci host/Linux checks before publishing code changes.
+4. Obtain independent fixed-revision Claude/Sol reviews with the approved runner;
+   preserve packets and results. Fix confirmed findings, then verify the delta.
+5. Continue the execution order above. This chat has not installed a background
+   process or scheduler; continuation after session exit is not established.
+
+Cleanup is pending for this active worktree, its Cargo outputs and `.rrx/mvp/`.
+Preserve necessary records and verify commits/merge before removing it. The
+primary clone and historical worktree registrations belong to other work and
+must not be pruned as part of this task.

@@ -115,6 +115,8 @@ pub fn render(response: &ControlResponse, json: bool) -> Result<String> {
             version,
             state,
             recorded: Some(r),
+            pipeline,
+            attention,
             ..
         } => {
             writeln!(
@@ -152,6 +154,27 @@ pub fn render(response: &ControlResponse, json: bool) -> Result<String> {
                 )?,
             }
             counts(&mut output, r.dag);
+            if let Some(status) = pipeline {
+                writeln!(output, "Pipeline attention: {}", wire(attention))?;
+                for (state, count) in &status.runs {
+                    writeln!(output, "Pipeline runs {}: {}", quoted(state), count)?;
+                }
+                writeln!(
+                    output,
+                    "Pipeline pending cleanup: {}",
+                    status.pending_cleanup
+                )?;
+                if let Some(wait) = &status.provider_wait {
+                    writeln!(
+                        output,
+                        "Pipeline provider wait: {} version {} not before {} backoff ms {}",
+                        quoted(&wait.state),
+                        wait.version,
+                        wait.not_before,
+                        wait.backoff_ms
+                    )?;
+                }
+            }
         }
         ControlResponse::GoalProposalFacts {
             goal,

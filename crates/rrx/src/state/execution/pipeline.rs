@@ -8,6 +8,7 @@ use bindings::executor_scopes;
 pub(in crate::state) use bindings::{accept_bindings, validate_acceptance};
 mod review;
 mod rounds;
+pub(in crate::state) mod status;
 pub(crate) use rounds::source_review as round_source_review;
 pub(crate) use rounds::{RoundContext, round_action, round_fix_input};
 

@@ -3,6 +3,46 @@ use crate::execution::pipeline::{CliQualifier, LaunchResult};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+/// Authenticated Goal status exposes held pipeline work without changing its cursor or granting dispatch.
+#[tokio::test]
+async fn b9_goal_status_reports_pipeline_hold() {
+    use crate::runtime::control::{GoalReadView, UnavailableReason};
+    let f = fixture().await;
+    let id = f.claim();
+    f.unknown(&id);
+    let before = f.store().pipeline_goal_view(f.goal).unwrap();
+    let status = f
+        .store()
+        .runtime_goal_facts(
+            &f.ingress,
+            f.project,
+            f.goal,
+            Some(GoalReadView::RecordedV1),
+        )
+        .unwrap();
+    let ControlResponse::GoalFacts {
+        ref pipeline,
+        attention,
+        dispatch_available,
+        ..
+    } = status
+    else {
+        panic!("expected accepted Goal facts");
+    };
+    assert_eq!(attention, UnavailableReason::PipelineHeld);
+    assert!(!dispatch_available);
+    let pipeline = pipeline.as_ref().unwrap();
+    assert_eq!(pipeline.runs.get("held"), Some(&1));
+    let rendered = crate::cli::goal_facts::render(&status, false).unwrap();
+    assert!(rendered.contains("Pipeline attention: \"pipeline_held\""));
+    assert_eq!(f.store().pipeline_goal_view(f.goal).unwrap(), before);
+    assert!(
+        f.store()
+            .runtime_goal_facts(&f.ingress, crate::domain::ProjectId::new(), f.goal, None,)
+            .is_err()
+    );
+}
+
 pub(super) struct ScopeFailure;
 impl ScopeFailure {
     pub(super) fn after(reads: usize) -> Self {

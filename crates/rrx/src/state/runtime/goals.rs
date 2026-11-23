@@ -373,6 +373,21 @@ impl Store {
                 .or_insert(0) += 1;
         }
         let project_limit_stored = project_limit_stored(&tx, project)?;
+        let pipeline = crate::state::pipeline::status::goal_status(&tx, project, id)?;
+        let attention = if let Some(status) = &pipeline {
+            use crate::runtime::control::UnavailableReason;
+            if project_limit_stored.is_some() {
+                UnavailableReason::ProjectLimitUnsupported
+            } else if status.runs.get("held").copied().unwrap_or(0) > 0 {
+                UnavailableReason::PipelineHeld
+            } else if status.provider_wait.is_some() {
+                UnavailableReason::PipelineProviderWait
+            } else {
+                UnavailableReason::PipelineContinuationUnavailable
+            }
+        } else {
+            goal_attention(&tx, project, id, ingress.identity().1, project_limit_stored)?
+        };
         let mut response = ControlResponse::GoalFacts {
             goal: id,
             version: goal.version,
@@ -381,14 +396,9 @@ impl Store {
             states,
             recorded: None,
             dispatch_available: false,
-            attention: goal_attention(
-                &tx,
-                project,
-                id,
-                ingress.identity().1,
-                project_limit_stored,
-            )?,
+            attention,
             project_limit_stored,
+            pipeline,
         };
         if view.is_some() {
             recorded::enrich_status(&mut response, &goal, project)?;

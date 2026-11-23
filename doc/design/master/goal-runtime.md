@@ -420,3 +420,17 @@ admission and finite-pass controls pass, along with the six existing compiled Go
 CLI controls. These are account-free wiring/admission controls. The genuine Source
 lane remains Held before its Native marker because a composed Workflow activation
 producer is absent; no Native execution or full Goal completion is established.
+
+### Pipeline Goal observation
+
+Accepted CLI-pipeline Goals expose an optional compact projection through the
+authenticated Goal status transaction. Run and pending test-cleanup counts are
+scoped to the exact Project and Goal. Provider wait state, version, deadline and
+backoff are daemon-global observations. Raw bodies, account data, paths and
+process identifiers are not part of this response.
+
+Attention distinguishes held runs and provider waits from unavailable automatic
+continuation. Dispatch remains unavailable until the service installs and
+qualifies its pipeline tick. Legacy Task-state counts are separate from pipeline
+run counts. A status read grants no launch, retry, cleanup or completion authority.
+Per-Task pipeline views and cleanup obligation details remain unavailable.
