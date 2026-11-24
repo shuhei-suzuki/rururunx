@@ -93,7 +93,7 @@ pub(in crate::state) fn task_states(
     let mut rows = query.query(params![goal.id.to_string(), goal.project_id.to_string()])?;
     let mut states = BTreeMap::new();
     while let Some(row) = rows.next()? {
-        let task = TaskId::from_str(&row.get::<_, String>(0)?)?;
+        let task = row.get::<_, String>(0)?.parse::<TaskId>()?;
         let run_state: String = row.get(1)?;
         let kind: Option<String> = row.get(2)?;
         let step_state: Option<String> = row.get(3)?;
@@ -211,6 +211,18 @@ mod tests {
         assert_eq!(read(true), BTreeMap::from([(own, WaitingQuota)]));
         assert_eq!(read(false), BTreeMap::from([(own, WaitingCapacity)]));
         assert_eq!(tx.total_changes(), before);
+
+        tx.execute(
+            "UPDATE pipeline_steps SET state='running' WHERE run_id='own' AND seq=2 AND attempt=2",
+            [],
+        )
+        .unwrap();
+        assert_eq!(read(true), BTreeMap::from([(own, Implementing)]));
+        tx.execute(
+            "UPDATE pipeline_steps SET state='planned' WHERE run_id='own' AND seq=2 AND attempt=2",
+            [],
+        )
+        .unwrap();
 
         tx.execute(
             "UPDATE pipeline_steps SET body='{\"death_confirmed\":true}' WHERE run_id='sibling'",
