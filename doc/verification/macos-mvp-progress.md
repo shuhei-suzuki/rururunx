@@ -16,10 +16,11 @@ run/cleanup counts and sanitized global wait metadata. Goal status and existing
 queue items share the attention reason. See
 `doc/design/issue-114-pipeline-status-design.md` for the exact scope.
 
-The first implementation reviews completed on `ed6bbe6f`. Their fixes and
-test follow-ups are on the branch through `ff9e8cd1`. The implementation
-re-review and full local CI are pending. The host regression run reached
-macOS process custody and hit the existing D20 incomplete-ancestry hold.
+The first implementation reviews completed on `ed6bbe6f`. The second round
+completed on `80eb8bbf`. The resulting launch guard and regression changes
+are on the branch through `f071409c`. Follow-up review and full local CI are
+pending. The host regression run at `9a074ed7` reached macOS process custody
+and hit the existing D20 incomplete-ancestry hold.
 Automatic tick/release, the next Task and Goal completion path, real CLI
 execution through a PR, restart acceptance, concurrency and the 48-hour
 dogfood window remain open.
@@ -324,3 +325,35 @@ coverage and the full local CI gate open. The managed session still refuses
 qualification. Follow-up review can inspect the fixed source and available
 checks while a macOS execution environment suitable for the existing custody
 contract is arranged.
+
+### Round 2 review and launch fence follow-up
+
+Sol and Opus returned independent review bodies on clean `80eb8bbf`.
+The stopped attempts and their authorized retries used the same prompt
+hashes. The verified review body hashes are
+`23072a25606a592ee4a5ced8852b18e9e9dbb4578421ae6b45cb5d92ad3a1235` (Sol)
+and `1e7b6c5e916dec4ffcd0ebe336a6e00f59054358321a0e64544b948b7a1ad9f8` (Opus).
+The runner requested high effort for both. The Sol CLI did not report its
+model. The Opus response matched the requested model.
+
+Sol found a remaining bypass of Executor checkout and prompt checks in the
+generic launch API and a missing hold on the final Reviewer scope lookup.
+`7dd9dd4c` applies the same Executor preflight in the shared launcher and
+records the Reviewer failure through the existing held transition. It also
+returns the typed Pipeline Resume refusal through the Runtime API and adds
+targeted admission and retry checks. `f071409c` exercises the scope check
+in the final intent transaction and isolates the late Reviewer failure from
+tests that require a process exit. The historical global nonce lookup is a
+separate performance improvement. Fix retry continues to derive its input
+from the immutable binding and adopted history.
+
+At `f071409c`, 28 selected tests passed, covering launch reason mapping,
+custody discovery retry, status, binding, transport, supported schema
+upgrades and rollback, native attention, and native mode refusal. The run
+used `cargo test --locked --offline -p rrx --lib` with the four GitHub token
+variables removed. Formatting, diff checks and the SQL projection controls
+passed. Four host integration cases stopped in the managed session at fake
+CLI startup qualification before their assertions. The same four are suited
+to a host run because they exercise acceptance, status and refusals before
+launch instead of requiring a confirmed Agent exit. The D20 host gate and
+full local CI remain open separately.
