@@ -7,6 +7,7 @@
 | Shared Goal response/native compatibility and Plan B composition | `bash scripts/local-ci.sh` on clean fixed HEAD, including macOS and Linux |
 | D28 admission, Agent launch and retry scope | `cargo test --locked --offline -p rrx --lib -- state::execution::pipeline::tests::b9 state::execution::pipeline::tests::b8::d28` on macOS with native fixture custody |
 | Executor fixture stops before adoption | `cargo test --locked --offline -p rrx --lib b5_executor_flow -- --nocapture --test-threads=1` exposes the held reason and process-discovery diagnostics |
+| D20 provider-wait host case | `RRX_TEST_D20_ANCESTRY=1 cargo test --locked --offline -p rrx --lib f_w4_executor_missing_last_extends_probe -- --nocapture --test-threads=1` adds birth counts relative to the launch mark when ancestry is incomplete |
 | Mutation controls | Remove Project/Goal predicates separately; remove status call; replace held attention with native attention; verify intended assertions fail, then restore |
 
 At `c9a75813`, format and diff checks passed. Compiled tests and mutations are

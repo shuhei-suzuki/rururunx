@@ -728,3 +728,37 @@ writer fixture. Earlier development-only v12 layouts predating the cleanup
 writer guards remain subject to exact catalog validation. The Task state
 increment and its scoped review are complete. The real-process D20 case and
 full local CI remain open, as do automatic tick, release, and Goal completion.
+
+### Targeted diagnostics for the remaining D20 host case
+
+A read-only standalone tracker probe took three fresh scans with its own
+synthetic cookie. All three were complete with zero matches and zero
+unconfirmed ancestry. These observations describe the current host process
+window. They do not certify the Executor's real-process launch and exit.
+
+At `0d6074841c40a83cc3e853137fa8818404726712`, the opt-in
+`RRX_TEST_D20_ANCESTRY=1` diagnostic reports the first unconfirmed ancestry
+sample for each test custody confirmation. It counts candidate births
+before and at or after the recorded leader birth, or the launch wall mark
+if the leader birth is unavailable. The sample reports how many candidates
+fit in the tracker diagnostic list. It contains counts and a mark type.
+The birth comparison is diagnostic context. The production death predicate
+and bounded retry continue to require a complete scan with zero matches.
+
+On clean `0d607484`, the following command passed eight `rrx` cases and 29
+`rrx-process-tracker` cases with all four GitHub token variables removed:
+
+```sh
+cargo test --locked --offline -p rrx -p rrx-process-tracker --lib -- \
+  macos::d20 b4_discovery_retry b4_death_requires_every_observation \
+  f_w4_last_output_rule f_w4_last_output_file_states b2_wait_probe_other_extends \
+  --test-threads=1
+```
+
+The executable short-lived platform case `he07_short_lived_platform`
+passed in 0.64 seconds with ten discovery attempts. Workspace Clippy,
+formatting and diff checks passed. The managed build ran the single
+`f_w4_executor_missing_last_extends_probe` test with the diagnostic enabled.
+The synthetic CLI was refused during startup qualification before launch,
+so no ancestry sample was available. The ordinary macOS terminal remains
+the next execution environment for that one case.
