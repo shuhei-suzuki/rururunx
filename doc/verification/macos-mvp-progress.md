@@ -484,3 +484,51 @@ Workspace `cargo clippy --locked --offline --workspace --all-targets --
 -D warnings` exited successfully on `060ccfbf` with the same token removal.
 Cargo reported incremental-cache filesystem warnings. Formatting and diff
 checks passed.
+
+### Round 4 and the Reviewer launch regression
+
+Sol returned a review on clean `b3d99e721273f82a714dc02ebfcef11d6a3161a9`.
+The runner recorded unchanged HEAD, a clean exit and verdict `ok`. It pinned
+`gpt-6.2-sol` and requested high effort. The CLI did not report its model.
+The saved prompt and review body matched their recorded SHA256 values
+`64aab7f5ff9ccd287399c5e519fda3d2902b9fa1d6f41699384454aa81753c9d`
+and `73c619903c4512cd301e44d48028144f803538ff1d11213baeef1039fe55016d`.
+
+The reviewer confirmed the two B4 fixture fixes and the Fix input regression
+coverage. The macOS two-attempt provider-wait test remains blocked by D20 at
+the first exit. The confirmed remaining Low concerned the test for Reviewer
+scope loss. With the common preflight removed, the final Store transaction
+could consume the fault and produce the same hold, satisfying the old test.
+The optional checks for rejected input in retry stdin and the outdated
+controls reference are follow-up items.
+
+At `2fc495fbbffc7348ed1480622e1d1fafca39a09b`, the regression models
+completed Reviewer preparation in a private fixture with the real Store
+preflight API. The shared launcher must hold the run while preserving the
+prepared tree. The test fails if the launcher reaches the boundary just
+before the Store intent transaction. The boundary checkpoint is compiled
+only for macOS tests. Existing full-path fixture cases retain the native
+qualification checks. The first revision of the new test still needed a Git
+child during setup and stopped at managed Git cleanup on `88999ead`.
+
+The one-case mutation temporarily bypassed the shared Reviewer preflight
+and verified that the test failed because it reached the Store boundary.
+The mutation exited 101 with one failed test. After byte-for-byte source
+restoration and a rebuild, the following 32 tests passed with GitHub token
+variables removed:
+
+```sh
+cargo test --locked --offline -p rrx --lib -- \
+  f_k2f_reviewer_late_scope_holds_before_intent b2_wait_probe_other_extends \
+  b4_discovery_retry f_w4_last_output_rule f_w4_last_output_file_states \
+  b5_f1_preflight_reasons b7_review_budget_reasons \
+  state::execution::pipeline::status::tests \
+  state::execution::pipeline::bindings::tests cli::transport::tests \
+  b2_upgrade b2_rollback c_s4d_attention_queue_derives_typed_items_and_operations \
+  f_k4_native_execution_refused --test-threads=1
+```
+
+Workspace Clippy (`cargo clippy --locked --offline --workspace --all-targets
+-- -D warnings`), formatting and diff checks passed. Cargo reported
+incremental-cache filesystem warnings. A final scoped Sol confirmation and
+the D20 host test and full local CI are pending.
