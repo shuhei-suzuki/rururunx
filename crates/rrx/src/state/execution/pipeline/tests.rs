@@ -1405,11 +1405,13 @@ async fn b2_wait_probe_other_extends() {
         crate::config::ExecutionMode::CliPipeline,
     )
     .unwrap();
-    // Model an already qualified epoch in this test's isolated Store.
-    for subject in ["platform", "mode_quiescence", "codex", "claude"] {
-        owner.store.lock().unwrap().connection.execute(
-            "INSERT INTO pipeline_qualifications(owner_epoch,subject,state,body) VALUES(?1,?2,'qualified','{}')",
-            params![owner.epoch, subject],
+    // Owner startup has already recorded quiescence. Model the remaining qualifications.
+    {
+        let store = owner.store.lock().unwrap();
+        store.connection.execute(
+            "INSERT INTO pipeline_qualifications(owner_epoch,subject,state,body) VALUES
+             (?1,'platform','qualified','{}'), (?1,'codex','qualified','{}'), (?1,'claude','qualified','{}')",
+            [owner.epoch],
         ).unwrap();
     }
     let f = fixture_with_owner(true, Some(owner)).await;
