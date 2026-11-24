@@ -336,8 +336,9 @@ async fn f_k2a_generic_launch_refuses_unresolved_scope() {
     let mut step = planned(&id, 2, 1, "implement");
     step.step_base = view.runs[0].head_commit.clone();
     step.input_sha256 = crate::execution::verification::hash(b"implement\n");
+    let cursor = f.cursor(&id);
     f.store()
-        .pipeline_plan_next(&f.owner, &f.cursor(&id), &step, true)
+        .pipeline_plan_next(&f.owner, &cursor, &step, true)
         .unwrap();
     let failure = ScopeFailure::new();
     let input = crate::execution::pipeline::StepInput {
