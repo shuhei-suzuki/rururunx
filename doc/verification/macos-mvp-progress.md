@@ -353,7 +353,24 @@ upgrades and rollback, native attention, and native mode refusal. The run
 used `cargo test --locked --offline -p rrx --lib` with the four GitHub token
 variables removed. Formatting, diff checks and the SQL projection controls
 passed. Four host integration cases stopped in the managed session at fake
-CLI startup qualification before their assertions. The same four are suited
-to a host run because they exercise acceptance, status and refusals before
-launch instead of requiring a confirmed Agent exit. The D20 host gate and
-full local CI remain open separately.
+CLI startup qualification before their assertions.
+
+The host ran a clean `417f1e91985ae0e45e22e0cf1885bdd66d717980` on
+2026-11-24 JST. All six tests passed in 23.60 seconds with the four GitHub
+token variables removed:
+
+```sh
+cargo test --locked --offline -p rrx --lib -- \
+  f_k2a_generic_launch_refuses_unresolved_scope \
+  f_k2f_reviewer_late_scope_holds_before_intent \
+  f_k4_acceptance_binds_source_plan b9_goal_status_reports_pipeline_hold \
+  b4_prompt_digest b4_before_launch_rechecks_q \
+  --nocapture --test-threads=1
+```
+
+These are the final scope fence and dirty checkout controls, a Reviewer
+scope failure after snapshot preparation, exact admission and acknowledgement
+replay, typed Resume refusal, and the existing pre-spawn prompt and CLI
+qualification cases. The same source passed 28 selected managed Rust tests
+and workspace Clippy. Cargo reported incremental-cache filesystem warnings.
+The D20 host gate, Rust mutation runs and full local CI remain open.
