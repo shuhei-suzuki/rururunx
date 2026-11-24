@@ -5,6 +5,8 @@
 | state/execution/pipeline/status.rs: SQL scoping and safe projection | `cargo test --locked -p rrx status_scopes_rows_and_omits_raw_bodies` |
 | state/runtime/goals.rs, runtime/control.rs, cli/goal_facts.rs: authenticated read and rendering | `cargo test --locked -p rrx b9_goal_status_reports_pipeline_hold`; existing goal_cli, runtime_cli, state, daemon integration targets |
 | Shared Goal response/native compatibility and Plan B composition | `bash scripts/local-ci.sh` on clean fixed HEAD, including macOS and Linux |
+| D28 admission, Agent launch and retry scope | `cargo test --locked --offline -p rrx --lib -- state::execution::pipeline::tests::b9 state::execution::pipeline::tests::b8::d28` on macOS with native fixture custody |
+| Executor fixture stops before adoption | `cargo test --locked --offline -p rrx --lib b5_executor_flow -- --nocapture --test-threads=1` exposes the held reason and process-discovery diagnostics |
 | Mutation controls | Remove Project/Goal predicates separately; remove status call; replace held attention with native attention; verify intended assertions fail, then restore |
 
 At `c9a75813`, format and diff checks passed. Compiled tests and mutations are

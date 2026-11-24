@@ -16,9 +16,13 @@ run/cleanup counts and sanitized global wait metadata. Goal status and existing
 queue items share the attention reason. See
 `doc/design/issue-114-pipeline-status-design.md` for the exact scope.
 
-Implementation reviews and full local CI are pending. Automatic tick/release,
-the next Task and Goal completion path, real CLI execution through a PR, restart
-acceptance, concurrency and the 48-hour dogfood window remain open.
+The first implementation reviews completed on `ed6bbe6f`. Their fixes and
+test follow-ups are on the branch through `ff9e8cd1`. The implementation
+re-review and full local CI are pending. The host regression run reached
+macOS process custody and hit the existing D20 incomplete-ancestry hold.
+Automatic tick/release, the next Task and Goal completion path, real CLI
+execution through a PR, restart acceptance, concurrency and the 48-hour
+dogfood window remain open.
 
 Installed versions observed: `codex-cli 0.171.0`, `2.1.330 (Claude Code)`.
 The historical real-CLI wire pins in Plan B are older; this observation does not
@@ -277,3 +281,46 @@ Managed-session checks at the same SHA used the four-token removal and
 Six in-memory SQL mutation controls, `cargo fmt --all -- --check`, and
 `git diff --check 4aa13a87 HEAD` passed. Targeted tests and the design review do
 not establish the full local CI gate or either implementation review.
+
+### Implementation review and host diagnosis through `ff9e8cd1`
+
+The normal macOS terminal passed `c_s4d_claimed_driver_is_native_continuation_unavailable`
+at `ed6bbe6f8e8fa21895bc189728b7d3582e8a8021` (1 passed, 0 failed).
+Sol and Opus completed the first implementation reviews at the same clean
+SHA. Their bodies had SHA256
+`5566dc10ddf3938811439a19561aff4de174257ecf3cfcc1f31bbc10d3e4d970` and
+`0f73b057f5c9e01b0bf8dc16ac7ed003259ac0d4ecac0b904db4325559951359`, respectively.
+The later duplicate Sol command stopped before child launch because its output
+directory already existed. The recorded first-run body was verified and used.
+
+Commit `1080d5b1` binds the validated plan to the submitted request, checks
+scope at launch intent and recovery preflight, preserves committed holds
+across launcher calls, and reconstructs Agent inputs before acknowledging a
+retry. The follow-up also aligns the Resume reason and indexes scoped status
+queries. Test-only commits `a609c149` and `9a074ed7` fixed a nested Store lock
+in the launch fixture and corrected the launch-evidence assertions. Commit
+`ff9e8cd1` adds test diagnostics for process custody failures.
+
+The following invocations removed the four GitHub token variables.
+
+| SHA | Command or filter | Result |
+| --- | --- | --- |
+| `cda8abd5` | Host B9 and B8 D28 test modules, default concurrency | Interrupted after 12 passes, 8 reported failures and one stalled test. The fixture acquired its Store lock twice on the same thread. |
+| `9a074ed7` | `cargo test --locked --offline -p rrx --lib f_k4_control_pins -- --nocapture --test-threads=1` | Host PASS, 1. |
+| `9a074ed7` | `cargo test --locked --offline -p rrx --lib -- state::execution::pipeline::tests::b9 state::execution::pipeline::tests::b8::d28 --nocapture --test-threads=1` | Host 14 passed, 7 failed in 61.58s. The previously stalled test passed. The seven failures happened before their intended adoption, initialization or recovery assertions. |
+| `9a074ed7` | `cargo test --locked --offline -p rrx --lib -- state::execution::pipeline::status::tests state::execution::pipeline::bindings::tests cli::transport::tests b2_upgrade b2_rollback c_s4d_attention_queue_derives_typed_items_and_operations f_k4_native_execution_refused` | Managed PASS, 21. |
+| `9a074ed7` | `cargo clippy --locked --offline --workspace --all-targets -- -D warnings` | Managed exit 0. Incremental-cache filesystem warnings were reported. |
+| `ff9e8cd1` | `cargo test --locked --offline -p rrx --lib b5_executor_flow -- --nocapture --test-threads=1` | Host 0 passed, 1 failed in 4.63s. First scan had `ancestry_unconfirmed=1`; the Store held the step with `death_unconfirmed`. |
+| `ff9e8cd1` | Same single case after a 65-second pause and with stdout redirected to a file | Host 0 passed, 1 failed in 7.96s. The incomplete-ancestry deadline and Store hold repeated. The conditional B9/D28 command did not start. |
+
+The macOS process scan had no reported clock, truncation or initial scan-time
+limit in either single case. At the fixed source the custody code failed
+closed under #106 §3.5.3 and D20. Standalone observations showed that the
+same condition can arise from recent launchd children. Their identities were
+not retained from the failed cases, so the exact processes remain unknown.
+The hold prevents treating the synthetic Agent as exited and leaves D28 host
+coverage and the full local CI gate open. The managed session still refuses
+`/bin/ps` and its bare Executor fixture fails earlier during startup
+qualification. Follow-up review can inspect the fixed source and available
+checks while a macOS execution environment suitable for the existing custody
+contract is arranged.
