@@ -652,25 +652,47 @@ async fn f_k2f_reviewer() {
 /// Scope loss after Reviewer preparation leaves a recoverable hold before launch intent.
 #[tokio::test]
 async fn f_k2f_reviewer_late_scope_holds_before_intent() {
-    use crate::execution::pipeline::test_support::{LaunchPhase, pause_launch};
+    use crate::execution::pipeline::{
+        StepInput,
+        review::REVIEW_SCHEMA,
+        review_snapshot::snapshot_path,
+        test_support::{LaunchPhase, pause_launch},
+    };
 
-    let (_owner_dir, fixture) = fixture_with_modeled_qualification().await;
-    let h = super::b7::ReviewFixture::from_fixture(fixture, "fixture").await;
-    h.runtime.wait_pipeline_test_boundary().await;
+    let (_owner_dir, f) = fixture_with_modeled_qualification().await;
+    let id = f.claim();
+    f.advance_prepare(&id);
+    let mut next = planned(&id, 2, 1, "review");
+    next.body["review_nonce"] = json!(Uuid::new_v4().simple().to_string());
+    f.seed_next(&id, &next);
+    let cursor = f.cursor(&id);
+    f.store()
+        .pipeline_review_preflight(&f.owner, &cursor, &"b".repeat(40))
+        .unwrap();
+
+    let root = &f.config.pipeline.as_ref().unwrap().work_root;
+    let input = StepInput {
+        work: snapshot_path(root, &id, 2, 1).unwrap(),
+        prompt: b"fixture review prompt\n".to_vec(),
+        schema: REVIEW_SCHEMA.into(),
+    };
+    let runtime = Arc::new(Runtime::new(f.owner.clone(), f.config.clone()).unwrap());
+    runtime.start_qualified_service().await.unwrap();
+    runtime.wait_pipeline_test_boundary().await;
     let (_release, intent_attempted) = pause_launch(LaunchPhase::BeforeIntent);
-    let failure = ScopeFailure::after(1);
+    let failure = ScopeFailure::new();
     let result = tokio::select! {
-        result = h.runtime.launch_pipeline_review(h.f.cursor(&h.id)) => result.unwrap(),
+        result = runtime.launch_pipeline_step(f.cursor(&id), input) => result.unwrap(),
         _ = intent_attempted => panic!("Reviewer launch reached the Store intent transaction after losing scope"),
     };
     assert!(matches!(result, LaunchResult::Held));
-    let held = assert_hold(&h.f, &h.id, "task_scope_unresolved");
+    let held = assert_hold(&f, &id, "task_scope_unresolved");
     assert!(held.cookie.is_none() && held.body.get("intent").is_none());
     assert_eq!(held.body["death_confirmed"], true);
-    assert!(held.body["snapshot_tree"].is_string());
-    assert!(!h.attempt.exists());
+    assert_eq!(held.body["snapshot_tree"], "b".repeat(40));
+    assert!(!root.join("runs").join(&id).join("2-1").exists());
     drop(failure);
-    h.close().await;
+    runtime.shutdown().await.unwrap();
 }
 
 /// Invalid typed Store plans and control requests roll back the entire acceptance.
