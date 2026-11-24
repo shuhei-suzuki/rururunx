@@ -103,6 +103,7 @@ fn historical(path: &Path, version: i64) {
         super::super::install_writer_guards_at(&tx, version).unwrap();
         if version == PIPELINE_LAYOUT_VERSION {
             install_schema(&tx, version).unwrap();
+            assert_original_v12_guards(&tx);
         }
     }
     tx.pragma_update(None, "user_version", version).unwrap();
@@ -118,6 +119,27 @@ fn catalog(c: &Connection) -> Vec<(String, String)> {
         .unwrap()
         .collect::<rusqlite::Result<_>>()
         .unwrap()
+}
+
+fn assert_original_v12_guards(c: &Connection) {
+    let mut query = c.prepare(
+        "SELECT name,sql FROM sqlite_schema WHERE type='trigger' AND
+         ((name GLOB 'writer_*' AND (tbl_name GLOB 'pipeline_*' OR tbl_name='goal_execution_profiles'))
+           OR (name GLOB 'cleanup_writer_*' AND tbl_name='pipeline_test_cleanup')) ORDER BY name",
+    ).unwrap();
+    let rows = query
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    // SHA256 of the sorted name/SQL pairs emitted by the v12 installer at 89a8e65f.
+    let digest = crate::execution::verification::hash(&serde_json::to_vec(&rows).unwrap());
+    assert_eq!(
+        digest,
+        "f46e4a95aa01485145dc83b227f8ad6d8f4d1b8e25414eedffa0e7811a49c51c"
+    );
 }
 fn upgrade(version: i64, fail: bool) {
     let dir = tempfile::tempdir().unwrap();
@@ -136,7 +158,16 @@ fn upgrade(version: i64, fail: bool) {
             } => Authorization::Deny,
             _ => Authorization::Allow,
         }));
-        assert!(Store::initialize(c).is_err());
+        let error = Store::initialize(c)
+            .err()
+            .expect("DDL rejection must abort the upgrade");
+        assert_eq!(
+            error
+                .downcast_ref::<rusqlite::Error>()
+                .and_then(rusqlite::Error::sqlite_error_code),
+            Some(rusqlite::ErrorCode::AuthorizationForStatementDenied),
+            "{error:#}"
+        );
         let c = Connection::open(&path).unwrap();
         assert_eq!(catalog(&c), before);
         assert_eq!(

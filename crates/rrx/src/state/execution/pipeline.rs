@@ -134,9 +134,24 @@ pub(in crate::state) fn install_schema(tx: &Transaction<'_>, version: i64) -> Re
             }
         }
     }
-    install_writer_guards_at(tx, version)?;
     if version >= crate::state::PIPELINE_SLOT_INDEX_VERSION {
+        install_writer_guards_at(tx, version)?;
         install_slot_index(tx)?;
+    } else {
+        install_v12_writer_guards(tx)?;
+    }
+    Ok(())
+}
+
+// The catalog check compares the SQL bytes saved by the original v12 installer.
+fn install_v12_writer_guards(tx: &Transaction<'_>) -> Result<()> {
+    for table in PIPELINE_TABLES {
+        for action in ["INSERT", "UPDATE", "DELETE"] {
+            tx.execute_batch(&format!("CREATE TRIGGER writer_{table}_{action} BEFORE {action} ON {table} WHEN rrx_writer_contract_version()<>12 BEGIN SELECT RAISE(ABORT,'incompatible rrx writer contract'); END;"))?;
+        }
+    }
+    for action in ["INSERT", "UPDATE"] {
+        tx.execute_batch(&format!("CREATE TRIGGER cleanup_writer_{action} BEFORE {action} ON pipeline_test_cleanup WHEN rrx_writer_contract_version()<>12 OR (SELECT owner_epoch FROM pipeline_runs WHERE id=NEW.run_id) IS NOT (SELECT epoch FROM runtime_epoch WHERE singleton=1) BEGIN SELECT RAISE(ABORT,'test cleanup owner retired'); END;"))?;
     }
     Ok(())
 }
