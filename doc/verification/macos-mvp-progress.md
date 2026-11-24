@@ -781,3 +781,41 @@ the test successfully. The log is
 `.rrx/mvp/test-results/host-9c4abcd1-d20-ancestry.log`.
 Earlier unconfirmed ancestry observations remain recorded. Broader B9
 host acceptance and full local CI remain pending.
+
+### Goal check continuation and first implementation review
+
+At clean `d4977fe7b4bc9bf203f0fbf71ad3a0a8395c5b9c`, an intermediate
+passing Goal check adopted its result, recorded the cleanup obligation
+and planned the next pinned command in one Store transaction. Thirteen
+targeted tests and workspace Clippy passed in the managed environment.
+
+On the ordinary macOS host, the seven-case invocation passed six cases
+in 22.27 seconds, including atomic adoption, completion and failure of
+a single-command Goal, and launch of the next Goal check during cleanup.
+It removed the four GitHub token variables and ran:
+
+```sh
+cargo test --locked --offline -p rrx --lib -- \
+  goal_check_successor_is_atomic b6_s1_goal_middle_failure_retried \
+  b6_f6_cleanup_boundary b6_goal_runtime_complete b6_goal_runtime_failed \
+  f_k2a_preflight f_k4_acceptance_binds_source_plan \
+  --nocapture --test-threads=1
+```
+
+`b6_s1_goal_middle_failure_retried` failed at adoption after incomplete
+ancestry discovery and a custody death-confirmation deadline. Its
+end-to-end recovery assertion remains open. The isolated mutation
+omitting the successor insert failed at the expected atomicity assertion.
+
+Both high-effort read-only reviews completed at the fixed SHA with a
+clean worktree. Sol requested two changes to close direct test adoption
+and enforce profile order at entry and during continuation. Opus passed
+its contract review and identified both concerns as improvements. The
+Store code confirmed both concerns. The follow-up prohibits direct
+Goal-test adoption, validates ordered passing history with a recoverable
+hold, and allows a legacy adopted result to plan only its exact successor.
+
+| Review | Prompt SHA256 | Review body SHA256 |
+| --- | --- | --- |
+| Sol | `bcde59f6b857a6325e476cd3bc6bdf8f9a2cbac5f5c79e1265c7a6c87d70cbd8` | `0e69ee3698d51fc54ebdea4c99345620fe73628a4e901e116c54ab5003bfa575` |
+| Opus | `1c9bc20e0f20e89e3c415ed7133c9352e692279b2c50c2fd2a4a5f0f47649e61` | `45376a0feeb3b974dffa81e86e1af2208e36a09ef1813311e144c7673edea20c` |

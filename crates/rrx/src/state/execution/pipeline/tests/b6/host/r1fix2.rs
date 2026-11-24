@@ -190,6 +190,12 @@ pub(super) async fn run_goal_test(f: &Fixture, runtime: &Runtime, id: &str, fail
     }
     std::fs::write(checkout.join("go"), b"go").unwrap();
     custody.wait().await.unwrap();
+    let step = goal_last(f, id);
+    assert_eq!(
+        step.state, "exited",
+        "Goal check {} attempt {} did not record exit: {}",
+        step.seq, step.attempt, step.body["reason"]
+    );
 }
 async fn adopt_goal(f: &Fixture, runtime: &Runtime, id: &str) -> bool {
     adopt_ready(f, runtime, goal_cursor(f, id)).await.unwrap()

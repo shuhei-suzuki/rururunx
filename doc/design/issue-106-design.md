@@ -1614,6 +1614,8 @@ blocking の指摘のうち、次をすべて満たすものだけを confirm �
 
   fail のコマンドは、その結果を採用する時点で held にし、残りのコマンドを計画しない。回復は最後の step だけを対象にするので、`rrx pipeline recover --then retry` は、失敗したそのコマンドの attempt+1 を作る。合格すれば、残りのコマンドを順に計画する。
 
+  Goal の検査は固定 TestsProfile の先頭から始める。各検査は、同じ head で先行コマンドが順に合格・採用済みであることを照合する。途中の合格の採用と次のコマンドの計画は同じ tx で行う。履歴の順序や先行結果が一致しなければ `goal_check_sequence_invalid` で held にする。
+
 ## 10. 読み取り API
 
 `rrx goal status` / `rrx goal tasks` / `rrx events` で、CLI だけで状態を照会し、回復の command に必要な値を得られるようにする。読み取りは既存どおり短い Store lock の中の read-only の tx で行い（`runtime/control.rs:546-548`）、Git・プロセスの I/O をしない。

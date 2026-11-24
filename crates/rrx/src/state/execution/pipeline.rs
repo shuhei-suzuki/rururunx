@@ -1126,8 +1126,10 @@ impl Store {
             }
         } else {
             ensure!(
-                run.kind == "goal" && first.kind == "test",
-                "Goal run must begin with test"
+                run.kind == "goal"
+                    && first.kind == "test"
+                    && first.body["command_index"].as_u64() == Some(0),
+                "Goal run must begin with the first test"
             );
             let last_release: String = tx.query_row("SELECT j.new_commit FROM pipeline_ref_journal j JOIN pipeline_runs r ON r.id=j.run_id WHERE j.goal_id=?1 AND j.kind='task_release' AND j.state='done' ORDER BY r.rowid DESC LIMIT 1", [goal.id.to_string()], |r| r.get(0))?;
             ensure!(
@@ -1555,51 +1557,10 @@ impl Store {
             return Ok(());
         };
         ensure!(test_pass(&step)?, "pipeline Goal final test failed");
-        let mut q=tx.prepare(&format!("SELECT {STEP_COLUMNS} FROM pipeline_steps WHERE run_id=?1 AND kind='test' AND state='adopted' ORDER BY seq,attempt"))?;
-        let passed = q
-            .query_map([&run.id], step_row)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        drop(q);
-        let mut ids = std::collections::BTreeSet::new();
-        for passed in passed {
-            ensure!(test_pass(&passed)?, "pipeline Goal prior test failed");
-            ensure!(
-                passed.step_base == run.head_commit
-                    && passed
-                        .body
-                        .pointer("/exit/exit_code")
-                        .and_then(Value::as_i64)
-                        == Some(0),
-                "pipeline Goal command evidence differs"
-            );
-            ensure!(
-                passed.body["command_id"].as_str()
-                    == passed
-                        .body
-                        .pointer("/adoption/command_id")
-                        .and_then(Value::as_str),
-                "pipeline adopted command differs from plan"
-            );
-            ids.insert(
-                passed
-                    .body
-                    .pointer("/adoption/command_id")
-                    .and_then(Value::as_str)
-                    .context("pipeline test command ID missing")?
-                    .to_owned(),
-            );
-        }
         ensure!(
-            step.step_base == run.head_commit && ids.insert(last_command.into()),
-            "pipeline final command duplicated"
+            step.seq as usize == profile.proposal.commands.len(),
+            "pipeline Goal commands incomplete"
         );
-        let required = profile
-            .proposal
-            .commands
-            .iter()
-            .map(|c| c.id.clone())
-            .collect::<std::collections::BTreeSet<_>>();
-        ensure!(ids == required, "pipeline Goal commands incomplete");
         let mut runs = Vec::new();
         for task in &goal.dag.nodes {
             let (id,head):(String,String)=tx.query_row("SELECT id,head_commit FROM pipeline_runs WHERE task_id=?1 AND goal_id=?2 AND project_id=?3 AND state='completed'",params![task.to_string(),goal.id.to_string(),goal.project_id.to_string()],|r|Ok((r.get(0)?,r.get(1)?)))?;
@@ -1671,24 +1632,62 @@ fn check_test_profile(
     run: &mut PipelineRun,
     step: &mut PipelineStep,
 ) -> Result<Option<crate::execution::verification::AdmittedProfile>> {
-    let result = admitted_profile(tx, run.goal_id).and_then(|profile| {
+    let profile = admitted_profile(tx, run.goal_id).and_then(|profile| {
         crate::execution::pipeline::tests_runner::selected(&profile, step)?;
         ensure!(step.step_base == run.head_commit, "test commit changed");
         Ok(profile)
     });
-    match result {
-        Ok(profile) => Ok(Some(profile)),
-        Err(_) => {
-            step.state = "held".into();
-            step.body["reason"] = json!("tests_profile_changed");
-            if step.cookie.is_none() {
-                step.body["death_confirmed"] = json!(true);
+    let reason = match profile {
+        Ok(profile) => {
+            if run.kind != "goal" || goal_check_prefix_valid(tx, run, step, &profile)? {
+                return Ok(Some(profile));
             }
-            write_step(tx, owner, step)?;
-            held(tx, owner, run, step, "tests_profile_changed")?;
-            Ok(None)
+            "goal_check_sequence_invalid"
         }
+        Err(_) => "tests_profile_changed",
+    };
+    step.state = "held".into();
+    step.body["reason"] = json!(reason);
+    if step.cookie.is_none() {
+        step.body["death_confirmed"] = json!(true);
     }
+    write_step(tx, owner, step)?;
+    held(tx, owner, run, step, reason)?;
+    Ok(None)
+}
+
+/// A Goal test can proceed only after the preceding profile commands passed in order.
+fn goal_check_prefix_valid(
+    tx: &Transaction<'_>,
+    run: &PipelineRun,
+    step: &PipelineStep,
+    profile: &crate::execution::verification::AdmittedProfile,
+) -> Result<bool> {
+    if step.body["command_index"].as_u64() != Some(u64::from(step.seq) - 1) {
+        return Ok(false);
+    }
+    let mut query = tx.prepare(&format!(
+        "SELECT {STEP_COLUMNS} FROM pipeline_steps
+         WHERE run_id=?1 AND state='adopted' ORDER BY seq,attempt LIMIT ?2"
+    ))?;
+    let mut prior_steps = query.query(params![run.id, step.seq])?;
+    let mut expected_seq = 1;
+    while let Some(row) = prior_steps.next()? {
+        let prior = step_row(row)?;
+        if prior.seq != expected_seq
+            || prior.kind != "test"
+            || prior.step_base != run.head_commit
+            || prior.body["command_index"].as_u64() != Some(u64::from(expected_seq) - 1)
+            || crate::execution::pipeline::tests_runner::selected(profile, &prior).is_err()
+            || prior.body["adoption"]["command_id"] != prior.body["command_id"]
+            || prior.body["adoption"]["result"] != "pass"
+            || !matches!(test_pass(&prior), Ok(true))
+        {
+            return Ok(false);
+        }
+        expected_seq += 1;
+    }
+    Ok(expected_seq == step.seq)
 }
 
 /// A bounded but incomplete capture is a known failure only after timeout or overflow.
@@ -2905,9 +2904,12 @@ impl Store {
         }
         let defer = mode == AdoptionMode::StageRound;
         let advance = mode == AdoptionMode::AdvanceGoalTest;
+        let goal_test = run.kind == "goal" && step.kind == "test";
         if advance {
-            ensure!(run.kind == "goal" && step.kind == "test", "goal_test_kind");
+            ensure!(goal_test, "goal_test_kind");
             check_wait(&tx, owner, cursor.wait_version)?;
+        } else {
+            ensure!(!goal_test, "goal_test_advance_required");
         }
         let round_kind = matches!(step.kind.as_str(), "test" | "review" | "confirm");
         ensure!(
@@ -2940,10 +2942,7 @@ impl Store {
             );
             if advance {
                 ensure!(pass, "pipeline Goal test failed");
-                let index = step.body["command_index"]
-                    .as_u64()
-                    .context("test command index missing")?;
-                let next_index = usize::try_from(index)? + 1;
+                let next_index = step.seq as usize;
                 let command = profile
                     .proposal
                     .commands
@@ -3079,6 +3078,17 @@ impl Store {
                 !undecided || planner_may_plan(&run, &previous, next),
                 "round_decision_required"
             );
+            if undecided && run.kind == "goal" {
+                // Older callers could adopt a Goal test before planning its successor.
+                require_last_step(&tx, &previous)?;
+                let profile = admitted_profile(&tx, run.goal_id)?;
+                crate::execution::pipeline::tests_runner::selected(&profile, next)?;
+                ensure!(
+                    next.step_base == run.head_commit
+                        && goal_check_prefix_valid(&tx, &run, next, &profile)?,
+                    "goal_check_sequence_invalid"
+                );
+            }
             ensure!(
                 if next.kind == "fix" {
                     next.round == run.round + 1

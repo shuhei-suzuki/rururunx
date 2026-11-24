@@ -904,11 +904,10 @@ fn complete_task(f: &Fixture) -> String {
     id
 }
 #[cfg(target_os = "macos")]
-fn claim_goal_check(f: &Fixture) -> PipelineCursor {
+fn goal_check_run(f: &Fixture) -> PipelineRun {
     complete_task(f);
-    let id = Uuid::new_v4().to_string();
-    let run = PipelineRun {
-        id: id.clone(),
+    PipelineRun {
+        id: Uuid::new_v4().to_string(),
         kind: "goal".into(),
         task_id: None,
         goal_id: f.goal,
@@ -922,12 +921,16 @@ fn claim_goal_check(f: &Fixture) -> PipelineCursor {
         worktree: None,
         branch: None,
         body: json!({}),
-    };
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn claim_goal_check(f: &Fixture, run: PipelineRun) -> PipelineCursor {
     f.store()
-        .pipeline_claim_run(&f.owner, &run, 1, &planned(&id, 1, 1, "test"), None)
+        .pipeline_claim_run(&f.owner, &run, 1, &planned(&run.id, 1, 1, "test"), None)
         .unwrap();
     PipelineCursor {
-        run_id: id,
+        run_id: run.id,
         run_version: 1,
         seq: 1,
         attempt: 1,
@@ -957,16 +960,14 @@ fn exit_goal_check(f: &Fixture, mut cursor: PipelineCursor) -> PipelineCursor {
 
 #[cfg(target_os = "macos")]
 fn complete_goal(f: &Fixture) {
-    let cursor = exit_goal_check(f, claim_goal_check(f));
+    let cursor = exit_goal_check(f, claim_goal_check(f, goal_check_run(f)));
     f.store()
         .pipeline_complete_goal(&f.owner, &cursor, 1, "test")
         .unwrap();
 }
 
-/// A nonfinal Goal test and its cleanup cannot be adopted without its successor.
-#[tokio::test]
 #[cfg(target_os = "macos")]
-async fn goal_check_successor_is_atomic() {
+async fn two_goal_checks() -> (tempfile::TempDir, Fixture) {
     let commands = ["test", "second"]
         .map(|id| TestCommand {
             id: id.into(),
@@ -980,11 +981,22 @@ async fn goal_check_successor_is_atomic() {
             stderr_bytes: 1024,
         })
         .to_vec();
-    let (_owner_dir, f) = fixture_with_modeled_qualification(Some(commands)).await;
-    let first = exit_goal_check(&f, claim_goal_check(&f));
+    fixture_with_modeled_qualification(Some(commands)).await
+}
+
+/// A nonfinal Goal test and its cleanup cannot be adopted without its successor.
+#[tokio::test]
+#[cfg(target_os = "macos")]
+async fn goal_check_successor_is_atomic() {
+    let (_owner_dir, f) = two_goal_checks().await;
+    let first = exit_goal_check(&f, claim_goal_check(&f, goal_check_run(&f)));
     let evidence = json!({"command_id":"test","result":"pass"});
     let mut store = f.store();
     let before = store.pipeline_goal_view(f.goal).unwrap();
+    assert!(
+        store.pipeline_adopt(&f.owner, &first, &evidence).is_err(),
+        "generic adoption must not advance a Goal test"
+    );
     store
         .connection
         .authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
@@ -1048,6 +1060,78 @@ async fn goal_check_successor_is_atomic() {
     assert_eq!(
         store.goal(f.goal).unwrap().unwrap().state,
         GoalState::Completed
+    );
+}
+
+/// A Goal check requires an ordered prefix of passing commands through completion.
+#[tokio::test]
+#[cfg(target_os = "macos")]
+async fn goal_check_requires_ordered_passes() {
+    let (_owner_dir, f) = two_goal_checks().await;
+    let run = goal_check_run(&f);
+    let mut skipped = planned(&run.id, 1, 1, "test");
+    skipped.body = json!({"command_index":1,"command_id":"second"});
+    assert!(
+        f.store()
+            .pipeline_claim_run(&f.owner, &run, 1, &skipped, None)
+            .is_err(),
+        "claim must refuse a skipped first command"
+    );
+    let first = exit_goal_check(&f, claim_goal_check(&f, run));
+    {
+        let mut store = f.store();
+        let tx = store.connection.transaction().unwrap();
+        let mut step = read_step(&tx, &first.run_id, first.seq, first.attempt).unwrap();
+        // Model an intermediate result adopted before successor planning was atomic.
+        step.state = "adopted".into();
+        step.body["adoption"] = json!({"command_id":"test","result":"pass"});
+        write_step(&tx, &f.owner, &step).unwrap();
+        tx.commit().unwrap();
+        let cursor = PipelineCursor {
+            step_version: first.step_version + 1,
+            ..first.clone()
+        };
+        let mut next = planned(&first.run_id, 2, 1, "test");
+        assert!(
+            store
+                .pipeline_plan_next(&f.owner, &cursor, &next, true)
+                .is_err(),
+            "legacy planning must not repeat the first command"
+        );
+        next.body = skipped.body;
+        store
+            .pipeline_plan_next(&f.owner, &cursor, &next, true)
+            .unwrap();
+    }
+    let last = exit_goal_check(
+        &f,
+        PipelineCursor {
+            seq: 2,
+            step_version: 1,
+            ..first
+        },
+    );
+
+    let mut store = f.store();
+    // Model a legacy writer that adopted a failed command and separately planned the next one.
+    store
+        .connection
+        .execute_batch("DROP TRIGGER pipeline_steps_transition")
+        .unwrap();
+    store.connection.execute(
+        "UPDATE pipeline_steps SET body=json_set(body,'$.exit.exit_code',1,'$.adoption.result','fail')
+         WHERE run_id=?1 AND seq=1 AND attempt=1",
+        [&last.run_id],
+    ).unwrap();
+    store
+        .pipeline_complete_goal(&f.owner, &last, 1, "second")
+        .unwrap();
+    let held = read_step(&store.connection, &last.run_id, last.seq, last.attempt).unwrap();
+    assert_eq!(held.state, "held");
+    assert_eq!(held.body["reason"], "goal_check_sequence_invalid");
+    assert_eq!(
+        store.goal(f.goal).unwrap().unwrap().state,
+        GoalState::Running
     );
 }
 #[cfg(target_os = "macos")]

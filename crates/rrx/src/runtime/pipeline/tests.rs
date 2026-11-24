@@ -1,4 +1,4 @@
-//! Test-step entry points; scheduling remains the caller's responsibility.
+//! Test-step launch and adoption entry points.
 use super::*;
 use crate::execution::{
     pipeline::{PipelineTestRunner, SecretHit, SecretScanner, tests_runner::selected},

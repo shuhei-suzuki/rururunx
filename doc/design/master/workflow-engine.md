@@ -430,8 +430,8 @@ and a second staging. The final decision transaction either adopts that step and
 inserts the next planned step, or moves that same exited step to held. It
 revalidates the current owner, epoch, Goal lifecycle and independent run/step
 versions under control admission. Outside the decision, planning accepts only an
-implement step after prepare, a test after an adopted implement or fix, a Goal
-check after a Goal check, and retries of an interrupted or limited attempt. No
+implement step after prepare, a test after an adopted implement or fix, and
+retries of an interrupted or limited attempt. No
 planner may supply Store-written round evidence such as adoption, filtering,
 snapshot or nonce-verification fields. Review, filtering and confirmation evidence
 is stored only if the body still fits the step limit after every later stamp, hold
@@ -576,7 +576,13 @@ shares `control_admission` with controls and rechecks owner, Goal state and both
 run and step versions. Later Task-run commands come only from the round decision.
 For a passing intermediate Goal check, the adoption transaction records the
 result and cleanup obligation and inserts the next command from the pinned
-profile at the same head. The final passing check certifies Goal completion.
+profile at the same head. A Goal check starts with the first profile command.
+At launch and adoption, the Store checks that its predecessors were adopted in
+profile order with passing evidence at the same head. An inconsistent sequence
+holds the run with `goal_check_sequence_invalid`. A run with an already
+adopted intermediate check and no successor can still plan the exact next
+profile command after the same checks. The final passing check certifies Goal
+completion.
 
 The immutable Project catalog is read by the Goal's pinned profile digest at
 planning, launch intent and adoption. Every read hashes the stored body before
