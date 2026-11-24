@@ -74,6 +74,13 @@ where
         if !discovery.coverage.limited() {
             return Ok(attempts);
         }
+        #[cfg(test)]
+        if attempts == 1 {
+            eprintln!(
+                "pipeline custody incomplete discovery: {:?}",
+                discovery.coverage
+            );
+        }
         tokio::time::sleep_until(deadline.min(Instant::now() + DISCOVERY_RETRY_PAUSE)).await;
     }
 }
@@ -347,7 +354,9 @@ impl Monitor {
                     // Kill pipe-holding descendants while the owned leader is a zombie.
                     self.process = match cleanup_group(self.process).await {
                         Ok(process) => process,
-                        Err(_) => {
+                        Err(_error) => {
+                            #[cfg(test)]
+                            eprintln!("pipeline custody group cleanup failed: {_error}");
                             return self.owner.store.lock().map_err(|_| anyhow::anyhow!("state poisoned"))?
                                 .pipeline_hold_death_unconfirmed(&self.owner, &self.cursor, review_out_scan.hit.as_ref().or(review_err_scan.hit.as_ref()));
                         }
@@ -372,7 +381,9 @@ impl Monitor {
         .await;
         let dead = match death {
             Ok(dead) => dead,
-            Err(_) => {
+            Err(_error) => {
+                #[cfg(test)]
+                eprintln!("pipeline custody death confirmation failed: {_error:#}");
                 return self
                     .owner
                     .store

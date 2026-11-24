@@ -557,11 +557,19 @@ async fn b5_dirty_launch_caller() {
 
 #[cfg(target_os = "macos")]
 pub(super) async fn executor_exited_fixture() -> (Fixture, std::sync::Arc<Runtime>, String) {
-    executor_exited_with_output(
+    let (fixture, runtime, run) = executor_exited_with_output(
         "{\"type\":\"turn.started\"}\n{\"type\":\"turn.completed\"}\n",
         "0\n",
     )
-    .await
+    .await;
+    let view = fixture.store().pipeline_goal_view(fixture.goal).unwrap();
+    let step = view.steps.last().unwrap();
+    assert_eq!(
+        step.state, "exited",
+        "Executor fixture after custody: reason={}, exit issue={}, death confirmed={}",
+        step.body["reason"], step.body["exit"]["issue"], step.body["death_confirmed"],
+    );
+    (fixture, runtime, run)
 }
 #[cfg(target_os = "macos")]
 async fn executor_exited_with_output(
