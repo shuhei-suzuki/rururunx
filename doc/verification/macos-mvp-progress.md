@@ -224,7 +224,7 @@ missing B9 wiring:
 | Daemon sweep | `runtime/service.rs` checks qualification and sweeps test cleanup in pipeline mode, then waits. It does not call a pipeline tick. `runtime/pipeline/executor.rs` and `rounds.rs` already expose individual steps that acquire `control_admission` themselves. A tick holding that lock must use operations under the existing guard rather than reacquire it. |
 | Task release | `pipeline_release_begin` and `pipeline_release_settle` exist in the Store. The production `pipeline_release_settle` caller in `runtime/pipeline/executor.rs` settles the initial `goal_create` journal while preparing a Task. There is no production caller for `pipeline_release_begin` to begin `task_release` after approval. |
 | Continuation and Goal criteria | The Store has `pipeline_claim_run` and `pipeline_complete_goal`. Neither is called from the production daemon. The next Task after release and the final Goal test run still need daemon-level verification. |
-| Task readout | `GoalStatus` reaches the scoped aggregate projection. `GoalTasks` still uses `runtime_goal_task_page` without a pipeline step projection for effective Task states. |
+| Task readout | At this checkpoint, `GoalStatus` reaches the scoped aggregate projection and `GoalTasks` uses the pre-pipeline projection. The later Task state increment is recorded below. |
 
 The environment recheck still denied `ps`, `rmdir` of the recorded empty Cargo
 probe, and connection to the local Docker Unix socket. Direct GitHub access
@@ -550,3 +550,37 @@ for the prompt and
 for the review body. This closes the scoped rereview for the existing
 D28/B9 increment. Full local CI and the B4 macOS provider-wait end-to-end
 test remain open.
+
+### B9 effective Task states
+
+Clean `537d645ecc6450f7653400edb645a98cb6908722` projects effective states
+into both `GoalFacts.states` and the `GoalTasks` page. The existing `TaskState`
+values report each Task's latest step, quota or process capacity wait, and
+held or terminal run state. The stored Task state remains available in
+recorded detail. A Task without a run retains its stored state. The two
+authenticated readers validate the scoped Task inventory and read it in the
+same transaction as the projection. Slot occupancy reuses the launch
+predicate and exposes only the derived state. The richer per-run view,
+automatic tick, release and Goal completion remain open.
+
+Ten targeted Rust tests passed with GitHub token variables removed:
+
+```sh
+cargo test --locked --offline -p rrx --lib -- \
+  state::execution::pipeline::status::tests b9_goal_status_reports_pipeline_hold \
+  b2_wait_probe_other_extends f_k2f_reviewer_late_scope_holds_before_intent \
+  cli::goal_facts::tests c_s4a_ c_s4d_attention_queue_derives_typed_items_and_operations \
+  f_k4_native_execution_refused --test-threads=1
+```
+
+Four in-memory SQLite mutations of the extracted Task read query were
+detected. They removed the Goal predicate, removed the Project predicate,
+removed the Task join, or reversed latest attempt ordering. These controls
+cover the SQL query. Workspace Clippy passed with
+`cargo clippy --locked --offline --workspace --all-targets -- -D warnings`
+using the same token removal. Formatting and diff checks passed. Cargo
+reported incremental compilation cache filesystem warnings.
+
+Independent implementation and security review for this specific read
+increment are pending. The B4 D20 real-process scenario and full local CI
+remain open.
