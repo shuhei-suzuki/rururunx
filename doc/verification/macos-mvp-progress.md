@@ -22,7 +22,9 @@ round confirmed the prior launch guard fixes and found two fixture
 regressions. The follow-up tests and fixture fixes are on `d78d87f2`. The
 host ran the follow-up on `88b38796` with eight passes. The Executor
 provider-wait probe case stopped before retry planning at the existing D20
-process death confirmation deadline. Full local CI is pending.
+process death confirmation deadline in both the batch and single-case host
+runs. The Store-level retry and wait transition passed at `060ccfbf`.
+Full local CI is pending.
 Automatic tick/release, the next Task and Goal completion path, real CLI
 execution through a PR, restart acceptance, concurrency and the 48-hour
 dogfood window remain open.
@@ -444,6 +446,41 @@ cargo test --locked --offline -p rrx -p rrx-process-tracker --lib -- \
 
 Three managed Store provider-wait tests stopped during synthetic CLI
 startup qualification. The single exact Executor probe also stopped there
-with the formal elevated command. The host one-case rerun and Sol's scoped
-follow-up are pending. The custody test and production guards were kept
-intact.
+with the formal elevated command.
+
+### Single host rerun and independent Store regression
+
+On clean `d95fe6ec9809b9059ad896a0b1c1e99f343f3c16`, the ordinary macOS
+terminal ran `cargo test --locked --offline -p rrx --lib
+f_w4_executor_missing_last_extends_probe -- --nocapture --test-threads=1`
+with the four GitHub token variables removed on 2026-11-24 JST. The single
+test failed in 6.76 seconds. The first scan reported
+`ancestry_unconfirmed=1` and no environment or identity read failures.
+The death-confirmation deadline expired and the first exit remained held.
+The test stopped at `record_pipeline_limit`, before retry planning. The
+conditional Sol rereview command did not execute and no run directory was
+created for that revision.
+
+On clean `060ccfbf232a190a07156846871e374b53880d9b`, seven targeted tests
+passed in the managed session with the four GitHub token variables removed:
+
+```sh
+cargo test --locked --offline -p rrx --lib -- \
+  b2_wait_probe_other_extends b4_discovery_retry f_w4_last_output_rule \
+  f_w4_last_output_file_states --test-threads=1
+```
+
+The revised Store case uses a fresh database, the real owner quiescence
+observation and modeled CLI qualifications and exit evidence. It verifies
+rejection of a different retry base, acceptance of the original base, and
+extension of the provider deadline and backoff on a probe reported as
+`last_output_invalid`. The last-output and discovery retry unit tests cover
+classification and the bounded confirmation requirement. The existing B4
+end-to-end test still needs a complete native custody scan to observe both
+attempts. Sol's scoped follow-up can inspect the fixes while that host check
+is pending.
+
+Workspace `cargo clippy --locked --offline --workspace --all-targets --
+-D warnings` exited successfully on `060ccfbf` with the same token removal.
+Cargo reported incremental-cache filesystem warnings. Formatting and diff
+checks passed.
