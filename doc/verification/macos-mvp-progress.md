@@ -760,5 +760,24 @@ passed in 0.64 seconds with ten discovery attempts. Workspace Clippy,
 formatting and diff checks passed. The managed build ran the single
 `f_w4_executor_missing_last_extends_probe` test with the diagnostic enabled.
 The synthetic CLI was refused during startup qualification before launch,
-so no ancestry sample was available. The ordinary macOS terminal remains
-the next execution environment for that one case.
+so no ancestry sample was available in that run.
+
+### Native macOS D20 and provider wait regression
+
+On clean `9c4abcd1062b52f68a42f51d2a052a38e9087760`, the ordinary macOS
+terminal ran the real-process Executor regression with four GitHub token
+variables removed:
+
+```sh
+RRX_TEST_D20_ANCESTRY=1 cargo test --locked --offline -p rrx --lib \
+  f_w4_executor_missing_last_extends_probe -- --nocapture --test-threads=1
+```
+
+The case passed in 10.08 seconds. It covered custody confirmation and
+the provider wait extension for a missing last-output file. The run
+emitted no unconfirmed-ancestry diagnostic sample. Cargo reported
+permission warnings for incremental-build directories and completed
+the test successfully. The log is
+`.rrx/mvp/test-results/host-9c4abcd1-d20-ancestry.log`.
+Earlier unconfirmed ancestry observations remain recorded. Broader B9
+host acceptance and full local CI remain pending.
