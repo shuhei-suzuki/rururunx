@@ -271,8 +271,8 @@ pub(in crate::state) fn validate_layout(c: &Connection, version: i64) -> Result<
     if version != SCHEMA_VERSION {
         crate::state::execution::install_writer_guards_at(&tx, version)?;
     }
-    if version >= 12 {
-        crate::state::pipeline::install_schema(&tx)?;
+    if version >= crate::state::PIPELINE_LAYOUT_VERSION {
+        crate::state::pipeline::install_schema(&tx, version)?;
     }
     let expected = catalog(&tx)?;
     ensure!(

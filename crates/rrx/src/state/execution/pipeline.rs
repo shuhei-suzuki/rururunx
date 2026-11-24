@@ -95,7 +95,7 @@ fn with_pipeline_clock<T>(now: i64, run: impl FnOnce() -> T) -> T {
     run()
 }
 
-pub(in crate::state) fn install_schema(tx: &Transaction<'_>) -> Result<()> {
+pub(in crate::state) fn install_schema(tx: &Transaction<'_>, version: i64) -> Result<()> {
     tx.execute_batch(include_str!("pipeline.sql"))?;
     let actual = tx.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND (name GLOB 'pipeline_*' OR name='goal_execution_profiles')")?
         .query_map([], |row| row.get::<_, String>(0))?
@@ -114,9 +114,6 @@ pub(in crate::state) fn install_schema(tx: &Transaction<'_>) -> Result<()> {
              CREATE TRIGGER {table}_positive_rowid AFTER INSERT ON {table} WHEN NEW.rowid<=0 BEGIN SELECT RAISE(ABORT,'pipeline rowid must be positive'); END;
              CREATE TRIGGER {table}_no_delete BEFORE DELETE ON {table} BEGIN SELECT RAISE(ABORT,'pipeline history retained'); END;"
         ))?;
-        for action in ["INSERT", "UPDATE", "DELETE"] {
-            tx.execute_batch(&format!("CREATE TRIGGER writer_{table}_{action} BEFORE {action} ON {table} WHEN rrx_writer_contract_version()<>12 BEGIN SELECT RAISE(ABORT,'incompatible rrx writer contract'); END;"))?;
-        }
         let Some(epoch) = epoch else {
             continue; // Run ownership fences independent cleanup maintenance below.
         };
@@ -137,8 +134,33 @@ pub(in crate::state) fn install_schema(tx: &Transaction<'_>) -> Result<()> {
             }
         }
     }
+    install_writer_guards_at(tx, version)?;
+    if version >= crate::state::PIPELINE_SLOT_INDEX_VERSION {
+        install_slot_index(tx)?;
+    }
+    Ok(())
+}
+
+pub(in crate::state) fn install_writer_guards_at(tx: &Transaction<'_>, version: i64) -> Result<()> {
+    for table in PIPELINE_TABLES {
+        for action in ["INSERT", "UPDATE", "DELETE"] {
+            tx.execute_batch(&format!(
+                "DROP TRIGGER IF EXISTS writer_{table}_{action};
+                 CREATE TRIGGER writer_{table}_{action} BEFORE {action} ON {table}
+                 WHEN rrx_writer_contract_version()<>{version}
+                 BEGIN SELECT RAISE(ABORT,'incompatible rrx writer contract'); END;"
+            ))?;
+        }
+    }
     for action in ["INSERT", "UPDATE"] {
-        tx.execute_batch(&format!("CREATE TRIGGER cleanup_writer_{action} BEFORE {action} ON pipeline_test_cleanup WHEN rrx_writer_contract_version()<>12 OR (SELECT owner_epoch FROM pipeline_runs WHERE id=NEW.run_id) IS NOT (SELECT epoch FROM runtime_epoch WHERE singleton=1) BEGIN SELECT RAISE(ABORT,'test cleanup owner retired'); END;"))?;
+        tx.execute_batch(&format!(
+            "DROP TRIGGER IF EXISTS cleanup_writer_{action};
+             CREATE TRIGGER cleanup_writer_{action} BEFORE {action} ON pipeline_test_cleanup
+             WHEN rrx_writer_contract_version()<>{version} OR
+                 (SELECT owner_epoch FROM pipeline_runs WHERE id=NEW.run_id) IS NOT
+                 (SELECT epoch FROM runtime_epoch WHERE singleton=1)
+             BEGIN SELECT RAISE(ABORT,'test cleanup owner retired'); END;"
+        ))?;
     }
     Ok(())
 }
@@ -693,15 +715,30 @@ fn require_last_step(c: &Connection, step: &PipelineStep) -> Result<()> {
     Ok(())
 }
 
+macro_rules! occupied_slot_predicate {
+    () => {
+        "kind NOT IN ('prepare','release')
+         AND (state IN ('launching','running','unknown')
+           OR (state='held' AND json_extract(body,'$.death_confirmed') IS NOT 1))"
+    };
+}
+
+const OCCUPIED_SLOT_SQL: &str = concat!(
+    "SELECT EXISTS(SELECT 1 FROM pipeline_steps WHERE ",
+    occupied_slot_predicate!(),
+    ")"
+);
+
+pub(in crate::state) fn install_slot_index(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute_batch(concat!(
+        "CREATE INDEX pipeline_occupied_slot ON pipeline_steps(state) WHERE ",
+        occupied_slot_predicate!()
+    ))?;
+    Ok(())
+}
+
 fn process_slot_occupied(c: &Connection) -> Result<bool> {
-    Ok(c.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pipeline_steps
-          WHERE kind NOT IN ('prepare','release')
-            AND (state IN ('launching','running','unknown')
-              OR (state='held' AND json_extract(body,'$.death_confirmed') IS NOT 1)))",
-        [],
-        |row| row.get(0),
-    )?)
+    Ok(c.query_row(OCCUPIED_SLOT_SQL, [], |row| row.get(0))?)
 }
 fn cursor_rows(
     tx: &Transaction<'_>,

@@ -33,6 +33,12 @@ observation is whether that slot is occupied. The CLI prints effective Task
 state counts alongside run counts. Recorded Task detail retains the stored
 state for comparison with the effective state.
 
+Schema 13 adds a partial index with the process-slot predicate. The index
+contains only potentially live process steps. The Task read consults it
+only for a planned process step that can be waiting for capacity. Exact
+schema-12 validation precedes the atomic schema upgrade, including the
+writer contract guards. Existing run, step and wait rows are retained.
+
 ## Coverage of #106 section 10
 
 | Surface | Present and remaining behavior |
@@ -53,13 +59,15 @@ state for comparison with the effective state.
 | Shared Goal attention | state/runtime/goals.rs and state/runtime/read.rs; both apply the same reason to an accepted Goal; native reason and queue inclusion retain their existing rules |
 | Effective Task states | state/runtime/goals.rs and the CLI share existing `TaskState` values with the scoped SQL projection in state/execution/pipeline/status.rs. The launch admission predicate is reused without changing the transaction or slot rules. |
 | Resume refusal | runtime/control.rs and the two Store readers share the typed reason. The lifecycle command rejects the pipeline Goal before writing an acknowledgement or changing state. |
-| Scope and status schema | The prerelease v12 layout includes a scoped run index and a byte-length constraint for Task binding keys. Previously supported schema upgrades validate the current layout. |
+| Scope and status schema | The v12 layout includes a scoped run index and a byte-length constraint for Task binding keys. The v13 upgrade adds the process-slot index and validates the current layout. |
 | Existing GoalFacts matches | `rg -n 'GoalFacts' crates/rrx`: one production constructor; remaining matches use `..` |
 | Master | doc/design/master/goal-runtime.md; partial observation only |
 
-A new client reads old responses with a defaulted optional field. Strict older
-decoders can reject new fields or variants. Update the CLI and service together
-when changing the response shape.
+The live control protocol moves from 4 to 5 when `states` gains effective
+pipeline semantics. The exact protocol handshake rejects a live service with
+the previous interpretation before sending a read request. The existing
+same-state descriptor replacement rules cover stopped services with protocols
+1 through 5. Upgrade the CLI and restart the daemon with the matching version.
 
 Tests cover foreign Project/Goal rows, raw private markers, unchanged SQL rows,
 the local planned Agent step required for a provider wait, reason priority,

@@ -79,7 +79,7 @@ pub(in crate::state) fn task_states(
     goal: &Goal,
     provider_wait: bool,
 ) -> Result<BTreeMap<TaskId, TaskState>> {
-    let occupied = process_slot_occupied(tx)?;
+    let mut occupied = None;
     let mut query = tx.prepare(
         "SELECT r.task_id,r.state,s.kind,s.state
            FROM pipeline_runs r
@@ -104,19 +104,31 @@ pub(in crate::state) fn task_states(
             "running" => {
                 let kind = kind.as_deref().context("pipeline Task step missing")?;
                 let planned = step_state.as_deref() == Some("planned");
-                match kind {
-                    "implement" | "review" | "confirm" | "fix" if planned && provider_wait => {
-                        TaskState::WaitingQuota
-                    }
-                    "implement" | "review" | "confirm" | "fix" | "test" if planned && occupied => {
-                        TaskState::WaitingCapacity
-                    }
+                let stage = match kind {
                     "prepare" | "implement" => TaskState::Implementing,
                     "test" => TaskState::Testing,
                     "review" | "confirm" => TaskState::Reviewing,
                     "fix" => TaskState::Fixing,
                     "release" => TaskState::ReadyForPr,
                     _ => bail!("pipeline Task step kind invalid"),
+                };
+                if planned
+                    && provider_wait
+                    && matches!(kind, "implement" | "review" | "confirm" | "fix")
+                {
+                    TaskState::WaitingQuota
+                } else if planned && !matches!(kind, "prepare" | "release") {
+                    let busy = match occupied {
+                        Some(busy) => busy,
+                        None => *occupied.insert(process_slot_occupied(tx)?),
+                    };
+                    if busy {
+                        TaskState::WaitingCapacity
+                    } else {
+                        stage
+                    }
+                } else {
+                    stage
                 }
             }
             _ => bail!("pipeline Task run state invalid"),
@@ -206,14 +218,46 @@ mod tests {
             )
             .unwrap();
         }
+        let wrong_binding = TaskId::new().to_string();
+        tx.execute(
+            "INSERT INTO tasks VALUES(?1,?2,?3)",
+            params![
+                wrong_binding,
+                GoalId::new().to_string(),
+                goal.project_id.to_string()
+            ],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO pipeline_runs VALUES('wrong-binding',?1,?2,?3,'task','held')",
+            params![
+                wrong_binding,
+                goal.id.to_string(),
+                goal.project_id.to_string()
+            ],
+        )
+        .unwrap();
         let before = tx.total_changes();
         let read = |waiting| task_states(&tx, &goal, waiting).unwrap();
         assert_eq!(read(true), BTreeMap::from([(own, WaitingQuota)]));
         assert_eq!(read(false), BTreeMap::from([(own, WaitingCapacity)]));
         assert_eq!(tx.total_changes(), before);
 
+        for (kind, expected) in [
+            ("prepare", Implementing),
+            ("release", ReadyForPr),
+            ("test", WaitingCapacity),
+        ] {
+            tx.execute(
+                "UPDATE pipeline_steps SET kind=?1 WHERE run_id='own' AND seq=2 AND attempt=2",
+                [kind],
+            )
+            .unwrap();
+            assert_eq!(read(true), BTreeMap::from([(own, expected)]));
+        }
+
         tx.execute(
-            "UPDATE pipeline_steps SET state='running' WHERE run_id='own' AND seq=2 AND attempt=2",
+            "UPDATE pipeline_steps SET kind='implement',state='running' WHERE run_id='own' AND seq=2 AND attempt=2",
             [],
         )
         .unwrap();

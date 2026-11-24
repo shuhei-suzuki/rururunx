@@ -101,6 +101,9 @@ fn historical(path: &Path, version: i64) {
             install_read_indexes(&tx).unwrap();
         }
         super::super::install_writer_guards_at(&tx, version).unwrap();
+        if version == PIPELINE_LAYOUT_VERSION {
+            install_schema(&tx, version).unwrap();
+        }
     }
     tx.pragma_update(None, "user_version", version).unwrap();
     tx.pragma_update(None, "application_id", APPLICATION_ID)
@@ -126,6 +129,10 @@ fn upgrade(version: i64, fail: bool) {
         c.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
             AuthAction::CreateTable {
                 table_name: "pipeline_steps",
+            }
+            | AuthAction::CreateIndex {
+                index_name: "pipeline_occupied_slot",
+                ..
             } => Authorization::Deny,
             _ => Authorization::Allow,
         }));
@@ -144,7 +151,7 @@ fn upgrade(version: i64, fail: bool) {
         );
     } else {
         let store = Store::initialize(c).unwrap();
-        assert_eq!(store.schema_version().unwrap(), 12);
+        assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
         managed_binding::validate_current_layout(&store.connection).unwrap();
         for table in PIPELINE_TABLES {
             assert_eq!(
@@ -178,6 +185,52 @@ fn b2_upgrade_v10() {
 fn b2_upgrade_v11() {
     upgrade(11, false);
 }
+/// A protected v12 is validated and gains the bounded process-slot lookup.
+#[test]
+fn b2_upgrade_v12() {
+    upgrade(PIPELINE_LAYOUT_VERSION, false);
+}
+
+/// A v12 wait survives migration and a v12 writer cannot extend it afterward.
+#[test]
+fn b2_upgrade_v12_preserves_wait_and_fences_old_writer() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    historical(&path, PIPELINE_LAYOUT_VERSION);
+    let old_writer = Connection::open(&path).unwrap();
+    old_writer
+        .create_scalar_function(
+            "rrx_writer_contract_version",
+            0,
+            rusqlite::functions::FunctionFlags::SQLITE_UTF8
+                | rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC
+                | rusqlite::functions::FunctionFlags::SQLITE_INNOCUOUS,
+            |_| Ok(PIPELINE_LAYOUT_VERSION),
+        )
+        .unwrap();
+    old_writer.execute_batch(
+        "UPDATE runtime_epoch SET epoch=1 WHERE singleton=1;
+         INSERT INTO pipeline_limit_wait(singleton,owner_epoch,version,state,not_before,backoff_ms,body)
+         VALUES(1,1,1,'waiting',123456,120000,'{\"epoch\":1,\"version\":1,\"state\":\"waiting\"}');",
+    ).unwrap();
+    let before = read_wait(&old_writer).unwrap().unwrap();
+    let store = Store::open(&path).unwrap();
+    assert_eq!(read_wait(&store.connection).unwrap().unwrap(), before);
+    let error = old_writer
+        .execute(
+            "UPDATE pipeline_limit_wait SET version=2,not_before=123457,backoff_ms=240000,
+           body=json_set(body,'$.version',2) WHERE singleton=1",
+            [],
+        )
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("incompatible rrx writer contract"),
+        "{error}"
+    );
+    assert_eq!(read_wait(&store.connection).unwrap().unwrap(), before);
+}
 /// A failed fresh installation publishes neither tables nor version markers.
 #[test]
 fn b2_rollback_v0() {
@@ -197,6 +250,32 @@ fn b2_rollback_v10() {
 #[test]
 fn b2_rollback_v11() {
     upgrade(11, true);
+}
+/// A failed slot index migration preserves the protected v12 catalog.
+#[test]
+fn b2_rollback_v12() {
+    upgrade(PIPELINE_LAYOUT_VERSION, true);
+}
+
+/// Slot checks visit the partial index as terminal history grows.
+#[test]
+fn b2_slot_occupancy_uses_partial_index() {
+    let store = Store::initialize(Connection::open_in_memory().unwrap()).unwrap();
+    let mut query = store
+        .connection
+        .prepare(&format!("EXPLAIN QUERY PLAN {OCCUPIED_SLOT_SQL}"))
+        .unwrap();
+    let plan = query
+        .query_map([], |row| row.get::<_, String>(3))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap()
+        .join("\n");
+    assert!(plan.contains("pipeline_occupied_slot"), "{plan}");
+    assert!(
+        !plan.lines().any(|line| line == "SCAN pipeline_steps"),
+        "{plan}"
+    );
 }
 
 #[cfg(target_os = "macos")]

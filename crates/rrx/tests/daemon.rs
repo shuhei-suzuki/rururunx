@@ -1,6 +1,7 @@
 //! #81 S1 controls through the compiled `rrx daemon` entry: the status table
 //! (C-S1c), probe vs start (C-S1c2), old descriptors (C-S1e2) and no TCP
 //! (C-S1g). The flock is the only arbiter; no PID is used as authority.
+use rrx::cli::transport::PROTOCOL_VERSION;
 use serde_json::Value;
 use std::{
     fs::OpenOptions,
@@ -429,31 +430,27 @@ fn c_s1c2_concurrent_status_never_corrupts_start() {
     }
 }
 
-/// C-S1e2 / C-S4i through `daemon start`: same-state protocol-1, protocol-2
-/// and protocol-3 descriptors and a crashed protocol-4 leftover are replaced
-/// by a protocol-4 service; foreign
-/// and malformed descriptors are refused, typed, and nothing is published.
+/// A service replaces known same-state leftovers and refuses foreign or malformed descriptors.
 #[test]
 fn c_s1e2_daemon_start_replaces_known_leftovers_only() {
     let f = Fixture::new();
     f.start_running();
     f.stop_and_wait();
-    // Valid protocol-1, protocol-2 and protocol-3 descriptors for the same
-    // state, lock free, are each replaced.
+    // All supported historical descriptors for this state can be replaced.
     let mut identity = Value::Null;
-    for protocol in [1, 2, 3] {
+    for protocol in [1, 2, 3, 4] {
         f.write_descriptor(&f.stale(protocol, &f.state));
         identity = f.start_running();
-        assert_eq!(identity["protocol"], 4);
+        assert_eq!(identity["protocol"], PROTOCOL_VERSION);
         let published: Value =
             serde_json::from_slice(&std::fs::read(f.descriptor()).unwrap()).unwrap();
-        assert_eq!(published["protocol"], 4);
+        assert_eq!(published["protocol"], PROTOCOL_VERSION);
         assert_eq!(published["identity"]["epoch"], identity["epoch"]);
-        if protocol != 3 {
+        if protocol != 4 {
             f.stop_and_wait();
         }
     }
-    // A crash leaves the protocol-4 descriptor behind.
+    // A crash leaves the current protocol descriptor behind.
     let pid = f.service_pid();
     assert!(
         rrx_spawn_hygiene::status_std({
@@ -482,7 +479,7 @@ fn c_s1e2_daemon_start_replaces_known_leftovers_only() {
     // Foreign state and malformed descriptors are refused.
     for bytes in [
         f.stale(4, &f.base.join("foreign.db")),
-        f.stale(5, &f.state),
+        f.stale(PROTOCOL_VERSION + 1, &f.state),
         br#"{"protocol":4}"#.to_vec(),
     ] {
         f.write_descriptor(&bytes);
@@ -499,7 +496,7 @@ fn c_s1e2_daemon_start_replaces_known_leftovers_only() {
     }
 }
 /// C-S4i through the compiled readers: with the owner lock free, an absent
-/// endpoint and a same-state protocol-3 descriptor are both refused as
+/// endpoint and a same-state old-protocol descriptor are both refused as
 /// service unavailable, reported distinctly, and neither creates, opens or
 /// writes the Store (no offline fallback).
 #[test]
@@ -521,7 +518,7 @@ fn c_s4i_compiled_readers_never_fall_back_to_the_store() {
     }
     f.start_running();
     f.stop_and_wait();
-    f.write_descriptor(&f.stale(3, &f.state));
+    f.write_descriptor(&f.stale(PROTOCOL_VERSION - 1, &f.state));
     // Reading the epoch row opens SQLite itself, so it precedes the file
     // snapshot and follows each comparison.
     let epoch = f.epoch_row();
