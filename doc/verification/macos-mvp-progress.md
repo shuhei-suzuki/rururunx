@@ -640,3 +640,63 @@ stopped at Unix socket creation with EPERM, and two ignored. An isolated
 Unix socket bind also returned EPERM via the managed elevated execution
 path. The endpoint tests require the ordinary macOS terminal. Scoped
 rereviews, the D20 host test and full local CI remain open.
+
+### B9 Task states round 2, host IPC, and exact v12 catalog repair
+
+On clean `a1a7f47c799f86b6c87c41d9f65d698301c59e01`, the macOS host ran
+`cargo test --locked --offline -p rrx --lib -- cli::endpoint::tests
+--test-threads=1` with the four GitHub token variables removed. All seven
+endpoint tests passed in 4.98 seconds, including refusal of the protocol-4
+Hello before a request and replacement of known same-state leftovers. This
+run covered the library endpoint tests. The compiled daemon CLI cases
+remain pending.
+
+Sol and Opus confirmed the three round-1 corrections and both identified a
+new migration blocker on that HEAD. The new v12 in-memory reference had
+multiline writer trigger SQL. The original v12 executable saved those
+definitions on one line. The protected-catalog comparison uses exact bytes,
+so the old database was refused before migration. The v12 test database
+used the same new generator and missed the discrepancy.
+
+The runner recorded unchanged HEAD and a clean exit for both reviews. The
+verified body SHA256 values were
+`7631ddf0a430cf3aaa1f521dc31577682bd9b0915d55bd49a4d05203d8023d48`
+and `b384475385d2a2d01629d9ece3087c272fe6ecb00bafbe4a813c5e314184f27d`.
+It pinned both requested models at high effort. The Sol CLI did not report
+its model. The Opus CLI reported a match.
+
+At `271c58df908069f6e5c14cf74af493c6d7538689`, the legacy reference uses the
+original v12 trigger definitions. An independent SQLite comparison extracted
+the templates and table names from `89a8e65f`, installed the triggers in
+memory and compared the sorted `sqlite_schema` name/SQL pairs with the fixed
+reference byte for byte. All 32 pairs matched. The test fixture checks their
+compact JSON SHA256 against the pinned old-source value
+`f46e4a95aa01485145dc83b227f8ad6d8f4d1b8e25414eedffa0e7811a49c51c`.
+The comparison also matched the current v13 definitions against `a1a7f47c`.
+The rollback case now requires `SQLITE_AUTH` from the intentional DDL
+denial before checking that the original catalog and version survived.
+
+The same 46-test set from the previous section passed at `271c58df` with
+two ignored. A build temporarily routing v12 through the multiline writer
+generator ran the exact filter
+`state::execution::pipeline::tests::b2_upgrade_v12_preserves_wait_and_fences_old_writer`.
+The frozen comparison failed, with digest
+`50795101bdd96e6b6b4ca0437071f32f5d354577b81b3f524bddd308e42083d6`
+instead of the pinned digest above. After restoring the source, the
+following four tests passed with the four GitHub token variables removed:
+
+```sh
+cargo test --locked --offline -p rrx --lib -- \
+  b2_upgrade_v12 b2_rollback_v12 b2_slot_occupancy_uses_partial_index \
+  --test-threads=1
+```
+
+Workspace Clippy (`cargo clippy --locked --offline --workspace --all-targets
+-- -D warnings`), formatting and diff checks passed. Incremental compilation
+cache filesystem warnings were reported. For the earlier Task join mutation,
+the exact Rust test was
+`state::execution::pipeline::status::tests::task_states_scope_latest_attempt_and_waits`.
+The mutated result contained `WaitingQuota` and an extra `WaitingHuman` Task.
+The expected result contained only `WaitingQuota`. The mutation was restored.
+Scoped migration confirmation, compiled daemon CLI tests, real-process D20
+acceptance, and full local CI remain pending.
