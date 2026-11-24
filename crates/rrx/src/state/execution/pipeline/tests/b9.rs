@@ -10,7 +10,7 @@ async fn b9_goal_status_reports_pipeline_hold() {
         AttentionFact, AttentionLane, AttentionOperationKind, GoalControl, GoalReadView,
         OperationAvailability, UnavailableReason,
     };
-    let (_owner_dir, f) = fixture_with_modeled_qualification().await;
+    let (_owner_dir, f) = fixture_with_modeled_qualification(None).await;
     let stored_task = f.store().task(f.task).unwrap().unwrap();
     let ControlResponse::GoalTaskPage { ref tasks, .. } = f
         .store()
@@ -699,7 +699,7 @@ async fn f_k2f_reviewer_late_scope_holds_before_intent() {
         test_support::{LaunchPhase, pause_launch},
     };
 
-    let (_owner_dir, f) = fixture_with_modeled_qualification().await;
+    let (_owner_dir, f) = fixture_with_modeled_qualification(None).await;
     let id = f.claim();
     f.advance_prepare(&id);
     let mut next = planned(&id, 2, 1, "review");

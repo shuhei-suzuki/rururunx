@@ -110,7 +110,7 @@ impl Runtime {
             .lock()
             .map_err(|_| anyhow::anyhow!("state poisoned"))?
             .pipeline_launch_snapshot(&self.owner, &cursor)?;
-        // Task results are staged for their round decision (§8.5); Goal checks adopt directly.
+        // Task results are staged for their round decision (§8.5).
         let reason = if defer {
             "round_result_kind"
         } else {
@@ -196,7 +196,7 @@ impl Runtime {
                 if defer {
                     store.pipeline_stage_round_result(&self.owner, &cursor, &evidence)?;
                 } else {
-                    store.pipeline_adopt(&self.owner, &cursor, &evidence)?;
+                    store.pipeline_advance_goal_test(&self.owner, &cursor, &evidence)?;
                 }
             }
             store

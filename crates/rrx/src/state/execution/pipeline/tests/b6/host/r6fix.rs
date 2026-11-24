@@ -33,7 +33,6 @@ async fn b6_f6_cleanup_boundary() {
         checkout.is_dir(),
         "checkpoint must precede checkout removal"
     );
-    r1fix2::plan_goal(&f, &id, 2, 1, "second");
     let result = runtime
         .launch_pipeline_test(goal_cursor(&f, &id))
         .await

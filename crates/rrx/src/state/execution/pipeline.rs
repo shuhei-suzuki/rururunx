@@ -245,6 +245,14 @@ pub struct PipelineStep {
     pub result_tree: Option<String>,
     pub body: Value,
 }
+
+#[derive(PartialEq, Eq)]
+enum AdoptionMode {
+    Direct,
+    StageRound,
+    AdvanceGoalTest,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct PipelineJournal {
     pub id: String,
@@ -2837,7 +2845,7 @@ impl Store {
         cursor: &PipelineCursor,
         evidence: &Value,
     ) -> Result<()> {
-        self.pipeline_adopt_result(owner, cursor, evidence, false)
+        self.pipeline_adopt_result(owner, cursor, evidence, AdoptionMode::Direct)
     }
 
     /// Validate decoded evidence without closing the decision-producing exited step.
@@ -2847,7 +2855,17 @@ impl Store {
         cursor: &PipelineCursor,
         evidence: &Value,
     ) -> Result<()> {
-        self.pipeline_adopt_result(owner, cursor, evidence, true)
+        self.pipeline_adopt_result(owner, cursor, evidence, AdoptionMode::StageRound)
+    }
+
+    /// Adopt a passing Goal test and plan its successor at the pinned head in one transaction.
+    pub(crate) fn pipeline_advance_goal_test(
+        &mut self,
+        owner: &RuntimeOwner,
+        cursor: &PipelineCursor,
+        evidence: &Value,
+    ) -> Result<()> {
+        self.pipeline_adopt_result(owner, cursor, evidence, AdoptionMode::AdvanceGoalTest)
     }
 
     fn pipeline_adopt_result(
@@ -2855,7 +2873,7 @@ impl Store {
         owner: &RuntimeOwner,
         cursor: &PipelineCursor,
         evidence: &Value,
-        defer: bool,
+        mode: AdoptionMode,
     ) -> Result<()> {
         let tx = self
             .connection
@@ -2885,6 +2903,12 @@ impl Store {
         if !matches!(step.kind.as_str(), "prepare" | "release") {
             certifying_exit(&step)?;
         }
+        let defer = mode == AdoptionMode::StageRound;
+        let advance = mode == AdoptionMode::AdvanceGoalTest;
+        if advance {
+            ensure!(run.kind == "goal" && step.kind == "test", "goal_test_kind");
+            check_wait(&tx, owner, cursor.wait_version)?;
+        }
         let round_kind = matches!(step.kind.as_str(), "test" | "review" | "confirm");
         ensure!(
             !defer || (round_kind && run.kind == "task"),
@@ -2898,8 +2922,9 @@ impl Store {
                 "round_result_staged"
             );
         }
+        let mut next = None;
         if step.kind == "test" {
-            let Some(_) = check_test_profile(&tx, owner, &mut run, &mut step)? else {
+            let Some(profile) = check_test_profile(&tx, owner, &mut run, &mut step)? else {
                 tx.commit()?;
                 return Ok(());
             };
@@ -2913,6 +2938,37 @@ impl Store {
                     && step.body["command_id"].as_str() == evidence["command_id"].as_str(),
                 "pipeline adoption command differs from plan"
             );
+            if advance {
+                ensure!(pass, "pipeline Goal test failed");
+                let index = step.body["command_index"]
+                    .as_u64()
+                    .context("test command index missing")?;
+                let next_index = usize::try_from(index)? + 1;
+                let command = profile
+                    .proposal
+                    .commands
+                    .get(next_index)
+                    .context("pipeline Goal test has no successor")?;
+                next = Some(PipelineStep {
+                    run_id: run.id.clone(),
+                    seq: step.seq + 1,
+                    attempt: 1,
+                    kind: "test".into(),
+                    provider: None,
+                    owner_epoch: owner.epoch,
+                    round: run.round,
+                    state: "planned".into(),
+                    version: 0,
+                    cookie: None,
+                    pid: None,
+                    birth: None,
+                    step_base: run.head_commit.clone(),
+                    input_sha256: crate::execution::verification::hash(b""),
+                    result_commit: None,
+                    result_tree: None,
+                    body: json!({"command_index":next_index,"command_id":command.id}),
+                });
+            }
             record_test_cleanup(&tx, &run.id)?;
         }
         if step.kind == "review" {
@@ -2946,6 +3002,9 @@ impl Store {
             ensure!(step_body_fits(&step.body)?, limit);
         }
         write_step(&tx, owner, &step)?;
+        if let Some(next) = next {
+            insert_step(&tx, owner, &next)?;
+        }
         if matches!(step.kind.as_str(), "implement" | "fix") {
             run.head_commit = step
                 .result_commit

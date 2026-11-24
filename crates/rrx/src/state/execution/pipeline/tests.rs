@@ -339,14 +339,16 @@ async fn fixture_with_owner(
 }
 /// Models startup qualification for tests that stop before CLI execution.
 #[cfg(target_os = "macos")]
-async fn fixture_with_modeled_qualification() -> (tempfile::TempDir, Fixture) {
+async fn fixture_with_modeled_qualification(
+    commands: Option<Vec<TestCommand>>,
+) -> (tempfile::TempDir, Fixture) {
     let dir = tempfile::tempdir().unwrap();
     let owner = RuntimeOwner::open_mode(
         &dir.path().join("state/state.db"),
         crate::config::ExecutionMode::CliPipeline,
     )
     .unwrap();
-    let fixture = fixture_with_owner(true, Some(owner)).await;
+    let fixture = fixture_with_commands(true, true, Some(owner), None, false, commands).await;
     let config = fixture.config.pipeline.as_ref().unwrap();
     let digest = crate::execution::verification::hash(&serde_json::to_vec(config).unwrap());
     {
@@ -902,7 +904,7 @@ fn complete_task(f: &Fixture) -> String {
     id
 }
 #[cfg(target_os = "macos")]
-fn complete_goal(f: &Fixture) {
+fn claim_goal_check(f: &Fixture) -> PipelineCursor {
     complete_task(f);
     let id = Uuid::new_v4().to_string();
     let run = PipelineRun {
@@ -924,14 +926,18 @@ fn complete_goal(f: &Fixture) {
     f.store()
         .pipeline_claim_run(&f.owner, &run, 1, &planned(&id, 1, 1, "test"), None)
         .unwrap();
-    let cursor = PipelineCursor {
-        run_id: id.clone(),
+    PipelineCursor {
+        run_id: id,
         run_version: 1,
         seq: 1,
         attempt: 1,
         step_version: 1,
         wait_version: None,
-    };
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn exit_goal_check(f: &Fixture, mut cursor: PipelineCursor) -> PipelineCursor {
     f.store()
         .pipeline_begin_launch(
             &f.owner,
@@ -941,15 +947,108 @@ fn complete_goal(f: &Fixture) {
             &json!({}),
         )
         .unwrap();
-    let mut cursor = cursor;
-    cursor.step_version = 2;
+    cursor.step_version += 1;
     f.store()
         .pipeline_record_exit(&f.owner, &cursor, &death(), None, &json!({"exit_code":0,"signal":null,"timed_out":false,"overflow":false,"issue":null,"stdout":{"bytes":0,"sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","complete":true},"stderr":{"bytes":0,"sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","complete":true}}))
         .unwrap();
-    cursor.step_version = 3;
+    cursor.step_version += 1;
+    cursor
+}
+
+#[cfg(target_os = "macos")]
+fn complete_goal(f: &Fixture) {
+    let cursor = exit_goal_check(f, claim_goal_check(f));
     f.store()
         .pipeline_complete_goal(&f.owner, &cursor, 1, "test")
         .unwrap();
+}
+
+/// A nonfinal Goal test and its cleanup cannot be adopted without its successor.
+#[tokio::test]
+#[cfg(target_os = "macos")]
+async fn goal_check_successor_is_atomic() {
+    let commands = ["test", "second"]
+        .map(|id| TestCommand {
+            id: id.into(),
+            category: Category::Tests,
+            program: "/usr/bin/true".into(),
+            args: vec![id.into()],
+            cwd: ".".into(),
+            timeout_seconds: 1,
+            drain_seconds: 1,
+            stdout_bytes: 1024,
+            stderr_bytes: 1024,
+        })
+        .to_vec();
+    let (_owner_dir, f) = fixture_with_modeled_qualification(Some(commands)).await;
+    let first = exit_goal_check(&f, claim_goal_check(&f));
+    let evidence = json!({"command_id":"test","result":"pass"});
+    let mut store = f.store();
+    let before = store.pipeline_goal_view(f.goal).unwrap();
+    store
+        .connection
+        .authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+            AuthAction::Insert {
+                table_name: "pipeline_steps",
+            } => Authorization::Deny,
+            _ => Authorization::Allow,
+        }));
+    assert!(
+        store
+            .pipeline_advance_goal_test(&f.owner, &first, &evidence)
+            .is_err()
+    );
+    store
+        .connection
+        .authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+    let after = store.pipeline_goal_view(f.goal).unwrap();
+    assert_eq!(after.steps, before.steps);
+    assert_eq!(after.pending_cleanup, before.pending_cleanup);
+
+    store
+        .pipeline_advance_goal_test(&f.owner, &first, &evidence)
+        .unwrap();
+    let advanced = store.pipeline_goal_view(f.goal).unwrap();
+    let mut steps = advanced.steps.iter().filter(|s| s.run_id == first.run_id);
+    let adopted = steps.next().unwrap();
+    assert_eq!(adopted.state, "adopted");
+    let planned = steps.next().unwrap();
+    assert_eq!((planned.seq, planned.attempt), (2, 1));
+    assert_eq!(planned.state, "planned");
+    assert_eq!(planned.step_base, adopted.step_base);
+    assert_eq!(planned.body["command_index"], 1);
+    assert_eq!(planned.body["command_id"], "second");
+    assert!(steps.next().is_none());
+    assert!(advanced.pending_cleanup.iter().any(|receipt| {
+        receipt.run_id == first.run_id
+            && receipt.seq == first.seq
+            && receipt.attempt == first.attempt
+    }));
+    assert_eq!(
+        store.goal(f.goal).unwrap().unwrap().state,
+        GoalState::Running
+    );
+    assert!(
+        store
+            .pipeline_advance_goal_test(&f.owner, &first, &evidence)
+            .is_err()
+    );
+    let second = PipelineCursor {
+        seq: planned.seq,
+        attempt: planned.attempt,
+        step_version: planned.version,
+        ..first
+    };
+    drop(store);
+    let second = exit_goal_check(&f, second);
+    let mut store = f.store();
+    store
+        .pipeline_complete_goal(&f.owner, &second, 1, "second")
+        .unwrap();
+    assert_eq!(
+        store.goal(f.goal).unwrap().unwrap().state,
+        GoalState::Completed
+    );
 }
 #[cfg(target_os = "macos")]
 fn no_replace(f: &Fixture, table: &str) {
@@ -1531,7 +1630,7 @@ async fn b2_wait_probe_success_clears() {
 #[tokio::test]
 #[cfg(target_os = "macos")]
 async fn b2_wait_probe_other_extends() {
-    let (_owner_dir, f) = fixture_with_modeled_qualification().await;
+    let (_owner_dir, f) = fixture_with_modeled_qualification(None).await;
     let id = f.claim();
     f.launching(&id, "implement");
     let cursor = f.cursor(&id);

@@ -573,8 +573,10 @@ decision, which alone adopts it. A Goal check run instead holds the
 failing command's step with `goal_check_failed` before planning another command,
 so recovery retries that command. Missing observations hold the run. Adoption
 shares `control_admission` with controls and rechecks owner, Goal state and both
-run and step versions. Later Task-run commands come only from the round decision;
-Goal-run scheduling remains a separate caller responsibility.
+run and step versions. Later Task-run commands come only from the round decision.
+For a passing intermediate Goal check, the adoption transaction records the
+result and cleanup obligation and inserts the next command from the pinned
+profile at the same head. The final passing check certifies Goal completion.
 
 The immutable Project catalog is read by the Goal's pinned profile digest at
 planning, launch intent and adoption. Every read hashes the stored body before

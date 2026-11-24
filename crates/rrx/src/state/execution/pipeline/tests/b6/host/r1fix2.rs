@@ -194,21 +194,12 @@ pub(super) async fn run_goal_test(f: &Fixture, runtime: &Runtime, id: &str, fail
 async fn adopt_goal(f: &Fixture, runtime: &Runtime, id: &str) -> bool {
     adopt_ready(f, runtime, goal_cursor(f, id)).await.unwrap()
 }
-pub(super) fn plan_goal(f: &Fixture, id: &str, seq: u32, index: u64, command: &str) {
-    let next = goal_step(id, seq, index, command, &goal_last(f, id).step_base);
-    let cursor = goal_cursor(f, id);
-    f.store()
-        .pipeline_plan_next(&f.owner, &cursor, &next, true)
-        .unwrap();
-}
-
 /// A failing middle Goal check holds its own step, and retrying it lets the Goal complete.
 #[tokio::test]
 async fn b6_s1_goal_middle_failure_retried() {
     let (f, runtime, id) = goal_commands(&["first", "second", "third"]).await;
     run_goal_test(&f, &runtime, &id, false).await;
     assert!(adopt_goal(&f, &runtime, &id).await);
-    plan_goal(&f, &id, 2, 1, "second");
     run_goal_test(&f, &runtime, &id, true).await;
     assert!(!adopt_goal(&f, &runtime, &id).await);
     // The failure is held where it was observed, and no later command is planned.
@@ -232,7 +223,6 @@ async fn b6_s1_goal_middle_failure_retried() {
     assert_eq!((retried.seq, retried.attempt), (2, 2));
     run_goal_test(&f, &runtime, &id, false).await;
     assert!(adopt_goal(&f, &runtime, &id).await);
-    plan_goal(&f, &id, 3, 2, "third");
     run_goal_test(&f, &runtime, &id, false).await;
     assert!(adopt_goal(&f, &runtime, &id).await);
     assert_eq!(
