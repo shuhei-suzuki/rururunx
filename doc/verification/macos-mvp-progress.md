@@ -16,11 +16,12 @@ run/cleanup counts and sanitized global wait metadata. Goal status and existing
 queue items share the attention reason. See
 `doc/design/issue-114-pipeline-status-design.md` for the exact scope.
 
-The first implementation reviews completed on `ed6bbe6f`. The second round
-completed on `80eb8bbf`. The resulting launch guard and regression changes
-are on the branch through `f071409c`. Follow-up review and full local CI are
-pending. The host regression run at `9a074ed7` reached macOS process custody
-and hit the existing D20 incomplete-ancestry hold.
+The first implementation reviews completed on `ed6bbe6f`. The second and
+third rounds returned review bodies on `80eb8bbf` and `83a15b28`. The third
+round confirmed the prior launch guard fixes and found two fixture
+regressions. The follow-up tests and fixture fixes are on `d78d87f2`. The
+host regression run at `9a074ed7` reached macOS process custody and hit the
+existing D20 incomplete-ancestry hold. Full local CI is pending.
 Automatic tick/release, the next Task and Goal completion path, real CLI
 execution through a PR, restart acceptance, concurrency and the 48-hour
 dogfood window remain open.
@@ -374,3 +375,30 @@ replay, typed Resume refusal, and the existing pre-spawn prompt and CLI
 qualification cases. The same source passed 28 selected managed Rust tests
 and workspace Clippy. Cargo reported incremental-cache filesystem warnings.
 The D20 host gate, Rust mutation runs and full local CI remain open.
+
+### Round 3 review and test fixture follow-up
+
+Sol and Opus returned review bodies on clean `83a15b2810526e25d8e7649e2614ddb3e9d68816`.
+The verified body hashes are
+`1bedcaa436e2a00cb7c9b86bd79baa312902d2ef39220af10b9e805f4edb0474` (Sol)
+and `0148615faba2467a9e6c5de62d629bf20570745df04b7f1834c3da36293eee96` (Opus).
+The runner requested high effort for both and verified unchanged HEAD and
+worktree. Opus reported saving a plan artifact outside the worktree. The
+artifact exists and its modification time falls within the run.
+
+The launch preflight and late Reviewer hold fixes were confirmed in the code.
+Sol identified two B4 regressions introduced by the Git checkout fixture.
+At `d78d87f2`, the spawn-error test moves and restores the owned checkout
+to expose the expected unknown outcome. The provider wait test uses the
+previous attempt's real base when constructing its retry. The same commit
+adds a one-shot late scope failure, checks the redacted secret hold before
+intent, verifies that Resume refusal writes no acknowledgement or Goal
+version, and compares the actual synthetic Fix CLI input digest after a
+retry with confirmed and rejected findings.
+
+Clean source `d78d87f2505acf9a583abe13a09ad58dd95bc7bc` passed the 28 selected
+managed Rust tests and workspace Clippy with the four GitHub token variables
+removed. Formatting and diff checks passed. The nine fixture filters for
+the next macOS run stopped during the synthetic CLI startup qualification
+in the managed session. Several require Agent exit and retain the D20 host
+dependency. Scoped follow-up review and full local verification remain open.
