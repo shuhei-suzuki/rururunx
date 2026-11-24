@@ -228,6 +228,7 @@ async fn f_k2e_runtime_rereads() {
             h.to_confirm().await;
         }
         h.runtime.wait_pipeline_test_boundary().await;
+        let before = h.step();
         let failure = ScopeFailure::after(reads);
         let cursor = h.f.cursor(&h.id);
         match entry {
@@ -251,9 +252,11 @@ async fn f_k2e_runtime_rereads() {
                 LaunchResult::Held
             )),
         }
-        assert_eq!(h.step().body["reason"], "task_scope_unresolved");
-        assert_eq!(h.step().state, "held");
-        assert!(h.step().cookie.is_none() && h.step().body.get("intent").is_none());
+        let held = h.step();
+        assert_eq!(held.body["reason"], "task_scope_unresolved");
+        assert_eq!(held.state, "held");
+        assert_eq!(held.cookie, before.cookie);
+        assert_eq!(held.body.get("intent"), before.body.get("intent"));
         drop(failure);
         h.close().await;
     }
@@ -269,6 +272,7 @@ async fn f_k2e_recovery_rebuilds_agent_prompt() {
             "confirm" => h.to_confirm().await,
             _ => assert_eq!(h.test().await, RoundDecision::Fix),
         }
+        h.runtime.wait_pipeline_test_boundary().await;
         let planned = h.step();
         let cursor = h.f.cursor(&h.id);
         let failure = ScopeFailure::new();
@@ -335,6 +339,7 @@ async fn f_k2e_recovery_rebuilds_agent_prompt() {
         assert!(retry.body[&nonce].is_string());
         assert_ne!(retry.body[&nonce], planned.body[&nonce]);
         assert_ne!(retry.input_sha256, planned.input_sha256);
+        h.runtime.wait_pipeline_test_boundary().await;
         let cursor = h.f.cursor(&h.id);
         match kind {
             "review" => assert!(
