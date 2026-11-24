@@ -9,23 +9,24 @@ continuation and two isolated Projects, then a 48-hour window covering at least
 five real Issues. These observations do not close full MVP Issue #16, whose
 four-Project, review, ownership and other acceptance obligations remain intact.
 
-Current phase: Phase 0 / first B9 observation increment implemented, unqualified.
-No real end-to-end workflow, PR, restart or concurrency acceptance is claimed.
+Current phase is B9 Goal observation and D28 acceptance. The design reviewer
+confirmed the corrected observation scope at `bb6f2b20`, and the operator's 14
+compiled B9/D28 tests passed on the same source. The observation exposes scoped
+run/cleanup counts and sanitized global wait metadata. Goal status and existing
+queue items share the attention reason. See
+`doc/design/issue-114-pipeline-status-design.md` for the exact scope.
 
-The current increment connects compact pipeline observations to authenticated
-Goal status and CLI text/JSON output. It adds scoped run/cleanup counts and
-sanitized global wait metadata. Dispatch remains unavailable. Two regression
-controls are written but have not executed; independent review is blocked.
-`cargo fmt --all -- --check` and `git diff --check` pass for this increment.
-See `doc/design/issue-114-pipeline-status-design.md` for the exact partial scope.
+Implementation reviews and full local CI are pending. Automatic tick/release,
+the next Task and Goal completion path, real CLI execution through a PR, restart
+acceptance, concurrency and the 48-hour dogfood window remain open.
 
-Installed versions observed: `codex-cli 0.170.0`, `2.1.330 (Claude Code)`.
+Installed versions observed: `codex-cli 0.171.0`, `2.1.330 (Claude Code)`.
 The historical real-CLI wire pins in Plan B are older; this observation does not
 qualify the installed versions. Do not silently extend the accepted pin table.
 
-Implementation checkpoint: `c9a75813c4e63afd7222aba5a9a83c31e470bc0b`.
-The working tree is clean after its local commit. No push was attempted because
-the required local checks and reviews are incomplete.
+The original implementation checkpoint was `c9a75813`. The source checkpoint
+after the design findings is `bb6f2b20599f0b01f15d3853586133171ef375a0`.
+The branch remains local while review and verification are in progress.
 
 ### Independent review attempt
 
@@ -244,3 +245,35 @@ real provider CLI workflow remain pending. The test binary and the failed
 fixture's files are retained for verification and cleanup. This was a local
 test run with synthetic CLI fixtures. No provider request or Docker resource
 was created.
+
+### B9 and D28 verification at `bb6f2b20`
+
+On 2026-11-24 JST the operator ran `cargo test --locked --offline -p rrx --lib
+state::execution::pipeline::tests::b9` in the ordinary macOS terminal with the
+four GitHub token variables removed. All 14 tests passed in 28.34 seconds.
+The run covers the revised Goal status and queue assertions, foreign Project
+refusal, Project limit priority, and D28 acceptance, scope binding, adoption,
+and recovery cases. Cargo replayed four incremental-directory cleanup warnings
+from the managed compilation. The tests ran and passed.
+
+At the same SHA, Opus 5.5/high completed the design re-review. The runner
+reported matching model and prompt, clean worktree, and an unchanged before/after
+HEAD. The review confirmed that M1–M3 were resolved. Its remaining Medium was
+the lack of host execution of the revised integration test, which the 14-test
+result above now supplies. Per-Task state display remains on the B9 path. The
+latest attempt order has an in-memory SQL negative control. The review body
+SHA256 is `5435b81063b384e3aa8c6af681d2ee3a41fd980092760ed2bb7af6dbc6376bb0`.
+
+Managed-session checks at the same SHA used the four-token removal and
+`cargo test --locked --offline -p rrx --lib`:
+
+| Filter | Result |
+| --- | --- |
+| `state::execution::pipeline::status::tests` | PASS, 2. Held-priority mutation failed the intended assertion; a fresh rebuild after restoration passed both tests. |
+| `state::execution::pipeline::bindings::tests` | PASS, 5. |
+| `cli::transport::tests` | PASS, 4. |
+| `runtime::installation::tests::read_surface` | 13 passed, 1 failed. `c_s4d_claimed_driver_is_native_continuation_unavailable` failed at setup (`SETUP: no Driver claim`) before invoking the read API. The same failure reproduced in an isolated invocation. Host result and cause remain open. |
+
+Six in-memory SQL mutation controls, `cargo fmt --all -- --check`, and
+`git diff --check 4aa13a87 HEAD` passed. Targeted tests and the design review do
+not establish the full local CI gate or either implementation review.
