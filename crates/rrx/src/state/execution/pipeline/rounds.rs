@@ -442,9 +442,16 @@ fn hold_profile_changed(
 }
 
 /// The Store has committed the hold already. Consumers must not reuse the old cursor.
-#[derive(Debug, thiserror::Error)]
-#[error("{0}")]
+#[derive(Debug)]
 pub(crate) struct PipelineContextHold(pub &'static str);
+
+impl std::fmt::Display for PipelineContextHold {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.0)
+    }
+}
+
+impl std::error::Error for PipelineContextHold {}
 
 /// Every round boundary reads its context here: a catalog mismatch is held and committed
 /// in this transaction before the error returns, so nothing later runs or is adopted.

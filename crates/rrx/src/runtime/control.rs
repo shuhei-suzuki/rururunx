@@ -424,6 +424,8 @@ pub enum UnavailableReason {
     PipelineContinuationUnavailable,
     PipelineHeld,
     PipelineProviderWait,
+    /// The requested operation belongs to a different Goal execution mode.
+    ExecutionModeMismatch,
     TaskDriverUnavailable,
     PlanningUnavailable,
     /// Pipeline Goal acceptance is not available yet.
