@@ -532,3 +532,21 @@ Workspace Clippy (`cargo clippy --locked --offline --workspace --all-targets
 -- -D warnings`), formatting and diff checks passed. Cargo reported
 incremental-cache filesystem warnings. A final scoped Sol confirmation and
 the D20 host test and full local CI are pending.
+
+### Round 5 confirmation
+
+Sol reviewed clean `6b49a32a49e8d87205704a80236c09805de3d9e7` and confirmed
+that the Reviewer scope regression fails at the pre-intent checkpoint when
+the shared preflight is bypassed. The review reported the Round 4 finding
+resolved and no new findings on the scoped test changes. It explicitly
+retained the D20 host test as pending. No tests were run by the reviewer.
+
+Runner verdict `ok`, unchanged HEAD and clean exit were verified. The
+manifest pinned `gpt-6.2-sol` and requested high effort. The CLI did not
+report its model. The verified SHA256 values were
+`61b6181b2d976b7d90c3d7f7bf473d97507b40c8337d764e967c685ff93b129c`
+for the prompt and
+`b9e4cb20b3cd1ceaff45e0d13d79a2add6d074cfaf85a13b5b54b064f220a106`
+for the review body. This closes the scoped rereview for the existing
+D28/B9 increment. Full local CI and the B4 macOS provider-wait end-to-end
+test remain open.
