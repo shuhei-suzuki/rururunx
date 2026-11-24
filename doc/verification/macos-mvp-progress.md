@@ -20,8 +20,9 @@ The first implementation reviews completed on `ed6bbe6f`. The second and
 third rounds returned review bodies on `80eb8bbf` and `83a15b28`. The third
 round confirmed the prior launch guard fixes and found two fixture
 regressions. The follow-up tests and fixture fixes are on `d78d87f2`. The
-host regression run at `9a074ed7` reached macOS process custody and hit the
-existing D20 incomplete-ancestry hold. Full local CI is pending.
+host ran the follow-up on `88b38796` with eight passes. The Executor
+provider-wait probe case stopped before retry planning at the existing D20
+process death confirmation deadline. Full local CI is pending.
 Automatic tick/release, the next Task and Goal completion path, real CLI
 execution through a PR, restart acceptance, concurrency and the 48-hour
 dogfood window remain open.
@@ -402,3 +403,47 @@ removed. Formatting and diff checks passed. The nine fixture filters for
 the next macOS run stopped during the synthetic CLI startup qualification
 in the managed session. Several require Agent exit and retain the D20 host
 dependency. Scoped follow-up review and full local verification remain open.
+
+### Round 3 fixes on the macOS host
+
+On clean `88b38796906d219163092292606270695ee349ac`, the ordinary macOS
+terminal ran the nine filters below on 2026-11-24 JST with the four GitHub
+token variables removed. Eight passed and one failed in 106.36 seconds.
+The changes between `d78d87f2` and this test revision are confined to this
+verification record.
+
+```sh
+cargo test --locked --offline -p rrx --lib -- \
+  b4_spawn_error_is_unknown f_w4_executor_missing_last_extends_probe \
+  f_k2a_generic_launch_refuses_unresolved_scope \
+  f_k2f_reviewer_late_scope_holds_before_intent \
+  f_k2e_recovery_rebuilds_agent_prompt b9_goal_status_reports_pipeline_hold \
+  f_k2a_preflight b5_f1_launch_driver_reason b8_runtime_fix_input_guard \
+  --nocapture --test-threads=1
+```
+
+`f_w4_executor_missing_last_extends_probe` reached the synthetic Executor's
+first exit. The first custody scan reported `ancestry_unconfirmed=1` and
+`environment_unavailable=1`. Cookie death confirmation did not obtain a
+complete empty scan before the shared deadline. The subsequent
+`record_pipeline_limit` refused to adopt the exit with
+`pipeline adoption death unconfirmed`. The test stopped before reaching the
+fixed retry base or the missing-last-output assertion. The specific process
+behind the incomplete scan was not identified. `b4_spawn_error_is_unknown`
+and the mixed-finding Fix input recovery check both passed on the host.
+
+At the same revision, the managed session passed 6 `rrx` custody retry and
+last-output tests and 29 `rrx-process-tracker` macOS D20 unit tests with the
+four GitHub token variables removed:
+
+```sh
+cargo test --locked --offline -p rrx -p rrx-process-tracker --lib -- \
+  macos::d20 b4_discovery_retry f_w4_last_output_rule \
+  f_w4_last_output_file_states --test-threads=1
+```
+
+Three managed Store provider-wait tests stopped during synthetic CLI
+startup qualification. The single exact Executor probe also stopped there
+with the formal elevated command. The host one-case rerun and Sol's scoped
+follow-up are pending. The custody test and production guards were kept
+intact.
