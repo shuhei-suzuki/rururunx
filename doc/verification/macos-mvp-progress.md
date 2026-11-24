@@ -584,3 +584,59 @@ reported incremental compilation cache filesystem warnings.
 Independent implementation and security review for this specific read
 increment are pending. The B4 D20 real-process scenario and full local CI
 remain open.
+
+### B9 Task states round 1 and follow-up fixes
+
+Sol and Opus returned review bodies on clean
+`89a8e65ff9cdb09c5d0534f16cd7f4749bf1eaad` with unchanged HEAD and a clean
+worktree. The runner requested high effort for both. Sol's requested model
+was pinned and unreported by the CLI. Opus reported the requested model.
+The verified review body SHA256 values were
+`65187492c3e9e596c28dd228f5ebe0708a4ae409b964afba602d71d4549b2c7d`
+and `95fc65cdb46c97ae9b7296d534afcad405af1ba69f3f3c85a1a68fa49836ee9e`.
+Opus reported saving a plan outside the worktree. Its metadata confirms
+the file exists and its modification time falls within the run.
+
+The confirmed issues were the read-time scan of retained steps, acceptance
+of a daemon with old Task state semantics, and a missing mismatched Task
+binding in the tracked regression fixture. The earlier four controls used
+an in-memory SQL fixture. The tracked Rust regression now includes a run
+whose Task belongs to another Goal. Other observations about the S4 Task
+queue and reporting capacity for planned Test steps are follow-ups.
+
+The slot lookup and the partial index use the same predicate. In SQLite with
+1,000 and 10,000 synthetic terminal steps, the empty slot lookup consumed
+15,029 and 150,029 VM instructions before indexing and 14 at both sizes
+afterward. An unconfirmed held step occupied the slot. Supplying confirmed
+death released it. The read projection queries occupancy only when it can
+affect a planned process step. Schema 13 validates the exact schema-12
+catalog before an atomic migration and refreshes the writer fences. The
+control protocol moves to 5 to reject protocol-4 peers before reading the
+previous interpretation of `states`.
+
+Removing the Task join from `41829f1c` caused the compiled scoped-state
+assertion to fail with an extra `WaitingHuman` Task. The source was restored
+byte for byte. On clean `41829f1c5f4362e41328c256ca9082fc35a5417e`, the
+following command passed 46 tests with two ignored. All four GitHub token
+variables were removed:
+
+```sh
+cargo test --locked --offline -p rrx --lib -- \
+  b2_upgrade b2_rollback b2_slot_occupancy_uses_partial_index \
+  state::execution::pipeline::status::tests b9_goal_status_reports_pipeline_hold \
+  b2_wait_probe_other_extends f_k2f_reviewer_late_scope_holds_before_intent \
+  cli::transport::tests state::read_index_tests state::managed_binding::schema_tests \
+  c_s4a_ c_s4d_attention_queue_derives_typed_items_and_operations --test-threads=1
+```
+
+Checks include schema-12 wait preservation, rejection of a schema-12
+writer after migration, rollback on index creation failure, and rejection
+of an older protocol Hello. Workspace Clippy (`cargo clippy --locked
+--offline --workspace --all-targets -- -D warnings`), formatting and diff
+checks passed. Cargo reported incremental compilation cache warnings.
+
+The earlier 55-case run on `bc4f31f3` had 46 passes, seven endpoint tests
+stopped at Unix socket creation with EPERM, and two ignored. An isolated
+Unix socket bind also returned EPERM via the managed elevated execution
+path. The endpoint tests require the ordinary macOS terminal. Scoped
+rereviews, the D20 host test and full local CI remain open.
