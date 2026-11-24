@@ -63,6 +63,9 @@ or admission. A stale Q ends the sweep and appears as
 requires an execution policy and builds its profile from the plan, admitted Project
 TestsProfile and configured CLI pins. It checks current qualification and accepts
 the Goal, Tasks, immutable profile, Task bindings and ack in one transaction.
+The Store checks that a validated plan came from the exact request before
+looking up or writing its acknowledgement. Workflow normalization follows that
+original input without changing what the acknowledgement binds.
 Plans without execution fail acceptance without publication. Native Goals reject
 execution policies. `PipelineGoalAcceptanceUnavailable` remains a reserved wire value.
 Native S is unchanged.
@@ -134,13 +137,18 @@ Acceptance, reading and path matching share the same bounded relative glob gramm
 
 Unresolved scope holds Executor preflight/adoption and planned/exited Reviewer steps
 with `task_scope_unresolved`, preserving existing death evidence. Round consumers
-commit that hold before returning an error; Runtime does not repeat the hold.
+commit that hold before returning a typed error. The launcher and Runtime honor
+the committed result. All Agent launch intents also recheck the Task binding
+inside the Store transaction before recording intent or spawning a CLI.
 An adopted Executor that cannot plan its re-test gets a held test with the admitted
 first command ID. An invalid TestsProfile takes precedence as `tests_profile_changed`.
 Attempt initialisation checks the latest attempt before filesystem I/O; terminal
 history is retained and a planned retry attempt is inserted and held when necessary.
-Store recovery checks scope immediately after its recovery snapshot and before
-ack/history/attempt writes. Retry refuses unresolved scope; abandonment retains
+Store recovery checks scope in read-only preflight and before ack/history/attempt
+writes. Review and Confirm retries prove the supplied diff against the previous
+input digest and then pin a prompt with a fresh nonce. Fix retries reconstruct
+their input from adopted history and also use a fresh nonce. Diff bytes stay out
+of the receipt. Retry refuses unresolved scope; abandonment retains
 the existing death and journal requirements. Recovery, takeover and fix rounds
 do not change bindings. Automatic tick, release and next-Task scheduling remain
 unconnected.

@@ -436,6 +436,8 @@ provider wait on the latest planned Agent step of a running run in a Running
 Goal, then unavailable automatic continuation. Dispatch remains unavailable until
 the service installs and qualifies its pipeline tick. A status read grants no
 launch, retry, cleanup or completion authority.
+The queue reports Resume as unavailable for an accepted pipeline Goal. The
+pipeline lifecycle does not yet provide a resume operation after Pause.
 
 The CLI marks pipeline-derived Task states unavailable when displaying legacy
 Task counts. The read surface has no mode field, Goal branch/journal head, Goal

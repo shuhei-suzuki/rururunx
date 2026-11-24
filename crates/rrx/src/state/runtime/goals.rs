@@ -45,7 +45,7 @@ impl Store {
         let ControlAction::CreateGoal {
             project,
             expected_project,
-            ..
+            plan: source_plan,
         } = &request.action
         else {
             bail!("accepted Goal requires create action")
@@ -68,6 +68,7 @@ impl Store {
             encoded.len() <= 1024 * 1024,
             "control request exceeds bound"
         );
+        validated.verify_source(source_plan)?;
         let action_sha256 = format!("{:x}", Sha256::digest(&encoded));
         let tx = self
             .connection
@@ -462,12 +463,10 @@ impl Store {
                 GoalState::Failed
             }
             GoalControl::Resume => {
-                let pipeline: bool = tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM goal_execution_profiles WHERE goal_id=?1)",
-                    [id.to_string()],
-                    |r| r.get(0),
-                )?;
-                ensure!(!pipeline, "ExecutionModeMismatch");
+                ensure!(
+                    !crate::state::pipeline::status::is_pipeline_goal(&tx, *project, *id)?,
+                    "ExecutionModeMismatch"
+                );
                 ensure!(
                     matches!(
                         goal.state,

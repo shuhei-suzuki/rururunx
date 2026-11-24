@@ -7,8 +7,8 @@ use crate::{
     },
     runtime::Runtime,
     state::pipeline::{
-        PipelineCursor, PipelineStep, RoundContext, round_action, round_fix_input,
-        round_source_review, staged_body, step_body_fits,
+        PipelineContextHold, PipelineCursor, PipelineStep, RoundContext, round_action,
+        round_fix_input, round_source_review, staged_body, step_body_fits,
     },
 };
 use anyhow::{Context, Result, ensure};
@@ -515,10 +515,6 @@ fn test_body(ctx: &RoundContext, index: usize) -> Result<Value> {
 
 fn store_hold_reason(error: &anyhow::Error) -> Option<&'static str> {
     error
-        .chain()
-        .find_map(|cause| match cause.to_string().as_str() {
-            "task_scope_unresolved" => Some("task_scope_unresolved"),
-            "tests_profile_changed" => Some("tests_profile_changed"),
-            _ => None,
-        })
+        .downcast_ref::<PipelineContextHold>()
+        .map(|hold| hold.0)
 }

@@ -7,7 +7,8 @@ use std::sync::Arc;
 #[tokio::test]
 async fn b9_goal_status_reports_pipeline_hold() {
     use crate::runtime::control::{
-        AttentionFact, AttentionLane, GoalControl, GoalReadView, UnavailableReason,
+        AttentionFact, AttentionLane, AttentionOperationKind, GoalControl, GoalReadView,
+        OperationAvailability, UnavailableReason,
     };
     let f = fixture().await;
     let id = f.claim();
@@ -70,7 +71,7 @@ async fn b9_goal_status_reports_pipeline_hold() {
         .set_runtime_goal_lifecycle(&f.ingress, &pause, &f.profile.policy_sha256)
         .unwrap();
     let resume = crate::state::ResumeInputs {
-        policy_sha256: &f.profile.policy_sha256,
+        policy_sha256: &"c".repeat(64),
         stopping: false,
     };
     let ControlResponse::AttentionPage { items, .. } = store
@@ -87,6 +88,17 @@ async fn b9_goal_status_reports_pipeline_hold() {
     assert!(item.facts.contains(&AttentionFact::Unavailable {
         reason: UnavailableReason::PipelineHeld
     }));
+    let resume = item
+        .operations
+        .iter()
+        .find(|operation| operation.kind == AttentionOperationKind::GoalResume)
+        .unwrap();
+    assert_eq!(
+        resume.availability,
+        OperationAvailability::Unavailable {
+            reason: UnavailableReason::ExecutionModeMismatch
+        }
+    );
 
     let mut project = store.project(f.project).unwrap().unwrap();
     project.max_tasks = crate::config::MVP_PROJECT_TASKS + 1;
@@ -295,6 +307,38 @@ async fn f_k2a_preflight() {
     runtime.shutdown().await.unwrap();
 }
 
+/// The generic launcher uses the same durable scope fence before recording any intent.
+#[tokio::test]
+async fn f_k2a_generic_launch_refuses_unresolved_scope() {
+    let (f, runtime, id) = super::b5::prepare_fixture().await;
+    assert!(runtime.prepare_pipeline_task(f.cursor(&id)).await.unwrap());
+    let view = f.store().pipeline_goal_view(f.goal).unwrap();
+    let mut step = planned(&id, 2, 1, "implement");
+    step.step_base = view.runs[0].head_commit.clone();
+    step.input_sha256 = crate::execution::verification::hash(b"implement\n");
+    f.store()
+        .pipeline_plan_next(&f.owner, &f.cursor(&id), &step, true)
+        .unwrap();
+    let failure = ScopeFailure::new();
+    let input = crate::execution::pipeline::StepInput {
+        work: view.runs[0].worktree.as_ref().unwrap().into(),
+        prompt: b"implement\n".to_vec(),
+        schema: String::new(),
+    };
+    assert!(matches!(
+        runtime
+            .launch_pipeline_step(f.cursor(&id), input)
+            .await
+            .unwrap(),
+        LaunchResult::Held
+    ));
+    let held = assert_hold(&f, &id, "task_scope_unresolved");
+    assert!(held.cookie.is_none() && held.body.get("intent").is_none());
+    assert_eq!(held.body["death_confirmed"], true);
+    drop(failure);
+    runtime.shutdown().await.unwrap();
+}
+
 /// Exited and committed Executor adoption retain death evidence and refuse scope resolution failures.
 #[tokio::test]
 async fn f_k2b_adoption() {
@@ -465,6 +509,13 @@ async fn f_k2d_store_retry() {
     let before = f.store().pipeline_goal_view(f.goal).unwrap();
     let before_counts = counts(&f);
     let failure = ScopeFailure::new();
+    assert_eq!(
+        f.store()
+            .pipeline_recovery_preflight(&f.owner, &f.ingress, &request)
+            .unwrap_err()
+            .to_string(),
+        "task_scope_unresolved"
+    );
     let error = f
         .store()
         .pipeline_recover(&f.owner, &f.ingress, &request, &recovery_evidence())
@@ -615,6 +666,59 @@ async fn f_k4_store_and_control_acceptance() {
         assert_eq!(counts(&f), before);
     }
     runtime.shutdown().await.unwrap();
+}
+
+/// Store acceptance binds the exact request while allowing workflow normalization and binary keys.
+#[tokio::test]
+async fn f_k4_acceptance_binds_source_plan() {
+    let f = fixture().await;
+    let mut source = plan(&f);
+    let key = "\0task";
+    source.tasks[0].key = key.into();
+    source.tasks[0].workflow = crate::config::WorkflowClass::Quick;
+    source.execution.as_mut().unwrap()["task_scopes"] = json!({(key): ["src/**"]});
+    let profile = profile(&f, &source);
+    let request = request(&f, source.clone());
+    let mut config = f.config.clone();
+    config.minimum_workflow = crate::config::WorkflowClass::Strict;
+    let mut unrelated = source.clone();
+    unrelated.tasks[0].title.push_str(" changed");
+    let unrelated = unrelated.validate(&config).unwrap();
+    let before = counts(&f);
+    assert!(
+        f.store()
+            .pipeline_accept_goal(&f.ingress, &request, &unrelated, &profile)
+            .is_err()
+    );
+    assert_eq!(counts(&f), before);
+
+    let validated = source.validate(&config).unwrap();
+    let mut store = f.store();
+    let response = store
+        .pipeline_accept_goal(&f.ingress, &request, &validated, &profile)
+        .unwrap();
+    let replay = store
+        .pipeline_accept_goal(&f.ingress, &request, &validated, &profile)
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(&response).unwrap(),
+        serde_json::to_value(replay).unwrap()
+    );
+    let ControlResponse::GoalAccepted { goal, .. } = response else {
+        panic!("expected Goal acceptance")
+    };
+    let task = store.tasks(f.project, Some(goal)).unwrap().remove(0);
+    assert_eq!(task.workflow, crate::config::WorkflowClass::Strict);
+    let (stored_key, scope): (String, String) = store.connection.query_row(
+        "SELECT plan_key,scope_json FROM pipeline_task_bindings WHERE goal_id=?1 AND task_id=?2",
+        params![goal.to_string(), task.id.to_string()],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).unwrap();
+    assert_eq!(stored_key, key);
+    assert_eq!(
+        serde_json::from_str::<Vec<String>>(&scope).unwrap(),
+        ["src/**"]
+    );
 }
 
 /// Control pin currency and pipeline configuration are checked independently of native agents.

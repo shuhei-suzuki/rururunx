@@ -177,7 +177,7 @@ CREATE TABLE goal_execution_profiles (
 CREATE TABLE pipeline_task_bindings (
  goal_id TEXT NOT NULL REFERENCES goal_execution_profiles(goal_id),
  task_id TEXT NOT NULL, project_id TEXT NOT NULL,
- plan_key TEXT NOT NULL COLLATE BINARY CHECK(length(plan_key)>0),
+ plan_key TEXT NOT NULL COLLATE BINARY CHECK(length(CAST(plan_key AS BLOB))>0),
  scope_json TEXT NOT NULL CHECK(json_valid(scope_json) AND json_type(scope_json) IS 'array'
    AND json_array_length(scope_json) BETWEEN 1 AND 64 AND length(CAST(scope_json AS BLOB))<=65536),
  accepted_epoch INTEGER NOT NULL CHECK(typeof(accepted_epoch)='integer' AND accepted_epoch>0),
@@ -204,6 +204,7 @@ CREATE TABLE pipeline_runs (
 );
 CREATE UNIQUE INDEX pipeline_run_per_task ON pipeline_runs(task_id) WHERE kind='task';
 CREATE UNIQUE INDEX pipeline_run_per_goal ON pipeline_runs(goal_id) WHERE kind='goal';
+CREATE INDEX pipeline_runs_by_goal_project ON pipeline_runs(goal_id,project_id);
 CREATE TRIGGER pipeline_runs_insert BEFORE INSERT ON pipeline_runs
 WHEN NEW.version<>1 OR NEW.state<>'running' OR NEW.round<>0 OR NEW.head_commit<>NEW.base_commit
 BEGIN SELECT RAISE(ABORT,'invalid pipeline run'); END;
@@ -441,6 +442,8 @@ D28 では、表名・全一意制約の衝突条件・epoch 列を 1 つの定�
 6. trigger（§2.3）は、API の検査が抜けたときの第 2 の層である。
 
 D28 の binding の書き手は、`pipeline_accept_goal` から呼ぶ `accept_runtime_goal_with_pipeline` の受入 tx 内 helper だけとする。製品の入口は認証済みのローカル control ingress であり、公開 Store API の `pipeline_accept_goal` を直接呼んでも §2.5 の Store の検査を迂回できない。helper は外部から key・Task ID の組合せを受け付ける更新 API にせず、検証済み plan から受入が生成した対応を受け取る。Task 挿入、`goal_authority`、profile、全 binding、受入 ack と監査イベントは 1 つの `BEGIN IMMEDIATE` で commit する。途中で 1 行でも失敗すれば全体を rollback する。既存の request ID の再送は保存した ack を返すだけで、binding を作り直したり補充したりしない。`managed_native` の受入は profile も binding も書かない。
+
+検証済み plan は workflow 補正前の plan の digest も保持する。Store は受理する request の plan と照合してから ack に進み、別の依頼に対して作った検証済み plan を受け付けない。plan key の非空判定は SQLite でも UTF-8 のバイト数で行い、BINARY 比較は維持する。
 
 API の一覧（B2 で作る。どれも spawn しない）: `pipeline_mode_inventory`（読み取り。epoch の前）、`pipeline_claim_run`、`pipeline_take_over`、`pipeline_begin_launch`（tx1）、`pipeline_record_running`（tx2）、`pipeline_record_launch_unknown`、`pipeline_record_exit`、`pipeline_finish_step`、`pipeline_record_limited`、`pipeline_record_commit`、`pipeline_adopt`、`pipeline_hold`、`pipeline_plan_next`、`pipeline_release_begin`、`pipeline_release_settle`、`pipeline_complete_goal`、`pipeline_cancel_run`、`pipeline_recover`、`pipeline_settle_limit_wait`（§2.6 の 4）、`pipeline_record_qualification`、読み取りの `pipeline_goal_view` / `pipeline_task_view`。step を launching / running から出す API（`pipeline_record_exit`・`pipeline_finish_step`・`pipeline_record_launch_unknown`・`pipeline_hold`・中断の記録など）は、その step が probe なら、同じ tx で上限待ちの記録を決着させる（§2.6）。
 
@@ -1444,6 +1447,10 @@ round の runtime 入口（`runtime/pipeline/rounds.rs:44,75` と、他の `roun
 
 再起動の引継ぎ・pause / resume・自動 retry・fix の round は binding とその digest を変更しない。`pipeline_recover --then retry` は、Task run について Store の IMMEDIATE tx 内で `recovery_rows` の直後、ack の INSERT・回復記録・新しい attempt の記録より前に同じ検査を行い、欠落・不一致なら `task_scope_unresolved` で拒否して held を維持する。既存の ack の再送は従来どおり先に返す。B9 でこの Store 検査を実装し、B10 の runtime 配線は作業領域の初期化前にも検査する。recover は key の再割当てや scope の拡大・補充を認めない。`--then abandon-run` の死亡確認と journal の決着は従来どおり行え、binding を変更せず履歴として残す。対応を証明できない Goal を実行したければ、新しい plan の受入からやり直す。
 
+共通の launch intent の tx でも Agent step の束縛を照合する。未解決なら同じ tx で未起動の hold を確定し、intent は書かない。round の文脈を読む Store が hold を commit した場合は型付きの理由を返し、launcher は古い cursor で再度書き込まない。
+
+Review、Confirm、Fix の retry は、前の試行の nonce を再利用せず、新しい nonce と prompt digest を ack 前に作る。Fix の入力は採用済みの前 step から再構成する。Review と Confirm では、preflight が示した run base と step base の diff を runtime が Git から tx の外で読み、Store に渡す。Store は前の試行の nonce で prompt digest が一致することを確かめてから、新しい nonce の prompt digest を保存する。diff 自体は保存しない。起動準備時にも同じ commit の diff から計算した prompt digest を照合する。retry の read-only preflight と commit はどちらも scope を検査する。
+
 検査は、死亡を確認した後、tick の中（guard を保持）で Task worktree に対して行う。
 
 - HEAD は Task branch への symbolic ref で、branch の ref == step_base（Agent が commit していない）。違えば rejected（`agent_commit`）。
@@ -1705,6 +1712,7 @@ blocking の指摘のうち、次をすべて満たすものだけを confirm �
 | 関数 | `set_runtime_goal_lifecycle` | `state/runtime/goals.rs:361-516`、`runtime/control.rs:710-733` | 機能 | 違うモードの resume の拒否。commit の後に StepCustody へ停止を通知する（行の更新はパイプラインの tx が行う） |
 | 型 | `GoalPlan.execution`（任意） | `runtime/goal.rs:57,166-235`、`runtime/control.rs:29-33,638` | 互換性（native で省略したときは従来どおり） | `#[serde(default)]`。cli_pipeline では §2.5 の execution 必須を適用する |
 | API | `ControlAction::PipelineRecover` / `ProjectAdmitTests` | `runtime/control.rs:24-139,752-768`、`main.rs:142,487` | 機能・認可（OS UID・epoch） | 追加する。既存の `TaskRetry` は Unavailable のまま |
+| 回復入力 | `PipelineRecoveryEvidence.agent_diff` と round context | `state/execution/pipeline.rs`、`state/execution/pipeline/rounds.rs`、`state/execution/pipeline/review.rs`、B10 の runtime recovery | 再試行・出力の秘匿 | Review と Confirm の raw diff は tx の外で取得し、前の `input_sha256` と照合する。新しい nonce の prompt digest だけを保存する。Fix は採用済みの前 step から入力を作る。 |
 | API（読み取り） | `GoalFacts`・`TaskFacts`・`UnavailableReason` | `runtime/control.rs:275-288,362-370,389-421`、`state/runtime/goals.rs:300-360,520-649`、`runtime/control/recorded.rs:60-77`、`runtime/control/read.rs`、`state/runtime/read.rs`（attention queue） | 互換性（任意フィールドと enum の値の追加） | §10。native の Goal の応答は変えない。CLI の表示（`main.rs` の status / tasks）に pipeline の欄を足す |
 | 関数 | `ManagedVerifier::admit_tests` | `execution/verification/mod.rs:226-247`、`state/execution/verification.rs:638,669-677` | 機能（初めて本番から呼ぶ） | `ProjectAdmitTests` から呼ぶ。1 Project に 1 プロファイルで不変（`state/execution/verification.sql:1-10`） |
 | 関数（再利用） | `hash`・`AdmittedProfile::validate` / `recheck` | `execution/verification/plan.rs:61,205-223` | なし（呼ぶだけ） | パイプラインの profile の読み戻しと、各 test の起動前に呼ぶ |

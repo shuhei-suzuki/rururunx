@@ -214,7 +214,9 @@ async fn f_k2e_runtime_rereads() {
         ("confirm_prepare", 2),
         ("confirm_launch", 1),
         ("confirm_launch", 2),
+        ("confirm_launch", 3),
         ("fix", 1),
+        ("fix", 3),
     ] {
         let h = Harness::new(2, entry == "fix").await;
         if entry == "decide" {
@@ -251,7 +253,108 @@ async fn f_k2e_runtime_rereads() {
         }
         assert_eq!(h.step().body["reason"], "task_scope_unresolved");
         assert_eq!(h.step().state, "held");
+        assert!(h.step().cookie.is_none() && h.step().body.get("intent").is_none());
         drop(failure);
+        h.close().await;
+    }
+}
+
+/// Retried Agent steps have fresh nonces and a prompt reconstructed before the ack.
+#[tokio::test]
+async fn f_k2e_recovery_rebuilds_agent_prompt() {
+    for kind in ["review", "confirm", "fix"] {
+        let h = Harness::new(2, kind == "fix").await;
+        match kind {
+            "review" => assert_eq!(h.test().await, RoundDecision::Review),
+            "confirm" => h.to_confirm().await,
+            _ => assert_eq!(h.test().await, RoundDecision::Fix),
+        }
+        let planned = h.step();
+        let cursor = h.f.cursor(&h.id);
+        let failure = ScopeFailure::new();
+        match kind {
+            "review" => assert!(
+                h.runtime
+                    .prepare_pipeline_review(cursor)
+                    .await
+                    .unwrap()
+                    .is_none()
+            ),
+            "confirm" => assert!(
+                h.runtime
+                    .prepare_pipeline_confirm(cursor)
+                    .await
+                    .unwrap()
+                    .is_none()
+            ),
+            _ => assert!(matches!(
+                h.runtime.launch_pipeline_fix(cursor).await.unwrap(),
+                LaunchResult::Held
+            )),
+        }
+        drop(failure);
+        assert_eq!(h.step().body["reason"], "task_scope_unresolved");
+        let request = recovery(&h.f, &h.id, "retry");
+        let mut evidence = recovery_evidence();
+        if kind != "fix" {
+            let run =
+                h.f.store()
+                    .pipeline_goal_view(h.f.goal)
+                    .unwrap()
+                    .runs
+                    .remove(0);
+            let project = h.f.store().project(h.f.project).unwrap().unwrap();
+            let git = crate::execution::pipeline::PipelineGit::new(&project.root).unwrap();
+            assert!(
+                h.f.store()
+                    .pipeline_recover(&h.f.owner, &h.f.ingress, &request, &evidence)
+                    .is_err()
+            );
+            assert_eq!(h.step().state, "held");
+            evidence.agent_diff = Some(b"different diff".to_vec());
+            assert_eq!(
+                h.f.store()
+                    .pipeline_recover(&h.f.owner, &h.f.ingress, &request, &evidence)
+                    .unwrap_err()
+                    .to_string(),
+                "pipeline retry diff differs from prior input"
+            );
+            assert_eq!(h.step().state, "held");
+            evidence.agent_diff = Some(
+                git.diff(&run.base_commit, &planned.step_base)
+                    .await
+                    .unwrap(),
+            );
+        }
+        h.f.store()
+            .pipeline_recover(&h.f.owner, &h.f.ingress, &request, &evidence)
+            .unwrap();
+        let retry = h.step();
+        let nonce = format!("{kind}_nonce");
+        assert_eq!(retry.attempt, planned.attempt + 1);
+        assert!(retry.body[&nonce].is_string());
+        assert_ne!(retry.body[&nonce], planned.body[&nonce]);
+        assert_ne!(retry.input_sha256, planned.input_sha256);
+        let cursor = h.f.cursor(&h.id);
+        match kind {
+            "review" => assert!(
+                h.runtime
+                    .prepare_pipeline_review(cursor)
+                    .await
+                    .unwrap()
+                    .is_some()
+            ),
+            "confirm" => assert!(
+                h.runtime
+                    .prepare_pipeline_confirm(cursor)
+                    .await
+                    .unwrap()
+                    .is_some()
+            ),
+            _ => {
+                h.f.store().pipeline_fix_input(&h.f.owner, &cursor).unwrap();
+            }
+        }
         h.close().await;
     }
 }

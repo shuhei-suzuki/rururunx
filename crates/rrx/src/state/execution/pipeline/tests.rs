@@ -749,6 +749,7 @@ fn recovery_evidence() -> PipelineRecoveryEvidence {
         workspace_verified: true,
         journal: None,
         body: json!({}),
+        agent_diff: None,
     }
 }
 

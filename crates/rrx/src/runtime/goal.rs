@@ -65,14 +65,17 @@ pub struct GoalPlan {
 pub struct ValidatedGoalPlan {
     plan: GoalPlan,
     definition_sha256: String,
+    source_sha256: [u8; 32],
 }
 impl ValidatedGoalPlan {
     #[cfg(all(test, target_os = "macos"))]
     pub(crate) fn store_test_plan(plan: GoalPlan) -> Self {
         let definition_sha256 = plan.definition.canonical_digest().expect("test definition");
+        let source_sha256 = Sha256::digest(serde_json::to_vec(&plan).expect("test plan")).into();
         Self {
             plan,
             definition_sha256,
+            source_sha256,
         }
     }
     pub fn plan(&self) -> &GoalPlan {
@@ -80,6 +83,15 @@ impl ValidatedGoalPlan {
     }
     pub fn definition_sha256(&self) -> &str {
         &self.definition_sha256
+    }
+    /// Match the request before workflow normalization.
+    pub(crate) fn verify_source(&self, source: &GoalPlan) -> Result<()> {
+        let actual: [u8; 32] = Sha256::digest(serde_json::to_vec(source)?).into();
+        ensure!(
+            actual == self.source_sha256,
+            "validated Goal plan differs from request"
+        );
+        Ok(())
     }
 }
 fn text(value: &str) -> Result<()> {
@@ -184,6 +196,7 @@ impl GoalPlan {
             self.dependencies.len() <= TaskDag::MAX_EDGES,
             "Goal dependency limit"
         );
+        let source_sha256 = Sha256::digest(serde_json::to_vec(&self)?).into();
         let mut keys = BTreeMap::new();
         let mut dag = TaskDag::default();
         for (index, task) in self.tasks.iter_mut().enumerate() {
@@ -254,6 +267,7 @@ impl GoalPlan {
         Ok(ValidatedGoalPlan {
             plan: self,
             definition_sha256,
+            source_sha256,
         })
     }
 }

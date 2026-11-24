@@ -3,7 +3,7 @@ use super::*;
 use crate::execution::{
     pipeline::{
         ReviewResult, ReviewSeverity, RoundDecision,
-        confirm::{ConfirmResult, FilteredReview, Label},
+        confirm::{self, ConfirmResult, FilteredReview, Label},
         review as wire,
         rounds::{self, FixInput},
     },
@@ -32,9 +32,17 @@ fn context(
     let (run, step) = cursor_rows(tx, owner, cursor, true)?;
     require_last_step(tx, &step)?;
     check_wait(tx, owner, cursor.wait_version)?;
+    ensure!(run.state == "running", "round_context_changed");
+    read_context(tx, run, step)
+}
+
+fn read_context(
+    tx: &Transaction<'_>,
+    run: PipelineRun,
+    step: PipelineStep,
+) -> Result<RoundContext> {
     ensure!(
-        run.state == "running"
-            && run.kind == "task"
+        run.kind == "task"
             && step.round == run.round
             && (step.step_base == run.head_commit
                 || (matches!(step.kind.as_str(), "implement" | "fix")
@@ -302,6 +310,90 @@ fn nonce_check(tx: &Transaction<'_>, step: &PipelineStep, key: &str) -> Result<(
     Ok(())
 }
 
+fn planned_fix_input(mut ctx: RoundContext) -> Result<FixInput> {
+    let source_seq = ctx.step.seq.checked_sub(1).context("fix_source_missing")?;
+    ctx.step = ctx
+        .history
+        .iter()
+        .find(|step| step.seq == source_seq && step.state == "adopted")
+        .context("fix_source_missing")?
+        .clone();
+    ensure!(
+        ctx.step.round + 1 == ctx.run.round,
+        "invalid pipeline round"
+    );
+    ctx.run.round = ctx.step.round;
+    round_fix_input(&ctx)
+}
+
+/// Rebuild request inputs from accepted state and pinned evidence before acknowledging a retry.
+pub(super) fn rebuild_agent_retry(
+    tx: &Transaction<'_>,
+    run: &PipelineRun,
+    prior: &PipelineStep,
+    next: &mut PipelineStep,
+    diff: Option<&[u8]>,
+) -> Result<()> {
+    let nonce_field = match next.kind.as_str() {
+        "review" => "review_nonce",
+        "confirm" => "confirm_nonce",
+        "fix" => "fix_nonce",
+        _ => return Ok(()),
+    };
+    ensure!(
+        run.kind == "task" && next.step_base == run.head_commit,
+        "round_context_changed"
+    );
+    let nonce = Uuid::new_v4().simple().to_string();
+    next.body[nonce_field] = json!(nonce);
+    nonce_check(tx, next, nonce_field)?;
+    let prompt = if next.kind == "fix" {
+        let input = planned_fix_input(read_context(tx, run.clone(), next.clone())?)?;
+        next.body["fix_input"] = serde_json::to_value(&input)?;
+        next.body["fix_input_sha256"] = json!(crate::execution::verification::hash(
+            &serde_json::to_vec(&input)?
+        ));
+        next.body["confirmed_ids"] = json!(input.confirmed_ids());
+        rounds::fix_prompt(&nonce, &input)?
+    } else {
+        let diff = diff.context("pipeline retry requires pinned Agent diff")?;
+        ensure!(diff.len() <= 512 * 1024, "diff_too_large");
+        if next.kind == "review" {
+            let (_, task, _) = super::review::review_context(tx, run)?;
+            verified_retry_prompt(prior, nonce_field, &nonce, |value| {
+                wire::review_prompt(value, &task, diff)
+            })?
+        } else {
+            let seq = next.seq.checked_sub(1).context("confirm_review_missing")?;
+            next.body["review_seq"] = json!(seq);
+            let ctx = read_context(tx, run.clone(), next.clone())?;
+            let (_, _, filtered) = source_review(&ctx)?;
+            verified_retry_prompt(prior, nonce_field, &nonce, |value| {
+                confirm::prompt(value, &filtered.blocking, diff)
+            })?
+        }
+    };
+    next.input_sha256 = crate::execution::verification::hash(&prompt);
+    Ok(())
+}
+
+fn verified_retry_prompt(
+    prior: &PipelineStep,
+    nonce_field: &str,
+    nonce: &str,
+    render: impl Fn(&str) -> Result<Vec<u8>>,
+) -> Result<Vec<u8>> {
+    let previous_nonce = prior.body[nonce_field]
+        .as_str()
+        .context("review_nonce_invalid")?;
+    let previous = render(previous_nonce)?;
+    ensure!(
+        crate::execution::verification::hash(&previous) == prior.input_sha256,
+        "pipeline retry diff differs from prior input"
+    );
+    render(nonce)
+}
+
 /// §7.2: a catalog that no longer verifies neither plans nor runs a test; the step is held.
 fn hold_profile_changed(
     tx: &Transaction<'_>,
@@ -349,6 +441,11 @@ fn hold_profile_changed(
     }
 }
 
+/// The Store has committed the hold already. Consumers must not reuse the old cursor.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct PipelineContextHold(pub &'static str);
+
 /// Every round boundary reads its context here: a catalog mismatch is held and committed
 /// in this transaction before the error returns, so nothing later runs or is adopted.
 fn checked_context<'c>(
@@ -361,12 +458,12 @@ fn checked_context<'c>(
         Err(error) if error.to_string() == "tests_profile_changed" => {
             hold_profile_changed(&tx, owner, cursor)?;
             tx.commit()?;
-            Err(error)
+            Err(PipelineContextHold("tests_profile_changed").into())
         }
         Err(error) if error.to_string() == "task_scope_unresolved" => {
             let reason = hold_scope_unresolved(&tx, owner, cursor)?;
             tx.commit()?;
-            bail!(reason)
+            Err(PipelineContextHold(reason).into())
         }
         Err(error) => Err(error),
     }
@@ -443,24 +540,13 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (tx, mut ctx) = checked_context(tx, owner, cursor)?;
+        let (tx, ctx) = checked_context(tx, owner, cursor)?;
         ensure!(
             ctx.step.kind == "fix" && ctx.step.state == "planned",
             "fix_context_changed"
         );
         let planned = ctx.step.clone();
-        ctx.step = ctx
-            .history
-            .iter()
-            .find(|s| s.seq + 1 == planned.seq && s.state == "adopted")
-            .context("fix_source_missing")?
-            .clone();
-        ensure!(
-            ctx.step.round + 1 == ctx.run.round,
-            "invalid pipeline round"
-        );
-        ctx.run.round = ctx.step.round;
-        let input = round_fix_input(&ctx)?;
+        let input = planned_fix_input(ctx)?;
         ensure!(
             planned.body["fix_input"] == serde_json::to_value(&input)?
                 && planned.body["fix_input_sha256"]

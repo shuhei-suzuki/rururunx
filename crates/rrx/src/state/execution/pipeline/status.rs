@@ -3,18 +3,25 @@ use super::*;
 use crate::runtime::control::{PipelineGoalStatus, PipelineWaitStatus, UnavailableReason};
 use std::collections::BTreeMap;
 
+pub(in crate::state) fn is_pipeline_goal(
+    tx: &Transaction<'_>,
+    project: ProjectId,
+    goal: GoalId,
+) -> Result<bool> {
+    Ok(tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM goal_execution_profiles WHERE goal_id=?1 AND project_id=?2)",
+        params![goal.to_string(), project.to_string()],
+        |row| row.get(0),
+    )?)
+}
+
 /// Called only inside the authenticated GoalStatus transaction after scope validation.
 pub(in crate::state) fn goal_status(
     tx: &Transaction<'_>,
     project: ProjectId,
     goal: GoalId,
 ) -> Result<Option<PipelineGoalStatus>> {
-    let accepted: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM goal_execution_profiles WHERE goal_id=?1 AND project_id=?2)",
-        params![goal.to_string(), project.to_string()],
-        |row| row.get(0),
-    )?;
-    if !accepted {
+    if !is_pipeline_goal(tx, project, goal)? {
         return Ok(None);
     }
     let mut query = tx.prepare(
@@ -33,7 +40,7 @@ pub(in crate::state) fn goal_status(
         "pipeline status contains invalid run state"
     );
     let pending_cleanup = tx.query_row(
-        "SELECT count(*) FROM pipeline_test_cleanup c JOIN pipeline_runs r ON r.id=c.run_id WHERE r.goal_id=?1 AND r.project_id=?2 AND c.state='pending'",
+        "SELECT count(*) FROM pipeline_test_cleanup WHERE state='pending' AND run_id IN (SELECT id FROM pipeline_runs WHERE goal_id=?1 AND project_id=?2)",
         params![goal.to_string(), project.to_string()],
         |row| row.get(0),
     )?;

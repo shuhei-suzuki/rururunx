@@ -3,7 +3,7 @@ use crate::{
     adapter::ProcessGroup,
     config::PipelineConfig,
     execution::RuntimeOwner,
-    state::pipeline::{PipelineCursor, PipelineExit, PipelineLaunch},
+    state::pipeline::{PipelineContextHold, PipelineCursor, PipelineExit, PipelineLaunch},
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::json;
@@ -200,6 +200,10 @@ impl StepLauncher {
                 })()
             };
             if let Err(error) = checked {
+                if error.downcast_ref::<PipelineContextHold>().is_some() {
+                    self.wake.notify_one();
+                    return Ok(LaunchResult::Held);
+                }
                 let mut store = self
                     .owner
                     .store

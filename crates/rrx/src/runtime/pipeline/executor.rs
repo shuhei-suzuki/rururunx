@@ -232,12 +232,14 @@ impl Runtime {
                 if error.to_string() == "pipeline_progress_write_failed" {
                     return Err(error);
                 }
+                let mut store = self
+                    .owner
+                    .store
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("state poisoned"))?;
+                store.pipeline_launch_snapshot(&self.owner, &cursor)?;
                 if let Some(evidence) = secret_evidence(&error) {
-                    self.owner
-                        .store
-                        .lock()
-                        .map_err(|_| anyhow::anyhow!("state poisoned"))?
-                        .pipeline_hold_secret(&self.owner, &cursor, &evidence)?;
+                    store.pipeline_hold_secret(&self.owner, &cursor, &evidence)?;
                     return Ok(false);
                 }
                 // Never copy tool output or a matching secret into the database.
@@ -262,11 +264,6 @@ impl Runtime {
                         .contains(&s.as_str())
                     })
                     .unwrap_or_else(|| "executor_validation_failed".into());
-                let mut store = self
-                    .owner
-                    .store
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("state poisoned"))?;
                 if step.state == "exited"
                     && [
                         "agent_commit",

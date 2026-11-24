@@ -2,6 +2,36 @@
 use super::*;
 use crate::execution::pipeline::{ReviewResult, ReviewSeverity};
 
+pub(super) fn review_context(
+    tx: &Transaction<'_>,
+    run: &PipelineRun,
+) -> Result<(Project, Value, ReviewSeverity)> {
+    let scopes = executor_scopes(tx, run)?;
+    let project: Project =
+        read_tx(tx, "projects", &run.project_id.to_string())?.context("review Project missing")?;
+    let task: Task = read_tx(
+        tx,
+        "tasks",
+        &run.task_id.context("review Task missing")?.to_string(),
+    )?
+    .context("review Task missing")?;
+    ensure!(
+        task.project_id == run.project_id && task.goal_id == run.goal_id,
+        "review Task scope changed"
+    );
+    let policy: String = tx.query_row(
+        "SELECT body FROM goal_execution_profiles WHERE goal_id=?1",
+        [run.goal_id.to_string()],
+        |r| r.get(0),
+    )?;
+    let policy: Value = serde_json::from_str(&policy)?;
+    let threshold: ReviewSeverity = serde_json::from_value(policy["blocking_severity"].clone())
+        .context("review policy missing")?;
+    let data =
+        json!({"title":task.title,"acceptance_criteria":task.acceptance_criteria,"scope":scopes});
+    Ok((project, data, threshold))
+}
+
 impl Store {
     pub(crate) fn pipeline_review_context(
         &mut self,
@@ -19,30 +49,9 @@ impl Store {
                 && step.step_base == run.head_commit,
             "review_context_changed"
         );
-        let scopes = executor_scopes(&tx, &run)?;
-        let project: Project = read_tx(&tx, "projects", &run.project_id.to_string())?
-            .context("review Project missing")?;
-        let task: Task = read_tx(
-            &tx,
-            "tasks",
-            &run.task_id.context("review Task missing")?.to_string(),
-        )?
-        .context("review Task missing")?;
-        ensure!(
-            task.project_id == run.project_id && task.goal_id == run.goal_id,
-            "review Task scope changed"
-        );
-        let policy: String = tx.query_row(
-            "SELECT body FROM goal_execution_profiles WHERE goal_id=?1",
-            [run.goal_id.to_string()],
-            |r| r.get(0),
-        )?;
-        let policy: Value = serde_json::from_str(&policy)?;
-        let threshold: ReviewSeverity = serde_json::from_value(policy["blocking_severity"].clone())
-            .context("review policy missing")?;
-        let data = json!({"title":task.title,"acceptance_criteria":task.acceptance_criteria,"scope":scopes});
+        let context = review_context(&tx, &run)?;
         tx.commit()?;
-        Ok((project, data, threshold))
+        Ok(context)
     }
 
     pub(crate) fn pipeline_review_nonce_check(

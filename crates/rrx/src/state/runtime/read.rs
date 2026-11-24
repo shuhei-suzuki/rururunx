@@ -949,25 +949,32 @@ fn goal_operations(
         goal.state,
         GoalState::Paused | GoalState::Blocked | GoalState::WaitingHuman
     ) {
-        let saved_policy: String = tx.query_row(
-            "SELECT policy_sha256 FROM goal_authority WHERE goal_id=?1 AND project_id=?2",
-            params![goal.id.to_string(), project.id.to_string()],
-            |r| r.get(0),
-        )?;
-        let held = OperationAvailability::Unavailable {
-            reason: UnavailableReason::GoalResumeHeld,
-        };
-        let availability = if resume.stopping || saved_policy != resume.policy_sha256 {
-            held
-        } else if preparation_history(tx, project.id, goal.id)? > 0 {
-            OperationAvailability::Unavailable {
-                reason: UnavailableReason::FreshBootstrapRecoveryUnavailable,
-            }
-        } else if project.state != ProjectState::Registered {
-            held
-        } else {
-            OperationAvailability::Available
-        };
+        let availability =
+            if crate::state::pipeline::status::is_pipeline_goal(tx, project.id, goal.id)? {
+                OperationAvailability::Unavailable {
+                    reason: UnavailableReason::ExecutionModeMismatch,
+                }
+            } else {
+                let saved_policy: String = tx.query_row(
+                    "SELECT policy_sha256 FROM goal_authority WHERE goal_id=?1 AND project_id=?2",
+                    params![goal.id.to_string(), project.id.to_string()],
+                    |r| r.get(0),
+                )?;
+                let held = OperationAvailability::Unavailable {
+                    reason: UnavailableReason::GoalResumeHeld,
+                };
+                if resume.stopping || saved_policy != resume.policy_sha256 {
+                    held
+                } else if preparation_history(tx, project.id, goal.id)? > 0 {
+                    OperationAvailability::Unavailable {
+                        reason: UnavailableReason::FreshBootstrapRecoveryUnavailable,
+                    }
+                } else if project.state != ProjectState::Registered {
+                    held
+                } else {
+                    OperationAvailability::Available
+                }
+            };
         operations.push(operation(AttentionOperationKind::GoalResume, availability));
     }
     Ok(operations)

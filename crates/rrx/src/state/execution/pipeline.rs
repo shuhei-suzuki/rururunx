@@ -10,7 +10,7 @@ mod review;
 mod rounds;
 pub(in crate::state) mod status;
 pub(crate) use rounds::source_review as round_source_review;
-pub(crate) use rounds::{RoundContext, round_action, round_fix_input};
+pub(crate) use rounds::{PipelineContextHold, RoundContext, round_action, round_fix_input};
 
 const PIPELINE_TABLE_SPECS: &[(&str, &str, Option<&str>)] = &[
     (
@@ -1859,6 +1859,10 @@ pub struct PipelineRecoveryEvidence {
     pub workspace_verified: bool,
     pub journal: Option<PipelineRecoveryJournal>,
     pub body: Value,
+    /// Diff from the retained base to step base, collected by the runtime before the Store tx.
+    /// Used for prompt construction only and excluded from recovery receipts.
+    #[serde(skip)]
+    pub agent_diff: Option<Vec<u8>>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PipelineRecoveryJournal {
@@ -1946,6 +1950,9 @@ fn recovery_rows(
     ensure!(!later, "pipeline recovery target is not last step");
     if retry {
         ensure!(step.attempt < 16, "pipeline attempts exhausted");
+        if run.kind == "task" {
+            executor_scopes(tx, &run)?;
+        }
     }
     let journal=tx.query_row(&format!("SELECT {JOURNAL_COLUMNS} FROM pipeline_ref_journal WHERE (run_id=?1 OR (goal_id=?2 AND kind='goal_create')) AND state IN ('pending','held')"),params![run.id,run.goal_id.to_string()],journal_row).optional()?;
     ensure!(
@@ -2001,9 +2008,6 @@ impl Store {
             return Ok(response);
         }
         let (mut run, mut step, journal) = recovery_rows(&tx, owner, request)?;
-        if request.then_action == "retry" && run.kind == "task" {
-            executor_scopes(&tx, &run)?;
-        }
         if step.cookie.is_some() {
             ensure!(
                 evidence.discovery_complete && evidence.matching_processes == 0,
@@ -2021,6 +2025,28 @@ impl Store {
                 crate::execution::pipeline::tests_runner::selected(&profile, &step)?;
             }
         }
+        let next = if retry {
+            let mut next = step.clone();
+            next.attempt += 1;
+            next.version = 0;
+            next.state = "planned".into();
+            next.cookie = None;
+            next.pid = None;
+            next.birth = None;
+            next.result_commit = None;
+            next.result_tree = None;
+            next.body = json!({"recovery":request.request_id,"command_id":step.body.get("command_id"),"command_index":step.body.get("command_index")});
+            rounds::rebuild_agent_retry(
+                &tx,
+                &run,
+                &step,
+                &mut next,
+                evidence.agent_diff.as_deref(),
+            )?;
+            Some(next)
+        } else {
+            None
+        };
         let mut settled = None;
         let release_applied = if !retry {
             match (journal, evidence.journal.as_ref()) {
@@ -2089,17 +2115,7 @@ impl Store {
         run.state = state.into();
         run.body["held"] = Value::Null;
         write_run(&tx, owner, &run)?;
-        if retry {
-            let mut next = step.clone();
-            next.attempt += 1;
-            next.version = 0;
-            next.state = "planned".into();
-            next.cookie = None;
-            next.pid = None;
-            next.birth = None;
-            next.result_commit = None;
-            next.result_tree = None;
-            next.body = json!({"recovery":request.request_id,"command_id":step.body.get("command_id"),"command_index":step.body.get("command_index")});
+        if let Some(next) = next {
             insert_step(&tx, owner, &next)?;
         }
         append_event(
@@ -2331,12 +2347,19 @@ impl Store {
             return Ok(PipelineLaunch::Held);
         }
         let internal = matches!(step.kind.as_str(), "prepare" | "release");
-        if !native_exhaustion(&tx)?.is_empty() {
+        let hold_reason = if !native_exhaustion(&tx)?.is_empty() {
+            Some("native_quota_exhausted")
+        } else if step.provider.is_some() && executor_scopes(&tx, &run).is_err() {
+            Some("task_scope_unresolved")
+        } else {
+            None
+        };
+        if let Some(reason) = hold_reason {
             step.state = "held".into();
             step.body["death_confirmed"] = json!(true);
-            step.body["reason"] = json!("native_quota_exhausted");
+            step.body["reason"] = json!(reason);
             write_step(&tx, owner, &step)?;
-            held(&tx, owner, &mut run, &step, "native_quota_exhausted")?;
+            held(&tx, owner, &mut run, &step, reason)?;
             tx.commit()?;
             return Ok(PipelineLaunch::Held);
         }

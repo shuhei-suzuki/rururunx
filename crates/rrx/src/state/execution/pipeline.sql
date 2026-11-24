@@ -14,7 +14,7 @@ CREATE TABLE goal_execution_profiles (
 CREATE TABLE pipeline_task_bindings (
  goal_id TEXT NOT NULL REFERENCES goal_execution_profiles(goal_id),
  task_id TEXT NOT NULL, project_id TEXT NOT NULL,
- plan_key TEXT NOT NULL COLLATE BINARY CHECK(length(plan_key)>0),
+ plan_key TEXT NOT NULL COLLATE BINARY CHECK(length(CAST(plan_key AS BLOB))>0),
  scope_json TEXT NOT NULL CHECK(json_valid(scope_json) AND json_type(scope_json) IS 'array'
    AND json_array_length(scope_json) BETWEEN 1 AND 64 AND length(CAST(scope_json AS BLOB))<=65536),
  accepted_epoch INTEGER NOT NULL CHECK(typeof(accepted_epoch)='integer' AND accepted_epoch>0),
@@ -48,6 +48,7 @@ CREATE TABLE pipeline_runs (
 );
 CREATE UNIQUE INDEX pipeline_run_per_task ON pipeline_runs(task_id) WHERE kind='task';
 CREATE UNIQUE INDEX pipeline_run_per_goal ON pipeline_runs(goal_id) WHERE kind='goal';
+CREATE INDEX pipeline_runs_by_goal_project ON pipeline_runs(goal_id,project_id);
 CREATE TRIGGER pipeline_runs_insert BEFORE INSERT ON pipeline_runs
 WHEN NEW.version<>1 OR NEW.state<>'running' OR NEW.round<>0 OR NEW.head_commit<>NEW.base_commit
 BEGIN SELECT RAISE(ABORT,'invalid pipeline run'); END;
