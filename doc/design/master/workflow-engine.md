@@ -327,7 +327,11 @@ normalized to `request_changes`. Schema failures reject the step; envelope/model
 mismatches, snapshot drift and detected secrets hold it with fixed reasons. Secret
 receipts contain only a pattern ID and an offset digest. This adoption records a
 review result. Explicit round entry points filter it and plan confirmation, repairs,
-or a release step; release execution and automatic scheduling are separate.
+or a release step. Release intent requires a current planned step and a fresh
+release decision from the preceding adopted review or confirmation and the
+pinned tests at the same head and round. The Store writes the decision
+reference and pending journal in one transaction. Release ref updates and
+automatic scheduling are separate.
 Verdict evidence carries its source result SHA-256, which the Store compares with the
 stdout receipt. Raw Unicode escapes are scanned before strict decoding can reject a
 frame; secret receipts survive a death-unconfirmed hold. A stream scanner failure

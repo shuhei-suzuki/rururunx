@@ -530,10 +530,7 @@ async fn b2_fix1_journal_ref_scope() {
     let mut j = release_journal(&f, &id);
     j.ref_name = "refs/heads/main".into();
     let c = f.cursor(&id);
-    let error = f
-        .store()
-        .pipeline_release_begin(&f.owner, &c, &j, &json!({}))
-        .unwrap_err();
+    let error = f.seed_release_begin(&c, &j).unwrap_err();
     assert_eq!(error.to_string(), "pipeline journal ref mismatch");
     let store = f.store();
     let changes = vec![

@@ -1256,40 +1256,64 @@ impl Store {
     }
 }
 
+fn release_start_rows(
+    tx: &Transaction<'_>,
+    owner: &RuntimeOwner,
+    cursor: &PipelineCursor,
+) -> Result<(PipelineRun, PipelineStep)> {
+    pipeline_owner_current(tx, owner)?;
+    let (run, step) = cursor_rows(tx, owner, cursor, true)?;
+    require_last_step(tx, &step)?;
+    ensure!(
+        run.kind == "task"
+            && run.state == "running"
+            && step.kind == "release"
+            && step.state == "planned"
+            && step.round == run.round
+            && step.step_base == run.head_commit,
+        "pipeline release state changed"
+    );
+    Ok((run, step))
+}
+
+fn write_release_intent(
+    tx: &Transaction<'_>,
+    owner: &RuntimeOwner,
+    run: &PipelineRun,
+    mut step: PipelineStep,
+    journal: &PipelineJournal,
+    approval: Value,
+) -> Result<()> {
+    ensure!(
+        journal.kind == "task_release"
+            && journal.run_id.as_deref() == Some(&run.id)
+            && journal.goal_id == run.goal_id
+            && journal.project_id == run.project_id
+            && journal.old_commit == run.base_commit
+            && journal.new_commit == run.head_commit,
+        "pipeline release journal mismatch"
+    );
+    insert_journal(tx, owner, journal)?;
+    step.state = "running".into();
+    step.body["approval"] = approval;
+    write_step(tx, owner, &step)
+}
+
 impl Store {
+    /// Binds the release journal to a fresh decision over the last adopted round.
     pub fn pipeline_release_begin(
         &mut self,
         owner: &RuntimeOwner,
         cursor: &PipelineCursor,
         journal: &PipelineJournal,
-        approval: &Value,
     ) -> Result<()> {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        pipeline_owner_current(&tx, owner)?;
-        let (run, mut step) = cursor_rows(&tx, owner, cursor, true)?;
-        ensure!(
-            run.kind == "task"
-                && run.state == "running"
-                && step.kind == "release"
-                && step.state == "planned",
-            "pipeline release state changed"
-        );
-        ensure!(
-            journal.kind == "task_release"
-                && journal.run_id.as_deref() == Some(&run.id)
-                && journal.goal_id == run.goal_id
-                && journal.project_id == run.project_id
-                && journal.old_commit == run.base_commit
-                && journal.new_commit == run.head_commit,
-            "pipeline release journal mismatch"
-        );
-        ensure!(approval.is_object(), "pipeline approval evidence missing");
-        insert_journal(&tx, owner, journal)?;
-        step.state = "running".into();
-        step.body["approval"] = approval.clone();
-        write_step(&tx, owner, &step)?;
+        let (run, step) = release_start_rows(&tx, owner, cursor)?;
+        pipeline_startup_current(&tx, owner)?;
+        let approval = rounds::release_approval(&tx, &run, &step)?;
+        write_release_intent(&tx, owner, &run, step, journal, approval)?;
         tx.commit()?;
         Ok(())
     }
@@ -2417,12 +2441,13 @@ impl Store {
             run.state == "running" && step.state == "planned",
             "pipeline launch state changed"
         );
+        ensure!(step.kind != "release", "pipeline_release_intent_required");
         let wait = check_wait(&tx, owner, cursor.wait_version)?;
         if step.kind == "test" && check_test_profile(&tx, owner, &mut run, &mut step)?.is_none() {
             tx.commit()?;
             return Ok(PipelineLaunch::Held);
         }
-        let internal = matches!(step.kind.as_str(), "prepare" | "release");
+        let internal = step.kind == "prepare";
         let hold_reason = if !native_exhaustion(&tx)?.is_empty() {
             Some("native_quota_exhausted")
         } else if step.provider.is_some() && executor_scopes(&tx, &run).is_err() {

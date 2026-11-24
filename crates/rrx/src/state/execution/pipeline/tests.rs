@@ -760,6 +760,17 @@ impl Fixture {
             .pipeline_seed_step(&self.owner, &cursor, next)
             .unwrap();
     }
+    /// Sets up journal lifecycle tests without running a review round.
+    fn seed_release_begin(&self, cursor: &PipelineCursor, journal: &PipelineJournal) -> Result<()> {
+        let mut store = self.store();
+        let tx = store
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (run, step) = release_start_rows(&tx, &self.owner, cursor)?;
+        write_release_intent(&tx, &self.owner, &run, step, journal, json!({}))?;
+        tx.commit()?;
+        Ok(())
+    }
     /// Applies the decision's adoption to the staged last step for later-boundary tests.
     fn adopt_staged(&self, id: &str) {
         let store = self.store();
@@ -894,14 +905,41 @@ fn complete_task(f: &Fixture) -> String {
     f.seed_next(&id, &planned(&id, 2, 1, "release"));
     let journal = release_journal(f, &id);
     let cursor = f.cursor(&id);
-    f.store()
-        .pipeline_release_begin(&f.owner, &cursor, &journal, &json!({"approved":true}))
-        .unwrap();
+    f.seed_release_begin(&cursor, &journal).unwrap();
     let cursor = f.cursor(&id);
     f.store()
         .pipeline_release_settle(&f.owner, &cursor, &journal.id, 1, &journal.new_commit)
         .unwrap();
     id
+}
+
+/// A planned release without an approved round cannot create a journal.
+#[tokio::test]
+#[cfg(target_os = "macos")]
+async fn release_intent_requires_round_approval() {
+    let (_owner_dir, f) = fixture_with_modeled_qualification(None).await;
+    let id = f.claim();
+    f.advance_prepare(&id);
+    f.seed_next(&id, &planned(&id, 2, 1, "release"));
+    let cursor = f.cursor(&id);
+    let journal = release_journal(&f, &id);
+    let mut store = f.store();
+    let before = store.pipeline_goal_view(f.goal).unwrap();
+    assert!(
+        store
+            .pipeline_release_begin(&f.owner, &cursor, &journal)
+            .is_err(),
+        "release without review must refuse a journal"
+    );
+    assert!(
+        store
+            .pipeline_begin_launch(&f.owner, &cursor, None, None, &json!({}))
+            .is_err(),
+        "generic launch must refuse the release step"
+    );
+    let after = store.pipeline_goal_view(f.goal).unwrap();
+    assert_eq!(after.steps, before.steps);
+    assert_eq!(after.journals, before.journals);
 }
 #[cfg(target_os = "macos")]
 fn goal_check_run(f: &Fixture) -> PipelineRun {
@@ -1836,9 +1874,7 @@ async fn b2_abandon_requires_closed_journal() {
     f.seed_next(&id, &planned(&id, 2, 1, "release"));
     let journal = release_journal(&f, &id);
     let cursor = f.cursor(&id);
-    f.store()
-        .pipeline_release_begin(&f.owner, &cursor, &journal, &json!({"approved":true}))
-        .unwrap();
+    f.seed_release_begin(&cursor, &journal).unwrap();
     let mut store = f.store();
     let tx = store.connection.transaction().unwrap();
     let mut step = read_step(&tx, &id, 2, 1).unwrap();
@@ -1991,9 +2027,7 @@ fn held_release(f: &Fixture) -> (String, PipelineJournal) {
     let mut j = release_journal(f, &id);
     j.new_commit = "b".repeat(40);
     let cursor = f.cursor(&id);
-    f.store()
-        .pipeline_release_begin(&f.owner, &cursor, &j, &json!({"approved":true}))
-        .unwrap();
+    f.seed_release_begin(&cursor, &j).unwrap();
     let cursor = f.cursor(&id);
     f.store()
         .pipeline_hold(&f.owner, &cursor, "release_held", None)

@@ -264,6 +264,36 @@ pub(crate) fn round_action(ctx: &RoundContext) -> Result<RoundDecision> {
     )
 }
 
+pub(super) fn release_approval(
+    tx: &Transaction<'_>,
+    run: &PipelineRun,
+    release: &PipelineStep,
+) -> Result<Value> {
+    let decision = tx
+        .query_row(
+            &format!(
+                "SELECT {STEP_COLUMNS} FROM pipeline_steps
+             WHERE run_id=?1 AND seq=?2 AND state='adopted' AND kind IN ('review','confirm')"
+            ),
+            params![run.id, release.seq - 1],
+            step_row,
+        )
+        .optional()?
+        .context("pipeline release decision missing")?;
+    certifying_exit(&decision)?;
+    let ctx = read_context(tx, run.clone(), decision)?;
+    ensure!(
+        round_action(&ctx)? == RoundDecision::Release,
+        "pipeline release decision refused"
+    );
+    Ok(json!({
+        "seq": ctx.step.seq,
+        "attempt": ctx.step.attempt,
+        "round": ctx.run.round,
+        "head_commit": ctx.run.head_commit,
+    }))
+}
+
 pub(crate) fn round_fix_input(ctx: &RoundContext) -> Result<FixInput> {
     ensure!(
         round_action(ctx)? == RoundDecision::Fix,

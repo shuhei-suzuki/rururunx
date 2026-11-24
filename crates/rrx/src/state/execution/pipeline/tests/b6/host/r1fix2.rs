@@ -157,9 +157,7 @@ pub(super) async fn goal_commands(ids: &[&str]) -> (Fixture, Arc<Runtime>, Strin
     journal.old_commit = run.head_commit.clone();
     journal.new_commit = run.head_commit.clone();
     let cursor = f.cursor(&id);
-    f.store()
-        .pipeline_release_begin(&f.owner, &cursor, &journal, &json!({"approved":true}))
-        .unwrap();
+    f.seed_release_begin(&cursor, &journal).unwrap();
     let cursor = f.cursor(&id);
     f.store()
         .pipeline_release_settle(&f.owner, &cursor, &journal.id, 1, &journal.new_commit)

@@ -46,9 +46,7 @@ async fn b6_f5_cleanup_never_holds() {
     journal.old_commit = run.head_commit.clone();
     journal.new_commit = run.head_commit;
     let cursor = f.cursor(&id);
-    f.store()
-        .pipeline_release_begin(&f.owner, &cursor, &journal, &json!({"approved":true}))
-        .unwrap();
+    f.seed_release_begin(&cursor, &journal).unwrap();
     let cursor = f.cursor(&id);
     f.store()
         .pipeline_release_settle(&f.owner, &cursor, &journal.id, 1, &journal.new_commit)

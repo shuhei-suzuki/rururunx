@@ -1002,6 +1002,89 @@ fn store_exited(f: &Fixture, kind: &str) -> String {
     id
 }
 
+/// A release intent records the adopted round decision and exact run head with its journal.
+#[tokio::test]
+async fn release_intent_records_pinned_round() {
+    let (_owner_dir, f) = fixture_with_modeled_qualification(None).await;
+    let id = store_exited(&f, "test");
+    let cursor = f.cursor(&id);
+    {
+        let mut store = f.store();
+        store
+            .pipeline_stage_round_result(
+                &f.owner,
+                &cursor,
+                &json!({"command_id":"test","result":"pass"}),
+            )
+            .unwrap();
+    }
+    let cursor = f.cursor(&id);
+    let review = planned(&id, 3, 1, "review");
+    let release = planned(&id, 4, 1, "release");
+    {
+        let mut store = f.store();
+        assert_eq!(
+            store
+                .pipeline_apply_round(&f.owner, &cursor, Some(&review))
+                .unwrap(),
+            RoundDecision::Review
+        );
+    }
+    let mut cursor = f.cursor(&id);
+    {
+        let mut store = f.store();
+        store
+            .pipeline_begin_launch(
+                &f.owner,
+                &cursor,
+                Some("0123456789abcdef"),
+                Some(&rrx_process_tracker::launch_mark().unwrap()),
+                &json!({}),
+            )
+            .unwrap();
+        cursor.step_version += 1;
+        store
+            .pipeline_record_exit(
+                &f.owner,
+                &cursor,
+                &death(),
+                Some("success"),
+                &passing_exit(),
+            )
+            .unwrap();
+        cursor.step_version += 1;
+        let mut receipt = read_step(&store.connection, &id, cursor.seq, cursor.attempt).unwrap();
+        // Model the already validated Reviewer output. The decision and intent use the real Store.
+        receipt.body["round_result_validated"] = json!(true);
+        receipt.body["adoption"] = json!({"verdict":{"schema":"rrx.review.v1","verdict":"approve","summary":"fixture","findings":[]}});
+        receipt.body["filtering"] = json!({"blocking":[],"invalid":[],"non_blocking":[]});
+        raw_step(&store, &receipt, f.owner.epoch, "exited").unwrap();
+        cursor.step_version += 1;
+        assert_eq!(
+            store
+                .pipeline_apply_round(&f.owner, &cursor, Some(&release))
+                .unwrap(),
+            RoundDecision::Release
+        );
+    }
+    let cursor = f.cursor(&id);
+    let journal = release_journal(&f, &id);
+    let mut store = f.store();
+    store
+        .pipeline_release_begin(&f.owner, &cursor, &journal)
+        .unwrap();
+    let view = store.pipeline_goal_view(f.goal).unwrap();
+    let started = view.steps.last().unwrap();
+    assert_eq!(started.state, "running");
+    assert_eq!(started.body["approval"]["seq"], review.seq);
+    assert_eq!(started.body["approval"]["head_commit"], journal.new_commit);
+    assert!(
+        view.journals
+            .iter()
+            .any(|entry| entry.id == journal.id && entry.state == "pending")
+    );
+}
+
 /// Task-run test, review and confirmation results cannot be adopted without a decision.
 #[tokio::test]
 async fn b8_r1_round_adoption_refused() {
