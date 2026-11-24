@@ -1395,47 +1395,87 @@ async fn b2_wait_probe_success_clears() {
         "clear"
     );
 }
-/// A probe with an unclassified failure extends rather than clears the wait.
+/// A limited retry must keep its base and a probe without final output extends the wait.
 #[tokio::test]
 #[cfg(target_os = "macos")]
 async fn b2_wait_probe_other_extends() {
-    let f = fixture().await;
-    let id = f.claim();
-    f.process_step(&id, "implement");
-    {
-        let mut store = f.store();
-        let tx = store.connection.transaction().unwrap();
-        write_wait(&tx, &f.owner, &initial_wait(&f.owner)).unwrap();
-        tx.commit().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let owner = RuntimeOwner::open_mode(
+        &dir.path().join("state/state.db"),
+        crate::config::ExecutionMode::CliPipeline,
+    )
+    .unwrap();
+    // Model an already qualified epoch in this test's isolated Store.
+    for subject in ["platform", "mode_quiescence", "codex", "claude"] {
+        owner.store.lock().unwrap().connection.execute(
+            "INSERT INTO pipeline_qualifications(owner_epoch,subject,state,body) VALUES(?1,?2,'qualified','{}')",
+            params![owner.epoch, subject],
+        ).unwrap();
     }
+    let f = fixture_with_owner(true, Some(owner)).await;
+    let id = f.claim();
+    f.launching(&id, "implement");
     let cursor = f.cursor(&id);
     f.store()
-        .pipeline_begin_launch(
-            &f.owner,
-            &cursor,
-            Some("0123456789abcdef"),
-            Some(&rrx_process_tracker::launch_mark().unwrap()),
-            &json!({}),
-        )
+        .pipeline_record_exit(&f.owner, &cursor, &death(), Some("limit"), &json!({}))
         .unwrap();
     let cursor = f.cursor(&id);
     f.store()
-        .pipeline_record_exit(
-            &f.owner,
-            &cursor,
-            &death(),
-            Some("other"),
-            &json!({"exit_code":1}),
-        )
+        .pipeline_record_limited(&f.owner, &cursor)
         .unwrap();
-    let wait = f
-        .store()
-        .pipeline_mode_inventory()
-        .unwrap()
-        .provider_wait
+
+    let view = f.store().pipeline_task_view(f.goal, f.task).unwrap();
+    let wait = view.provider_wait.unwrap();
+    let previous = view.steps.last().unwrap();
+    let mut retry = planned(&id, 2, 2, "implement");
+    retry.step_base = "b".repeat(40);
+    let cursor = f.cursor(&id);
+    assert_eq!(
+        f.store()
+            .pipeline_plan_next(&f.owner, &cursor, &retry, true)
+            .unwrap_err()
+            .to_string(),
+        "invalid pipeline retry attempt"
+    );
+    retry.step_base.clone_from(&previous.step_base);
+    f.store()
+        .pipeline_plan_next(&f.owner, &cursor, &retry, true)
         .unwrap();
-    assert_eq!(wait.state, "waiting");
-    assert_eq!(wait.backoff_ms, 240000);
+
+    with_pipeline_clock(wait.not_before, || {
+        let cursor = f.cursor(&id);
+        assert_eq!(
+            f.store()
+                .pipeline_begin_launch(
+                    &f.owner,
+                    &cursor,
+                    Some("abcdef0123456789"),
+                    Some(&rrx_process_tracker::launch_mark().unwrap()),
+                    &json!({}),
+                )
+                .unwrap(),
+            PipelineLaunch::Started
+        );
+        let cursor = f.cursor(&id);
+        f.store()
+            .pipeline_finish_step(
+                &f.owner,
+                &cursor,
+                &death(),
+                PipelineExit {
+                    outcome: Some("other"),
+                    evidence: &json!({"exit_code":0,"issue":"last_output_invalid"}),
+                    issue: Some("last_output_invalid"),
+                },
+            )
+            .unwrap();
+    });
+    let view = f.store().pipeline_task_view(f.goal, f.task).unwrap();
+    let after = view.provider_wait.unwrap();
+    assert_eq!(after.state, "waiting");
+    assert_eq!(after.not_before, wait.not_before + wait.backoff_ms);
+    assert_eq!(after.backoff_ms, wait.backoff_ms * 2);
+    assert_eq!(view.steps.last().unwrap().state, "rejected");
 }
 /// An unresolved probe cannot be cleared before its recorded successful exit.
 #[tokio::test]
