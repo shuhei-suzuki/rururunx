@@ -226,14 +226,45 @@ pub(super) async fn confirm_death(
         );
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
+    #[cfg(test)]
+    let ancestry_reported = std::env::var_os("RRX_TEST_D20_ANCESTRY")
+        .is_some_and(|value| value == "1")
+        .then(|| std::sync::atomic::AtomicBool::new(false));
     let discovery_attempts = discover_death(deadline, || {
         let cookie = Arc::clone(&cookie);
         let launch = launch.clone();
+        #[cfg(test)]
+        let ancestry_reported = ancestry_reported.as_ref();
         async move {
+            #[cfg(test)]
+            let (mark, source) = match launch.leader_birth {
+                Some(birth) => (birth, "leader_birth"),
+                None => (launch.wall, "launch_wall"),
+            };
             let discovery = tokio::task::spawn_blocking(move || {
                 rrx_process_tracker::discover_launched(&cookie, Default::default(), &launch)
             })
             .await??;
+            #[cfg(test)]
+            if discovery.coverage.ancestry_unconfirmed > 0
+                && ancestry_reported.is_some_and(|reported| {
+                    !reported.swap(true, std::sync::atomic::Ordering::Relaxed)
+                })
+            {
+                let sampled = discovery.unconfirmed.len();
+                let before = discovery
+                    .unconfirmed
+                    .iter()
+                    .filter(|item| item.birth < mark)
+                    .count();
+                eprintln!(
+                    "D20 ancestry sample: mark={source} total={} sampled={} before_mark={} at_or_after_mark={}",
+                    discovery.coverage.ancestry_unconfirmed,
+                    sampled,
+                    before,
+                    sampled - before,
+                );
+            }
             Ok(discovery.into())
         }
     })
