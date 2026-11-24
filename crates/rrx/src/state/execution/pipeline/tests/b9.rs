@@ -49,10 +49,9 @@ async fn b9_goal_status_reports_pipeline_hold() {
         "local-other".into(),
         "main".into(),
     );
-    let mut store = f.store();
-    store.put_project(&mut other).unwrap();
+    f.store().put_project(&mut other).unwrap();
     assert!(
-        store
+        f.store()
             .runtime_goal_facts(&f.ingress, other.id, f.goal, None)
             .is_err()
     );
@@ -67,7 +66,7 @@ async fn b9_goal_status_reports_pipeline_hold() {
         },
         ..f.accepted.clone()
     };
-    store
+    f.store()
         .set_runtime_goal_lifecycle(&f.ingress, &pause, &f.profile.policy_sha256)
         .unwrap();
     let runtime_policy =
@@ -76,7 +75,8 @@ async fn b9_goal_status_reports_pipeline_hold() {
         policy_sha256: &runtime_policy,
         stopping: false,
     };
-    let ControlResponse::AttentionPage { items, .. } = store
+    let ControlResponse::AttentionPage { items, .. } = f
+        .store()
         .runtime_attention_queue(&f.ingress, Some(f.project), None, 8, &resume)
         .unwrap()
         .unwrap()
@@ -112,7 +112,6 @@ async fn b9_goal_status_reports_pipeline_hold() {
         },
         ..f.accepted.clone()
     };
-    drop(store);
     let runtime = Runtime::new(f.owner.clone(), f.config.clone()).unwrap();
     let (stream, _peer) = tokio::net::UnixStream::pair().unwrap();
     let request_id = resume.request_id;
