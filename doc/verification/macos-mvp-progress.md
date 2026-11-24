@@ -700,3 +700,31 @@ The mutated result contained `WaitingQuota` and an extra `WaitingHuman` Task.
 The expected result contained only `WaitingQuota`. The mutation was restored.
 Scoped migration confirmation, compiled daemon CLI tests, real-process D20
 acceptance, and full local CI remain pending.
+
+### B9 Task states round 3 and compiled daemon CLI
+
+On clean `1be7fbcb3039e38b844b9b7413bd72abe5c8f3b0`, the macOS host ran
+the compiled daemon integration tests with four GitHub token variables
+removed. Both cases passed in 3.11 seconds:
+
+```sh
+cargo test --locked --offline -p rrx --test daemon -- \
+  c_s1e2_daemon_start_replaces_known_leftovers_only \
+  c_s4i_compiled_readers_never_fall_back_to_the_store --test-threads=1
+```
+
+Opus reviewed the same fixed revision at high effort and confirmed the v12
+migration repair without required findings. It independently reproduced both
+the old trigger fingerprint and the multiline mutation fingerprint using
+SQLite. It also checked exact catalog validation, wait retention, the writer
+contract fence, and rollback after DDL denial. The runner recorded unchanged
+HEAD, a clean worktree, verdict `ok`, and a matching `claude-opus-5-5` model.
+The verified prompt and body SHA256 values were
+`acce7c832774961c85a82fda776af8befba8764f56cf1b3f7755f25903539cb2`
+and `ab94eeee571a3e875dda6b284ce2649d50dc6b721d528896511b07f161aa50d4`.
+
+An optional full-v12 catalog fingerprint can extend the targeted legacy
+writer fixture. Earlier development-only v12 layouts predating the cleanup
+writer guards remain subject to exact catalog validation. The Task state
+increment and its scoped review are complete. The real-process D20 case and
+full local CI remain open, as do automatic tick, release, and Goal completion.
