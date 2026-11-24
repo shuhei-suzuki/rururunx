@@ -368,6 +368,9 @@ impl StepLauncher {
             "argv_sha256":hash(&serde_json::to_vec(&args)?),
             "env_sha256":hash(&serde_json::to_vec(&env_bytes)?)});
         let launch = rrx_process_tracker::launch_mark()?;
+        #[cfg(all(test, target_os = "macos"))]
+        super::test_support::launch_checkpoint(super::test_support::LaunchPhase::BeforeIntent)
+            .await;
         let started = {
             let mut store = self
                 .owner

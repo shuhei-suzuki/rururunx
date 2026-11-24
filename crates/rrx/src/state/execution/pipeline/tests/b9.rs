@@ -148,11 +148,7 @@ async fn b9_goal_status_reports_pipeline_hold() {
 pub(super) struct ScopeFailure;
 impl ScopeFailure {
     pub(super) fn after(reads: usize) -> Self {
-        super::super::bindings::SCOPE_FAIL_AFTER.with(|v| v.set(Some((reads, false))));
-        Self
-    }
-    fn once_after(reads: usize) -> Self {
-        super::super::bindings::SCOPE_FAIL_AFTER.with(|v| v.set(Some((reads, true))));
+        super::super::bindings::SCOPE_FAIL_AFTER.with(|v| v.set(Some(reads)));
         Self
     }
     pub(super) fn new() -> Self {
@@ -656,16 +652,18 @@ async fn f_k2f_reviewer() {
 /// Scope loss after Reviewer preparation leaves a recoverable hold before launch intent.
 #[tokio::test]
 async fn f_k2f_reviewer_late_scope_holds_before_intent() {
-    let h = super::b7::ReviewFixture::new("fixture").await;
+    use crate::execution::pipeline::test_support::{LaunchPhase, pause_launch};
+
+    let (_owner_dir, fixture) = fixture_with_modeled_qualification().await;
+    let h = super::b7::ReviewFixture::from_fixture(fixture, "fixture").await;
     h.runtime.wait_pipeline_test_boundary().await;
-    let failure = ScopeFailure::once_after(1);
-    assert!(matches!(
-        h.runtime
-            .launch_pipeline_review(h.f.cursor(&h.id))
-            .await
-            .unwrap(),
-        LaunchResult::Held
-    ));
+    let (_release, intent_attempted) = pause_launch(LaunchPhase::BeforeIntent);
+    let failure = ScopeFailure::after(1);
+    let result = tokio::select! {
+        result = h.runtime.launch_pipeline_review(h.f.cursor(&h.id)) => result.unwrap(),
+        _ = intent_attempted => panic!("Reviewer launch reached the Store intent transaction after losing scope"),
+    };
+    assert!(matches!(result, LaunchResult::Held));
     let held = assert_hold(&h.f, &h.id, "task_scope_unresolved");
     assert!(held.cookie.is_none() && held.body.get("intent").is_none());
     assert_eq!(held.body["death_confirmed"], true);

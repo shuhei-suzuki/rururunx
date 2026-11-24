@@ -12,6 +12,7 @@ pub struct FakeCli {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum LaunchPhase {
+    BeforeIntent,
     Intent,
     Verified,
     Spawned,

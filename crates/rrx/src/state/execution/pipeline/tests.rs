@@ -227,6 +227,28 @@ async fn fixture_with_owner(
 ) -> Fixture {
     fixture_with_modes(pipeline, pipeline, shared).await
 }
+/// Models startup qualification for tests that stop before CLI execution.
+#[cfg(target_os = "macos")]
+async fn fixture_with_modeled_qualification() -> (tempfile::TempDir, Fixture) {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = RuntimeOwner::open_mode(
+        &dir.path().join("state/state.db"),
+        crate::config::ExecutionMode::CliPipeline,
+    )
+    .unwrap();
+    let fixture = fixture_with_owner(true, Some(owner)).await;
+    let config = fixture.config.pipeline.as_ref().unwrap();
+    let digest = crate::execution::verification::hash(&serde_json::to_vec(config).unwrap());
+    {
+        let store = fixture.store();
+        store.connection.execute(
+            "INSERT INTO pipeline_qualifications(owner_epoch,subject,state,version_text,body) VALUES
+             (?1,'platform','qualified',NULL,'{}'), (?1,'codex','qualified',?2,?4), (?1,'claude','qualified',?3,?4)",
+            params![fixture.owner.epoch, config.clis.codex.version, config.clis.claude.version, json!({"config_sha256":digest}).to_string()],
+        ).unwrap();
+    }
+    (dir, fixture)
+}
 #[cfg(target_os = "macos")]
 async fn fixture_with_modes(
     pipeline: bool,
@@ -1399,22 +1421,7 @@ async fn b2_wait_probe_success_clears() {
 #[tokio::test]
 #[cfg(target_os = "macos")]
 async fn b2_wait_probe_other_extends() {
-    let dir = tempfile::tempdir().unwrap();
-    let owner = RuntimeOwner::open_mode(
-        &dir.path().join("state/state.db"),
-        crate::config::ExecutionMode::CliPipeline,
-    )
-    .unwrap();
-    // Owner startup has already recorded quiescence. Model the remaining qualifications.
-    {
-        let store = owner.store.lock().unwrap();
-        store.connection.execute(
-            "INSERT INTO pipeline_qualifications(owner_epoch,subject,state,body) VALUES
-             (?1,'platform','qualified','{}'), (?1,'codex','qualified','{}'), (?1,'claude','qualified','{}')",
-            [owner.epoch],
-        ).unwrap();
-    }
-    let f = fixture_with_owner(true, Some(owner)).await;
+    let (_owner_dir, f) = fixture_with_modeled_qualification().await;
     let id = f.claim();
     f.launching(&id, "implement");
     let cursor = f.cursor(&id);
