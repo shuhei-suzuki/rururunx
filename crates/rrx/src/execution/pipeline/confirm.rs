@@ -354,7 +354,6 @@ pub(crate) fn failure_reason(error: &anyhow::Error) -> &'static str {
         "review_prompt_too_large",
         "diff_too_large",
         "fix_input_changed",
-        "fix_preflight_missing",
     ];
     error
         .chain()

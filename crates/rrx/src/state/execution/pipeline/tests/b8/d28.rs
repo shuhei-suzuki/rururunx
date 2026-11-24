@@ -276,8 +276,20 @@ async fn f_k2e_recovery_rebuilds_agent_prompt() {
             "review" => assert_eq!(h.test().await, RoundDecision::Review),
             "confirm" => h.to_confirm().await,
             "fix" if !test_fails => {
-                h.to_confirm().await;
-                h.confirmed(h.labels("confirmed")).await;
+                assert_eq!(h.test().await, RoundDecision::Review);
+                let mut findings = h.findings();
+                let mut rejected = findings[0].clone();
+                rejected["id"] = json!("F2");
+                rejected["title"] = json!("rejected data");
+                findings.as_array_mut().unwrap().push(rejected);
+                h.reviewed(findings, "request_changes").await;
+                assert_eq!(h.decide().await, RoundDecision::Confirm);
+                let mut labels = h.labels("confirmed");
+                let mut rejected = labels["labels"][0].clone();
+                rejected["id"] = json!("F2");
+                rejected["label"] = json!("rejected");
+                labels["labels"].as_array_mut().unwrap().push(rejected);
+                h.confirmed(labels).await;
                 assert_eq!(h.decide().await, RoundDecision::Fix);
             }
             _ => assert_eq!(h.test().await, RoundDecision::Fix),
@@ -374,7 +386,11 @@ async fn f_k2e_recovery_rebuilds_agent_prompt() {
                     assert_eq!(input.confirmed_ids(), ["F1"]);
                     h.executor(true, 1).await;
                     assert_eq!(h.step().attempt, retry.attempt);
-                    assert_eq!(h.step().input_sha256, retry.input_sha256);
+                    let received = std::fs::read(h.codex.directory.join("stdin")).unwrap();
+                    assert_eq!(
+                        crate::execution::verification::hash(&received),
+                        retry.input_sha256
+                    );
                 }
             }
         }

@@ -418,10 +418,13 @@ async fn b4_spawn_error_is_unknown() {
             _ = &mut launch => panic!("launch bypassed Verified checkpoint"),
             arrival = arrived => arrival.unwrap(),
         }
-        // Remove only this fixture's empty cwd after qualification to force spawn failure.
-        std::fs::remove_dir(&h.work).unwrap();
+        // Temporarily move this fixture's registered cwd after qualification.
+        let moved = h.work.with_extension("before-failed-spawn");
+        std::fs::rename(&h.work, &moved).unwrap();
         release.send(()).unwrap();
-        launch.await.unwrap()
+        let result = launch.await;
+        std::fs::rename(&moved, &h.work).unwrap();
+        result.unwrap()
     };
     assert!(matches!(result, LaunchResult::Unknown));
     assert_eq!(h.step().state, "unknown");
@@ -1047,8 +1050,8 @@ async fn f_w4_executor_missing_last_extends_probe() {
             .await
             .unwrap()
     );
-    let retry = planned(&h.id, 2, 2, "implement");
-    let mut retry = retry;
+    let mut retry = planned(&h.id, 2, 2, "implement");
+    retry.step_base = h.step().step_base;
     retry.input_sha256 = digest(&h.prompt);
     let cursor = h.f.cursor(&h.id);
     h.f.store()

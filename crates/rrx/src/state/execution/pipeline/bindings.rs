@@ -325,14 +325,15 @@ fn fetch_facts(tx: &Transaction<'_>, run: &PipelineRun) -> Result<ScopeFacts> {
 
 pub(super) fn executor_scopes(tx: &Transaction<'_>, run: &PipelineRun) -> Result<Vec<String>> {
     #[cfg(test)]
-    if SCOPE_FAILURE.with(|f| f.get()) {
-        bail!("task_scope_unresolved");
-    }
-    #[cfg(test)]
     if SCOPE_FAIL_AFTER.with(|after| match after.get() {
-        Some(0) => true,
-        Some(n) => {
-            after.set(Some(n - 1));
+        Some((0, one_shot)) => {
+            if one_shot {
+                after.set(None);
+            }
+            true
+        }
+        Some((n, one_shot)) => {
+            after.set(Some((n - 1, one_shot)));
             false
         }
         None => false,
@@ -345,9 +346,10 @@ pub(super) fn executor_scopes(tx: &Transaction<'_>, run: &PipelineRun) -> Result
 }
 
 #[cfg(test)]
-thread_local! { pub(super) static SCOPE_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
-#[cfg(test)]
-thread_local! { pub(super) static SCOPE_FAIL_AFTER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) }; }
+thread_local! {
+    // Successful reads remaining, followed by either one failure or repeated failure.
+    pub(super) static SCOPE_FAIL_AFTER: std::cell::Cell<Option<(usize, bool)>> = const { std::cell::Cell::new(None) };
+}
 
 pub(in crate::state) fn accept_bindings(
     tx: &Transaction<'_>,

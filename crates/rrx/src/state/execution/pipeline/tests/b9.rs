@@ -115,6 +115,9 @@ async fn b9_goal_status_reports_pipeline_hold() {
     let runtime = Runtime::new(f.owner.clone(), f.config.clone()).unwrap();
     let (stream, _peer) = tokio::net::UnixStream::pair().unwrap();
     let request_id = resume.request_id;
+    let paused = f.store().goal(f.goal).unwrap().unwrap();
+    assert_eq!(paused.state, GoalState::Paused);
+    let before_resume = counts(&f);
     assert!(matches!(
         runtime.handle_control(&stream, resume).await.unwrap(),
         ControlResponse::Unavailable {
@@ -122,6 +125,9 @@ async fn b9_goal_status_reports_pipeline_hold() {
             reason: UnavailableReason::ExecutionModeMismatch,
         } if actual == request_id
     ));
+    let after = f.store().goal(f.goal).unwrap().unwrap();
+    assert_eq!((after.state, after.version), (paused.state, paused.version));
+    assert_eq!(counts(&f), before_resume);
     runtime.shutdown().await.unwrap();
 
     let mut store = f.store();
@@ -142,17 +148,19 @@ async fn b9_goal_status_reports_pipeline_hold() {
 pub(super) struct ScopeFailure;
 impl ScopeFailure {
     pub(super) fn after(reads: usize) -> Self {
-        super::super::bindings::SCOPE_FAIL_AFTER.with(|v| v.set(Some(reads)));
+        super::super::bindings::SCOPE_FAIL_AFTER.with(|v| v.set(Some((reads, false))));
+        Self
+    }
+    fn once_after(reads: usize) -> Self {
+        super::super::bindings::SCOPE_FAIL_AFTER.with(|v| v.set(Some((reads, true))));
         Self
     }
     pub(super) fn new() -> Self {
-        super::super::bindings::SCOPE_FAILURE.with(|v| v.set(true));
-        Self
+        Self::after(0)
     }
 }
 impl Drop for ScopeFailure {
     fn drop(&mut self) {
-        super::super::bindings::SCOPE_FAILURE.with(|v| v.set(false));
         super::super::bindings::SCOPE_FAIL_AFTER.with(|v| v.set(None));
     }
 }
@@ -332,24 +340,30 @@ async fn f_k2a_preflight() {
     runtime.shutdown().await.unwrap();
 }
 
-/// The generic launcher fences both unbound scope and a dirty bound checkout before intent.
+/// The generic launcher holds an unsafe workspace, scope or prompt before intent.
 #[tokio::test]
 async fn f_k2a_generic_launch_refuses_unresolved_scope() {
-    for reason in ["task_scope_unresolved", "worktree_drift"] {
+    const CANARY: &str = "EXAMPLE_TOKEN=fixture-secret-canary\n";
+    for reason in ["task_scope_unresolved", "worktree_drift", "secret_detected"] {
         let (f, runtime, id) = super::b5::prepare_fixture().await;
         runtime.wait_pipeline_test_boundary().await;
         assert!(runtime.prepare_pipeline_task(f.cursor(&id)).await.unwrap());
         let view = f.store().pipeline_goal_view(f.goal).unwrap();
         let mut step = planned(&id, 2, 1, "implement");
         step.step_base = view.runs[0].head_commit.clone();
-        step.input_sha256 = crate::execution::verification::hash(b"implement\n");
+        let prompt = if reason == "secret_detected" {
+            CANARY.as_bytes()
+        } else {
+            b"implement\n"
+        };
+        step.input_sha256 = crate::execution::verification::hash(prompt);
         let cursor = f.cursor(&id);
         f.store()
             .pipeline_plan_next(&f.owner, &cursor, &step, true)
             .unwrap();
         let input = crate::execution::pipeline::StepInput {
             work: view.runs[0].worktree.as_ref().unwrap().into(),
-            prompt: b"implement\n".to_vec(),
+            prompt: prompt.to_vec(),
             schema: String::new(),
         };
         if reason == "worktree_drift" {
@@ -367,6 +381,11 @@ async fn f_k2a_generic_launch_refuses_unresolved_scope() {
         let held = assert_hold(&f, &id, reason);
         assert!(held.cookie.is_none() && held.body.get("intent").is_none());
         assert_eq!(held.body["death_confirmed"], true);
+        if reason == "secret_detected" {
+            assert_eq!(held.body["secret"]["pattern"], "secret_assignment");
+            assert_eq!(held.body["secret"]["file"], "prompt.md");
+            assert!(!held.body.to_string().contains("fixture-secret-canary"));
+        }
         assert!(
             !f.config
                 .pipeline
@@ -639,7 +658,7 @@ async fn f_k2f_reviewer() {
 async fn f_k2f_reviewer_late_scope_holds_before_intent() {
     let h = super::b7::ReviewFixture::new("fixture").await;
     h.runtime.wait_pipeline_test_boundary().await;
-    let failure = ScopeFailure::after(1);
+    let failure = ScopeFailure::once_after(1);
     assert!(matches!(
         h.runtime
             .launch_pipeline_review(h.f.cursor(&h.id))
