@@ -8,6 +8,7 @@ use crate::runtime::{
     },
     goal::{CriterionEvaluator, ValidatedGoalPlan},
 };
+use crate::state::pipeline::status as pipeline_status;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
@@ -335,6 +336,21 @@ pub(super) fn scoped_tasks(tx: &Transaction<'_>, goal: &Goal) -> Result<Vec<Task
     goal.dag.hard_order()?;
     Ok(tasks)
 }
+
+fn observed_task_state(
+    tx: &Transaction<'_>,
+    goal: &Goal,
+    task: &Task,
+    pipeline: Option<&BTreeMap<TaskId, TaskState>>,
+) -> TaskState {
+    match pipeline {
+        Some(states) => states.get(&task.id).copied().unwrap_or(task.state),
+        None => {
+            super::waiting::effective_state(task, super::waiting::observe(tx, task, goal).as_ref())
+        }
+    }
+}
+
 impl Store {
     pub(crate) fn runtime_goal_facts(
         &self,
@@ -360,10 +376,14 @@ impl Store {
         }
         let goal = current_goal(&tx, project, id)?;
         let tasks = scoped_tasks(&tx, &goal)?;
+        let pipeline = pipeline_status::goal_status(&tx, project, id)?;
+        let pipeline_states = pipeline
+            .as_ref()
+            .map(|status| pipeline_status::task_states(&tx, &goal, status.provider_wait.is_some()))
+            .transpose()?;
         let mut states = BTreeMap::new();
         for task in &tasks {
-            let observation = super::waiting::observe(&tx, task, &goal);
-            let state = super::waiting::effective_state(task, observation.as_ref());
+            let state = observed_task_state(&tx, &goal, task, pipeline_states.as_ref());
             *states
                 .entry(
                     serde_json::to_value(state)?
@@ -374,7 +394,6 @@ impl Store {
                 .or_insert(0) += 1;
         }
         let project_limit_stored = project_limit_stored(&tx, project)?;
-        let pipeline = crate::state::pipeline::status::goal_status(&tx, project, id)?;
         let attention = goal_attention(
             &tx,
             &goal,
@@ -589,6 +608,12 @@ impl Store {
             after.is_none_or(|a| all.iter().any(|t| t.id == a)),
             "Task cursor is foreign or no longer present"
         );
+        let pipeline_states = if pipeline_status::is_pipeline_goal(&tx, project, id)? {
+            let provider_wait = pipeline_status::provider_wait(&tx)?.is_some();
+            Some(pipeline_status::task_states(&tx, &goal, provider_wait)?)
+        } else {
+            None
+        };
         let eligible = all
             .iter()
             .filter(|t| after.is_none_or(|a| t.id > a))
@@ -623,17 +648,18 @@ impl Store {
             facts.push(TaskFacts {
                 scope: task.scope(),
                 version: task.version,
-                state: super::waiting::effective_state(
-                    task,
-                    super::waiting::observe(&tx, task, &goal).as_ref(),
-                ),
+                state: observed_task_state(&tx, &goal, task, pipeline_states.as_ref()),
                 phase: task.phase.clone(),
-                workflow_wait: super::waiting::workflow_wait(&tx, task).unwrap_or_else(|_| {
-                    Some(crate::runtime::control::WorkflowWait {
-                        kind: crate::runtime::control::WorkflowWaitKind::Held,
-                        detail: "workflow held".into(),
+                workflow_wait: if pipeline_states.is_none() {
+                    super::waiting::workflow_wait(&tx, task).unwrap_or_else(|_| {
+                        Some(crate::runtime::control::WorkflowWait {
+                            kind: crate::runtime::control::WorkflowWaitKind::Held,
+                            detail: "workflow held".into(),
+                        })
                     })
-                }),
+                } else {
+                    None
+                },
             });
             if let Some(page) = &mut enriched {
                 page.nodes.push(recorded::node(task, &goal, &lookup)?);

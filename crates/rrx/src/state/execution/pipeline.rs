@@ -692,6 +692,17 @@ fn require_last_step(c: &Connection, step: &PipelineStep) -> Result<()> {
     ensure!(!later, "pipeline cursor is not last step");
     Ok(())
 }
+
+fn process_slot_occupied(c: &Connection) -> Result<bool> {
+    Ok(c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pipeline_steps
+          WHERE kind NOT IN ('prepare','release')
+            AND (state IN ('launching','running','unknown')
+              OR (state='held' AND json_extract(body,'$.death_confirmed') IS NOT 1)))",
+        [],
+        |row| row.get(0),
+    )?)
+}
 fn cursor_rows(
     tx: &Transaction<'_>,
     owner: &RuntimeOwner,
@@ -2364,8 +2375,7 @@ impl Store {
             return Ok(PipelineLaunch::Held);
         }
         if !internal {
-            let busy:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM pipeline_steps WHERE kind NOT IN ('prepare','release') AND (state IN ('launching','running','unknown') OR (state='held' AND json_extract(body,'$.death_confirmed') IS NOT 1)))",[],|r|r.get(0))?;
-            if busy {
+            if process_slot_occupied(&tx)? {
                 tx.commit()?;
                 return Ok(PipelineLaunch::Waiting);
             }

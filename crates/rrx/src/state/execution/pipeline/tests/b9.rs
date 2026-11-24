@@ -10,7 +10,16 @@ async fn b9_goal_status_reports_pipeline_hold() {
         AttentionFact, AttentionLane, AttentionOperationKind, GoalControl, GoalReadView,
         OperationAvailability, UnavailableReason,
     };
-    let f = fixture().await;
+    let (_owner_dir, f) = fixture_with_modeled_qualification().await;
+    let stored_task = f.store().task(f.task).unwrap().unwrap();
+    let ControlResponse::GoalTaskPage { ref tasks, .. } = f
+        .store()
+        .runtime_goal_task_page(&f.ingress, f.project, f.goal, None, 1, None)
+        .unwrap()
+    else {
+        panic!("expected Task page before pipeline claim");
+    };
+    assert_eq!(tasks[0].state, stored_task.state);
     let id = f.claim();
     f.unknown(&id);
     let before = f.store().pipeline_goal_view(f.goal).unwrap();
@@ -28,6 +37,7 @@ async fn b9_goal_status_reports_pipeline_hold() {
         attention,
         dispatch_available,
         version,
+        ref states,
         ..
     } = status
     else {
@@ -37,9 +47,34 @@ async fn b9_goal_status_reports_pipeline_hold() {
     assert!(!dispatch_available);
     let pipeline = pipeline.as_ref().unwrap();
     assert_eq!(pipeline.runs.get("held"), Some(&1));
+    assert_eq!(states, &BTreeMap::from([("WAITING_HUMAN".into(), 1)]));
     let rendered = crate::cli::goal_facts::render(&status, false).unwrap();
     assert!(rendered.contains("Pipeline attention: \"pipeline_held\""));
-    assert!(rendered.contains("pipeline_task_states"));
+    assert!(rendered.contains("Pipeline Tasks \"WAITING_HUMAN\": 1"));
+    let ControlResponse::GoalTaskPage {
+        tasks, recorded, ..
+    } = f
+        .store()
+        .runtime_goal_task_page(
+            &f.ingress,
+            f.project,
+            f.goal,
+            None,
+            1,
+            Some(GoalReadView::RecordedV1),
+        )
+        .unwrap()
+    else {
+        panic!("expected Task page with pipeline hold");
+    };
+    assert_eq!(tasks[0].state, TaskState::WaitingHuman);
+    assert_eq!(tasks[0].scope, stored_task.scope());
+    assert_eq!(tasks[0].version, stored_task.version);
+    assert_eq!(recorded.unwrap().nodes[0].stored_state, stored_task.state);
+    assert_eq!(
+        f.store().task(f.task).unwrap().unwrap().state,
+        stored_task.state
+    );
     assert_eq!(f.store().pipeline_goal_view(f.goal).unwrap(), before);
     let other_root = f._dir.path().join("other-project");
     std::fs::create_dir(&other_root).unwrap();
@@ -53,6 +88,11 @@ async fn b9_goal_status_reports_pipeline_hold() {
     assert!(
         f.store()
             .runtime_goal_facts(&f.ingress, other.id, f.goal, None)
+            .is_err()
+    );
+    assert!(
+        f.store()
+            .runtime_goal_task_page(&f.ingress, other.id, f.goal, None, 1, None)
             .is_err()
     );
     let pause = ControlRequest {

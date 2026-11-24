@@ -81,15 +81,10 @@ pub fn render(response: &ControlResponse, json: bool) -> Result<String> {
     ];
     match response {
         ControlResponse::GoalFacts {
-            recorded: Some(r),
-            pipeline,
-            ..
+            recorded: Some(r), ..
         } => {
             if matches!(r.criteria, RecordedCriteria::Unavailable { .. }) {
                 unavailable.push("recorded_criteria");
-            }
-            if pipeline.is_some() {
-                unavailable.push("pipeline_task_states");
             }
         }
         ControlResponse::GoalTaskPage {
@@ -121,6 +116,7 @@ pub fn render(response: &ControlResponse, json: bool) -> Result<String> {
             state,
             recorded: Some(r),
             pipeline,
+            states,
             attention,
             ..
         } => {
@@ -161,6 +157,9 @@ pub fn render(response: &ControlResponse, json: bool) -> Result<String> {
             counts(&mut output, r.dag);
             if let Some(status) = pipeline {
                 writeln!(output, "Pipeline attention: {}", wire(attention))?;
+                for (state, count) in states {
+                    writeln!(output, "Pipeline Tasks {}: {}", quoted(state), count)?;
+                }
                 for (state, count) in &status.runs {
                     writeln!(output, "Pipeline runs {}: {}", quoted(state), count)?;
                 }

@@ -44,9 +44,16 @@ pub(in crate::state) fn goal_status(
         params![goal.to_string(), project.to_string()],
         |row| row.get(0),
     )?;
-    // Provider capacity is daemon-global by contract. Project/run identities,
-    // provider bodies and account information are deliberately not projected.
-    let provider_wait = tx
+    Ok(Some(PipelineGoalStatus {
+        runs: counts,
+        pending_cleanup,
+        provider_wait: provider_wait(tx)?,
+    }))
+}
+
+pub(in crate::state) fn provider_wait(tx: &Transaction<'_>) -> Result<Option<PipelineWaitStatus>> {
+    // Provider capacity is daemon-global. The projection contains only wait metadata.
+    let wait = tx
         .query_row(
             "SELECT state,version,not_before,backoff_ms FROM pipeline_limit_wait WHERE singleton=1 AND state<>'clear'",
             [],
@@ -59,16 +66,67 @@ pub(in crate::state) fn goal_status(
         )
         .optional()?;
     ensure!(
-        provider_wait
-            .as_ref()
+        wait.as_ref()
             .is_none_or(|wait| matches!(wait.state.as_str(), "waiting" | "probing")),
         "pipeline status contains invalid wait state"
     );
-    Ok(Some(PipelineGoalStatus {
-        runs: counts,
-        pending_cleanup,
-        provider_wait,
-    }))
+    Ok(wait)
+}
+
+/// Call after validating the accepted Goal and its Task inventory in this transaction.
+pub(in crate::state) fn task_states(
+    tx: &Transaction<'_>,
+    goal: &Goal,
+    provider_wait: bool,
+) -> Result<BTreeMap<TaskId, TaskState>> {
+    let occupied = process_slot_occupied(tx)?;
+    let mut query = tx.prepare(
+        "SELECT r.task_id,r.state,s.kind,s.state
+           FROM pipeline_runs r
+           JOIN tasks t ON t.id=r.task_id AND t.goal_id=r.goal_id AND t.project_id=r.project_id
+           LEFT JOIN pipeline_steps s ON s.rowid=(
+                SELECT latest.rowid FROM pipeline_steps latest
+                 WHERE latest.run_id=r.id ORDER BY latest.seq DESC,latest.attempt DESC LIMIT 1
+           )
+          WHERE r.goal_id=?1 AND r.project_id=?2 AND r.kind='task'",
+    )?;
+    let mut rows = query.query(params![goal.id.to_string(), goal.project_id.to_string()])?;
+    let mut states = BTreeMap::new();
+    while let Some(row) = rows.next()? {
+        let task = TaskId::from_str(&row.get::<_, String>(0)?)?;
+        let run_state: String = row.get(1)?;
+        let kind: Option<String> = row.get(2)?;
+        let step_state: Option<String> = row.get(3)?;
+        let state = match run_state.as_str() {
+            "held" => TaskState::WaitingHuman,
+            "completed" => TaskState::Completed,
+            "abandoned" => TaskState::Cancelled,
+            "running" => {
+                let kind = kind.as_deref().context("pipeline Task step missing")?;
+                let planned = step_state.as_deref() == Some("planned");
+                match kind {
+                    "implement" | "review" | "confirm" | "fix" if planned && provider_wait => {
+                        TaskState::WaitingQuota
+                    }
+                    "implement" | "review" | "confirm" | "fix" | "test" if planned && occupied => {
+                        TaskState::WaitingCapacity
+                    }
+                    "prepare" | "implement" => TaskState::Implementing,
+                    "test" => TaskState::Testing,
+                    "review" | "confirm" => TaskState::Reviewing,
+                    "fix" => TaskState::Fixing,
+                    "release" => TaskState::ReadyForPr,
+                    _ => bail!("pipeline Task step kind invalid"),
+                }
+            }
+            _ => bail!("pipeline Task run state invalid"),
+        };
+        ensure!(
+            states.insert(task, state).is_none(),
+            "duplicate pipeline Task run"
+        );
+    }
+    Ok(states)
 }
 
 pub(in crate::state) fn goal_attention(
@@ -103,6 +161,88 @@ pub(in crate::state) fn goal_attention(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Latest attempts determine effective state within the requested Goal and Project.
+    #[test]
+    fn task_states_scope_latest_attempt_and_waits() {
+        use TaskState::*;
+        let mut connection = Connection::open_in_memory().unwrap();
+        let tx = connection.transaction().unwrap();
+        tx.execute_batch(
+            "CREATE TABLE tasks(id TEXT,goal_id TEXT,project_id TEXT);
+             CREATE TABLE pipeline_runs(id TEXT,task_id TEXT,goal_id TEXT,project_id TEXT,kind TEXT,state TEXT);
+             CREATE TABLE pipeline_steps(run_id TEXT,seq INTEGER,attempt INTEGER,state TEXT,kind TEXT,body TEXT);
+             INSERT INTO pipeline_steps VALUES('own',1,1,'adopted','prepare','{}'),
+                 ('own',2,1,'limited','implement','{}'), ('own',2,2,'planned','implement','{}'),
+                 ('sibling',1,1,'held','review','{\"death_confirmed\":false}');",
+        ).unwrap();
+        let goal = Goal::new(ProjectId::new(), "goal".into(), vec![]);
+        let own = TaskId::new();
+        for (id, task, goal_id, project, state) in [
+            ("own", own, goal.id, goal.project_id, "running"),
+            (
+                "sibling",
+                TaskId::new(),
+                GoalId::new(),
+                goal.project_id,
+                "held",
+            ),
+            ("foreign", TaskId::new(), goal.id, ProjectId::new(), "held"),
+        ] {
+            tx.execute(
+                "INSERT INTO tasks VALUES(?1,?2,?3)",
+                params![task.to_string(), goal_id.to_string(), project.to_string()],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO pipeline_runs VALUES(?1,?2,?3,?4,'task',?5)",
+                params![
+                    id,
+                    task.to_string(),
+                    goal_id.to_string(),
+                    project.to_string(),
+                    state
+                ],
+            )
+            .unwrap();
+        }
+        let before = tx.total_changes();
+        let read = |waiting| task_states(&tx, &goal, waiting).unwrap();
+        assert_eq!(read(true), BTreeMap::from([(own, WaitingQuota)]));
+        assert_eq!(read(false), BTreeMap::from([(own, WaitingCapacity)]));
+        assert_eq!(tx.total_changes(), before);
+
+        tx.execute(
+            "UPDATE pipeline_steps SET body='{\"death_confirmed\":true}' WHERE run_id='sibling'",
+            [],
+        )
+        .unwrap();
+        for (kind, expected) in [
+            ("prepare", Implementing),
+            ("implement", Implementing),
+            ("test", Testing),
+            ("review", Reviewing),
+            ("confirm", Reviewing),
+            ("fix", Fixing),
+            ("release", ReadyForPr),
+        ] {
+            tx.execute(
+                "UPDATE pipeline_steps SET kind=?1 WHERE run_id='own' AND seq=2 AND attempt=2",
+                [kind],
+            )
+            .unwrap();
+            assert_eq!(read(false), BTreeMap::from([(own, expected)]));
+        }
+        for (state, expected) in [
+            ("held", WaitingHuman),
+            ("completed", Completed),
+            ("abandoned", Cancelled),
+        ] {
+            tx.execute("UPDATE pipeline_runs SET state=?1 WHERE id='own'", [state])
+                .unwrap();
+            assert_eq!(read(true), BTreeMap::from([(own, expected)]));
+        }
+    }
 
     /// A global wait only blocks a running Goal with its own latest planned Agent step.
     #[test]

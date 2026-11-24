@@ -2,7 +2,7 @@
 
 | Changed path / boundary | Required local verification |
 | --- | --- |
-| state/execution/pipeline/status.rs: SQL scoping and safe projection | `cargo test --locked -p rrx status_scopes_rows_and_omits_raw_bodies` |
+| state/execution/pipeline/status.rs: SQL scoping, effective Task states and safe projection | `cargo test --locked -p rrx --lib state::execution::pipeline::status::tests` |
 | state/runtime/goals.rs, runtime/control.rs, cli/goal_facts.rs: authenticated read and rendering | `cargo test --locked -p rrx b9_goal_status_reports_pipeline_hold`; existing goal_cli, runtime_cli, state, daemon integration targets |
 | Shared Goal response/native compatibility and Plan B composition | `bash scripts/local-ci.sh` on clean fixed HEAD, including macOS and Linux |
 | D28 admission, Agent launch and retry scope | `cargo test --locked --offline -p rrx --lib -- state::execution::pipeline::tests::b9 state::execution::pipeline::tests::b8::d28` on macOS with native fixture custody |
