@@ -804,7 +804,7 @@ cargo test --locked --offline -p rrx --lib -- \
 
 `b6_s1_goal_middle_failure_retried` failed at adoption after incomplete
 ancestry discovery and a custody death-confirmation deadline. Its
-end-to-end recovery assertion remains open. The isolated mutation
+end-to-end recovery assertion was not reached in that run. The isolated mutation
 omitting the successor insert failed at the expected atomicity assertion.
 
 Both high-effort read-only reviews completed at the fixed SHA with a
@@ -819,3 +819,37 @@ hold, and allows a legacy adopted result to plan only its exact successor.
 | --- | --- | --- |
 | Sol | `bcde59f6b857a6325e476cd3bc6bdf8f9a2cbac5f5c79e1265c7a6c87d70cbd8` | `0e69ee3698d51fc54ebdea4c99345620fe73628a4e901e116c54ab5003bfa575` |
 | Opus | `1c9bc20e0f20e89e3c415ed7133c9352e692279b2c50c2fd2a4a5f0f47649e61` | `45376a0feeb3b974dffa81e86e1af2208e36a09ef1813311e144c7673edea20c` |
+
+### Ordered Goal check rereview and native recovery
+
+On clean `f18c36248ba0e33c08fdc5b9fee17f6d0fa5109f`, the macOS host
+removed the four GitHub token variables and ran:
+
+```sh
+RRX_TEST_D20_ANCESTRY=1 cargo test --locked --offline -p rrx --lib \
+  b6_s1_goal_middle_failure_retried -- --nocapture --test-threads=1
+```
+
+The case passed in 8.01 seconds. It held the failed middle command,
+retried the same command, continued in profile order, and completed the
+Goal. Two incomplete discovery observations were followed by successful
+custody confirmation. Fourteen focused managed tests on the same SHA,
+including `goal_check_successor_is_atomic` and
+`goal_check_requires_ordered_passes`, passed along with workspace
+Clippy, formatting and diff checks. The variant at `f149a537` which
+bypassed prefix validation reached the expected failure at the held-state
+assertion. Removing the retry check at `f18c3624` reached the expected
+failure at the preflight refusal assertion.
+
+The high-effort Opus rereview confirmed both required fixes without
+further required findings. The runner recorded matching model, fixed
+HEAD and a clean worktree. The verified prompt and body SHA256 values
+were `16d036a447ae5a650c2b803a3a935963f56646315bada10fa357434b0a7dbf5b`
+and `dd66f4cfd18a59743debdbc57e844fe9fb09c4cf8cdce035bdc5e25fd9e91cef`.
+
+An old split-adoption run can use the Store's guarded successor planner.
+There is no daemon caller for that case yet, and no production writer
+created such a run on the unreleased branch. An invalid index on a
+generic retry remains held by the Store check. These notes do not
+block the scoped Goal check increment. The automatic daemon tick,
+task release and settlement, and full local CI remain open.
