@@ -112,16 +112,20 @@ async fn b9_goal_status_reports_pipeline_hold() {
         },
         ..f.accepted.clone()
     };
+    drop(store);
+    let runtime = Runtime::new(f.owner.clone(), f.config.clone()).unwrap();
+    let (stream, _peer) = tokio::net::UnixStream::pair().unwrap();
+    let request_id = resume.request_id;
     assert!(matches!(
-        store
-            .set_runtime_goal_lifecycle(&f.ingress, &resume, &runtime_policy)
-            .unwrap(),
+        runtime.handle_control(&stream, resume).await.unwrap(),
         ControlResponse::Unavailable {
-            request_id,
+            request_id: actual,
             reason: UnavailableReason::ExecutionModeMismatch,
-        } if request_id == resume.request_id
+        } if actual == request_id
     ));
+    runtime.shutdown().await.unwrap();
 
+    let mut store = f.store();
     let mut project = store.project(f.project).unwrap().unwrap();
     project.max_tasks = crate::config::MVP_PROJECT_TASKS + 1;
     store.put_project(&mut project).unwrap();
@@ -353,7 +357,7 @@ async fn f_k2a_generic_launch_refuses_unresolved_scope() {
             std::fs::write(input.work.join("untracked.txt"), "fixture\n").unwrap();
         }
         runtime.wait_pipeline_test_boundary().await;
-        let failure = (reason == "task_scope_unresolved").then(ScopeFailure::new);
+        let failure = (reason == "task_scope_unresolved").then(|| ScopeFailure::after(1));
         assert!(matches!(
             runtime
                 .launch_pipeline_step(f.cursor(&id), input)
@@ -585,18 +589,14 @@ async fn f_k2d_store_retry() {
 #[tokio::test]
 async fn f_k2f_reviewer() {
     let output = r#"{"type":"result","subtype":"success","is_error":false,"modelUsage":{"PINNED_MODEL":{}},"structured_output":{"schema":"rrx.review.v1","verdict":"approve","summary":"safe","findings":[]}}"#;
-    for entry in ["prepare", "launch", "late_launch", "adopt"] {
+    for entry in ["prepare", "launch", "adopt"] {
         let h = super::b7::ReviewFixture::new(output).await;
         if entry == "adopt" {
             h.exited().await;
         }
         let before = h.f.store().pipeline_goal_view(h.f.goal).unwrap();
         h.runtime.wait_pipeline_test_boundary().await;
-        let failure = if entry == "late_launch" {
-            ScopeFailure::after(1)
-        } else {
-            ScopeFailure::new()
-        };
+        let failure = ScopeFailure::new();
         match entry {
             "prepare" => assert!(
                 h.runtime
@@ -605,7 +605,7 @@ async fn f_k2f_reviewer() {
                     .unwrap()
                     .is_none()
             ),
-            "launch" | "late_launch" => assert!(matches!(
+            "launch" => assert!(matches!(
                 h.runtime
                     .launch_pipeline_review(h.f.cursor(&h.id))
                     .await
@@ -633,6 +633,28 @@ async fn f_k2f_reviewer() {
         drop(failure);
         h.close().await;
     }
+}
+
+/// Scope loss after Reviewer preparation leaves a recoverable hold before launch intent.
+#[tokio::test]
+async fn f_k2f_reviewer_late_scope_holds_before_intent() {
+    let h = super::b7::ReviewFixture::new("fixture").await;
+    h.runtime.wait_pipeline_test_boundary().await;
+    let failure = ScopeFailure::after(1);
+    assert!(matches!(
+        h.runtime
+            .launch_pipeline_review(h.f.cursor(&h.id))
+            .await
+            .unwrap(),
+        LaunchResult::Held
+    ));
+    let held = assert_hold(&h.f, &h.id, "task_scope_unresolved");
+    assert!(held.cookie.is_none() && held.body.get("intent").is_none());
+    assert_eq!(held.body["death_confirmed"], true);
+    assert!(held.body["snapshot_tree"].is_string());
+    assert!(!h.attempt.exists());
+    drop(failure);
+    h.close().await;
 }
 
 /// Invalid typed Store plans and control requests roll back the entire acceptance.
