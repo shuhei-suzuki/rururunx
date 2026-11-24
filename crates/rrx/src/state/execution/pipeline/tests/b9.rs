@@ -70,8 +70,10 @@ async fn b9_goal_status_reports_pipeline_hold() {
     store
         .set_runtime_goal_lifecycle(&f.ingress, &pause, &f.profile.policy_sha256)
         .unwrap();
+    let runtime_policy =
+        crate::execution::verification::hash(&serde_json::to_vec(&f.config).unwrap());
     let resume = crate::state::ResumeInputs {
-        policy_sha256: &"c".repeat(64),
+        policy_sha256: &runtime_policy,
         stopping: false,
     };
     let ControlResponse::AttentionPage { items, .. } = store
@@ -98,6 +100,24 @@ async fn b9_goal_status_reports_pipeline_hold() {
         OperationAvailability::Unavailable {
             reason: UnavailableReason::ExecutionModeMismatch
         }
+    );
+    let resume = ControlRequest {
+        request_id: Uuid::new_v4(),
+        action: ControlAction::SetGoalLifecycle {
+            project: f.project,
+            goal: f.goal,
+            expected_goal: resume.expected_version,
+            target: GoalControl::Resume,
+            reason: "check advertised resume refusal".into(),
+        },
+        ..f.accepted.clone()
+    };
+    assert_eq!(
+        store
+            .set_runtime_goal_lifecycle(&f.ingress, &resume, &runtime_policy)
+            .unwrap_err()
+            .to_string(),
+        "ExecutionModeMismatch"
     );
 
     let mut project = store.project(f.project).unwrap().unwrap();
