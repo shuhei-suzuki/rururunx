@@ -1,7 +1,7 @@
 //! Rule-G entry points; the scheduler selects steps, these methods perform one fenced action.
 use crate::execution::pipeline::{
     AdoptionChecker, LaunchResult, PipelineGit, SecretHit, StepInput, StepLauncher, TaskWorkspace,
-    adoption, review, workspace::ControlImage,
+    adoption,
 };
 use crate::{
     config::ExecutionMode,
@@ -76,7 +76,7 @@ impl Runtime {
     /// The Executor consumes operator text and policy scopes; no arbitrary executable or argv.
     pub async fn launch_pipeline_executor(
         &self,
-        mut cursor: PipelineCursor,
+        cursor: PipelineCursor,
         prompt: Vec<u8>,
     ) -> Result<LaunchResult> {
         let Ok(boundary) = self.control_admission.clone().try_lock_owned() else {
@@ -90,49 +90,6 @@ impl Runtime {
             step.state == "planned" && matches!(step.kind.as_str(), "implement" | "fix"),
             "Executor launch state changed"
         );
-        let preflight = async {
-            // Oversized prompts reach launcher rejection before prompt storage or CLI spawn.
-            if prompt.len() <= 512 * 1024 {
-                review::scan_raw(&prompt, 0).context("prompt.md")?;
-            }
-            let (project, _, controls) = self
-                .owner
-                .store
-                .lock()
-                .map_err(|_| anyhow::anyhow!("state poisoned"))?
-                .pipeline_executor_context(&self.owner, &cursor)?;
-            let work = self.task_workspace(&run, &step, &project.root)?;
-            work.git.reject_drivers(&step.step_base).await?;
-            work.clean_at(&step.step_base).await?;
-            let actual = work.controls().await?;
-            let expected: ControlImage =
-                serde_json::from_value(controls.context("git_control_changed")?)?;
-            ensure!(actual == expected, "git_control_changed");
-            Ok::<_, anyhow::Error>(serde_json::to_value(actual)?)
-        }
-        .await;
-        let controls = match preflight {
-            Ok(controls) => controls,
-            Err(error) => {
-                let mut store = self
-                    .owner
-                    .store
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("state poisoned"))?;
-                if let Some(evidence) = secret_evidence(&error) {
-                    store.pipeline_hold_secret(&self.owner, &cursor, &evidence)?;
-                } else {
-                    store.pipeline_hold(&self.owner, &cursor, preflight_reason(&error), None)?;
-                }
-                return Ok(LaunchResult::Held);
-            }
-        };
-        self.owner
-            .store
-            .lock()
-            .map_err(|_| anyhow::anyhow!("state poisoned"))?
-            .pipeline_executor_preflight(&self.owner, &cursor, &controls)?;
-        cursor.step_version += 1;
         StepLauncher::new(
             self.owner.clone(),
             self.config
@@ -518,27 +475,6 @@ impl Runtime {
         Ok(true)
     }
 }
-fn preflight_reason(error: &anyhow::Error) -> &'static str {
-    const REASONS: &[&str] = &[
-        "task_scope_unresolved",
-        "git_control_changed",
-        "git_driver_declared",
-        "symbolic_pipeline_ref",
-        "agent_commit",
-        "worktree_drift",
-        "Git timeout",
-    ];
-    error
-        .chain()
-        .find_map(|cause| {
-            REASONS
-                .iter()
-                .copied()
-                .find(|reason| cause.to_string() == *reason)
-        })
-        .unwrap_or("executor_preflight_failed")
-}
-
 fn secret_evidence(error: &anyhow::Error) -> Option<serde_json::Value> {
     let hit = error.downcast_ref::<SecretHit>()?;
     let file = error
@@ -556,29 +492,4 @@ fn secret_evidence(error: &anyhow::Error) -> Option<serde_json::Value> {
         })
         .unwrap_or_else(|| "output".into());
     Some(json!({"pattern":hit.pattern,"file":file,"offset_sha256":hit.offset_sha256}))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    /// Preflight retains fixed actionable reasons and never persists arbitrary error text.
-    #[test]
-    fn b5_f1_preflight_reasons() {
-        for reason in [
-            "task_scope_unresolved",
-            "git_control_changed",
-            "git_driver_declared",
-            "symbolic_pipeline_ref",
-            "agent_commit",
-            "worktree_drift",
-            "Git timeout",
-        ] {
-            let error = anyhow::anyhow!(reason).context("untrusted wrapper");
-            assert_eq!(preflight_reason(&error), reason);
-        }
-        assert_eq!(
-            preflight_reason(&anyhow::anyhow!("untrusted details")),
-            "executor_preflight_failed"
-        );
-    }
 }

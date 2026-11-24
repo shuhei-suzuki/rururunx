@@ -463,10 +463,12 @@ impl Store {
                 GoalState::Failed
             }
             GoalControl::Resume => {
-                ensure!(
-                    !crate::state::pipeline::status::is_pipeline_goal(&tx, *project, *id)?,
-                    "ExecutionModeMismatch"
-                );
+                if crate::state::pipeline::status::is_pipeline_goal(&tx, *project, *id)? {
+                    return Ok(ControlResponse::Unavailable {
+                        request_id: request.request_id,
+                        reason: UnavailableReason::ExecutionModeMismatch,
+                    });
+                }
                 ensure!(
                     matches!(
                         goal.state,

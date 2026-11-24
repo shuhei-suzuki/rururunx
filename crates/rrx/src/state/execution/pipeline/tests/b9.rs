@@ -112,13 +112,15 @@ async fn b9_goal_status_reports_pipeline_hold() {
         },
         ..f.accepted.clone()
     };
-    assert_eq!(
+    assert!(matches!(
         store
             .set_runtime_goal_lifecycle(&f.ingress, &resume, &runtime_policy)
-            .unwrap_err()
-            .to_string(),
-        "ExecutionModeMismatch"
-    );
+            .unwrap(),
+        ControlResponse::Unavailable {
+            request_id,
+            reason: UnavailableReason::ExecutionModeMismatch,
+        } if request_id == resume.request_id
+    ));
 
     let mut project = store.project(f.project).unwrap().unwrap();
     project.max_tasks = crate::config::MVP_PROJECT_TASKS + 1;
@@ -327,37 +329,57 @@ async fn f_k2a_preflight() {
     runtime.shutdown().await.unwrap();
 }
 
-/// The generic launcher uses the same durable scope fence before recording any intent.
+/// The generic launcher fences both unbound scope and a dirty bound checkout before intent.
 #[tokio::test]
 async fn f_k2a_generic_launch_refuses_unresolved_scope() {
-    let (f, runtime, id) = super::b5::prepare_fixture().await;
-    assert!(runtime.prepare_pipeline_task(f.cursor(&id)).await.unwrap());
-    let view = f.store().pipeline_goal_view(f.goal).unwrap();
-    let mut step = planned(&id, 2, 1, "implement");
-    step.step_base = view.runs[0].head_commit.clone();
-    step.input_sha256 = crate::execution::verification::hash(b"implement\n");
-    let cursor = f.cursor(&id);
-    f.store()
-        .pipeline_plan_next(&f.owner, &cursor, &step, true)
-        .unwrap();
-    let failure = ScopeFailure::new();
-    let input = crate::execution::pipeline::StepInput {
-        work: view.runs[0].worktree.as_ref().unwrap().into(),
-        prompt: b"implement\n".to_vec(),
-        schema: String::new(),
-    };
-    assert!(matches!(
-        runtime
-            .launch_pipeline_step(f.cursor(&id), input)
-            .await
-            .unwrap(),
-        LaunchResult::Held
-    ));
-    let held = assert_hold(&f, &id, "task_scope_unresolved");
-    assert!(held.cookie.is_none() && held.body.get("intent").is_none());
-    assert_eq!(held.body["death_confirmed"], true);
-    drop(failure);
-    runtime.shutdown().await.unwrap();
+    for reason in ["task_scope_unresolved", "worktree_drift"] {
+        let (f, runtime, id) = super::b5::prepare_fixture().await;
+        runtime.wait_pipeline_test_boundary().await;
+        assert!(runtime.prepare_pipeline_task(f.cursor(&id)).await.unwrap());
+        let view = f.store().pipeline_goal_view(f.goal).unwrap();
+        let mut step = planned(&id, 2, 1, "implement");
+        step.step_base = view.runs[0].head_commit.clone();
+        step.input_sha256 = crate::execution::verification::hash(b"implement\n");
+        let cursor = f.cursor(&id);
+        f.store()
+            .pipeline_plan_next(&f.owner, &cursor, &step, true)
+            .unwrap();
+        let input = crate::execution::pipeline::StepInput {
+            work: view.runs[0].worktree.as_ref().unwrap().into(),
+            prompt: b"implement\n".to_vec(),
+            schema: String::new(),
+        };
+        if reason == "worktree_drift" {
+            std::fs::write(input.work.join("untracked.txt"), "fixture\n").unwrap();
+        }
+        runtime.wait_pipeline_test_boundary().await;
+        let failure = (reason == "task_scope_unresolved").then(ScopeFailure::new);
+        assert!(matches!(
+            runtime
+                .launch_pipeline_step(f.cursor(&id), input)
+                .await
+                .unwrap(),
+            LaunchResult::Held
+        ));
+        let held = assert_hold(&f, &id, reason);
+        assert!(held.cookie.is_none() && held.body.get("intent").is_none());
+        assert_eq!(held.body["death_confirmed"], true);
+        assert!(
+            !f.config
+                .pipeline
+                .as_ref()
+                .unwrap()
+                .clis
+                .codex
+                .executable
+                .parent()
+                .unwrap()
+                .join("exec-entered")
+                .exists()
+        );
+        drop(failure);
+        runtime.shutdown().await.unwrap();
+    }
 }
 
 /// Exited and committed Executor adoption retain death evidence and refuse scope resolution failures.
@@ -563,13 +585,18 @@ async fn f_k2d_store_retry() {
 #[tokio::test]
 async fn f_k2f_reviewer() {
     let output = r#"{"type":"result","subtype":"success","is_error":false,"modelUsage":{"PINNED_MODEL":{}},"structured_output":{"schema":"rrx.review.v1","verdict":"approve","summary":"safe","findings":[]}}"#;
-    for entry in ["prepare", "launch", "adopt"] {
+    for entry in ["prepare", "launch", "late_launch", "adopt"] {
         let h = super::b7::ReviewFixture::new(output).await;
         if entry == "adopt" {
             h.exited().await;
         }
         let before = h.f.store().pipeline_goal_view(h.f.goal).unwrap();
-        let failure = ScopeFailure::new();
+        h.runtime.wait_pipeline_test_boundary().await;
+        let failure = if entry == "late_launch" {
+            ScopeFailure::after(1)
+        } else {
+            ScopeFailure::new()
+        };
         match entry {
             "prepare" => assert!(
                 h.runtime
@@ -578,7 +605,7 @@ async fn f_k2f_reviewer() {
                     .unwrap()
                     .is_none()
             ),
-            "launch" => assert!(matches!(
+            "launch" | "late_launch" => assert!(matches!(
                 h.runtime
                     .launch_pipeline_review(h.f.cursor(&h.id))
                     .await
@@ -706,10 +733,12 @@ async fn f_k4_acceptance_binds_source_plan() {
     unrelated.tasks[0].title.push_str(" changed");
     let unrelated = unrelated.validate(&config).unwrap();
     let before = counts(&f);
-    assert!(
+    assert_eq!(
         f.store()
             .pipeline_accept_goal(&f.ingress, &request, &unrelated, &profile)
-            .is_err()
+            .unwrap_err()
+            .to_string(),
+        "validated Goal plan differs from request"
     );
     assert_eq!(counts(&f), before);
 
@@ -718,6 +747,13 @@ async fn f_k4_acceptance_binds_source_plan() {
     let response = store
         .pipeline_accept_goal(&f.ingress, &request, &validated, &profile)
         .unwrap();
+    assert_eq!(
+        store
+            .pipeline_accept_goal(&f.ingress, &request, &unrelated, &profile)
+            .unwrap_err()
+            .to_string(),
+        "validated Goal plan differs from request"
+    );
     let replay = store
         .pipeline_accept_goal(&f.ingress, &request, &validated, &profile)
         .unwrap();

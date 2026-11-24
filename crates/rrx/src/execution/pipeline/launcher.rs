@@ -1,9 +1,15 @@
-use super::{CliQualifier, PipelineRole, StepCustody, custody, qualification, step_arguments};
+use super::{
+    CliQualifier, PipelineRole, StepCustody, TaskWorkspace, custody, qualification, step_arguments,
+    workspace::ControlImage,
+};
 use crate::{
     adapter::ProcessGroup,
     config::PipelineConfig,
     execution::RuntimeOwner,
-    state::pipeline::{PipelineContextHold, PipelineCursor, PipelineExit, PipelineLaunch},
+    state::pipeline::{
+        PipelineContextHold, PipelineCursor, PipelineExit, PipelineLaunch, PipelineRun,
+        PipelineStep,
+    },
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::json;
@@ -18,7 +24,7 @@ use std::{
 };
 use tokio::sync::{Notify, OwnedMutexGuard};
 
-/// Upstream supplies a verified workspace and a scanned prompt; never executable argv.
+/// The launcher checks the supplied workspace and prompt against Store authority.
 pub struct StepInput {
     pub work: PathBuf,
     pub prompt: Vec<u8>,
@@ -71,6 +77,43 @@ impl StepLauncher {
         self.launch_inner(boundary, cursor, input, Some(test)).await
     }
 
+    async fn executor_controls(
+        &self,
+        cursor: &PipelineCursor,
+        run: &PipelineRun,
+        step: &PipelineStep,
+        input: &StepInput,
+    ) -> Result<serde_json::Value> {
+        // Oversized prompts are rejected by the shared size check before storage or spawn.
+        if input.prompt.len() <= 512 * 1024 {
+            super::review::scan_raw(&input.prompt, 0)?;
+        }
+        let (project, _, controls) = self
+            .owner
+            .store
+            .lock()
+            .map_err(|_| anyhow::anyhow!("state poisoned"))?
+            .pipeline_executor_context(&self.owner, cursor)?;
+        ensure!(
+            run.worktree.as_deref().map(Path::new) == Some(input.work.as_path()),
+            "worktree_drift"
+        );
+        let work = TaskWorkspace::bound(
+            &project.root,
+            &self.config.work_root,
+            &input.work,
+            run.branch.as_deref().context("Task branch missing")?,
+            &step.step_base,
+        )?;
+        work.git.reject_drivers(&step.step_base).await?;
+        work.clean_at(&step.step_base).await?;
+        let actual = work.controls().await?;
+        let expected: ControlImage =
+            serde_json::from_value(controls.context("git_control_changed")?)?;
+        ensure!(actual == expected, "git_control_changed");
+        Ok(serde_json::to_value(actual)?)
+    }
+
     async fn launch_inner(
         self,
         boundary: OwnedMutexGuard<()>,
@@ -88,14 +131,43 @@ impl StepLauncher {
             run.state == "running" && step.state == "planned",
             "pipeline launch state changed"
         );
-        if step.kind == "review" {
-            let (project, task, _) = self
+        if matches!(step.kind.as_str(), "implement" | "fix") {
+            let controls = self.executor_controls(&cursor, &run, &step, &input).await;
+            let mut store = self
                 .owner
                 .store
                 .lock()
-                .map_err(|_| anyhow::anyhow!("state poisoned"))?
-                .pipeline_review_context(&self.owner, &cursor)?;
+                .map_err(|_| anyhow::anyhow!("state poisoned"))?;
+            match controls {
+                Ok(controls) => {
+                    store.pipeline_executor_preflight(&self.owner, &cursor, &controls)?;
+                    cursor.step_version += 1;
+                }
+                Err(error) => {
+                    store.pipeline_launch_snapshot(&self.owner, &cursor)?;
+                    if let Some(hit) = error.downcast_ref::<super::SecretHit>() {
+                        store.pipeline_hold_secret(
+                            &self.owner,
+                            &cursor,
+                            &json!({"pattern":hit.pattern,"file":"prompt.md","offset_sha256":hit.offset_sha256}),
+                        )?;
+                    } else {
+                        let reason = executor_preflight_reason(&error);
+                        store.pipeline_hold(&self.owner, &cursor, reason, None)?;
+                    }
+                    self.wake.notify_one();
+                    return Ok(LaunchResult::Held);
+                }
+            }
+        }
+        if step.kind == "review" {
             let checked = async {
+                let (project, task, _) = self
+                    .owner
+                    .store
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("state poisoned"))?
+                    .pipeline_review_context(&self.owner, &cursor)?;
                 ensure!(
                     step.body["snapshot_tree"].is_string(),
                     "review_snapshot_missing"
@@ -168,6 +240,7 @@ impl StepLauncher {
                     let reason = review_preflight_reason(&error);
                     store.pipeline_hold(&self.owner, &cursor, reason, None)?;
                 }
+                self.wake.notify_one();
                 return Ok(LaunchResult::Held);
             }
         }
@@ -176,10 +249,6 @@ impl StepLauncher {
                 super::confirm::launch_check(&self.owner, &self.config, &cursor, &input).await
             } else {
                 (|| -> Result<()> {
-                    ensure!(
-                        step.body["executor_controls"].is_object(),
-                        "fix_preflight_missing"
-                    );
                     let data = self
                         .owner
                         .store
@@ -557,6 +626,27 @@ fn write_input(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+fn executor_preflight_reason(error: &anyhow::Error) -> &'static str {
+    const REASONS: &[&str] = &[
+        "task_scope_unresolved",
+        "git_control_changed",
+        "git_driver_declared",
+        "symbolic_pipeline_ref",
+        "agent_commit",
+        "worktree_drift",
+        "Git timeout",
+    ];
+    error
+        .chain()
+        .find_map(|cause| {
+            REASONS
+                .iter()
+                .copied()
+                .find(|reason| cause.to_string() == *reason)
+        })
+        .unwrap_or("executor_preflight_failed")
+}
+
 fn review_preflight_reason(error: &anyhow::Error) -> &'static str {
     if error
         .chain()
@@ -565,6 +655,7 @@ fn review_preflight_reason(error: &anyhow::Error) -> &'static str {
         return "review_snapshot_limit";
     }
     let reasons = [
+        "task_scope_unresolved",
         "review_snapshot_missing",
         "review_nonce_invalid",
         "review_nonce_reused",
@@ -587,6 +678,27 @@ fn review_preflight_reason(error: &anyhow::Error) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Executor preflight retains fixed actionable reasons through error context.
+    #[test]
+    fn b5_f1_preflight_reasons() {
+        for reason in [
+            "task_scope_unresolved",
+            "git_control_changed",
+            "git_driver_declared",
+            "symbolic_pipeline_ref",
+            "agent_commit",
+            "worktree_drift",
+            "Git timeout",
+        ] {
+            let error = anyhow::anyhow!(reason).context("untrusted wrapper");
+            assert_eq!(executor_preflight_reason(&error), reason);
+        }
+        assert_eq!(
+            executor_preflight_reason(&anyhow::anyhow!("untrusted details")),
+            "executor_preflight_failed"
+        );
+    }
 
     /// Review budget failures retain their named reason through error context.
     #[test]

@@ -65,16 +65,15 @@ impl Harness {
                 prompt: input.prompt,
             };
         }
-        let runtime = Arc::new(Runtime::new(f.owner.clone(), f.config.clone()).unwrap());
-        runtime.start_qualified_service().await.unwrap();
+        let (f, runtime, id) = super::b5::prepare_fixture_from(f, false).await;
+        runtime.wait_pipeline_test_boundary().await;
+        assert!(runtime.prepare_pipeline_task(f.cursor(&id)).await.unwrap());
+        let view = f.store().pipeline_task_view(f.goal, f.task).unwrap();
+        let run = &view.runs[0];
         let pins = f.config.pipeline.as_ref().unwrap();
-        let work = pins
-            .work_root
-            .join(format!("work_{}", Uuid::new_v4().simple()));
-        std::fs::create_dir(&work).unwrap();
-        let id = f.claim_in(Some(&work));
-        f.advance_prepare(&id);
+        let work = PathBuf::from(run.worktree.as_ref().unwrap());
         let mut next = planned(&id, 2, 1, kind);
+        next.step_base = run.head_commit.clone();
         next.input_sha256 = digest(prompt);
         let cursor = f.cursor(&id);
         f.store()

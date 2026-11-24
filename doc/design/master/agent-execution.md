@@ -73,9 +73,10 @@ Native S is unchanged.
 Pipeline Executor entry points perform prepare, launch preflight, adoption and
 retry initialization under the Runtime's actual control boundary. The existing
 StepLauncher supplies fixed Executor argv/environment and StepCustody retains
-process ownership; `ProcessGroup` remains in its shared native location. Before
-launch, the Executor scans its prompt, verifies the private bound checkout and
-saved Git controls, and rejects repository/worktree driver declarations.
+process ownership; `ProcessGroup` remains in its shared native location. The
+shared launcher scans Executor prompts, verifies the private bound checkout and
+saved Git controls, and rejects repository/worktree driver declarations before
+recording launch intent for Implement or Fix.
 Worktree configuration is inspected only when the common local configuration
 enables `extensions.worktreeConfig`; configuration read failures refuse execution.
 The control inventory retains `config.worktree` even while the extension is disabled.
@@ -148,7 +149,8 @@ Store recovery checks scope in read-only preflight and before ack/history/attemp
 writes. Review and Confirm retries prove the supplied diff against the previous
 input digest and then pin a prompt with a fresh nonce. Fix retries reconstruct
 their input from adopted history and also use a fresh nonce. Diff bytes stay out
-of the receipt. Retry refuses unresolved scope; abandonment retains
+of the receipt. Runtime wiring for pipeline recovery is pending. Retry refuses
+unresolved scope. Abandonment retains
 the existing death and journal requirements. Recovery, takeover and fix rounds
 do not change bindings. Automatic tick, release and next-Task scheduling remain
 unconnected.

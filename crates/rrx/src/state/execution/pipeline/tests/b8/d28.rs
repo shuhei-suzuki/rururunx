@@ -265,11 +265,21 @@ async fn f_k2e_runtime_rereads() {
 /// Retried Agent steps have fresh nonces and a prompt reconstructed before the ack.
 #[tokio::test]
 async fn f_k2e_recovery_rebuilds_agent_prompt() {
-    for kind in ["review", "confirm", "fix"] {
-        let h = Harness::new(2, kind == "fix").await;
+    for (kind, test_fails) in [
+        ("review", false),
+        ("confirm", false),
+        ("fix", true),
+        ("fix", false),
+    ] {
+        let mut h = Harness::new(2, test_fails).await;
         match kind {
             "review" => assert_eq!(h.test().await, RoundDecision::Review),
             "confirm" => h.to_confirm().await,
+            "fix" if !test_fails => {
+                h.to_confirm().await;
+                h.confirmed(h.labels("confirmed")).await;
+                assert_eq!(h.decide().await, RoundDecision::Fix);
+            }
             _ => assert_eq!(h.test().await, RoundDecision::Fix),
         }
         h.runtime.wait_pipeline_test_boundary().await;
@@ -309,10 +319,12 @@ async fn f_k2e_recovery_rebuilds_agent_prompt() {
                     .remove(0);
             let project = h.f.store().project(h.f.project).unwrap().unwrap();
             let git = crate::execution::pipeline::PipelineGit::new(&project.root).unwrap();
-            assert!(
+            assert_eq!(
                 h.f.store()
                     .pipeline_recover(&h.f.owner, &h.f.ingress, &request, &evidence)
-                    .is_err()
+                    .unwrap_err()
+                    .to_string(),
+                "pipeline retry requires pinned Agent diff"
             );
             assert_eq!(h.step().state, "held");
             evidence.agent_diff = Some(b"different diff".to_vec());
@@ -357,7 +369,13 @@ async fn f_k2e_recovery_rebuilds_agent_prompt() {
                     .is_some()
             ),
             _ => {
-                h.f.store().pipeline_fix_input(&h.f.owner, &cursor).unwrap();
+                let input = h.f.store().pipeline_fix_input(&h.f.owner, &cursor).unwrap();
+                if !test_fails {
+                    assert_eq!(input.confirmed_ids(), ["F1"]);
+                    h.executor(true, 1).await;
+                    assert_eq!(h.step().attempt, retry.attempt);
+                    assert_eq!(h.step().input_sha256, retry.input_sha256);
+                }
             }
         }
         h.close().await;
