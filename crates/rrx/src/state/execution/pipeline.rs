@@ -2022,6 +2022,12 @@ fn recovery_rows(
         ensure!(step.attempt < 16, "pipeline attempts exhausted");
         if run.kind == "task" {
             executor_scopes(tx, &run)?;
+        } else if step.kind == "test" {
+            let profile = admitted_profile(tx, run.goal_id)?;
+            ensure!(
+                goal_check_prefix_valid(tx, &run, &step, &profile)?,
+                "goal_check_sequence_invalid"
+            );
         }
     }
     let journal=tx.query_row(&format!("SELECT {JOURNAL_COLUMNS} FROM pipeline_ref_journal WHERE (run_id=?1 OR (goal_id=?2 AND kind='goal_create')) AND state IN ('pending','held')"),params![run.id,run.goal_id.to_string()],journal_row).optional()?;

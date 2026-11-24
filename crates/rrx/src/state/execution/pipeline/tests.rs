@@ -1133,6 +1133,29 @@ async fn goal_check_requires_ordered_passes() {
         store.goal(f.goal).unwrap().unwrap().state,
         GoalState::Running
     );
+    let mut retry = PipelineRecoveryRequest {
+        request_id: Uuid::new_v4(),
+        cursor: PipelineCursor {
+            run_version: read_run(&store.connection, &last.run_id).unwrap().version,
+            step_version: held.version,
+            ..last
+        },
+        then_action: "retry".into(),
+        reason: "recover an inconsistent Goal check".into(),
+    };
+    assert_eq!(
+        store
+            .pipeline_recovery_preflight(&f.owner, &f.ingress, &retry)
+            .unwrap_err()
+            .to_string(),
+        "goal_check_sequence_invalid"
+    );
+    retry.then_action = "abandon_run".into();
+    assert!(
+        store
+            .pipeline_recovery_preflight(&f.owner, &f.ingress, &retry)
+            .is_ok()
+    );
 }
 #[cfg(target_os = "macos")]
 fn no_replace(f: &Fixture, table: &str) {

@@ -581,8 +581,9 @@ At launch and adoption, the Store checks that its predecessors were adopted in
 profile order with passing evidence at the same head. An inconsistent sequence
 holds the run with `goal_check_sequence_invalid`. A run with an already
 adopted intermediate check and no successor can still plan the exact next
-profile command after the same checks. The final passing check certifies Goal
-completion.
+profile command after the same checks. Recovery can abandon a run whose
+history fails the checks. Retrying requires the same passing history.
+The final passing check certifies Goal completion.
 
 The immutable Project catalog is read by the Goal's pinned profile digest at
 planning, launch intent and adoption. Every read hashes the stored body before
