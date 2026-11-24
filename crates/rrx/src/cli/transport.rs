@@ -274,7 +274,9 @@ mod tests {
         hello.identity.epoch += 1;
         assert!(hello.validate_for(&identity).is_err());
         hello.identity = identity.clone();
-        hello.protocol += 1;
-        assert!(hello.validate_for(&identity).is_err());
+        for incompatible in [PROTOCOL_VERSION - 1, PROTOCOL_VERSION + 1] {
+            hello.protocol = incompatible;
+            assert!(hello.validate_for(&identity).is_err());
+        }
     }
 }
