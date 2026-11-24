@@ -4,7 +4,7 @@ use super::recorded::{self, GOAL_TASK_PAGE_BYTES};
 use crate::runtime::{
     control::{
         ControlAction, ControlRequest, ControlResponse, CriterionEvaluation, GoalReadView,
-        HumanIngress, RecordedGoalTaskPage, RunnableAdmission,
+        HumanIngress, PipelineGoalStatus, RecordedGoalTaskPage, RunnableAdmission,
     },
     goal::{CriterionEvaluator, ValidatedGoalPlan},
 };
@@ -374,20 +374,13 @@ impl Store {
         }
         let project_limit_stored = project_limit_stored(&tx, project)?;
         let pipeline = crate::state::pipeline::status::goal_status(&tx, project, id)?;
-        let attention = if let Some(status) = &pipeline {
-            use crate::runtime::control::UnavailableReason;
-            if project_limit_stored.is_some() {
-                UnavailableReason::ProjectLimitUnsupported
-            } else if status.runs.get("held").copied().unwrap_or(0) > 0 {
-                UnavailableReason::PipelineHeld
-            } else if status.provider_wait.is_some() {
-                UnavailableReason::PipelineProviderWait
-            } else {
-                UnavailableReason::PipelineContinuationUnavailable
-            }
-        } else {
-            goal_attention(&tx, project, id, ingress.identity().1, project_limit_stored)?
-        };
+        let attention = goal_attention(
+            &tx,
+            &goal,
+            ingress.identity().1,
+            project_limit_stored,
+            pipeline.as_ref(),
+        )?;
         let mut response = ControlResponse::GoalFacts {
             goal: id,
             version: goal.version,
@@ -680,21 +673,22 @@ impl Store {
     }
 }
 
-/// The accepted Goal's typed attention, shared by `GoalStatus` and the S4
-/// queue (D6): the Project limit first, then an initial Driver without
-/// attention (continuation), else binding.
+/// The accepted Goal's typed attention, shared by `GoalStatus` and the S4 queue.
 pub(super) fn goal_attention(
     tx: &Transaction<'_>,
-    project: ProjectId,
-    id: GoalId,
+    goal: &Goal,
     epoch: u64,
     project_limit_stored: Option<usize>,
+    pipeline: Option<&PipelineGoalStatus>,
 ) -> Result<crate::runtime::control::UnavailableReason> {
     use crate::runtime::control::UnavailableReason;
     if project_limit_stored.is_some() {
         return Ok(UnavailableReason::ProjectLimitUnsupported);
     }
-    let initial_driver:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM scheduler_tasks s JOIN task_drivers d ON d.task_id=s.task_id AND d.goal_id=s.goal_id AND d.project_id=s.project_id WHERE s.goal_id=?1 AND s.project_id=?2 AND s.attention IS NULL AND d.owner_epoch=?3 AND d.state='driving')",params![id.to_string(),project.to_string(),epoch],|r|r.get(0))?;
+    if let Some(status) = pipeline {
+        return crate::state::pipeline::status::goal_attention(tx, goal, status);
+    }
+    let initial_driver:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM scheduler_tasks s JOIN task_drivers d ON d.task_id=s.task_id AND d.goal_id=s.goal_id AND d.project_id=s.project_id WHERE s.goal_id=?1 AND s.project_id=?2 AND s.attention IS NULL AND d.owner_epoch=?3 AND d.state='driving')",params![goal.id.to_string(),goal.project_id.to_string(),epoch],|r|r.get(0))?;
     Ok(if initial_driver {
         UnavailableReason::NativeContinuationUnavailable
     } else {

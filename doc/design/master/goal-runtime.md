@@ -426,11 +426,19 @@ producer is absent; no Native execution or full Goal completion is established.
 Accepted CLI-pipeline Goals expose an optional compact projection through the
 authenticated Goal status transaction. Run and pending test-cleanup counts are
 scoped to the exact Project and Goal. Provider wait state, version, deadline and
-backoff are daemon-global observations. Raw bodies, account data, paths and
-process identifiers are not part of this response.
+backoff are daemon-global observations. The response omits probe references,
+raw bodies, account data, paths and process identifiers. Native Goals omit the
+pipeline field.
 
-Attention distinguishes held runs and provider waits from unavailable automatic
-continuation. Dispatch remains unavailable until the service installs and
-qualifies its pipeline tick. Legacy Task-state counts are separate from pipeline
-run counts. A status read grants no launch, retry, cleanup or completion authority.
-Per-Task pipeline views and cleanup obligation details remain unavailable.
+GoalStatus and existing Goal items in the attention queue share the Goal-level
+reason. Priority runs from an unsupported Project limit to held work, then a
+provider wait on the latest planned Agent step of a running run in a Running
+Goal, then unavailable automatic continuation. Dispatch remains unavailable until
+the service installs and qualifies its pipeline tick. A status read grants no
+launch, retry, cleanup or completion authority.
+
+The CLI marks pipeline-derived Task states unavailable when displaying legacy
+Task counts. The read surface has no mode field, Goal branch/journal head, Goal
+check run view, completion receipt, native exhaustion detail, qualification or
+mode-mismatch attention, active dispatch, per-Task pipeline view, cleanup
+obligation details, or scoped pipeline event projection.

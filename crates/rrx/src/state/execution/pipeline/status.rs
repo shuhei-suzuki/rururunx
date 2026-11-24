@@ -1,6 +1,6 @@
 //! Bounded, read-only control projection. No raw pipeline body reaches clients.
 use super::*;
-use crate::runtime::control::{PipelineGoalStatus, PipelineWaitStatus};
+use crate::runtime::control::{PipelineGoalStatus, PipelineWaitStatus, UnavailableReason};
 use std::collections::BTreeMap;
 
 /// Called only inside the authenticated GoalStatus transaction after scope validation.
@@ -64,9 +64,118 @@ pub(in crate::state) fn goal_status(
     }))
 }
 
+pub(in crate::state) fn goal_attention(
+    tx: &Transaction<'_>,
+    goal: &Goal,
+    status: &PipelineGoalStatus,
+) -> Result<UnavailableReason> {
+    if status.runs.contains_key("held") {
+        return Ok(UnavailableReason::PipelineHeld);
+    }
+    if goal.state == GoalState::Running && status.provider_wait.is_some() {
+        let blocked: bool = tx.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM pipeline_runs r JOIN pipeline_steps s ON s.run_id=r.id
+                WHERE r.goal_id=?1 AND r.project_id=?2 AND r.state='running'
+                  AND s.state='planned' AND s.kind IN ('implement','fix','review','confirm')
+                  AND (s.seq,s.attempt) = (
+                    SELECT latest.seq,latest.attempt FROM pipeline_steps latest
+                    WHERE latest.run_id=r.id ORDER BY latest.seq DESC,latest.attempt DESC LIMIT 1
+                  )
+            )",
+            params![goal.id.to_string(), goal.project_id.to_string()],
+            |row| row.get(0),
+        )?;
+        if blocked {
+            return Ok(UnavailableReason::PipelineProviderWait);
+        }
+    }
+    Ok(UnavailableReason::PipelineContinuationUnavailable)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A global wait only blocks a running Goal with its own latest planned Agent step.
+    #[test]
+    fn provider_wait_attention_is_scoped_to_latest_agent_step() {
+        use UnavailableReason::*;
+        let mut connection = Connection::open_in_memory().unwrap();
+        let tx = connection.transaction().unwrap();
+        tx.execute_batch(
+            "CREATE TABLE goal_execution_profiles(goal_id TEXT,project_id TEXT);
+             CREATE TABLE pipeline_runs(id TEXT,goal_id TEXT,project_id TEXT,state TEXT);
+             CREATE TABLE pipeline_steps(run_id TEXT,seq INTEGER,attempt INTEGER,state TEXT,kind TEXT);
+             CREATE TABLE pipeline_test_cleanup(run_id TEXT,state TEXT);
+             CREATE TABLE pipeline_limit_wait(singleton INTEGER,state TEXT,version INTEGER,not_before INTEGER,backoff_ms INTEGER);
+             INSERT INTO pipeline_limit_wait VALUES(1,'probing',3,100,120000);
+             INSERT INTO pipeline_steps VALUES('foreign',1,1,'planned','review'),
+                                              ('sibling',1,1,'planned','review');",
+        ).unwrap();
+        let mut goal = Goal::new(ProjectId::new(), "goal".into(), vec![]);
+        goal.state = GoalState::Running;
+        let goal_id = goal.id.to_string();
+        let project_id = goal.project_id.to_string();
+        tx.execute(
+            "INSERT INTO goal_execution_profiles VALUES(?1,?2)",
+            params![goal_id, project_id],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO pipeline_runs VALUES('foreign',?1,?2,'running')",
+            params![goal_id, ProjectId::new().to_string()],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO pipeline_runs VALUES('sibling',?1,?2,'running')",
+            params![GoalId::new().to_string(), project_id],
+        )
+        .unwrap();
+        let read = |goal: &Goal| {
+            let status = goal_status(&tx, goal.project_id, goal.id).unwrap().unwrap();
+            let attention = goal_attention(&tx, goal, &status).unwrap();
+            (attention, status.provider_wait.map(|wait| wait.state))
+        };
+        assert_eq!(
+            read(&goal),
+            (PipelineContinuationUnavailable, Some("probing".into()))
+        );
+
+        tx.execute(
+            "INSERT INTO pipeline_runs VALUES('own',?1,?2,'running')",
+            params![goal_id, project_id],
+        )
+        .unwrap();
+        tx.execute_batch(
+            "INSERT INTO pipeline_steps VALUES('own',1,1,'planned','review');
+             INSERT INTO pipeline_steps VALUES('own',2,1,'planned','test');",
+        )
+        .unwrap();
+        assert_eq!(read(&goal).0, PipelineContinuationUnavailable);
+        tx.execute(
+            "UPDATE pipeline_steps SET kind='implement' WHERE run_id='own' AND seq=2",
+            [],
+        )
+        .unwrap();
+        assert_eq!(read(&goal).0, PipelineProviderWait);
+
+        goal.state = GoalState::Paused;
+        assert_eq!(read(&goal).0, PipelineContinuationUnavailable);
+        goal.state = GoalState::Running;
+        tx.execute(
+            "INSERT INTO pipeline_runs VALUES('held',?1,?2,'held')",
+            params![goal_id, project_id],
+        )
+        .unwrap();
+        assert_eq!(read(&goal).0, PipelineHeld);
+        tx.execute_batch(
+            "DELETE FROM pipeline_runs WHERE id='held';
+                          UPDATE pipeline_limit_wait SET state='clear' WHERE singleton=1;",
+        )
+        .unwrap();
+        assert_eq!(read(&goal), (PipelineContinuationUnavailable, None));
+    }
 
     /// A Goal sees only its own counts and the explicitly global wait metadata.
     #[test]

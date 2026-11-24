@@ -6,7 +6,9 @@ use std::sync::Arc;
 /// Authenticated Goal status exposes held pipeline work without changing its cursor or granting dispatch.
 #[tokio::test]
 async fn b9_goal_status_reports_pipeline_hold() {
-    use crate::runtime::control::{GoalReadView, UnavailableReason};
+    use crate::runtime::control::{
+        AttentionFact, AttentionLane, GoalControl, GoalReadView, UnavailableReason,
+    };
     let f = fixture().await;
     let id = f.claim();
     f.unknown(&id);
@@ -24,6 +26,7 @@ async fn b9_goal_status_reports_pipeline_hold() {
         ref pipeline,
         attention,
         dispatch_available,
+        version,
         ..
     } = status
     else {
@@ -35,12 +38,68 @@ async fn b9_goal_status_reports_pipeline_hold() {
     assert_eq!(pipeline.runs.get("held"), Some(&1));
     let rendered = crate::cli::goal_facts::render(&status, false).unwrap();
     assert!(rendered.contains("Pipeline attention: \"pipeline_held\""));
+    assert!(rendered.contains("pipeline_task_states"));
     assert_eq!(f.store().pipeline_goal_view(f.goal).unwrap(), before);
+    let other_root = f._dir.path().join("other-project");
+    std::fs::create_dir(&other_root).unwrap();
+    let mut other = Project::new(
+        "other".into(),
+        other_root,
+        "local-other".into(),
+        "main".into(),
+    );
+    let mut store = f.store();
+    store.put_project(&mut other).unwrap();
     assert!(
-        f.store()
-            .runtime_goal_facts(&f.ingress, crate::domain::ProjectId::new(), f.goal, None,)
+        store
+            .runtime_goal_facts(&f.ingress, other.id, f.goal, None)
             .is_err()
     );
+    let pause = ControlRequest {
+        request_id: Uuid::new_v4(),
+        action: ControlAction::SetGoalLifecycle {
+            project: f.project,
+            goal: f.goal,
+            expected_goal: version,
+            target: GoalControl::Pause,
+            reason: "read pipeline attention while paused".into(),
+        },
+        ..f.accepted.clone()
+    };
+    store
+        .set_runtime_goal_lifecycle(&f.ingress, &pause, &f.profile.policy_sha256)
+        .unwrap();
+    let resume = crate::state::ResumeInputs {
+        policy_sha256: &f.profile.policy_sha256,
+        stopping: false,
+    };
+    let ControlResponse::AttentionPage { items, .. } = store
+        .runtime_attention_queue(&f.ingress, Some(f.project), None, 8, &resume)
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("expected attention page")
+    };
+    let item = items
+        .iter()
+        .find(|item| item.goal == f.goal && item.lane == AttentionLane::Goal)
+        .unwrap();
+    assert!(item.facts.contains(&AttentionFact::Unavailable {
+        reason: UnavailableReason::PipelineHeld
+    }));
+
+    let mut project = store.project(f.project).unwrap().unwrap();
+    project.max_tasks = crate::config::MVP_PROJECT_TASKS + 1;
+    store.put_project(&mut project).unwrap();
+    assert!(matches!(
+        store
+            .runtime_goal_facts(&f.ingress, f.project, f.goal, None)
+            .unwrap(),
+        ControlResponse::GoalFacts {
+            attention: UnavailableReason::ProjectLimitUnsupported,
+            ..
+        }
+    ));
 }
 
 pub(super) struct ScopeFailure;
@@ -737,6 +796,16 @@ async fn f_k4_tests_profile_integrity() {
 #[tokio::test]
 async fn f_k4_native_execution_refused() {
     let f = fixture_mode(false).await;
+    assert!(matches!(
+        f.store()
+            .runtime_goal_facts(&f.ingress, f.project, f.goal, None)
+            .unwrap(),
+        ControlResponse::GoalFacts {
+            pipeline: None,
+            attention: crate::runtime::control::UnavailableReason::NativeBindingUnavailable,
+            ..
+        }
+    ));
     let mut plan = plan(&f);
     plan.execution = Some(f.profile.body.clone());
     assert!(plan.clone().validate(&f.config).is_err());

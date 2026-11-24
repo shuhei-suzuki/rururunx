@@ -851,9 +851,12 @@ fn goal_items(
         facts.extend(state_fact);
         match limit {
             Some(stored) => facts.push(limit_fact(stored)),
-            None => facts.push(AttentionFact::Unavailable {
-                reason: goal_attention(tx, project.id, goal, epoch, limit)?,
-            }),
+            None => {
+                let pipeline = crate::state::pipeline::status::goal_status(tx, project.id, goal)?;
+                facts.push(AttentionFact::Unavailable {
+                    reason: goal_attention(tx, &current, epoch, limit, pipeline.as_ref())?,
+                });
+            }
         }
         let mut operations = goal_operations(tx, project, &current, resume)?;
         operations.extend(limit.map(|_| repair(goal)));

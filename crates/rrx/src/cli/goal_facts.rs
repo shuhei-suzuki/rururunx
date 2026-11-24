@@ -81,10 +81,15 @@ pub fn render(response: &ControlResponse, json: bool) -> Result<String> {
     ];
     match response {
         ControlResponse::GoalFacts {
-            recorded: Some(r), ..
+            recorded: Some(r),
+            pipeline,
+            ..
         } => {
             if matches!(r.criteria, RecordedCriteria::Unavailable { .. }) {
                 unavailable.push("recorded_criteria");
+            }
+            if pipeline.is_some() {
+                unavailable.push("pipeline_task_states");
             }
         }
         ControlResponse::GoalTaskPage {
