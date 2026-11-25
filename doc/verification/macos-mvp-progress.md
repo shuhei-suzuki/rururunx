@@ -1450,3 +1450,42 @@ The positive path through native Git and the independent Sol/Opus review
 remain pending. The session refuses the review runner's process check.
 This change prepares the local draft. Persisted publication intent, remote
 branch/PR reconciliation, and CI observation remain open for Issue #13.
+
+### Durable PR publication authorization
+
+`cc0af6ab` adds `rrx pipeline pr-authorize` and includes the plan digest in
+`rrx pipeline pr-plan` output. The daemon records the exact approved source,
+base, head and digest after rechecking the Goal completion in its write
+transaction. Replaying that approval returns the original receipt. Conflicting
+approvals and SQL replacement of an existing receipt fail. Control protocol 9
+supports the new command. Schema 14 adds the intent table and preserves
+existing state on upgrades.
+
+On clean `cc0af6ab237cf9ac26ca7921c7696b7a12d3011c`, a direct library build
+against unchanged locked dependencies and a focused run of that binary
+passed 42 tests with two existing ignored cases. The run included the v13
+upgrade and forced rollback, legacy writer fencing, PR scope and digest
+checks, intent replay, and Goal release verification:
+
+```sh
+.rrx/mvp/test-results/cc0af6ab-rrx-cached-deps pr_plan_ b2_upgrade_ \
+  b2_rollback_ read_index_tests schema_upgrade pre_open_legacy_writer \
+  schema_tests:: goal_check_ release_journal_ --test-threads=1
+```
+
+Locked offline workspace Clippy with `--all-targets -- -D warnings`, format
+and diff checks passed. The first run also attempted
+`f_k4_tests_profile_integrity`, which stopped during native startup
+qualification on both the new build and baseline `dc579d04`. Logs are
+`cc0af6ab-pr-intent-{rustc,focused,clippy}.log` and
+`dc579d04-pr-intent-baseline-profile.log` under `.rrx/mvp/test-results/`.
+
+In an isolated archive, removing the digest comparison gave an approval
+receipt for a changed base and the regression test failed as expected. See
+`cc0af6ab-pr-intent-digest-mutation.log`. The mutation files and binary were
+removed. The managed session retained empty directories under
+`.rrx/mvp/i114-rustc-mutation.kpalqkhn`.
+
+The authorization is local. GitHub dispatch and reconciliation, CI
+observation, native macOS acceptance, and independent review remain open.
+The session still refuses the process check required by the review runner.
