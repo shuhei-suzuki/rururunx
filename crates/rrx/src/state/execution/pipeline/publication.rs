@@ -70,14 +70,31 @@ pub(in crate::state) fn publication_evidence(
             [task_run_id], journal_row,
         )?;
         check_release_journal(&run, &journal)?;
+        let approval = &release.body["approval"];
         ensure!(
             journal.state == "done"
                 && release.kind == "release"
                 && release.seq > 1
                 && matches!(release.state.as_str(), "adopted" | "abandoned")
-                && release.body["approval"] == rounds::release_approval(tx, &run, &release)?,
+                && approval["seq"].as_u64() == Some(u64::from(release.seq - 1))
+                && approval["round"].as_u64() == Some(u64::from(run.round))
+                && approval["head_commit"].as_str() == Some(run.head_commit.as_str()),
             "pipeline Task release approval missing or changed"
         );
+        // The release writer verifies the full round before it records approval.
+        // Rebind that receipt to its adopted decision without rescanning every Task scope for each run.
+        let attempt = approval["attempt"]
+            .as_u64()
+            .context("release approval attempt missing")?;
+        let decision = read_step(tx, task_run_id, release.seq - 1, u32::try_from(attempt)?)?;
+        ensure!(
+            decision.state == "adopted"
+                && matches!(decision.kind.as_str(), "review" | "confirm")
+                && decision.round == run.round
+                && decision.step_base == run.head_commit,
+            "pipeline release decision changed"
+        );
+        certifying_exit(&decision)?;
     }
     let tests_profile_sha256 = tx.query_row(
         "SELECT tests_profile_digest FROM goal_execution_profiles WHERE goal_id=?1 AND project_id=?2",

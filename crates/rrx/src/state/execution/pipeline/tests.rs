@@ -1013,8 +1013,10 @@ fn goal_check_run_at(f: &Fixture, head: String) -> PipelineRun {
 
 #[cfg(target_os = "macos")]
 fn claim_goal_check(f: &Fixture, run: PipelineRun) -> PipelineCursor {
+    let mut first = planned(&run.id, 1, 1, "test");
+    first.step_base = run.head_commit.clone();
     f.store()
-        .pipeline_claim_run(&f.owner, &run, 1, &planned(&run.id, 1, 1, "test"), None)
+        .pipeline_claim_run(&f.owner, &run, 1, &first, None)
         .unwrap();
     PipelineCursor {
         run_id: run.id,

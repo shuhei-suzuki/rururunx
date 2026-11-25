@@ -13,8 +13,9 @@ The CLI prints a Markdown draft or JSON with `--json`.
 - The Goal completion receipt must match the applied journal head, completed
   Goal check run and digest of the scoped completed runs. The current admitted
   TestsProfile must verify the ordered, adopted Goal checks. Each Task must
-  have an applied release journal and a release approval that can be derived
-  from its adopted test and review decisions.
+  have an applied release journal and a recorded release approval bound to
+  the adopted review decision and that Task's exact head. The release writer
+  checks the complete test and review round before storing approval.
 - Git reads run through the registered repository binding. Both effective
   `origin` fetch and push URLs must resolve to the requested GitHub repository.
   The supported forms are a single GitHub HTTPS or GitHub SSH URL in each
