@@ -336,9 +336,10 @@ Recovery rechecks both inputs before consuming a release attempt. The runtime
 release operation holds control admission while reading the Goal branch and
 its journal. Goal branch creation and release check the registered repository's
 source root, canonical Git common directory and base branch root commits.
-Release refuses a checked-out branch or a non-fast-forward change,
-prepares a Git ref transaction with an explicit old OID, then rechecks recorded
-approval and the direct ref before sending commit. Cancellation at the old OID
+Release prepares a Git ref transaction with an explicit old OID, checks the
+direct ref, fast-forward ancestry, worktree use and approval, then sends commit.
+A checkout of the Goal branch or any pending rebase, bisect or sequencer in
+the same repository holds the release. Cancellation at the old OID
 verifies the ref under the same Git lock before aborting the journal.
 The Store can retry an unapplied held release on verified old-ref evidence
 and current approval. The retry reuses the journal on a new attempt.

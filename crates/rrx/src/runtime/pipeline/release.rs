@@ -81,28 +81,31 @@ impl Runtime {
                 _ => return Ok(false),
             }
             let changes_ref = journal.old_commit != journal.new_commit;
-            let hold_reason = if changes_ref
-                && !git
-                    .is_ancestor(&journal.old_commit, &journal.new_commit)
-                    .await?
-            {
-                Some("release_not_fast_forward")
-            } else if changes_ref && git.branch_checked_out(&journal.ref_name).await? {
-                Some("release_ref_checked_out")
-            } else {
-                None
-            };
-            if let Some(reason) = hold_reason {
-                self.owner
-                    .store
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("state poisoned"))?
-                    .pipeline_release_hold(&self.owner, &cursor, &journal, reason)?;
-                self.wake.notify_one();
-                return Ok(false);
-            }
             let authorize = || async {
                 git.verify_project_repository(&context.project).await?;
+                let hold_reason = if changes_ref {
+                    match git
+                        .is_ancestor(&journal.old_commit, &journal.new_commit)
+                        .await
+                    {
+                        Ok(false) => Some("release_not_fast_forward"),
+                        Err(_) => Some("release_ancestry_unverified"),
+                        Ok(true) if git.branch_in_use(&journal.ref_name).await? => {
+                            Some("release_ref_in_use")
+                        }
+                        Ok(true) => None,
+                    }
+                } else {
+                    None
+                };
+                if let Some(reason) = hold_reason {
+                    self.owner
+                        .store
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("state poisoned"))?
+                        .pipeline_release_hold(&self.owner, &cursor, &journal, reason)?;
+                    return Ok(false);
+                }
                 self.owner
                     .store
                     .lock()

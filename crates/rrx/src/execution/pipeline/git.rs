@@ -405,12 +405,49 @@ impl PipelineGit {
         Ok(None)
     }
 
-    pub(crate) async fn branch_checked_out(&self, name: &str) -> Result<bool> {
-        let listing = self.run(&["worktree", "list", "--porcelain", "-z"]).await?;
+    pub(crate) async fn branch_in_use(&self, name: &str) -> Result<bool> {
+        let (listing, status, stderr_empty) = self
+            .execute(
+                &["worktree", "list", "--porcelain", "-z"],
+                &[],
+                None,
+                false,
+                OUTPUT_BYTES,
+            )
+            .await?;
+        ensure!(
+            status.success() && stderr_empty,
+            "Git worktree inventory incomplete"
+        );
         let branch = format!("branch {name}");
-        Ok(listing
+        if listing
             .split(|b| *b == 0)
-            .any(|field| field == branch.as_bytes()))
+            .any(|field| field == branch.as_bytes())
+        {
+            return Ok(true);
+        }
+        // Detached rebase and bisect can still update branches, as can a
+        // sequencer. Defer while any worktree is in those states.
+        let common = self.common_dir().await?.canonicalize()?;
+        if ref_operation_in_progress(&common)? {
+            return Ok(true);
+        }
+        let worktrees = common.join("worktrees");
+        match std::fs::symlink_metadata(&worktrees) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error.into()),
+            Ok(metadata) => ensure!(metadata.is_dir(), "invalid Git worktree inventory"),
+        }
+        for (index, entry) in std::fs::read_dir(worktrees)?.enumerate() {
+            ensure!(index < 1024, "Git worktree inventory exceeds bound");
+            let entry = entry?;
+            let file_type = entry.file_type()?;
+            ensure!(!file_type.is_symlink(), "invalid Git worktree entry");
+            if file_type.is_dir() && ref_operation_in_progress(&entry.path())? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Fence a previous writer before treating the old ref as an unapplied release.
@@ -518,6 +555,17 @@ impl PipelineGit {
             _ => anyhow::bail!("Git ancestry check failed"),
         }
     }
+}
+
+fn ref_operation_in_progress(git_dir: &Path) -> Result<bool> {
+    for marker in ["rebase-apply", "rebase-merge", "BISECT_START", "sequencer"] {
+        match std::fs::symlink_metadata(git_dir.join(marker)) {
+            Ok(_) => return Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(false)
 }
 
 fn check_goal_ref_input(name: &str, oid: &str) -> Result<()> {

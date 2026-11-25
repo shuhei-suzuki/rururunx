@@ -189,7 +189,7 @@ async fn b9_release_ref_observation() {
         f.git.direct_branch_oid("refs/heads/main").await.unwrap(),
         Some(f.base.clone())
     );
-    assert!(f.git.branch_checked_out("refs/heads/main").await.unwrap());
+    assert!(f.git.branch_in_use("refs/heads/main").await.unwrap());
     let alias = "refs/heads/rrx/goal/test";
     f.git
         .run(&["symbolic-ref", alias, "refs/heads/main"])
@@ -208,6 +208,27 @@ async fn b9_release_ref_observation() {
         std::fs::write(&broken, contents).unwrap();
         assert!(f.git.direct_branch_oid("refs/heads/broken").await.is_err());
     }
+}
+
+/// A checkout through a symbolic branch and a detached operation both guard the ref.
+#[tokio::test]
+async fn b9_release_checked_out_alias_and_detached_operation() {
+    let f = Fixture::new().await;
+    let goal = "refs/heads/rrx/goal/fixture";
+    let alias = "refs/heads/goal-alias";
+    f.git.run(&["update-ref", goal, &f.base]).await.unwrap();
+    assert!(!f.git.branch_in_use(goal).await.unwrap());
+    f.git.run(&["symbolic-ref", alias, goal]).await.unwrap();
+    f.git.run(&["symbolic-ref", "HEAD", alias]).await.unwrap();
+    assert!(f.git.branch_in_use(goal).await.unwrap());
+    f.git
+        .run(&["update-ref", "--no-deref", "HEAD", &f.base])
+        .await
+        .unwrap();
+    assert!(!f.git.branch_in_use(goal).await.unwrap());
+    let marker = f.config.parent().unwrap().join("BISECT_START");
+    std::fs::write(&marker, b"rrx/goal/fixture\n").unwrap();
+    assert!(f.git.branch_in_use(goal).await.unwrap());
 }
 
 /// An uncommitted writer fences cancellation while leaving the old ref visible.

@@ -1383,8 +1383,9 @@ async fn release_journal_reconciles_cancelled_goal() {
 async fn release_retry_reuses_pending_journal() {
     let (_owner_dir, f) = fixture_with_modeled_qualification(None).await;
     let (id, journal) = planned_release(&f, true);
+    let cursor = f.cursor(&id);
     f.store()
-        .pipeline_release_begin(&f.owner, &f.cursor(&id), &journal)
+        .pipeline_release_begin(&f.owner, &cursor, &journal)
         .unwrap();
     let cursor = f.cursor(&id);
     let pending = f
@@ -1395,7 +1396,7 @@ async fn release_retry_reuses_pending_journal() {
         .journal
         .unwrap();
     f.store()
-        .pipeline_release_hold(&f.owner, &cursor, &pending, "release_ref_checked_out")
+        .pipeline_release_hold(&f.owner, &cursor, &pending, "release_ref_in_use")
         .unwrap();
     let request = recovery(&f, &id, "retry");
     let mut evidence = recovery_evidence();

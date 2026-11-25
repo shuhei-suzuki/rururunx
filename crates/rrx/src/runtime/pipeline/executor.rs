@@ -370,19 +370,13 @@ impl Runtime {
                 );
                 if observed.is_none() {
                     ensure!(fresh, "materialization_partial");
-                    let listing = git.run(&["worktree", "list", "--porcelain", "-z"]).await?;
-                    ensure!(
-                        !listing
-                            .split(|b| *b == 0)
-                            .any(|field| field == format!("branch {goal_ref}").as_bytes()),
-                        "Goal branch checked out"
-                    );
                     git.update_goal_ref(
                         &goal_ref,
                         &create.old_commit,
                         &create.new_commit,
                         || async {
                             git.verify_project_repository(&project).await?;
+                            ensure!(!git.branch_in_use(&goal_ref).await?, "Goal branch in use");
                             Ok(true)
                         },
                     )
