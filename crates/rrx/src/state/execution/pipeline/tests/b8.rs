@@ -1298,6 +1298,53 @@ async fn release_intent_holds_changed_context() {
     }
 }
 
+/// Cancellation settles the observed ref before disposing of the pending run.
+#[tokio::test]
+async fn release_journal_reconciles_cancelled_goal() {
+    for applied in [false, true] {
+        let (_owner_dir, f) = fixture_with_modeled_qualification(None).await;
+        let (id, journal) = planned_release(&f, true);
+        let cursor = f.cursor(&id);
+        f.store()
+            .pipeline_release_begin(&f.owner, &cursor, &journal)
+            .unwrap();
+        super::fix1::cancel(&f);
+        let cursor = f.cursor(&id);
+        let mut store = f.store();
+        let pending = store
+            .pipeline_release_context(&f.owner, &cursor)
+            .unwrap()
+            .unwrap();
+        assert_eq!(pending.goal_state, GoalState::Cancelled);
+        let pending = pending.journal.unwrap();
+        let observed = if applied {
+            &journal.new_commit
+        } else {
+            &journal.old_commit
+        };
+        store
+            .pipeline_release_settle(&f.owner, &cursor, &pending.id, pending.version, observed)
+            .unwrap();
+        let view = store.pipeline_goal_view(f.goal).unwrap();
+        assert_eq!(
+            view.runs[0].state,
+            if applied { "completed" } else { "abandoned" }
+        );
+        assert_eq!(
+            view.steps.last().unwrap().state,
+            if applied { "adopted" } else { "interrupted" }
+        );
+        assert_eq!(
+            view.journals
+                .iter()
+                .find(|entry| entry.id == journal.id)
+                .unwrap()
+                .state,
+            if applied { "done" } else { "aborted" }
+        );
+    }
+}
+
 /// Task-run test, review and confirmation results cannot be adopted without a decision.
 #[tokio::test]
 async fn b8_r1_round_adoption_refused() {

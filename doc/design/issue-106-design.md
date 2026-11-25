@@ -1598,7 +1598,7 @@ blocking の指摘のうち、次をすべて満たすものだけを confirm �
   3. `git update-ref --no-deref refs/heads/rrx/goal/<id> <new> <old>` を実行し、コマンドがエラーを返した場合も直接 ref を読み直す。観測不能なら journal を pending に残す。
   4. tx: Goal が Running であることを確かめ直し、ref == new なら journal を done、step を adopted、run を completed にする。ref が old でも new でもなければ held。
   - Project の slot は 1 つなので、Goal branch が release 以外で動くことはなく、常に fast-forward になる。
-  - 実行境界は rrxd 内の制御を直列化し、Git の old 値の照合は別の書き手が ref を動かした場合に更新を拒否する。外部 Git の checkout と worktree 一覧の照合は原子的ではない。
+  - 実行境界は rrxd 内の制御を直列化し、Git の old 値の照合は別の書き手が先端コミットを動かした場合に更新を拒否する。外部 Git の checkout と worktree 一覧の照合は原子的ではない。
 - **settle の規則**（再起動時と、held の journal の各 sweep）: 実行境界の中で ref を読む。
   - `task_release` の journal で、その run が abandoned なら、何もしない（`update-ref` を実行しない。§4.4 で放棄の前に決着させるので、通常は起こらない。trigger も abandoned の run の journal の変更を拒否する）。
   - ref == new: done（update-ref は境界の中で行い、制御は境界を待つので、release は後の pause・cancel より前に起きている）。done を書く tx は Goal の状態に依らない（すでに起きた ref の変化の記録であるため）。run の completed も同じ tx で書く。

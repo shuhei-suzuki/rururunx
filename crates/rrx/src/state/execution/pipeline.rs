@@ -1404,6 +1404,7 @@ impl Store {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let (run, step) = release_start_rows(&tx, owner, cursor)?;
+        ensure_project_registered(&tx, run.project_id)?;
         pipeline_startup_current(&tx, owner)?;
         let approval = rounds::release_approval(&tx, &run, &step);
         let (tx, approval) = rounds::commit_context_hold(tx, owner, cursor, approval)?;
@@ -1428,6 +1429,7 @@ impl Store {
         require_last_step(&tx, &step)?;
         let mut journal = pending_release_journal(&tx, owner, &run, &step)?;
         ensure!(journal == *expected, "pipeline release journal changed");
+        ensure_project_registered(&tx, run.project_id)?;
         let reason = match rounds::release_approval(&tx, &run, &step) {
             Ok(approval) if step.body["approval"] == approval => {
                 tx.commit()?;
