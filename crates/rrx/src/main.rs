@@ -11,8 +11,8 @@ use rrx::{
     project::{AddProject, default_state_path},
     runtime::{
         control::{
-            ControlAction, ControlResponse, GoalControl, PipelinePrPlanRequest,
-            PipelineRecoveryAction,
+            ControlAction, ControlResponse, GoalControl, PipelinePrAuthorization,
+            PipelinePrPlanRequest, PipelineRecoveryAction,
         },
         goal::GoalPlan,
     },
@@ -226,6 +226,16 @@ struct GoalLifecycle {
 enum PipelineCommand {
     /// Prepare a PR from a completed Goal and its verified local Git head.
     PrPlan(PipelinePrPlanArgs),
+    /// Record local authorization for one verified PR plan.
+    PrAuthorize {
+        #[command(flatten)]
+        source: PipelinePrSourceArgs,
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        expected_project_version: u64,
+        /// Exact digest shown by pr-plan.
+        #[arg(long)]
+        plan_sha256: String,
+    },
     /// Abandon the observed attempt and either retry or settle the run.
     Recover {
         run_id: String,
@@ -255,6 +265,14 @@ enum PipelineCommand {
 
 #[derive(Args)]
 struct PipelinePrPlanArgs {
+    #[command(flatten)]
+    source: PipelinePrSourceArgs,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct PipelinePrSourceArgs {
     goal: GoalId,
     #[arg(long)]
     project: String,
@@ -267,8 +285,6 @@ struct PipelinePrPlanArgs {
     expected_goal_version: u64,
     #[arg(long)]
     expected_head: String,
-    #[arg(long)]
-    json: bool,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -364,9 +380,18 @@ fn print_decision(response: ControlResponse, json: bool) -> Result<()> {
 }
 
 async fn pipeline_control(state: &Path, command: PipelineCommand) -> Result<ExitCode> {
-    if let PipelineCommand::PrPlan(args) = command {
-        return pipeline_pr_plan(state, args).await;
-    }
+    let command = match command {
+        PipelineCommand::PrPlan(args) => return pipeline_pr_plan(state, args).await,
+        PipelineCommand::PrAuthorize {
+            source,
+            expected_project_version,
+            plan_sha256,
+        } => {
+            return pipeline_pr_authorize(state, source, expected_project_version, plan_sha256)
+                .await;
+        }
+        command => command,
+    };
     let PipelineCommand::Recover {
         run_id,
         abandon_step,
@@ -440,9 +465,12 @@ async fn pipeline_control(state: &Path, command: PipelineCommand) -> Result<Exit
     }
 }
 
-async fn pipeline_pr_plan(state: &Path, args: PipelinePrPlanArgs) -> Result<ExitCode> {
+async fn resolve_pipeline_pr_source(
+    state: &Path,
+    args: PipelinePrSourceArgs,
+) -> Result<PipelinePrPlanRequest> {
     let (project, expected_project) = resolve_project(state, Some(args.project)).await?;
-    let query = PipelinePrPlanRequest {
+    Ok(PipelinePrPlanRequest {
         project,
         expected_project,
         goal: args.goal,
@@ -450,7 +478,11 @@ async fn pipeline_pr_plan(state: &Path, args: PipelinePrPlanArgs) -> Result<Exit
         repository: args.repo,
         issue: args.issue,
         expected_head: args.expected_head,
-    };
+    })
+}
+
+async fn pipeline_pr_plan(state: &Path, args: PipelinePrPlanArgs) -> Result<ExitCode> {
+    let query = resolve_pipeline_pr_source(state, args.source).await?;
     let response = client::request(
         state,
         ControlAction::PipelinePrPlan {
@@ -462,17 +494,22 @@ async fn pipeline_pr_plan(state: &Path, args: PipelinePrPlanArgs) -> Result<Exit
         ControlResponse::PipelinePrPlanned { plan }
             if plan.source == query && plan.completion.head == query.expected_head =>
         {
+            let digest = plan.sha256()?;
             if args.json {
-                println!("{}", serde_json::to_string_pretty(&plan)?);
+                let mut value = serde_json::to_value(&plan)?;
+                value["plan_sha256"] = digest.into();
+                println!("{}", serde_json::to_string_pretty(&value)?);
             } else {
                 println!(
-                    "# {}\n\nRepository {}\nBase {:?} at `{}`\nHead {:?} at `{}`\n\n{}",
+                    "# {}\n\nRepository {}\nProject version {}\nBase {:?} at `{}`\nHead {:?} at `{}`\nPlan SHA-256 `{}`\n\n{}",
                     plan.title,
                     plan.source.repository,
+                    plan.source.expected_project,
                     plan.base_branch,
                     plan.base_commit,
                     plan.head_branch,
                     plan.completion.head,
+                    digest,
                     plan.body
                 );
             }
@@ -482,6 +519,40 @@ async fn pipeline_pr_plan(state: &Path, args: PipelinePrPlanArgs) -> Result<Exit
             anyhow::bail!("PR plan refused, {reason}")
         }
         _ => anyhow::bail!("unexpected PR plan response"),
+    }
+}
+
+async fn pipeline_pr_authorize(
+    state: &Path,
+    args: PipelinePrSourceArgs,
+    expected_project_version: u64,
+    plan_sha256: String,
+) -> Result<ExitCode> {
+    let mut source = resolve_pipeline_pr_source(state, args).await?;
+    source.expected_project = expected_project_version;
+    let authorization = PipelinePrAuthorization {
+        source,
+        plan_sha256,
+    };
+    let response = client::request(
+        state,
+        ControlAction::PipelinePrAuthorize {
+            authorization: authorization.clone(),
+        },
+    )
+    .await?;
+    match response {
+        ControlResponse::PipelinePrAuthorized { intent }
+            if intent.source == authorization.source
+                && intent.plan_sha256 == authorization.plan_sha256 =>
+        {
+            println!("{}", serde_json::to_string_pretty(&intent)?);
+            Ok(ExitCode::SUCCESS)
+        }
+        ControlResponse::PipelinePrPlanRefused { reason } => {
+            anyhow::bail!("PR authorization refused, {reason}")
+        }
+        _ => anyhow::bail!("unexpected PR authorization response"),
     }
 }
 

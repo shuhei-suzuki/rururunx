@@ -101,7 +101,7 @@ fn pipeline_fingerprint_object(line: &str) -> bool {
         } else {
             line.split_once(':').map(|(table, _)| table)
         };
-    table.is_some_and(|table| pipeline::PIPELINE_TABLES.contains(&table))
+    table.is_some_and(|table| pipeline::tables_at(SCHEMA_VERSION).any(|name| name == table))
 }
 /// Pipeline names inside historical row bodies remain in the migration fingerprint.
 #[test]
@@ -178,7 +178,7 @@ fn genuine_v10(path: &Path) {
         store.put_project(&mut project).unwrap();
     }
     let c = contract_writer(path, SCHEMA_VERSION);
-    for table in pipeline::PIPELINE_TABLES {
+    for table in pipeline::tables_at(SCHEMA_VERSION) {
         c.execute_batch(&format!("DROP TABLE {table}")).unwrap();
     }
     c.execute_batch("DROP INDEX goals_by_project").unwrap();
@@ -249,7 +249,7 @@ fn genuine_v10_migrates_to_11_adding_only_the_index_and_guards() {
     let tables: usize = writer_guards(&old).len();
     assert_eq!(
         tables,
-        3 * (execution::MUTABLE_TABLES.len() + pipeline::PIPELINE_TABLES.len())
+        3 * (execution::MUTABLE_TABLES.len() + pipeline::tables_at(SCHEMA_VERSION).count())
     );
 }
 

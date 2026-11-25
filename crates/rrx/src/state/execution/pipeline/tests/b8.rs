@@ -1174,7 +1174,9 @@ fn planned_release_at(f: &Fixture, approved: bool, head: String) -> (String, Pip
 /// A publication plan only uses the Issue and verified head bound to the completed Goal.
 #[tokio::test]
 async fn pr_plan_checks_issue_versions_and_approved_completion() {
-    use crate::runtime::control::{PipelinePrPlanRefusal, PipelinePrPlanRequest};
+    use crate::runtime::control::{
+        PipelinePrAuthorization, PipelinePrPlan, PipelinePrPlanRefusal, PipelinePrPlanRequest,
+    };
     let (_owner_dir, mut f) = fixture_with_modeled_qualification(None).await;
     let mut request = f.accepted.clone();
     request.request_id = Uuid::new_v4();
@@ -1249,7 +1251,7 @@ async fn pr_plan_checks_issue_versions_and_approved_completion() {
         }),
         PipelinePrPlanRefusal::HeadChanged
     );
-    let store = f.store();
+    let mut store = f.store();
     let before = store.connection.total_changes();
     let (_, evidence) = store.pipeline_pr_source(&f.ingress, &query).unwrap();
     assert_eq!(evidence.completion.head, query.expected_head);
@@ -1259,6 +1261,81 @@ async fn pr_plan_checks_issue_versions_and_approved_completion() {
     );
     assert_eq!((evidence.tasks, evidence.goal_checks), (1, 1));
     assert_eq!(store.connection.total_changes(), before);
+
+    let plan = PipelinePrPlan {
+        source: query.clone(),
+        base_branch: project.base_branch,
+        base_commit: "a".repeat(40),
+        head_branch: format!("rrx/goal/{goal}"),
+        issue_url: query.issue_url().unwrap(),
+        title: "Implement team/project#17".into(),
+        body: "Fixture plan".into(),
+        changed_paths: 2,
+        completion: evidence.completion,
+        tests_profile_sha256: evidence.tests_profile_sha256,
+    };
+    let approve = PipelinePrAuthorization {
+        source: query,
+        plan_sha256: plan.sha256().unwrap(),
+    };
+    let mut changed = plan.clone();
+    changed.base_commit = "d".repeat(40);
+    assert_eq!(
+        store
+            .record_pipeline_pr_intent(&f.ingress, &approve, &changed)
+            .unwrap_err()
+            .downcast::<PipelinePrPlanRefusal>()
+            .unwrap(),
+        PipelinePrPlanRefusal::PlanChanged
+    );
+    assert!(
+        store
+            .pipeline_pr_intent(&f.ingress, &approve)
+            .unwrap()
+            .is_none()
+    );
+
+    let receipt = store
+        .record_pipeline_pr_intent(&f.ingress, &approve, &plan)
+        .unwrap();
+    assert_eq!(receipt.base_commit, plan.base_commit);
+    assert_eq!(receipt.source, plan.source);
+    let after = store.connection.total_changes();
+    assert_eq!(
+        store
+            .record_pipeline_pr_intent(&f.ingress, &approve, &plan)
+            .unwrap(),
+        receipt
+    );
+    let conflicting = PipelinePrAuthorization {
+        source: approve.source.clone(),
+        plan_sha256: changed.sha256().unwrap(),
+    };
+    assert_eq!(
+        store
+            .record_pipeline_pr_intent(&f.ingress, &conflicting, &changed)
+            .unwrap_err()
+            .downcast::<PipelinePrPlanRefusal>()
+            .unwrap(),
+        PipelinePrPlanRefusal::IntentConflict
+    );
+    assert_eq!(store.connection.total_changes(), after);
+    assert_eq!(
+        store.pipeline_pr_intent(&f.ingress, &approve).unwrap(),
+        Some(receipt.clone())
+    );
+    for sql in [
+        "UPDATE pipeline_pr_intents SET body=body",
+        "DELETE FROM pipeline_pr_intents",
+        "INSERT OR REPLACE INTO pipeline_pr_intents SELECT * FROM pipeline_pr_intents",
+    ] {
+        assert!(store.connection.execute(sql, []).is_err());
+    }
+    drop(store);
+    assert_eq!(
+        f.store().pipeline_pr_intent(&f.ingress, &approve).unwrap(),
+        Some(receipt)
+    );
 }
 
 /// A release intent records the adopted round decision and exact run head with its journal.

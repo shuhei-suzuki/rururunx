@@ -79,6 +79,12 @@ pub const PIPELINE_TABLES: &[&str] = &{
     names
 };
 
+pub(crate) fn tables_at(version: i64) -> impl Iterator<Item = &'static str> {
+    let publication =
+        (version >= crate::state::PIPELINE_PUBLICATION_VERSION).then_some("pipeline_pr_intents");
+    PIPELINE_TABLES.iter().copied().chain(publication)
+}
+
 #[cfg(all(test, target_os = "macos"))]
 thread_local! { static WAIT_CLOCK: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) }; }
 fn pipeline_now_ms() -> i64 {
@@ -102,12 +108,14 @@ fn with_pipeline_clock<T>(now: i64, run: impl FnOnce() -> T) -> T {
 
 pub(in crate::state) fn install_schema(tx: &Transaction<'_>, version: i64) -> Result<()> {
     tx.execute_batch(include_str!("pipeline.sql"))?;
+    if version >= crate::state::PIPELINE_PUBLICATION_VERSION {
+        publication::install_schema(tx)?;
+    }
     let actual = tx.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND (name GLOB 'pipeline_*' OR name='goal_execution_profiles')")?
         .query_map([], |row| row.get::<_, String>(0))?
         .collect::<rusqlite::Result<std::collections::BTreeSet<_>>>()?;
     ensure!(
-        actual.len() == PIPELINE_TABLE_SPECS.len()
-            && actual == PIPELINE_TABLES.iter().map(|s| s.to_string()).collect(),
+        actual == tables_at(version).map(str::to_owned).collect(),
         "pipeline table registry mismatch"
     );
     for &(table, collision, epoch) in PIPELINE_TABLE_SPECS {
@@ -162,7 +170,7 @@ fn install_v12_writer_guards(tx: &Transaction<'_>) -> Result<()> {
 }
 
 pub(in crate::state) fn install_writer_guards_at(tx: &Transaction<'_>, version: i64) -> Result<()> {
-    for table in PIPELINE_TABLES {
+    for table in tables_at(version) {
         for action in ["INSERT", "UPDATE", "DELETE"] {
             tx.execute_batch(&format!(
                 "DROP TRIGGER IF EXISTS writer_{table}_{action};

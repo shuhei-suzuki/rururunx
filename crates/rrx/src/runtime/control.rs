@@ -49,6 +49,9 @@ pub enum ControlAction {
     PipelinePrPlan {
         query: PipelinePrPlanRequest,
     },
+    PipelinePrAuthorize {
+        authorization: PipelinePrAuthorization,
+    },
     PipelineRecover {
         cursor: crate::state::pipeline::PipelineCursor,
         then: PipelineRecoveryAction,
@@ -254,6 +257,9 @@ pub enum ControlResponse {
     },
     PipelinePrPlanRefused {
         reason: PipelinePrPlanRefusal,
+    },
+    PipelinePrAuthorized {
+        intent: Box<PipelinePrIntent>,
     },
     PipelineRecovered {
         receipt: crate::state::pipeline::PipelineRecoveryResponse,
@@ -802,6 +808,9 @@ impl Runtime {
         ingress.check(&request)?;
         if let ControlAction::PipelinePrPlan { query } = &request.action {
             return Ok(self.prepare_pipeline_pr(&ingress, query).await);
+        }
+        if let ControlAction::PipelinePrAuthorize { authorization } = &request.action {
+            return Ok(self.authorize_pipeline_pr(&ingress, authorization).await);
         }
         if let ControlAction::PipelineRecover {
             cursor,

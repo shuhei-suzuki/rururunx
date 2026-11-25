@@ -1,6 +1,7 @@
 use crate::domain::{GoalId, ProjectId};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -66,6 +67,48 @@ pub struct PipelinePrPlan {
     pub tests_profile_sha256: String,
 }
 
+impl PipelinePrPlan {
+    pub fn sha256(&self) -> Result<String> {
+        let mut digest = Sha256::new();
+        digest.update(b"rrx pipeline pr-plan v1\n");
+        digest.update(serde_json::to_vec(self)?);
+        Ok(format!("{:x}", digest.finalize()))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PipelinePrAuthorization {
+    pub source: PipelinePrPlanRequest,
+    pub plan_sha256: String,
+}
+
+impl PipelinePrAuthorization {
+    pub(crate) fn validate(&self) -> Result<()> {
+        self.source.issue_url()?;
+        ensure!(
+            self.plan_sha256.len() == 64
+                && self
+                    .plan_sha256
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+            "invalid PR plan digest"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PipelinePrIntent {
+    pub source: PipelinePrPlanRequest,
+    pub plan_sha256: String,
+    pub base_branch: String,
+    pub base_commit: String,
+    pub head_branch: String,
+    pub accepted_epoch: u64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PipelinePrPlanRefusal {
@@ -77,6 +120,9 @@ pub enum PipelinePrPlanRefusal {
     HeadChanged,
     NoChanges,
     DiffUnverified,
+    PlanChanged,
+    IntentConflict,
+    RuntimeStopping,
 }
 
 impl std::fmt::Display for PipelinePrPlanRefusal {
@@ -90,6 +136,9 @@ impl std::fmt::Display for PipelinePrPlanRefusal {
             Self::HeadChanged => "Git refs differ from the verified Goal or its base",
             Self::NoChanges => "verified head has no tracked changes",
             Self::DiffUnverified => "verified diff could not be inspected",
+            Self::PlanChanged => "verified PR plan differs from the authorized digest",
+            Self::IntentConflict => "Goal already has a different publication intent",
+            Self::RuntimeStopping => "runtime is stopping",
         };
         f.write_str(detail)
     }

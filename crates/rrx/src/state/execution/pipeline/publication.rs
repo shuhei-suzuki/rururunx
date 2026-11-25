@@ -1,6 +1,11 @@
-//! Read the completed pipeline evidence required to prepare a pull request.
+//! Storage and evidence for publishing a completed Goal as a pull request.
 use super::*;
 use crate::runtime::control::PipelineGoalCompletion;
+
+pub(in crate::state) fn install_schema(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute_batch(include_str!("publication.sql"))?;
+    Ok(())
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct PublicationEvidence {

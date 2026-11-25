@@ -2,6 +2,7 @@
 pub(crate) mod driver;
 pub(in crate::state) mod goals;
 mod proposals;
+mod publication;
 pub(crate) mod read;
 mod recorded;
 mod routing;

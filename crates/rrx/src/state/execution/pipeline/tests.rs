@@ -139,9 +139,11 @@ fn historical(path: &Path, version: i64) {
             install_read_indexes(&tx).unwrap();
         }
         super::super::install_writer_guards_at(&tx, version).unwrap();
-        if version == PIPELINE_LAYOUT_VERSION {
+        if version >= PIPELINE_LAYOUT_VERSION {
             install_schema(&tx, version).unwrap();
-            assert_original_v12_guards(&tx);
+            if version == PIPELINE_LAYOUT_VERSION {
+                assert_original_v12_guards(&tx);
+            }
         }
     }
     tx.pragma_update(None, "user_version", version).unwrap();
@@ -186,7 +188,7 @@ fn upgrade(version: i64, fail: bool) {
     let c = Connection::open(&path).unwrap();
     let before = catalog(&c);
     if fail {
-        c.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+        c.authorizer(Some(move |ctx: AuthContext<'_>| match ctx.action {
             AuthAction::CreateTable {
                 table_name: "pipeline_steps",
             }
@@ -194,6 +196,9 @@ fn upgrade(version: i64, fail: bool) {
                 index_name: "pipeline_occupied_slot",
                 ..
             } => Authorization::Deny,
+            AuthAction::CreateTable {
+                table_name: "pipeline_pr_intents",
+            } if version == PIPELINE_SLOT_INDEX_VERSION => Authorization::Deny,
             _ => Authorization::Allow,
         }));
         let error = Store::initialize(c)
@@ -222,7 +227,7 @@ fn upgrade(version: i64, fail: bool) {
         let store = Store::initialize(c).unwrap();
         assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
         managed_binding::validate_current_layout(&store.connection).unwrap();
-        for table in PIPELINE_TABLES {
+        for table in tables_at(SCHEMA_VERSION) {
             assert_eq!(
                 store
                     .connection
@@ -258,6 +263,13 @@ fn b2_upgrade_v11() {
 #[test]
 fn b2_upgrade_v12() {
     upgrade(PIPELINE_LAYOUT_VERSION, false);
+}
+
+/// Existing protected databases gain publication storage atomically.
+#[test]
+fn b2_upgrade_v13_publication() {
+    upgrade(PIPELINE_SLOT_INDEX_VERSION, false);
+    upgrade(PIPELINE_SLOT_INDEX_VERSION, true);
 }
 
 /// A v12 wait survives migration and a v12 writer cannot extend it afterward.

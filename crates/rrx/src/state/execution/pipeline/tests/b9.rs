@@ -1845,10 +1845,9 @@ async fn f_k5_binding_guards() {
     let cleanup_guards:u64=store.connection.query_row("SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND tbl_name='pipeline_test_cleanup'",[],|r|r.get(0)).unwrap();
     assert_eq!(cleanup_guards, 10);
     let tables: BTreeSet<String>=store.connection.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND (name GLOB 'pipeline_*' OR name='goal_execution_profiles')").unwrap().query_map([],|r|r.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap();
-    assert_eq!(tables.len(), PIPELINE_TABLE_SPECS.len());
     assert_eq!(
         tables,
-        PIPELINE_TABLES.iter().map(|s| s.to_string()).collect()
+        tables_at(SCHEMA_VERSION).map(str::to_owned).collect()
     );
 }
 

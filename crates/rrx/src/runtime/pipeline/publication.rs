@@ -3,8 +3,8 @@ use super::Runtime;
 use crate::{
     execution::pipeline::{PipelineGit, SecretScanner},
     runtime::control::{
-        ControlResponse, HumanIngress, PipelinePrPlan, PipelinePrPlanRefusal,
-        PipelinePrPlanRequest, valid_github_repository,
+        ControlResponse, HumanIngress, PipelinePrAuthorization, PipelinePrIntent, PipelinePrPlan,
+        PipelinePrPlanRefusal, PipelinePrPlanRequest, valid_github_repository,
     },
     state::pipeline::publication::PublicationEvidence,
 };
@@ -20,13 +20,45 @@ impl Runtime {
             Ok(plan) => ControlResponse::PipelinePrPlanned {
                 plan: Box::new(plan),
             },
-            Err(error) => ControlResponse::PipelinePrPlanRefused {
-                reason: error
-                    .downcast_ref::<PipelinePrPlanRefusal>()
-                    .copied()
-                    .unwrap_or(PipelinePrPlanRefusal::GoalEvidenceUnavailable),
-            },
+            Err(error) => refuse(&error),
         }
+    }
+
+    pub(in crate::runtime) async fn authorize_pipeline_pr(
+        &self,
+        ingress: &HumanIngress,
+        approval: &PipelinePrAuthorization,
+    ) -> ControlResponse {
+        match self
+            .record_pipeline_pr_authorization(ingress, approval)
+            .await
+        {
+            Ok(intent) => ControlResponse::PipelinePrAuthorized {
+                intent: Box::new(intent),
+            },
+            Err(error) => refuse(&error),
+        }
+    }
+
+    async fn record_pipeline_pr_authorization(
+        &self,
+        ingress: &HumanIngress,
+        approval: &PipelinePrAuthorization,
+    ) -> Result<PipelinePrIntent> {
+        use PipelinePrPlanRefusal::*;
+        let store = || self.owner.store.lock().map_err(|_| GoalEvidenceUnavailable);
+        if let Some(intent) = store()?.pipeline_pr_intent(ingress, approval)? {
+            return Ok(intent);
+        }
+        let plan = self
+            .prepare_pipeline_pr_plan(ingress, &approval.source)
+            .await?;
+        let _admission = self.control_admission.lock().await;
+        ensure!(
+            !self.stopping.load(std::sync::atomic::Ordering::SeqCst),
+            RuntimeStopping
+        );
+        store()?.record_pipeline_pr_intent(ingress, approval, &plan)
     }
 
     async fn prepare_pipeline_pr_plan(
@@ -128,6 +160,15 @@ impl Runtime {
             completion: evidence.completion,
             tests_profile_sha256: evidence.tests_profile_sha256,
         })
+    }
+}
+
+fn refuse(error: &anyhow::Error) -> ControlResponse {
+    ControlResponse::PipelinePrPlanRefused {
+        reason: error
+            .downcast_ref::<PipelinePrPlanRefusal>()
+            .copied()
+            .unwrap_or(PipelinePrPlanRefusal::GoalEvidenceUnavailable),
     }
 }
 

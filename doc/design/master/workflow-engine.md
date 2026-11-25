@@ -844,6 +844,11 @@ Git journal. The daemon rechecks the Goal check run, Task release approvals,
 registered repository identity, origin URLs and observed refs. The draft
 uses scoped evidence and records GitHub checks as pending. Preparation has
 no external effects.
+`rrx pipeline pr-authorize` records the operator's decision against the exact
+plan digest in an immutable, Goal-scoped intent. The daemon recomputes the
+digest and revalidates the scoped completion in the write transaction. An
+exact replay returns the retained receipt. Dispatch would require current
+verification and later GitHub outcome reconciliation.
 
 Issue #14 must reconcile orphaned undispatched attempts, dropped futures/crashes,
 inactive-owner preparation errors, definitive-decision publication conflicts,

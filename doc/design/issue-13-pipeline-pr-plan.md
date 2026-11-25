@@ -30,21 +30,36 @@ The CLI prints a Markdown draft or JSON with `--json`.
 ## External publication
 
 PR preparation performs local reads through existing Git and Store APIs. A
-publishing operation consumes the verified plan with an explicit publication
-decision. Its journal must record the exact repository, Issue, base, head and
-plan digest before the first external effect. Publication must reconcile the
+local operator records the publication decision with `rrx pipeline pr-authorize`
+using the same source arguments plus `--expected-project-version` and
+`--plan-sha256` from the preview. The daemon rebuilds the plan, compares its
+versioned digest, and revalidates the Goal evidence in the transaction that
+records the exact repository, Issue, base and head. The caller supplies no
+PR text and the stored receipt contains no diff or command output.
+
+The immutable intent is scoped to one Goal. The current control owner can
+replay the same decision on behalf of the same peer UID and receive the
+original receipt. A conflicting approval is refused. A receipt replay is a
+local read, including if the original snapshot has since become stale.
+
+Before any external effect, a publisher must revalidate the approved plan
+and persist the specific dispatch transition. Publication must reconcile the
 remote branch and any matching PR after an unknown outcome before retrying a
 write. The macOS Pilot stops at PR and CI observation.
 
 ## Impact analysis
 
-- The CLI and daemon use control protocol 8 and the existing endpoint
+- The CLI and daemon use control protocol 9 and the existing endpoint
   handshake. Previous same-state stopped descriptors can still be replaced.
 - The new read reuses the Goal completion digest and the ordered check
-  validation from the writer. The Store schema is unchanged.
+  validation from the writer. Schema 14 adds `pipeline_pr_intents`. Upgrades
+  validate the exact older catalog before adding the table and rotating
+  writer guards. Goal completion records and prior pipeline journals are retained.
 - The PR renderer takes validated identifiers and fixed evidence. Git emits
   a bounded diff for the local scanner. Its output stays local.
 - Verification covers Issue and scope mismatch, stale versions, stale head,
   approved completed evidence, unchanged Store state, and refusal of
-  substituted or ambiguous GitHub origins. The positive path through the
+  substituted or ambiguous GitHub origins. Approval coverage includes plan
+  drift, safe replay, conflicting approval, and retention after reopening the
+  Store. The positive path through the
   native Git runtime requires a macOS host with process-group observation.

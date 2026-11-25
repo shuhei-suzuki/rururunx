@@ -29,9 +29,10 @@ use serde_json::{Value, json};
 
 use crate::domain::*;
 
-pub const SCHEMA_VERSION: i64 = 13;
+pub const SCHEMA_VERSION: i64 = 14;
 pub(crate) const PIPELINE_LAYOUT_VERSION: i64 = 12;
 pub(crate) const PIPELINE_SLOT_INDEX_VERSION: i64 = 13;
+pub(crate) const PIPELINE_PUBLICATION_VERSION: i64 = 14;
 pub(crate) const READ_INDEX_LAYOUT_VERSION: i64 = 11;
 /// The managed-binding layout was introduced at 10 and is unchanged at 11.
 pub(crate) const BINDING_LAYOUT_VERSION: i64 = 10;
@@ -235,14 +236,20 @@ impl Store {
                 pipeline::install_schema(&tx, SCHEMA_VERSION)?;
                 tx.pragma_update(None, "application_id", APPLICATION_ID)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-            } else if locked_version == PIPELINE_LAYOUT_VERSION {
+            } else if matches!(
+                locked_version,
+                PIPELINE_LAYOUT_VERSION | PIPELINE_SLOT_INDEX_VERSION
+            ) {
                 let application: i64 =
                     tx.pragma_query_value(None, "application_id", |row| row.get(0))?;
                 ensure!(application == APPLICATION_ID, "not an rrx state database");
-                managed_binding::schema::validate_layout(&tx, PIPELINE_LAYOUT_VERSION)?;
+                managed_binding::schema::validate_layout(&tx, locked_version)?;
                 execution::install_writer_guards(&tx)?;
+                pipeline::publication::install_schema(&tx)?;
                 pipeline::install_writer_guards_at(&tx, SCHEMA_VERSION)?;
-                pipeline::install_slot_index(&tx)?;
+                if locked_version == PIPELINE_LAYOUT_VERSION {
+                    pipeline::install_slot_index(&tx)?;
+                }
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             } else if locked_version == READ_INDEX_LAYOUT_VERSION {
                 let application: i64 =
