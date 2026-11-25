@@ -1642,3 +1642,42 @@ runner's process lookup. Installed CLI probes returned `codex-cli 0.171.0`
 and `2.1.332 (Claude Code)`, which still require real wire-profile
 qualification. The authorized private GitHub run, independent review,
 and the macOS Pilot and full MVP acceptance remain open.
+
+### CI verification for the approved PR
+
+`b98c0bbd` adds `rrx pipeline pr-check` in control protocol 14.
+The command requires a recorded open or draft PR and exact approved base
+and head refs. It binds the latest run of the selected workflow to the
+approved repository, PR and commit. A passing report requires both the
+workflow's success conclusion and GitHub's exact-head check rollup.
+Pending, failed or unlinked results exit nonzero. The optional wait
+repeats read-only observations. [GitHub's workflow runs API](https://docs.github.com/en/rest/actions/workflow-runs#list-workflow-runs-for-a-workflow)
+
+On clean `b98c0bbd8fc1a06d325e509a43017f353b73c924`, a direct library
+build against unchanged locked dependencies passed 19 tests:
+
+```sh
+python3 -I .rrx/mvp/run-rrx-lib-with-cached-deps.py pr_check_ pipeline_issue_ \
+  pr_push_ pr_create_ pr_status_ pr_plan_ cli::transport::tests \
+  b2_upgrade_v16_issue_dispatch --test-threads=1
+```
+
+The cohort covers latest-run precedence, successful and pending
+conclusions, wrong PRs, heads, bases and workflows, absent PR links,
+truncation, and the existing publication stages. Locked offline workspace
+Clippy with `--all-targets -- -D warnings`, format and diff checks passed.
+Removing the PR-number comparison in an isolated archive made the
+foreign-PR test fail. Its files and binary were removed. The managed
+session retained empty directories under `.rrx/mvp/i114-rustc-mutation.ezln5dqc`.
+
+The standard locked offline CLI build stopped on archive temporary-directory
+removal in the managed session. A direct link against the emitted rrx
+archive and the cached locked dependencies exercised actual CLI help
+and refusal of a wait above 1800 seconds. These results are in
+`b98c0bbd-pr-check-{rustc,clippy,build,cli,number-mutation}.log` under
+`.rrx/mvp/test-results/`.
+
+The GitHub responses were synthetic. The command still needs a live run
+with the approved private Pilot repository and current CLI wire profiles.
+Independent review, the full local build and the Pilot and full MVP
+acceptance remain open.
