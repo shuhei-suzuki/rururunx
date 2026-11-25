@@ -1370,3 +1370,47 @@ because the session refuses the runner's `ps` prerequisite. Native macOS
 multi-Task acceptance, real Git reconciliation of cancelled prepare/release
 through the service, remaining status and event work, and full local CI
 remain open.
+
+### Goal dispatch readiness and completion observation
+
+`3cde3775` connects Goal status and the attention queue to the daemon's
+qualified automatic pipeline service. A Running Goal can report
+`pipeline_active`. Held work, provider waits, a stopped sweep, unsupported
+configured CLI wire profiles, and an execution-mode mismatch have separate
+read outcomes. The unsupported-wire observation does not add pins to the
+classifier. A nonterminal pipeline Goal needing attention appears in the
+queue even if its stored Goal state is Running.
+
+The same Goal read snapshot includes the intended ref, the last applied
+journal head, and the scoped completion receipt. `rrx events` recognizes the
+fixed pipeline hold, abandon, takeover and completion kinds without exposing
+their stored bodies. The control wire uses protocol 7; existing live
+clients must match the daemon protocol.
+
+On clean `9243db84`, 16 focused tests passed in a direct library build
+against the unchanged locked dependencies:
+
+```sh
+python3 -I .rrx/mvp/run-rrx-lib-with-cached-deps.py \
+  b9_status_ b9_goal_status_reports_pipeline_hold b10_recovery_ \
+  b9_tick_ b9_startup_ b9_retry_ pipeline::status::tests \
+  c_s4d_attention_queue_derives_typed_items_and_operations \
+  goal_check_successor_is_atomic --skip b10_recovery_control_retries_prepare --test-threads=1
+```
+
+Locked offline workspace Clippy with `--all-targets -- -D warnings`, format
+and diff checks passed. The first Clippy run found that the added Goal
+status enlarged the control response enum. `9243db84` boxes the optional
+Goal pipeline payload with unchanged wire shape. Logs are
+`9243db84-goal-readiness-{rustc,clippy}.log` in `.rrx/mvp/test-results/`.
+An isolated mutation that suppressed publication of automatic dispatch
+failed at the active dispatch assertion. See
+`9243db84-dispatch-readiness-mutation.log`. The mutation's source files and
+binary were removed. The empty tree `.rrx/mvp/i114-rustc-mutation.wox3ywnf`
+remains due to the managed directory-removal restriction.
+
+Native endpoint/Git verification and independent review remain pending.
+The current session still refuses `/bin/ps`. The installed CLI versions
+need real output observations before the Issue-to-PR run. GitHub Issues #13,
+#16 and #115 remain open, including PR and CI integration, the macOS Pilot,
+and full MVP dogfood acceptance.
