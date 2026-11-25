@@ -931,11 +931,12 @@ async fn release_intent_requires_round_approval() {
             .is_err(),
         "release without review must refuse a journal"
     );
-    assert!(
+    assert_eq!(
         store
             .pipeline_begin_launch(&f.owner, &cursor, None, None, &json!({}))
-            .is_err(),
-        "generic launch must refuse the release step"
+            .unwrap_err()
+            .to_string(),
+        "pipeline_release_intent_required"
     );
     let after = store.pipeline_goal_view(f.goal).unwrap();
     assert_eq!(after.steps, before.steps);

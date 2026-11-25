@@ -853,3 +853,27 @@ created such a run on the unreleased branch. An invalid index on a
 generic retry remains held by the Store check. These notes do not
 block the scoped Goal check increment. The automatic daemon tick,
 task release and settlement, and full local CI remain open.
+
+### Task release intent and first implementation review
+
+On clean `fed2cecae7809ced3c7eb1392e0d1959242584ea`, 16 focused Store,
+custody, and status tests passed with the four GitHub token variables
+removed. Workspace Clippy, formatting, and diff checks passed. The
+ordinary macOS terminal reproduced the expected regression failure
+after removing the Store's approval check from an isolated copy.
+The verification copy and its build artifacts were removed.
+
+The fixed-SHA Sol and Opus reviews confirmed that the Store requires a
+fresh decision and writes the approval reference and pending journal
+atomically. The reviews found two older process-slot fixtures still
+using the generic launch path, a missing hold when the planned
+release's profile or scope no longer verifies, and gaps in the
+approval-field reservation and negative tests. The follow-up uses the
+existing round hold handling, reserves the approval reference for
+Store writes, moves the fixtures to journal-backed setup, and checks
+both disallowed decisions and invalidated inputs.
+
+| Review | Prompt SHA256 | Review body SHA256 |
+| --- | --- | --- |
+| Sol | `4308ff827c746ba2407ba6bb9245e717e296c3016268c3d7d4ea60617a90b8d8` | `70e9b929a0a93c5b143b4a65501c4536c20818950ca2bf1ac979e00aff6803dc` |
+| Opus | `5a15370bd90965c99958bdb472d7e02e16221c3507443964358219b1950cc1e0` | `764dcedeb7bf2d9b8d325aa7deedd1b66feed00469a368ac71294b4cf9138ac4` |

@@ -507,6 +507,7 @@ fn write_run(tx: &Transaction<'_>, owner: &RuntimeOwner, run: &PipelineRun) -> R
 /// Round evidence only the Store writes; no planner may supply it on a new step.
 const ROUND_STORE_FIELDS: &[&str] = &[
     "adoption",
+    "approval",
     "round_result_validated",
     "filtering",
     "snapshot_tree",
@@ -1312,7 +1313,8 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let (run, step) = release_start_rows(&tx, owner, cursor)?;
         pipeline_startup_current(&tx, owner)?;
-        let approval = rounds::release_approval(&tx, &run, &step)?;
+        let approval = rounds::release_approval(&tx, &run, &step);
+        let (tx, approval) = rounds::commit_context_hold(tx, owner, cursor, approval)?;
         write_release_intent(&tx, owner, &run, step, journal, approval)?;
         tx.commit()?;
         Ok(())

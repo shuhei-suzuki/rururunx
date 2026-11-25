@@ -490,7 +490,18 @@ fn checked_context<'c>(
     owner: &RuntimeOwner,
     cursor: &PipelineCursor,
 ) -> Result<(Transaction<'c>, RoundContext)> {
-    match context(&tx, owner, cursor) {
+    let result = context(&tx, owner, cursor);
+    commit_context_hold(tx, owner, cursor, result)
+}
+
+/// Commit the hold for inputs that no longer verify at a round or release boundary.
+pub(super) fn commit_context_hold<'c, T>(
+    tx: Transaction<'c>,
+    owner: &RuntimeOwner,
+    cursor: &PipelineCursor,
+    result: Result<T>,
+) -> Result<(Transaction<'c>, T)> {
+    match result {
         Ok(ctx) => Ok((tx, ctx)),
         Err(error) if error.to_string() == "tests_profile_changed" => {
             hold_profile_changed(&tx, owner, cursor)?;

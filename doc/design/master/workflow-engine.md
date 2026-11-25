@@ -330,7 +330,9 @@ review result. Explicit round entry points filter it and plan confirmation, repa
 or a release step. Release intent requires a current planned step and a fresh
 release decision from the preceding adopted review or confirmation and the
 pinned tests at the same head and round. The Store writes the decision
-reference and pending journal in one transaction. Release ref updates and
+reference and pending journal in one transaction. A TestsProfile or Task scope
+that no longer verifies holds the release before a journal is created.
+Release ref updates and
 automatic scheduling are separate.
 Verdict evidence carries its source result SHA-256, which the Store compares with the
 stdout receipt. Raw Unicode escapes are scanned before strict decoding can reject a

@@ -309,7 +309,7 @@ async fn b2_fix1_prepare_requires_create_done() {
 async fn b2_fix1_internal_process_gate() {
     for kind in ["prepare", "release"] {
         for hold in [false, true] {
-            let a = fixture().await;
+            let (_owner_dir, a) = fixture_with_modeled_qualification(None).await;
             let b = fixture_with_owner(true, Some(a.owner.clone())).await;
             let ar = a.claim();
             let br = b.claim();
@@ -317,11 +317,14 @@ async fn b2_fix1_internal_process_gate() {
             if kind == "release" {
                 a.advance_prepare(&ar);
                 a.seed_next(&ar, &planned(&ar, 2, 1, "release"));
+                a.seed_release_begin(&a.cursor(&ar), &release_journal(&a, &ar))
+                    .unwrap();
+            } else {
+                let c = a.cursor(&ar);
+                a.store()
+                    .pipeline_begin_launch(&a.owner, &c, None, None, &json!({}))
+                    .unwrap();
             }
-            let c = a.cursor(&ar);
-            a.store()
-                .pipeline_begin_launch(&a.owner, &c, None, None, &json!({}))
-                .unwrap();
             if hold {
                 let c = a.cursor(&ar);
                 a.store()

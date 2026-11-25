@@ -529,8 +529,7 @@ async fn b4_release_not_counted() {
     other.seed_next(&id, &planned(&id, 2, 1, "release"));
     let cursor = other.cursor(&id);
     other
-        .store()
-        .pipeline_begin_launch(&other.owner, &cursor, None, None, &json!({}))
+        .seed_release_begin(&cursor, &release_journal(&other, &id))
         .unwrap();
     h.started().await.wait().await.unwrap();
     assert_eq!(h.step().body["provider_outcome"], "success");
