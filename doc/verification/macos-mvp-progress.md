@@ -1414,3 +1414,39 @@ The current session still refuses `/bin/ps`. The installed CLI versions
 need real output observations before the Issue-to-PR run. GitHub Issues #13,
 #16 and #115 remain open, including PR and CI integration, the macOS Pilot,
 and full MVP dogfood acceptance.
+
+### PR preparation from completed Goal evidence
+
+`17b6b0de` adds `rrx pipeline pr-plan` on control protocol 8. The daemon
+checks the Issue link, Project and Goal versions, completion receipt,
+ordered Goal checks, Task release approvals, registered Git origin and
+verified head before rendering a draft. `dc579d04` uses the exact adopted
+review and applied journal recorded by each Task's release approval. It
+also corrects the Goal-check fixture to use the actual released head.
+
+On clean `dc579d04683678b4e73a15776b4534284cd136ec`, the complete focused
+cohort passed 12 tests in a direct library build against unchanged locked
+dependencies:
+
+```sh
+python3 -I .rrx/mvp/run-rrx-lib-with-cached-deps.py \
+  pr_plan_ goal_check_ release_intent_ release_journal_ \
+  b9_status_reports_dispatch_and_completion b10_recovery_cursor_ --test-threads=1
+```
+
+Locked offline workspace Clippy with `--all-targets -- -D warnings`, format
+and diff checks passed. Cargo emitted managed incremental-directory cleanup
+warnings. The first run on `17b6b0de` had 11 passes and one failure from the
+fixture's stale base. Logs are `dc579d04-pr-plan-{rustc,clippy}.log` and
+`17b6b0de-pr-plan-rustc.log` under `.rrx/mvp/test-results/`.
+
+In an isolated archive, removing the exact Issue-link comparison made the
+wrong-Issue case fail as expected. See
+`dc579d04-pr-plan-issue-binding-mutation.log`. The mutation's source files and
+binary were removed. The managed session retained only empty directories
+under `.rrx/mvp/i114-rustc-mutation.pq2o6j45`.
+
+The positive path through native Git and the independent Sol/Opus review
+remain pending. The session refuses the review runner's process check.
+This change prepares the local draft. Persisted publication intent, remote
+branch/PR reconciliation, and CI observation remain open for Issue #13.
