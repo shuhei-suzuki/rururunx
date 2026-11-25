@@ -1602,3 +1602,43 @@ tests were synthetic. The authenticated HTTPS push, draft creation, and CI
 observation still need a macOS Pilot run against an authorized private test
 repository. Independent review and the Pilot and full MVP acceptance
 remain open.
+
+### Structured GitHub Issue intake
+
+`4cac56b7` adds `rrx pipeline issue-create` for STANDARD and STRICT
+requests. It validates and scans the structured specification, binds it
+to the registered private GitHub repository, and records one dispatch
+before the GitHub mutation. The receipt supplies the canonical Issue URL
+for the Goal plan's `source_refs`. A replay with a recorded receipt is
+read-only. After a lost response, the supplied Issue number must match
+the recorded repository, request marker and original content before the
+daemon can settle the dispatch. Schema 17 retains that evidence and
+control protocol 13 carries the command.
+
+On clean `4cac56b7d9bbcaa0cf50d04fbcc91999315439bf`, a direct library
+build against unchanged locked dependencies passed 35 tests:
+
+```sh
+python3 -I .rrx/mvp/run-rrx-lib-with-cached-deps.py pipeline_issue_ pr_push_ \
+  pr_create_ pr_status_ pr_plan_ b2_upgrade_ b2_rollback_ read_index_tests \
+  cli::transport::tests --test-threads=1
+```
+
+The tests cover Issue content boundaries, reopening the database after a
+recorded submission, duplicate refusal, wrong repository and request
+marker refusal, v16 upgrade and rollback, and existing PR publication
+behavior. Locked offline workspace Clippy with `--all-targets -- -D warnings`,
+format and diff checks passed. Logs are
+`4cac56b7-issue-intake-{rustc,clippy}.log` in `.rrx/mvp/test-results/`.
+
+Replacing exact body verification with presence checking in an isolated
+archive made the wrong-marker case fail. The mutation files and binary
+were removed. Empty directories under
+`.rrx/mvp/i114-rustc-mutation.ppgcv2ky` remain under the managed
+directory-removal restriction. See `4cac56b7-issue-intake-marker-mutation.log`.
+
+GitHub responses were synthetic. This session still refuses the review
+runner's process lookup. Installed CLI probes returned `codex-cli 0.171.0`
+and `2.1.332 (Claude Code)`, which still require real wire-profile
+qualification. The authorized private GitHub run, independent review,
+and the macOS Pilot and full MVP acceptance remain open.
