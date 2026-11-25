@@ -1489,3 +1489,36 @@ removed. The managed session retained empty directories under
 The authorization is local. GitHub dispatch and reconciliation, CI
 observation, native macOS acceptance, and independent review remain open.
 The session still refuses the process check required by the review runner.
+
+### GitHub PR and commit check observation
+
+`f4e26efb` adds `rrx pipeline pr-status` with the exact approved source
+and plan SHA-256. When the runtime-global `[pipeline].github_cli` is
+configured, the daemon runs a bounded GitHub GraphQL query for the Issue,
+remote base, Goal branch, matching PR, and the approved commit's checks.
+Forked PRs, repository identity mismatches, ambiguous
+matches, wrong heads, and partial query results are refused. Missing refs,
+changed refs, no checks and observed check outcomes have separate values.
+Control protocol 10 carries the observation. The Store schema is unchanged.
+
+On clean `f4e26efb43402c62a62dde2554a2ddb805c5faaf`, 15 tests passed in
+a direct library build against unchanged locked dependencies:
+
+```sh
+python3 -I .rrx/mvp/run-rrx-lib-with-cached-deps.py pr_status_ pr_plan_ \
+  b2_upgrade_v13_publication config::pipeline::tests cli::transport::tests --test-threads=1
+```
+
+Locked offline workspace Clippy with `--all-targets -- -D warnings`,
+format and diff checks passed. Logs are
+`f4e26efb-pr-status-{rustc,clippy}.log` under `.rrx/mvp/test-results/`.
+An isolated mutation replacing exact PR head equality with SHA syntax
+validation caused the wrong-commit test to fail. See
+`f4e26efb-pr-status-head-mutation.log`. The mutation files and binary
+were removed. The managed session retained empty directories under
+`.rrx/mvp/i114-rustc-mutation.vrymhljh`.
+
+The response tests used synthetic GitHub data. The managed session refused
+access to the host GitHub CLI configuration before the CLI could run a
+query. Live GitHub verification, remote branch publication and PR creation,
+independent review and macOS Pilot acceptance remain open.
