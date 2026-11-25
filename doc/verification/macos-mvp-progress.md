@@ -1722,3 +1722,42 @@ Use the installed versions for observation. An unmapped Codex result can
 stop the pass before Reviewer starts. Its measured shape informs the next
 exact-pin decision. Keep acceptance open until both roles pass under the
 owner conditions and finish the independent review.
+
+### Pilot operator path and the Stage 1 capacity boundary
+
+`511fd825` extends the [Stage 1 runbook](../issue-106-stage1-runbook.md#one-project-macos-pilot)
+with one complete operator sequence: configure the daemon, register the
+repository, admit its tests, accept an Issue-bound Goal, and preview and
+authorize publication before pushing a Goal branch and observing draft PR and
+CI results. The examples use a private test repository and a narrow Task.
+
+A direct CLI built from `ee79b1a0` against the locked dependency artifacts
+exercised the examples with an isolated Git repository and state database at
+clean `511fd825`. The Rust sources and locked build inputs match both
+revisions. Eight shell snippets passed Bash and Zsh parsing. The documented
+config passed `config-check`, and the compiled CLI registered the repository
+offline and returned its exact base and Project version. Eleven documented
+control invocations parsed their arguments and inputs and reached the
+expected absent-daemon refusal. No providers, live daemon, or GitHub writes
+were used for this smoke test.
+
+Six Store tests passed on the same Rust sources for dependency order,
+base binding, Goal-check succession, held-state reporting, scoped reads
+and the occupied-slot index. See `ee79b1a0-pilot-cli-build.log` and
+`511fd825-pilot-{runbook-smoke,store-cohort}.log`. Direct linking used the
+archive emitted before the managed session refused removal of its scratch
+directory. The temporary archive, binary and fixture files were removed.
+The managed directory-removal restriction retained empty scratch directories.
+
+Stage 1 cannot prove concurrent process execution across Projects in one
+daemon. The selector and transactional launch admission both use the
+daemon-global occupied-slot predicate. The SQL transition guard enforces it
+across runs, including a launched step with unconfirmed death.
+[The Stage 1 capacity contract](../design/issue-106-design.md#26-容量と-provider-の上限)
+assigns parallel steps and shared provider capacity to Stage 2. Separate
+daemons under the same macOS UID would still share the process-reading
+boundary and do not establish credential isolation. A parallel acceptance
+run needs evidence of distinct execution and credential ownership, and of
+continuation in other Projects when one Project loses or cancels an
+attempt. The single-Project live run, independent review and the parallel
+acceptance gates remain open.
