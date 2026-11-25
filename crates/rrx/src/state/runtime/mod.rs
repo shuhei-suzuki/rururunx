@@ -1,6 +1,7 @@
 //! Runtime integration; routing observations carry no executable authority.
 pub(crate) mod driver;
 pub(in crate::state) mod goals;
+mod issue;
 mod proposals;
 mod publication;
 pub(crate) mod read;

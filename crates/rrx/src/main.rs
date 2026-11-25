@@ -6,13 +6,14 @@ use rrx::{
         project::{self, ProjectRequest},
         read, service,
     },
-    config::Config,
+    config::{Config, WorkflowClass},
     domain::{GoalId, ProjectId, SessionId, TaskId},
     project::{AddProject, default_state_path},
     runtime::{
         control::{
-            ControlAction, ControlResponse, GoalControl, PipelinePrAuthorization,
-            PipelinePrPlanRequest, PipelineRecoveryAction,
+            ControlAction, ControlResponse, GoalControl, MAX_ISSUE_SPEC_BYTES,
+            PipelineIssueRequest, PipelinePrAuthorization, PipelinePrPlanRequest,
+            PipelineRecoveryAction,
         },
         goal::GoalPlan,
     },
@@ -224,6 +225,8 @@ struct GoalLifecycle {
 
 #[derive(Subcommand)]
 enum PipelineCommand {
+    /// Create an Issue for an exact private GitHub Project or reconcile its outcome.
+    IssueCreate(PipelineIssueArgs),
     /// Prepare a PR from a completed Goal and its verified local Git head.
     PrPlan(PipelinePrPlanArgs),
     /// Record local authorization for one verified PR plan.
@@ -259,6 +262,27 @@ enum PipelineCommand {
         #[arg(long)]
         request_id: Option<uuid::Uuid>,
     },
+}
+
+#[derive(Args)]
+struct PipelineIssueArgs {
+    #[arg(long)]
+    project: String,
+    #[arg(long)]
+    repo: String,
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    expected_project_version: u64,
+    #[arg(long, value_parser = ["standard", "strict"])]
+    workflow: String,
+    /// TOML with title, background, purpose, acceptance_criteria and non_scope.
+    #[arg(long)]
+    file: PathBuf,
+    /// Reuse the original value after an unknown outcome.
+    #[arg(long)]
+    request_id: Option<uuid::Uuid>,
+    /// Read this observed Issue number to recover a previous submission.
+    #[arg(long, requires = "request_id", value_parser = clap::value_parser!(u64).range(1..=2147483647))]
+    reconcile_number: Option<u64>,
 }
 
 #[derive(Args)]
@@ -398,6 +422,7 @@ fn print_decision(response: ControlResponse, json: bool) -> Result<()> {
 
 async fn pipeline_control(state: &Path, command: PipelineCommand) -> Result<ExitCode> {
     let command = match command {
+        PipelineCommand::IssueCreate(args) => return pipeline_issue_create(state, args).await,
         PipelineCommand::PrPlan(args) => return pipeline_pr_plan(state, args).await,
         PipelineCommand::PrAuthorize(args) => {
             return pipeline_pr_intent(state, args, PipelinePrOperation::Authorize).await;
@@ -483,6 +508,56 @@ async fn pipeline_control(state: &Path, command: PipelineCommand) -> Result<Exit
             );
         }
         _ => anyhow::bail!("Unexpected pipeline recovery response for request {request_id}"),
+    }
+}
+
+async fn pipeline_issue_create(state: &Path, args: PipelineIssueArgs) -> Result<ExitCode> {
+    let (project, _) = resolve_project(state, Some(args.project)).await?;
+    let workflow = match args.workflow.as_str() {
+        "standard" => WorkflowClass::Standard,
+        "strict" => WorkflowClass::Strict,
+        _ => anyhow::bail!("Issue requires STANDARD or STRICT workflow"),
+    };
+    let spec = toml::from_str(&read_goal_input(&args.file, MAX_ISSUE_SPEC_BYTES)?)
+        .map_err(|_| anyhow::anyhow!("invalid Issue TOML specification"))?;
+    let id = args.request_id.unwrap_or_else(uuid::Uuid::new_v4);
+    ensure!(!id.is_nil(), "Issue request ID must be nonzero");
+    let request = PipelineIssueRequest {
+        project,
+        expected_project: args.expected_project_version,
+        repository: args.repo,
+        workflow,
+        spec,
+    };
+    let repository = request.repository.clone();
+    let response = client::request_with_id(
+        state,
+        id,
+        ControlAction::PipelineIssueCreate {
+            request: Box::new(request),
+            reconcile_number: args.reconcile_number,
+        },
+    )
+    .await
+    .with_context(|| format!("Issue request {id} did not return a result"))?;
+    match response {
+        ControlResponse::PipelineIssueCreated { receipt }
+            if receipt.request_id == id
+                && receipt.project == project
+                && receipt.number > 0
+                && args
+                    .reconcile_number
+                    .is_none_or(|number| number == receipt.number)
+                && receipt.source_ref
+                    == format!("https://github.com/{repository}/issues/{}", receipt.number) =>
+        {
+            println!("{}", serde_json::to_string_pretty(&receipt)?);
+            Ok(ExitCode::SUCCESS)
+        }
+        ControlResponse::PipelinePrPlanRefused { reason } => {
+            anyhow::bail!("Issue request {id} refused, {reason}")
+        }
+        _ => anyhow::bail!("unexpected result for Issue request {id}"),
     }
 }
 

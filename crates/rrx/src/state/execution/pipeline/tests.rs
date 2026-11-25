@@ -205,6 +205,9 @@ fn upgrade(version: i64, fail: bool) {
             AuthAction::CreateTable {
                 table_name: "pipeline_branch_dispatches",
             } if version == crate::state::PIPELINE_PR_DISPATCH_VERSION => Authorization::Deny,
+            AuthAction::CreateTable {
+                table_name: "pipeline_issue_dispatches",
+            } if version == crate::state::PIPELINE_BRANCH_DISPATCH_VERSION => Authorization::Deny,
             _ => Authorization::Allow,
         }));
         let error = Store::initialize(c)
@@ -290,6 +293,13 @@ fn b2_upgrade_v14_dispatch() {
 fn b2_upgrade_v15_branch_dispatch() {
     upgrade(crate::state::PIPELINE_PR_DISPATCH_VERSION, false);
     upgrade(crate::state::PIPELINE_PR_DISPATCH_VERSION, true);
+}
+
+/// Issue submission can be added or rolled back without altering v16 publish history.
+#[test]
+fn b2_upgrade_v16_issue_dispatch() {
+    upgrade(crate::state::PIPELINE_BRANCH_DISPATCH_VERSION, false);
+    upgrade(crate::state::PIPELINE_BRANCH_DISPATCH_VERSION, true);
 }
 
 /// A v12 wait survives migration and a v12 writer cannot extend it afterward.

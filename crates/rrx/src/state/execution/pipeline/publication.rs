@@ -19,6 +19,9 @@ pub(in crate::state) fn install_dispatch_schema(
     if (from + 1..=to).contains(&crate::state::PIPELINE_BRANCH_DISPATCH_VERSION) {
         tx.execute_batch(&schema.replace("pipeline_pr_dispatches", "pipeline_branch_dispatches"))?;
     }
+    if (from + 1..=to).contains(&crate::state::PIPELINE_ISSUE_DISPATCH_VERSION) {
+        tx.execute_batch(include_str!("issue_dispatch.sql"))?;
+    }
     Ok(())
 }
 

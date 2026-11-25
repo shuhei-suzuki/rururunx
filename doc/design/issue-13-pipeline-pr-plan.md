@@ -1,9 +1,33 @@
-# Pipeline PR preparation
+# Pipeline Issue intake and PR publication
 
 A completed CLI pipeline Goal supplies the source for a PR in the macOS Pilot.
 The operator uses `rrx pipeline pr-plan <goal>` with an explicit Project,
 GitHub repository, Issue number, observed Goal version and verified head.
 The CLI prints a Markdown draft or JSON with `--json`.
+
+## Issue intake
+
+`rrx pipeline issue-create --project <project> --expected-project-version <version>
+--repo <owner/repo> --workflow <standard|strict> --file <issue.toml>`
+submits a structured specification. The file supplies `title`, `background`,
+`purpose`, `acceptance_criteria` and `non_scope`. Existing GitHub Issues may
+still be referenced in a Goal plan. After creating an Issue, the command
+returns its canonical `source_ref` for the same Goal plan's `source_refs`.
+Goal admission continues to use its explicit Task plan and authority checks.
+
+The current local peer supplies the exact registered Project version.
+Its local Git origin and GitHub's private, active, Issues-enabled
+repository must agree. The daemon validates the specification and applies
+the existing secret scanner to the outgoing title and body. It records
+the request ID, input digest and GitHub repository ID before submitting
+the fixed mutation. Only the newly committed request may submit it.
+
+A replay with the same request ID and specification returns the recorded
+receipt. An unresolved request needs the same `--request-id` plus
+`--reconcile-number <observed-number>`. That call reads GitHub by the
+recorded repository ID and verifies the exact title, body and request
+marker before storing a receipt. An unknown result stays pending. The CLI
+reports the request ID even if it cannot obtain the response.
 
 ## Contract
 
@@ -112,11 +136,11 @@ keeps GitHub PR bodies and diagnostics out of control responses.
 
 ## Impact analysis
 
-- The CLI and daemon use control protocol 12 and the existing endpoint
+- The CLI and daemon use control protocol 13 and the existing endpoint
   handshake. Previous same-state stopped descriptors can still be replaced.
 - The new read reuses the Goal completion digest and the ordered check
-  validation from the writer. Schema 16 adds `pipeline_branch_dispatches`
-  alongside the approval and draft dispatch tables. Upgrades
+  validation from the writer. Schema 17 adds `pipeline_issue_dispatches`
+  alongside the approval, branch and draft dispatch tables. Upgrades
   validate the exact older catalog before adding the table and rotating
   writer guards. Goal completion records and prior pipeline journals are retained.
 - The PR renderer takes validated identifiers and fixed evidence. Git emits

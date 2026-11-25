@@ -109,7 +109,7 @@ fn dispatch_marker(dispatch: &PrDispatch) -> String {
     format!("<!-- rrx-pr-dispatch:{} -->", dispatch.attempt_id)
 }
 
-async fn graphql(executable: &Path, input: &[u8]) -> Result<Vec<u8>> {
+pub(super) async fn graphql(executable: &Path, input: &[u8]) -> Result<Vec<u8>> {
     ensure!(
         executable.canonicalize()? == executable && executable.is_file(),
         "GitHub CLI path changed or is not a regular file"
@@ -178,12 +178,6 @@ async fn graphql(executable: &Path, input: &[u8]) -> Result<Vec<u8>> {
         "GitHub CLI request failed"
     );
     observed.context("GitHub CLI deadline elapsed")?
-}
-
-#[derive(Deserialize)]
-struct Envelope {
-    data: Option<Data>,
-    errors: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -268,12 +262,8 @@ struct Count {
     total_count: usize,
 }
 
-fn classify(
-    output: &[u8],
-    intent: PipelinePrIntent,
-    dispatch: Option<&PrDispatch>,
-) -> Result<RemoteObservation> {
-    let json = strict_json::decode(
+pub(super) fn graphql_data(output: &[u8]) -> Result<serde_json::Value> {
+    let mut json = strict_json::decode(
         output,
         Limits {
             frame_bytes: MAX_OUTPUT,
@@ -282,12 +272,24 @@ fn classify(
         },
     )
     .map_err(|_| GithubUnavailable)?;
-    let envelope: Envelope = serde_json::from_value(json).map_err(|_| GithubUnavailable)?;
-    ensure!(envelope.errors.is_none(), GithubUnavailable);
-    let repository = envelope
-        .data
-        .and_then(|data| data.repository)
-        .ok_or(GithubUnavailable)?;
+    ensure!(
+        json.get("errors").is_none_or(serde_json::Value::is_null),
+        GithubUnavailable
+    );
+    json.get_mut("data")
+        .filter(|data| data.is_object())
+        .map(serde_json::Value::take)
+        .ok_or_else(|| GithubUnavailable.into())
+}
+
+fn classify(
+    output: &[u8],
+    intent: PipelinePrIntent,
+    dispatch: Option<&PrDispatch>,
+) -> Result<RemoteObservation> {
+    let data: Data =
+        serde_json::from_value(graphql_data(output)?).map_err(|_| GithubUnavailable)?;
+    let repository = data.repository.ok_or(GithubUnavailable)?;
     ensure!(
         (1..=256).contains(&repository.id.len())
             && repository.id.bytes().all(|b| b.is_ascii_graphic())

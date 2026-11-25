@@ -177,6 +177,9 @@ pub enum PipelinePrPlanRefusal {
     PublicationRepositoryRefused,
     BranchPublicationPending,
     BranchContentUnverified,
+    IssueSubmissionPending,
+    IssueSubmissionConflict,
+    IssueContentRefused,
 }
 
 impl std::fmt::Display for PipelinePrPlanRefusal {
@@ -209,6 +212,11 @@ impl std::fmt::Display for PipelinePrPlanRefusal {
             Self::BranchContentUnverified => {
                 "reachable Goal objects could not be verified for publication"
             }
+            Self::IssueSubmissionPending => "a previous Issue submission may have reached GitHub",
+            Self::IssueSubmissionConflict => {
+                "Issue submission or observed Issue differs from the recorded request"
+            }
+            Self::IssueContentRefused => "Issue specification did not pass validation",
         };
         f.write_str(detail)
     }

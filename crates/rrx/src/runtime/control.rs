@@ -7,9 +7,11 @@ use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, path::PathBuf, time::Duration};
 use tokio::net::UnixStream;
 use uuid::Uuid;
+mod issue;
 mod publication;
 mod read;
 mod recorded;
+pub use issue::*;
 pub use publication::*;
 pub use read::*;
 pub use recorded::*;
@@ -46,6 +48,10 @@ pub enum PipelineRecoveryRefusal {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ControlAction {
+    PipelineIssueCreate {
+        request: Box<PipelineIssueRequest>,
+        reconcile_number: Option<u64>,
+    },
     PipelinePrPlan {
         query: PipelinePrPlanRequest,
     },
@@ -261,6 +267,9 @@ pub struct ControlRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "outcome", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ControlResponse {
+    PipelineIssueCreated {
+        receipt: PipelineIssueReceipt,
+    },
     PipelinePrPlanned {
         plan: Box<PipelinePrPlan>,
     },
@@ -818,6 +827,15 @@ impl Runtime {
     ) -> Result<ControlResponse> {
         let ingress = HumanIngress::from_connection(self, accepted)?;
         ingress.check(&request)?;
+        if let ControlAction::PipelineIssueCreate {
+            request: issue,
+            reconcile_number,
+        } = &request.action
+        {
+            return Ok(self
+                .create_pipeline_issue(&ingress, request.request_id, issue, *reconcile_number)
+                .await);
+        }
         if let ControlAction::PipelinePrPlan { query } = &request.action {
             return Ok(self.prepare_pipeline_pr(&ingress, query).await);
         }

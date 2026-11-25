@@ -13,6 +13,7 @@ use anyhow::{Context, Result, ensure};
 use std::path::PathBuf;
 mod branch_git;
 mod github;
+mod issue;
 
 impl Runtime {
     pub(in crate::runtime) async fn prepare_pipeline_pr(
@@ -80,7 +81,7 @@ impl Runtime {
             .lock()
             .map_err(|_| GoalEvidenceUnavailable)?
             .pipeline_publication(ingress, approval)?;
-        let executable = self.publication_executable(&intent)?;
+        let executable = self.publication_executable(intent.source.project)?;
         let mut remote = github::observe(&executable, intent, draft.as_ref()).await?;
         verify_remote_destination(&remote, branch.as_ref())?;
         let (current, current_branch, current_draft) = self
@@ -109,7 +110,7 @@ impl Runtime {
         if branch_preflight(&observed)? {
             return Ok(observed);
         }
-        let executable = self.publication_executable(&observed.intent)?;
+        let executable = self.publication_executable(observed.intent.source.project)?;
         let plan = self
             .prepare_pipeline_pr_plan(ingress, &approval.source)
             .await?;
@@ -167,7 +168,7 @@ impl Runtime {
         Ok(result)
     }
 
-    fn publication_executable(&self, intent: &PipelinePrIntent) -> Result<PathBuf> {
+    fn publication_executable(&self, project_id: crate::domain::ProjectId) -> Result<PathBuf> {
         use PipelinePrPlanRefusal::*;
         let config = self.config.pipeline.as_ref().ok_or(GithubUnavailable)?;
         let executable = config.github_cli.as_ref().ok_or(GithubUnavailable)?;
@@ -177,7 +178,7 @@ impl Runtime {
             .store
             .lock()
             .map_err(|_| GoalEvidenceUnavailable)?
-            .project(intent.source.project)?
+            .project(project_id)?
             .ok_or(SnapshotChanged)?;
         ensure!(
             !executable.starts_with(&project.root)
@@ -203,7 +204,7 @@ impl Runtime {
             ensure!(observed.pull.is_some(), PublicationPending);
             return Ok(observed);
         }
-        let executable = self.publication_executable(&intent)?;
+        let executable = self.publication_executable(intent.source.project)?;
         let plan = self
             .prepare_pipeline_pr_plan(ingress, &approval.source)
             .await?;

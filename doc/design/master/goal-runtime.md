@@ -155,6 +155,13 @@ A Goal may have tasks completed but remain incomplete.
 
 The MVP may begin with a Goal that references an existing Issue graph or explicit Task list.
 
+For a STANDARD or STRICT CLI pipeline, `rrx pipeline issue-create` can
+create a GitHub Issue from a structured operator specification in the
+registered private repository. The local publication journal binds the
+Issue receipt to the submitted specification and GitHub repository. The
+receipt supplies the GitHub source reference for the Goal plan. A Goal
+still requires explicit Tasks and completion criteria.
+
 Where planning is needed, rururunx may ask a configured planning-capable agent to propose:
 
 - Tasks

@@ -86,12 +86,15 @@ pub(crate) fn tables_at(version: i64) -> impl Iterator<Item = &'static str> {
         (version >= crate::state::PIPELINE_PR_DISPATCH_VERSION).then_some("pipeline_pr_dispatches");
     let branch = (version >= crate::state::PIPELINE_BRANCH_DISPATCH_VERSION)
         .then_some("pipeline_branch_dispatches");
+    let issue = (version >= crate::state::PIPELINE_ISSUE_DISPATCH_VERSION)
+        .then_some("pipeline_issue_dispatches");
     PIPELINE_TABLES
         .iter()
         .copied()
         .chain(publication)
         .chain(dispatch)
         .chain(branch)
+        .chain(issue)
 }
 
 #[cfg(all(test, target_os = "macos"))]

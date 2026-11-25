@@ -1386,6 +1386,83 @@ async fn pr_plan_checks_issue_versions_and_approved_completion() {
     );
 }
 
+/// One Issue request retains its exact scope and settles at most one Issue.
+#[tokio::test]
+async fn pipeline_issue_dispatch_reopens_without_authorizing_a_second_mutation() {
+    use crate::runtime::control::{
+        PipelineIssueRequest, PipelineIssueSpec, PipelinePrPlanRefusal::*,
+    };
+    let (_owner_dir, f) = fixture_with_modeled_qualification(None).await;
+    let project = f.store().project(f.project).unwrap().unwrap();
+    let mut request = PipelineIssueRequest {
+        project: f.project,
+        expected_project: project.version,
+        repository: "team/project".into(),
+        workflow: WorkflowClass::Standard,
+        spec: PipelineIssueSpec {
+            title: "Verified target".into(),
+            background: "Scoped failure".into(),
+            purpose: "Fix status".into(),
+            acceptance_criteria: vec!["observe fix".into()],
+            non_scope: vec!["other projects".into()],
+        },
+    };
+    let id = Uuid::new_v4();
+    let (digest, _) = request.prepare(id).unwrap();
+    f.store()
+        .claim_pipeline_issue(&f.ingress, &request, id, &digest, "REPO")
+        .unwrap();
+    let mut store = Store::open(f.owner.state_path()).unwrap();
+    let pending = store
+        .pipeline_issue_dispatch(&f.ingress, &request, id, &digest)
+        .unwrap()
+        .unwrap();
+    assert_eq!(pending.number, None);
+    assert_eq!(
+        store
+            .claim_pipeline_issue(&f.ingress, &request, id, &digest, "REPO")
+            .unwrap_err()
+            .downcast::<crate::runtime::control::PipelinePrPlanRefusal>()
+            .unwrap(),
+        IssueSubmissionPending
+    );
+    request.spec.title.push('!');
+    let changed = request.prepare(id).unwrap().0;
+    assert!(
+        store
+            .pipeline_issue_dispatch(&f.ingress, &request, id, &changed)
+            .is_err()
+    );
+    request.spec.title.pop();
+    assert!(
+        store
+            .observe_pipeline_issue(&f.ingress, &request, id, &digest, "FORK", 17)
+            .is_err()
+    );
+    store
+        .observe_pipeline_issue(&f.ingress, &request, id, &digest, "REPO", 17)
+        .unwrap();
+    assert!(
+        store
+            .observe_pipeline_issue(&f.ingress, &request, id, &digest, "REPO", 18)
+            .is_err()
+    );
+    assert_eq!(
+        store
+            .pipeline_issue_dispatch(&f.ingress, &request, id, &digest)
+            .unwrap()
+            .unwrap()
+            .number,
+        Some(17)
+    );
+    for sql in [
+        "DELETE FROM pipeline_issue_dispatches",
+        "INSERT OR REPLACE INTO pipeline_issue_dispatches SELECT * FROM pipeline_issue_dispatches",
+    ] {
+        assert!(store.connection.execute(sql, []).is_err());
+    }
+}
+
 /// A release intent records the adopted round decision and exact run head with its journal.
 #[tokio::test]
 async fn release_intent_records_pinned_round() {
