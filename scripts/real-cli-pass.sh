@@ -23,8 +23,9 @@ physical_dir() (
 [[ $(uname -s) == Darwin ]] || die 'This harness requires macOS.'
 root=$(git rev-parse --show-toplevel 2>/dev/null) || die 'Not a Git worktree.'
 [[ $(pwd -P) == "$root" ]] || die 'Run from the repository toplevel.'
-[[ -z $(git status --porcelain=v1 --untracked-files=all) ]] || die 'Worktree is dirty.'
-head=$(git rev-parse HEAD)
+worktree=$(git status --porcelain=v1 --untracked-files=all) || die 'Cannot check initial worktree.'
+[[ -z "$worktree" ]] || die 'Worktree is dirty.'
+head=$(git rev-parse HEAD) || die 'Cannot read initial HEAD.'
 
 blocked=()
 while IFS= read -r name; do
@@ -70,15 +71,32 @@ out="$root/.rrx/real-cli/$(date -u +%Y%m%dT%H%M%SZ)"
 mkdir -p "$root/.rrx/real-cli"
 mkdir "$out" || die 'Output directory already exists.'
 printf '%s\n' "$head" > "$out/target-head.txt"
-# Pins are retained privately, never echoed; Q must accept the exact same versions.
-"$codex" --version > "$out/codex-version.txt" 2> "$out/codex-version-stderr.log" || die 'codex version probe failed.'
-"$claude" --version > "$out/claude-version.txt" 2> "$out/claude-version-stderr.log" || die 'claude version probe failed.'
-codex_version=$(cat "$out/codex-version.txt")
-claude_version=$(cat "$out/claude-version.txt")
+
+probe_versions() {
+    local suffix=$1 codex_ok=true claude_ok=true
+    "$codex" --version > "$out/codex-version$suffix.txt" 2> "$out/codex-version$suffix-stderr.log" || codex_ok=false
+    "$claude" --version > "$out/claude-version$suffix.txt" 2> "$out/claude-version$suffix-stderr.log" || claude_ok=false
+    "$codex_ok" && "$claude_ok" && [[ -s "$out/codex-version$suffix.txt" && -s "$out/claude-version$suffix.txt" ]]
+}
+
+same_versions() {
+    local suffix=$1
+    cmp -s "$out/codex-version-before-build.txt" "$out/codex-version$suffix.txt" &&
+        cmp -s "$out/claude-version-before-build.txt" "$out/claude-version$suffix.txt"
+}
+
+# Record the exact banners privately, including changes while compiling or running.
+probe_versions -before-build || die "Initial CLI version probe failed; inspect $out."
 
 printf 'Building the library test harness (offline).\n'
 cargo test --offline --locked -p rrx --lib --no-run > "$out/build.log" 2>&1 || die 'Build failed; inspect the private build.log.'
-[[ $(git rev-parse HEAD) == "$head" && -z $(git status --porcelain=v1 --untracked-files=all) ]] || die 'HEAD or worktree changed during build.'
+probe_versions '' || die "Pre-run CLI version probe failed; inspect $out."
+same_versions '' || die "A CLI version changed during the build; no pass started. Inspect $out."
+pre_run_head=$(git rev-parse HEAD) || die 'Cannot read HEAD before the run.'
+pre_run_worktree=$(git status --porcelain=v1 --untracked-files=all) || die 'Cannot check worktree before the run.'
+[[ "$pre_run_head" == "$head" && -z "$pre_run_worktree" ]] || die 'HEAD or worktree changed during build.'
+codex_version=$(cat "$out/codex-version.txt")
+claude_version=$(cat "$out/claude-version.txt")
 test_name=state::execution::pipeline::tests::real_cli::real_cli_pass
 status=0
 RRX_REAL_CLI_PASS=1 \
@@ -92,14 +110,18 @@ RRX_REAL_CLAUDE_MODEL="${RRX_REAL_CLAUDE_MODEL:-claude-opus-5-5}" \
 RRX_REAL_CODEX_HOME="$codex_home" \
 RRX_REAL_CLI_OUT="$out" \
 cargo test --offline --locked -p rrx --lib "$test_name" -- --ignored --exact --test-threads=1 > "$out/run.log" 2>&1 || status=$?
+version_check=FAIL
+if probe_versions -after-run && same_versions -after-run; then
+    version_check=PASS
+fi
 post_head=$(git rev-parse HEAD) || die 'Cannot read HEAD after the run.'
 post_worktree=$(git status --porcelain=v1 --untracked-files=all) || die 'Cannot check worktree after the run.'
 post_check=PASS
-[[ "$post_head" == "$head" && -z "$post_worktree" ]] || post_check=FAIL
-printf 'target_head=%s\npost_run_head=%s\nhead_unchanged=%s\nworktree_clean=%s\nresult=%s\n' \
+[[ "$post_head" == "$head" && -z "$post_worktree" && "$version_check" == PASS ]] || post_check=FAIL
+printf 'target_head=%s\npost_run_head=%s\nhead_unchanged=%s\nworktree_clean=%s\ncli_versions=%s\nresult=%s\n' \
     "$head" "$post_head" "$([[ "$post_head" == "$head" ]] && printf true || printf false)" \
-    "$([[ -z "$post_worktree" ]] && printf true || printf false)" "$post_check" > "$out/post-run-check.txt"
-[[ "$post_check" == PASS ]] || die 'HEAD or worktree changed during the run; inspect post-run-check.txt.'
+    "$([[ -z "$post_worktree" ]] && printf true || printf false)" "$version_check" "$post_check" > "$out/post-run-check.txt"
+[[ "$post_check" == PASS ]] || die "HEAD, worktree or CLI version check failed; inspect $out/post-run-check.txt."
 printf 'Summary: %s/summary.json\n' "$out"
 if [[ ! -f "$out/summary.json" ]]; then
     die 'No summary was produced; inspect the private run.log. No retry was started.'
