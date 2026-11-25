@@ -1522,3 +1522,38 @@ The response tests used synthetic GitHub data. The managed session refused
 access to the host GitHub CLI configuration before the CLI could run a
 query. Live GitHub verification, remote branch publication and PR creation,
 independent review and macOS Pilot acceptance remain open.
+
+### Draft PR submission and reconciliation
+
+`b2583a48` adds `rrx pipeline pr-create` for an approved Goal whose
+branch is already present at the exact head in a private GitHub repository.
+The daemon revalidates the local plan and remote refs, then records one
+immutable dispatch in schema 15 before it sends the draft mutation.
+An independent read checks the original GitHub repository, the PR head,
+the linked Issue and the per-attempt marker. Repeating the command
+reconciles the existing dispatch. Control protocol 11 carries the command
+and indicates whether submission was recorded.
+
+On clean `b2583a48e7068c4f29b9e68bcb10c44c2ff82823`, a direct library
+build against unchanged locked dependencies passed 27 tests. The cohort
+covered the v14 upgrade and rollback, immutable dispatch retention after
+reopening, duplicate dispatch refusal, remote preflight, PR reconciliation,
+and the existing observation and approval paths:
+
+```sh
+python3 -I .rrx/mvp/run-rrx-lib-with-cached-deps.py pr_create_ pr_status_ pr_plan_ \
+  b2_upgrade_ b2_rollback_ read_index_tests cli::transport::tests --test-threads=1
+```
+
+Locked offline workspace Clippy with `--all-targets -- -D warnings`, format
+and diff checks passed. Logs are `b2583a48-pr-create-{rustc,clippy}.log` in
+`.rrx/mvp/test-results/`. Removing the attempt-marker comparison in an
+isolated archive made the unrelated PR case fail. The mutation log is
+`b2583a48-pr-create-marker-mutation.log`. The mutation's files and binary
+were removed. The managed session retained empty directories under
+`.rrx/mvp/i114-rustc-mutation.59501lts`.
+
+The GitHub tests used synthetic responses. No live branch or PR was changed.
+Managed GitHub CLI access and the independent review process prerequisites
+remain unavailable here. Publishing the remote Goal branch and exercising
+the full flow on a macOS Pilot Project remain open.
