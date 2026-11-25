@@ -20,9 +20,35 @@ pub enum GoalControl {
     Cancel,
     Fail,
 }
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PipelineRecoveryAction {
+    Retry,
+    AbandonRun,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PipelineRecoveryRefusal {
+    ExecutionModeMismatch,
+    RuntimeUnavailable,
+    SnapshotChanged,
+    TaskScopeUnresolved,
+    ProcessAlive,
+    DiscoveryIncomplete,
+    WorkspaceUnverified,
+    RefUnverified,
+    Precondition,
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ControlAction {
+    PipelineRecover {
+        cursor: crate::state::pipeline::PipelineCursor,
+        then: PipelineRecoveryAction,
+        reason: String,
+    },
     ProjectAdmitTests {
         project: ProjectId,
         expected_project: u64,
@@ -218,6 +244,14 @@ pub struct ControlRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "outcome", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ControlResponse {
+    PipelineRecovered {
+        receipt: crate::state::pipeline::PipelineRecoveryResponse,
+    },
+    PipelineRecoveryRefused {
+        request_id: Uuid,
+        reason: PipelineRecoveryRefusal,
+        pids: Vec<u32>,
+    },
     ProjectTestsAdmitted {
         project: ProjectId,
         digest: String,
@@ -682,6 +716,28 @@ impl Runtime {
     ) -> Result<ControlResponse> {
         let ingress = HumanIngress::from_connection(self, accepted)?;
         ingress.check(&request)?;
+        if let ControlAction::PipelineRecover {
+            cursor,
+            then,
+            reason,
+        } = request.action
+        {
+            let then_action = match then {
+                PipelineRecoveryAction::Retry => "retry",
+                PipelineRecoveryAction::AbandonRun => "abandon_run",
+            };
+            return self
+                .recover_pipeline_control(
+                    &ingress,
+                    crate::state::pipeline::PipelineRecoveryRequest {
+                        request_id: request.request_id,
+                        cursor,
+                        then_action: then_action.into(),
+                        reason,
+                    },
+                )
+                .await;
+        }
         if let ControlAction::ProjectAdmitTests {
             project,
             expected_project,

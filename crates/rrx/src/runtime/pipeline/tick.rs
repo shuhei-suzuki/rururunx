@@ -233,6 +233,14 @@ impl Runtime {
         Ok(())
     }
 
+    pub(super) async fn pipeline_custody_in_flight(&self, goal: GoalId) -> bool {
+        self.pipeline_custody
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(|retained| retained.goal == goal && !retained.custody.is_finished())
+    }
+
     // The launch path retains this mutex until the monitor has been registered,
     // including the handoff after StepLauncher releases control admission.
     pub(in crate::runtime) async fn request_pipeline_stop(&self, goal: Option<GoalId>) {

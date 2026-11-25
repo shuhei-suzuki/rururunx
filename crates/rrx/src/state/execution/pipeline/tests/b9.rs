@@ -805,6 +805,126 @@ async fn f_k2d_store_retry() {
     drop(failure);
 }
 
+/// The control endpoint refuses unresolved scopes before filesystem work and replays a committed response.
+#[tokio::test]
+async fn b10_recovery_control_scope_and_replay() {
+    use crate::runtime::control::{PipelineRecoveryAction, PipelineRecoveryRefusal};
+    use std::time::Duration;
+
+    let (_owner_dir, f) = fixture_with_modeled_qualification(None).await;
+    let id = f.claim();
+    f.process_step(&id, "implement");
+    f.store()
+        .pipeline_hold(&f.owner, &f.cursor(&id), "workspace stopped", None)
+        .unwrap();
+    let runtime = Arc::new(Runtime::new(f.owner.clone(), f.config.clone()).unwrap());
+    runtime.start_pipeline_fixture().await.unwrap();
+    let (stream, _peer) = tokio::net::UnixStream::pair().unwrap();
+    let request = |cursor, then| ControlRequest {
+        request_id: Uuid::new_v4(),
+        action: ControlAction::PipelineRecover {
+            cursor,
+            then,
+            reason: "recover fixture".into(),
+        },
+        ..f.accepted.clone()
+    };
+    let baseline = f.store().pipeline_goal_view(f.goal).unwrap();
+    let initial_counts = counts(&f);
+    let mut stale = f.cursor(&id);
+    stale.wait_version = Some(1);
+    let refused = runtime
+        .handle_control(&stream, request(stale, PipelineRecoveryAction::Retry))
+        .await
+        .unwrap();
+    assert!(matches!(
+        refused,
+        ControlResponse::PipelineRecoveryRefused {
+            reason: PipelineRecoveryRefusal::SnapshotChanged,
+            ..
+        }
+    ));
+
+    let failure = ScopeFailure::new();
+    let refused = runtime
+        .handle_control(
+            &stream,
+            request(f.cursor(&id), PipelineRecoveryAction::Retry),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        refused,
+        ControlResponse::PipelineRecoveryRefused {
+            reason: PipelineRecoveryRefusal::TaskScopeUnresolved,
+            ..
+        }
+    ));
+    assert_eq!(f.store().pipeline_goal_view(f.goal).unwrap(), baseline);
+    assert_eq!(counts(&f), initial_counts);
+    drop(failure);
+
+    let abandon = request(f.cursor(&id), PipelineRecoveryAction::AbandonRun);
+    let ControlResponse::PipelineRecovered { receipt } = runtime
+        .handle_control(&stream, abandon.clone())
+        .await
+        .unwrap()
+    else {
+        panic!("unlaunched process can be abandoned")
+    };
+    assert_eq!(receipt.state, "abandoned");
+    assert_eq!(receipt.request_id, abandon.request_id);
+    let committed = counts(&f);
+    let lock = runtime.hold_pipeline_test_boundary().await;
+    let replay = tokio::time::timeout(
+        Duration::from_secs(1),
+        runtime.handle_control(&stream, abandon),
+    )
+    .await
+    .expect("committed replay must bypass admission")
+    .unwrap();
+    assert!(
+        matches!(replay, ControlResponse::PipelineRecovered { receipt: replay } if replay == receipt)
+    );
+    assert_eq!(counts(&f), committed);
+    drop(lock);
+    runtime.shutdown().await.unwrap();
+}
+
+/// A held prepare retries from a verified absent workspace and retains the original journal.
+#[tokio::test]
+async fn b10_recovery_control_retries_prepare() {
+    use crate::runtime::control::PipelineRecoveryAction;
+
+    let (_owner_dir, f) = fixture_with_modeled_qualification(None).await;
+    let (f, runtime, id) = super::b5::prepare_fixture_from(f, false).await;
+    f.store()
+        .pipeline_hold(&f.owner, &f.cursor(&id), "prepare interrupted", None)
+        .unwrap();
+    let before = f.store().pipeline_goal_view(f.goal).unwrap();
+    let request = ControlRequest {
+        request_id: Uuid::new_v4(),
+        action: ControlAction::PipelineRecover {
+            cursor: f.cursor(&id),
+            then: PipelineRecoveryAction::Retry,
+            reason: "resume materialization".into(),
+        },
+        ..f.accepted.clone()
+    };
+    let (stream, _peer) = tokio::net::UnixStream::pair().unwrap();
+    let response = runtime.handle_control(&stream, request).await.unwrap();
+    let ControlResponse::PipelineRecovered { receipt } = response else {
+        panic!("expected recovered prepare, got {response:?}")
+    };
+    assert_eq!(receipt.next_attempt, Some(2));
+    let recovered = f.store().pipeline_goal_view(f.goal).unwrap();
+    assert_eq!(recovered.journals, before.journals);
+    assert_eq!(recovered.steps[0].state, "abandoned");
+    assert_eq!(recovered.steps[1].state, "planned");
+    assert!(runtime.prepare_pipeline_task(f.cursor(&id)).await.unwrap());
+    runtime.shutdown().await.unwrap();
+}
+
 /// Reviewer preparation, launch and adoption hold unresolved scopes without changing verdict stage.
 #[tokio::test]
 async fn f_k2f_reviewer() {

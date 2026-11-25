@@ -150,41 +150,43 @@ impl PipelineTestRunner {
         config: &PipelineConfig,
         step: &PipelineStep,
     ) -> Result<()> {
+        Self::remove_from_git(&PipelineGit::new(project)?, config, step).await
+    }
+
+    pub(crate) async fn remove_from_git(
+        git: &PipelineGit,
+        config: &PipelineConfig,
+        step: &PipelineStep,
+    ) -> Result<()> {
         let checkout = Self::checkout(config, step)?;
         let parent = config.work_root.join("co");
         let root = config.work_root.clone();
-        let project = project.to_path_buf();
         #[cfg(all(test, target_os = "macos"))]
         super::test_support::launch_checkpoint(super::test_support::LaunchPhase::Cleanup).await;
-        let (checkout, git) =
-            tokio::task::spawn_blocking(move || -> Result<(PathBuf, PipelineGit)> {
-                match std::fs::symlink_metadata(&parent) {
-                    Ok(_) => {
-                        ensure_private_directory(&parent)?;
-                        ensure!(
-                            parent.canonicalize()? == parent,
-                            "test cleanup parent aliases"
-                        );
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        ensure_private_directory(&root)?;
-                        ensure!(root.canonicalize()? == root, "test cleanup root aliases");
-                    }
-                    Err(e) => return Err(e.into()),
-                }
-                match std::fs::symlink_metadata(&checkout) {
-                    Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(&checkout)?,
-                    Ok(_) => std::fs::remove_file(&checkout)?,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(e.into()),
-                }
-                Ok((checkout, PipelineGit::new(&project)?))
-            })
-            .await??;
         let common = git
             .text(&["rev-parse", "--path-format=absolute", "--git-common-dir"])
             .await?;
         tokio::task::spawn_blocking(move || -> Result<()> {
+            match std::fs::symlink_metadata(&parent) {
+                Ok(_) => {
+                    ensure_private_directory(&parent)?;
+                    ensure!(
+                        parent.canonicalize()? == parent,
+                        "test cleanup parent aliases"
+                    );
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    ensure_private_directory(&root)?;
+                    ensure!(root.canonicalize()? == root, "test cleanup root aliases");
+                }
+                Err(e) => return Err(e.into()),
+            }
+            match std::fs::symlink_metadata(&checkout) {
+                Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(&checkout)?,
+                Ok(_) => std::fs::remove_file(&checkout)?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
             let common = Path::new(&common).canonicalize()?;
             let registrations = common.join("worktrees");
             // These are Project-owned administrative directories, never checkout metadata.

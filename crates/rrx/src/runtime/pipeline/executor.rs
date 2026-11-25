@@ -19,7 +19,7 @@ impl Runtime {
             .map_err(|_| anyhow::anyhow!("state poisoned"))?
             .pipeline_launch_snapshot(&self.owner, cursor)
     }
-    fn task_workspace(
+    pub(super) fn task_workspace(
         &self,
         run: &PipelineRun,
         step: &PipelineStep,
@@ -37,6 +37,49 @@ impl Runtime {
             run.branch.as_deref().context("Task branch missing")?,
             &step.step_base,
         )
+    }
+
+    pub(super) async fn task_materialization_absent(
+        &self,
+        git: &PipelineGit,
+        run: &PipelineRun,
+    ) -> Result<bool> {
+        let path = Path::new(run.worktree.as_deref().context("Task worktree missing")?);
+        let parent = path.parent().context("work parent missing")?;
+        let branch = run.branch.as_deref().context("Task branch missing")?;
+        let root = &self
+            .config
+            .pipeline
+            .as_ref()
+            .context("pipeline config missing")?
+            .work_root;
+        ensure!(
+            path.starts_with(root) && path != root && parent.canonicalize()? == parent,
+            "materialization_partial"
+        );
+        ensure!(
+            branch.starts_with("rrx/")
+                && branch.split('/').all(|part| !part.is_empty()
+                    && part
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte))),
+            "materialization_partial"
+        );
+        git.reject_tree_drivers(&run.base_commit).await?;
+        let task_ref = format!("refs/heads/{branch}");
+        git.require_direct_ref(&task_ref).await?;
+        let task_commit = git.direct_branch_oid(&task_ref).await?;
+        let registered = git.run(&["worktree", "list", "--porcelain", "-z"]).await?;
+        let entry = format!("worktree {}", path.display());
+        let present = registered
+            .split(|byte| *byte == 0)
+            .any(|field| field == entry.as_bytes());
+        let missing = match std::fs::symlink_metadata(path) {
+            Ok(_) => false,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+            Err(error) => return Err(error.into()),
+        };
+        Ok(missing && task_commit.is_none() && !present)
     }
     fn executor_attempt(&self, step: &PipelineStep) -> Result<PathBuf> {
         ensure!(
@@ -294,12 +337,6 @@ impl Runtime {
             .context("Project missing")?;
         let work_path = Path::new(run.worktree.as_deref().context("Task worktree missing")?);
         let branch = run.branch.as_deref().context("Task branch missing")?;
-        let root = &self
-            .config
-            .pipeline
-            .as_ref()
-            .context("pipeline config missing")?
-            .work_root;
         let fresh = step.state == "planned";
         if fresh {
             let started = self
@@ -370,33 +407,7 @@ impl Runtime {
                 );
                 false
             };
-            ensure!(
-                work_path.starts_with(root)
-                    && work_path != root
-                    && work_path
-                        .parent()
-                        .context("work parent missing")?
-                        .canonicalize()?
-                        == work_path.parent().context("work parent missing")?,
-                "materialization_partial"
-            );
-            ensure!(
-                branch.starts_with("rrx/")
-                    && branch.split('/').all(|part| !part.is_empty()
-                        && part
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))),
-                "materialization_partial"
-            );
-            git.reject_tree_drivers(&run.base_commit).await?;
-            let task_ref = format!("refs/heads/{branch}");
-            git.require_direct_ref(&task_ref).await?;
-            let task_commit = git.direct_branch_oid(&task_ref).await?;
-            let registered = git.run(&["worktree", "list", "--porcelain", "-z"]).await?;
-            let present = registered
-                .split(|b| *b == 0)
-                .any(|field| field == format!("worktree {}", work_path.display()).as_bytes());
-            let absent = !work_path.try_exists()? && task_commit.is_none() && !present;
+            let absent = self.task_materialization_absent(&git, &run).await?;
             ensure!(!fresh || absent, "materialization_partial");
             if !fresh && absent {
                 anyhow::bail!("prepare_absent");

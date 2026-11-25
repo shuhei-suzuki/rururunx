@@ -1,4 +1,4 @@
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand};
 use rrx::{
     cli::{
@@ -10,9 +10,10 @@ use rrx::{
     domain::{GoalId, ProjectId, SessionId, TaskId},
     project::{AddProject, default_state_path},
     runtime::{
-        control::{ControlAction, ControlResponse, GoalControl},
+        control::{ControlAction, ControlResponse, GoalControl, PipelineRecoveryAction},
         goal::GoalPlan,
     },
+    state::pipeline::PipelineCursor,
 };
 use serde::Deserialize;
 use std::{
@@ -68,6 +69,11 @@ enum Command {
         json: bool,
         #[command(subcommand)]
         command: Option<GoalCommand>,
+    },
+    /// Recover a held Task or Goal pipeline attempt through the local service.
+    Pipeline {
+        #[command(subcommand)]
+        command: PipelineCommand,
     },
     /// Validate configuration without starting sessions or creating state.
     ConfigCheck,
@@ -212,6 +218,35 @@ struct GoalLifecycle {
     #[arg(long)]
     json: bool,
 }
+
+#[derive(Subcommand)]
+enum PipelineCommand {
+    /// Abandon the observed attempt and either retry or settle the run.
+    Recover {
+        run_id: uuid::Uuid,
+        /// Confirm that the exact observed attempt will be abandoned.
+        #[arg(long, required = true)]
+        abandon_step: bool,
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+        seq: u32,
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=16))]
+        attempt: u32,
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        expected_run_version: u64,
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        expected_step_version: u64,
+        /// Observed provider-wait version. Omit only when no wait row exists.
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        expected_wait_version: Option<u64>,
+        #[arg(long, value_parser = ["retry", "abandon-run"])]
+        then: String,
+        #[arg(long)]
+        reason: String,
+        /// Reuse the original ID after a lost response to the same request.
+        #[arg(long)]
+        request_id: Option<uuid::Uuid>,
+    },
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct GoalPlanInput {
@@ -304,6 +339,79 @@ fn print_decision(response: ControlResponse, json: bool) -> Result<()> {
     }
     Ok(())
 }
+
+async fn pipeline_control(state: &Path, command: PipelineCommand) -> Result<ExitCode> {
+    let PipelineCommand::Recover {
+        run_id,
+        abandon_step,
+        seq,
+        attempt,
+        expected_run_version,
+        expected_step_version,
+        expected_wait_version,
+        then,
+        reason,
+        request_id,
+    } = command;
+    ensure!(
+        abandon_step && !run_id.is_nil(),
+        "recovery requires an exact attempt and --abandon-step"
+    );
+    ensure!(
+        !reason.trim().is_empty() && reason.len() <= 16 * 1024,
+        "pipeline recovery reason empty/over budget"
+    );
+    let then = match then.as_str() {
+        "retry" => PipelineRecoveryAction::Retry,
+        "abandon-run" => PipelineRecoveryAction::AbandonRun,
+        _ => anyhow::bail!("invalid pipeline recovery action"),
+    };
+    let request_id = request_id.unwrap_or_else(uuid::Uuid::new_v4);
+    ensure!(
+        !request_id.is_nil(),
+        "pipeline recovery request ID must be nonzero"
+    );
+    let run_id = run_id.to_string();
+    let response = client::request_with_id(
+        state,
+        request_id,
+        ControlAction::PipelineRecover {
+            cursor: PipelineCursor {
+                run_id: run_id.clone(),
+                run_version: expected_run_version,
+                seq,
+                attempt,
+                step_version: expected_step_version,
+                wait_version: expected_wait_version,
+            },
+            then,
+            reason,
+        },
+    )
+    .await
+    .with_context(|| format!("Pipeline recovery request {request_id} did not return a decision"))?;
+    match response {
+        ControlResponse::PipelineRecovered { receipt }
+            if receipt.request_id == request_id && receipt.run_id == run_id =>
+        {
+            println!("{}", serde_json::to_string_pretty(&receipt)?);
+            Ok(ExitCode::SUCCESS)
+        }
+        ControlResponse::PipelineRecoveryRefused {
+            request_id: actual,
+            reason,
+            pids,
+        } if actual == request_id && pids.len() <= 16 => {
+            anyhow::bail!(
+                "Pipeline recovery refused ({}) with observed PIDs {:?}",
+                serde_json::to_string(&reason)?,
+                pids
+            );
+        }
+        _ => anyhow::bail!("Unexpected pipeline recovery response for request {request_id}"),
+    }
+}
+
 async fn goal_control(
     state: &Path,
     input: GoalInput,
@@ -533,6 +641,18 @@ enum ProjectCommand {
 }
 fn run(cli: Cli) -> Result<ExitCode> {
     match cli.command {
+        Some(Command::Pipeline { command }) => {
+            ensure!(
+                cli.project_config.is_none(),
+                "Pipeline commands use the registered Project configuration"
+            );
+            let state = cli.state.map(Ok).unwrap_or_else(default_state_path)?;
+            let executor = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()?;
+            return executor.block_on(pipeline_control(&state, command));
+        }
         Some(Command::Daemon { command }) => {
             ensure!(
                 cli.project_config.is_none(),
@@ -921,6 +1041,51 @@ mod b6_tests {
         );
         assert!(
             Cli::try_parse_from(["rrx", "project", "admit-tests", "operator-project"]).is_err()
+        );
+    }
+}
+
+#[cfg(test)]
+mod recovery_cli_tests {
+    use super::*;
+
+    #[test]
+    fn b10_cli_recover_requires_explicit_attempt_and_confirmation() {
+        let args = [
+            "rrx",
+            "pipeline",
+            "recover",
+            "9fbfc658-6b09-4c3c-9b08-f12ecec9c62e",
+            "--abandon-step",
+            "--seq",
+            "2",
+            "--attempt",
+            "1",
+            "--expected-run-version",
+            "4",
+            "--expected-step-version",
+            "5",
+            "--then",
+            "retry",
+            "--reason",
+            "continue",
+        ];
+        let parsed = Cli::try_parse_from(args).unwrap();
+        assert!(matches!(
+            parsed.command,
+            Some(Command::Pipeline {
+                command: PipelineCommand::Recover {
+                    abandon_step: true,
+                    seq: 2,
+                    attempt: 1,
+                    expected_run_version: 4,
+                    expected_step_version: 5,
+                    ..
+                }
+            })
+        ));
+        assert!(
+            Cli::try_parse_from(args.into_iter().filter(|arg| *arg != "--abandon-step")).is_err()
         );
     }
 }

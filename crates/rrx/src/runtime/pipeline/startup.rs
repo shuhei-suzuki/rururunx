@@ -60,7 +60,7 @@ fn timestamp(value: &str) -> Result<(u64, u64)> {
     Ok((seconds, micros))
 }
 
-fn saved_launch(step: &PipelineStep) -> Result<(Cookie, Launch)> {
+pub(super) fn saved_launch(step: &PipelineStep) -> Result<(Cookie, Launch)> {
     let cookie = Cookie::new(step.cookie.as_deref().context("pipeline cookie missing")?)?;
     let wall = timestamp(
         step.body["launch"]["wall"]
@@ -68,17 +68,17 @@ fn saved_launch(step: &PipelineStep) -> Result<(Cookie, Launch)> {
             .context("pipeline launch wall missing")?,
     )?;
     let boot = serde_json::from_value(step.body["launch"]["boot"].clone())?;
-    let birth = timestamp(
-        step.birth
-            .as_deref()
-            .context("pipeline leader birth missing")?,
-    )?;
+    let birth = step.birth.as_deref().map(timestamp).transpose()?;
+    ensure!(
+        step.pid.is_none() || birth.is_some(),
+        "pipeline leader birth missing"
+    );
     Ok((
         cookie,
         Launch {
             wall,
             boot,
-            leader_birth: Some(birth),
+            leader_birth: birth,
         },
     ))
 }

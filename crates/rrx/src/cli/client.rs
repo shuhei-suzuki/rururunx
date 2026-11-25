@@ -6,9 +6,17 @@ use std::path::Path;
 use uuid::Uuid;
 
 pub async fn request(state: &Path, action: ControlAction) -> Result<ControlResponse> {
+    request_with_id(state, Uuid::new_v4(), action).await
+}
+
+pub async fn request_with_id(
+    state: &Path,
+    request_id: Uuid,
+    action: ControlAction,
+) -> Result<ControlResponse> {
     let (identity, mut connection) = endpoint::connect(state).await?;
     let request = ControlRequest {
-        request_id: Uuid::new_v4(),
+        request_id,
         instance: identity.instance,
         epoch: identity.epoch,
         action,

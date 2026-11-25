@@ -593,6 +593,7 @@ fn native_exhaustion(c: &Connection) -> Result<Vec<Value>> {
 
 /// Independently observed row versions; a missing wait row is expected absence.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PipelineCursor {
     pub run_id: String,
     pub run_version: u64,
@@ -2282,6 +2283,12 @@ pub enum PipelineRecoveryPreflight {
         journal: Option<Box<PipelineJournal>>,
     },
 }
+
+pub(crate) enum RecoveryWorkspace {
+    Executor(Value),
+    Test(Box<crate::execution::verification::AdmittedProfile>),
+    Other,
+}
 fn recovery_identity(
     ingress: &crate::runtime::control::HumanIngress,
     owner: &RuntimeOwner,
@@ -2331,6 +2338,7 @@ fn recovery_rows(
 ) -> Result<(PipelineRun, PipelineStep, Option<PipelineJournal>)> {
     let retry = request.then_action == "retry";
     let (run, step) = cursor_rows(tx, owner, &request.cursor, retry)?;
+    check_wait(tx, owner, request.cursor.wait_version)?;
     ensure!(
         run.state == "held" && matches!(step.state.as_str(), "unknown" | "held" | "rejected"),
         "pipeline recovery needs held run and recoverable step"
@@ -2343,6 +2351,7 @@ fn recovery_rows(
     ensure!(!later, "pipeline recovery target is not last step");
     if retry {
         ensure!(step.attempt < 16, "pipeline attempts exhausted");
+        ensure_project_registered(tx, run.project_id)?;
         if run.kind == "task" {
             executor_scopes(tx, &run)?;
             if step.kind == "release" {
@@ -2357,6 +2366,26 @@ fn recovery_rows(
         }
     }
     let journal=tx.query_row(&format!("SELECT {JOURNAL_COLUMNS} FROM pipeline_ref_journal WHERE (run_id=?1 OR (goal_id=?2 AND kind='goal_create')) AND state IN ('pending','held')"),params![run.id,run.goal_id.to_string()],journal_row).optional()?;
+    if let Some(journal) = &journal {
+        ensure!(
+            journal.owner_epoch == owner.epoch
+                && journal.goal_id == run.goal_id
+                && journal.project_id == run.project_id
+                && journal.ref_name == format!("refs/heads/rrx/goal/{}", run.goal_id),
+            "pipeline recovery journal identity changed"
+        );
+        if journal.kind == "task_release" {
+            check_release_journal(&run, journal)?;
+        } else {
+            ensure!(
+                journal.kind == "goal_create"
+                    && valid_oid(&journal.new_commit)
+                    && journal.new_commit.bytes().any(|b| b != b'0')
+                    && journal.old_commit == "0".repeat(journal.new_commit.len()),
+                "pipeline recovery Goal creation journal invalid"
+            );
+        }
+    }
     ensure!(
         !retry
             || journal.as_ref().is_none_or(|j| {
@@ -2369,6 +2398,50 @@ fn recovery_rows(
 }
 
 impl Store {
+    /// Replay a committed recovery before waiting for control admission.
+    pub(crate) fn pipeline_recovery_ack(
+        &self,
+        owner: &RuntimeOwner,
+        ingress: &crate::runtime::control::HumanIngress,
+        request: &PipelineRecoveryRequest,
+    ) -> Result<Option<PipelineRecoveryResponse>> {
+        let (uid, digest) = recovery_identity(ingress, owner, request)?;
+        let tx = self.connection.unchecked_transaction()?;
+        pipeline_owner_current(&tx, owner)?;
+        let out = recovery_ack(&tx, owner, request, uid, &digest)?;
+        tx.commit()?;
+        Ok(out)
+    }
+
+    /// Read admissible workspace inputs before any filesystem changes.
+    pub(crate) fn pipeline_recovery_workspace(
+        &self,
+        owner: &RuntimeOwner,
+        request: &PipelineRecoveryRequest,
+    ) -> Result<RecoveryWorkspace> {
+        ensure!(
+            request.then_action == "retry",
+            "workspace requires recovery retry"
+        );
+        let tx = self.connection.unchecked_transaction()?;
+        pipeline_owner_current(&tx, owner)?;
+        let (run, step, _) = recovery_rows(&tx, owner, request)?;
+        let inputs = match step.kind.as_str() {
+            "implement" | "fix" => {
+                let (.., controls) = executor_context(&tx, &run)?;
+                RecoveryWorkspace::Executor(controls.context("executor controls missing")?)
+            }
+            "test" => {
+                let profile = admitted_profile(&tx, run.goal_id)?;
+                crate::execution::pipeline::tests_runner::selected(&profile, &step)?;
+                RecoveryWorkspace::Test(Box::new(profile))
+            }
+            _ => RecoveryWorkspace::Other,
+        };
+        tx.commit()?;
+        Ok(inputs)
+    }
+
     /// Use before side effects, and again after taking the control boundary.
     pub fn pipeline_recovery_preflight(
         &self,
@@ -2419,6 +2492,21 @@ impl Store {
         }
         let retry = request.then_action == "retry";
         if retry {
+            if let Some(observed) = &evidence.journal {
+                let journal = journal
+                    .as_ref()
+                    .context("pipeline recovery journal disappeared")?;
+                ensure!(
+                    journal.id == observed.id,
+                    "pipeline recovery journal identity changed"
+                );
+                cas(
+                    usize::from(journal.version == observed.version),
+                    "pipeline_ref_journal",
+                    &journal.id,
+                    observed.version,
+                )?;
+            }
             ensure!(
                 evidence.workspace_verified,
                 "pipeline recovery workspace not verified"
