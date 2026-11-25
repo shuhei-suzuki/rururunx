@@ -877,3 +877,30 @@ both disallowed decisions and invalidated inputs.
 | --- | --- | --- |
 | Sol | `4308ff827c746ba2407ba6bb9245e717e296c3016268c3d7d4ea60617a90b8d8` | `70e9b929a0a93c5b143b4a65501c4536c20818950ca2bf1ac979e00aff6803dc` |
 | Opus | `5a15370bd90965c99958bdb472d7e02e16221c3507443964358219b1950cc1e0` | `764dcedeb7bf2d9b8d325aa7deedd1b66feed00469a368ac71294b4cf9138ac4` |
+
+### Release intent rereview and macOS process-slot observation
+
+At fixed `07d7805343df1a3c07cc1c90b9469512e3471d28`, 19 focused
+managed tests passed. Workspace Clippy, formatting, and diff checks passed.
+The macOS host ran `b4_release_not_counted` with the D20 diagnostic and
+the four GitHub token variables removed. The launch returned Started.
+The test then failed at the provider outcome assertion after
+death confirmation timed out. The diagnostic counted one unconfirmed
+ancestry candidate born before the recorded leader. This is evidence of
+a successful launch beside a release journal and a failed end-to-end
+test. The test now checks real child entry while the release is running.
+The separate custody tests still require complete death evidence.
+
+The host mutation removing the release decision comparison made the
+negative test fail at its expected refusal assertion. Both high-effort
+reviews finished at the same clean SHA and confirmed the first-round
+fixes. Sol found that a still-invalid TestsProfile could consume a
+release retry attempt, and that the approval assertion could not
+distinguish the base from the adopted head. The follow-up revalidates
+the profile before accepting a retry, exercises recovery after fixing
+either input, and checks the approval reference at a distinct head.
+
+| Review | Prompt SHA256 | Review body SHA256 |
+| --- | --- | --- |
+| Sol | `9681feef81e3b81ee22ac0bffef1c7b4568cb16ff99fcacbcaedb2a0f59b48da` | `3f3db2e936483ff54b87e5ff35e05341c97fef9e9728d597daf7de7aec2c94e1` |
+| Opus | `efefe24c5a8262c87af89bd50ed165c9900ae9105a4820bbe675dccf0ecdf462` | `a117da9c2478ff83ecd77f4a1b41a57062115d1a501d44e796e25060f3f18d47` |

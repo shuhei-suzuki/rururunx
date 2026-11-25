@@ -1593,7 +1593,7 @@ blocking の指摘のうち、次をすべて満たすものだけを confirm �
 - **Goal branch**: 最初の Task の claim tx で、`goal_create` の journal（`refs/heads/rrx/goal/<goal-id>`、old=0、new=Project の `base_branch` の head）を作る。その run の prepare の step で、実行境界の中で `git update-ref <ref> <new> 0000…` を行い、ref == new を観測したら done にする。
 - **Task branch と worktree**: prepare の step で、`git worktree add -b rrx/pipeline/<task-id> <work_root>/wt/<run> <Goal head>` を行う。run の base は claim tx で記録した Goal の head。
 - **release の step**（tick の中、規則 G）:
-  1. tx: Goal と run が Running、release が最後の planned step であることを確認する。直前の採用済み review / confirm と同じ head・round の検査結果から release の判定を再計算し、根拠と pending journal（old=run.base、new=run.head）を記録する。
+  1. tx: Goal と run が Running、release が最後の planned step であることを確認する。直前の採用済み review / confirm と同じ head・round の検査結果から release の判定を再計算し、根拠と pending journal（old=run.base、new=run.head）を記録する。TestsProfile や Task の scope を確認できない場合はジャーナル作成前に held にし、再試行は両方の照合が通ったときだけ新しい attempt を作る。
   2. Goal branch がどこかの worktree で checkout されていれば（`git worktree list --porcelain`）、held。
   3. `git update-ref refs/heads/rrx/goal/<id> <new> <old>` を実行し、結果の ref を読む。
   4. tx: Goal が Running であることを確かめ直し、ref == new なら journal を done、step を adopted、run を completed にする。ref が old でも new でもなければ held。

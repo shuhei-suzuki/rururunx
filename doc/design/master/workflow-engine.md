@@ -332,8 +332,8 @@ release decision from the preceding adopted review or confirmation and the
 pinned tests at the same head and round. The Store writes the decision
 reference and pending journal in one transaction. A TestsProfile or Task scope
 that no longer verifies holds the release before a journal is created.
-Release ref updates and
-automatic scheduling are separate.
+Recovery rechecks both inputs before consuming a release attempt.
+Release ref updates and automatic scheduling are separate.
 Verdict evidence carries its source result SHA-256, which the Store compares with the
 stdout receipt. Raw Unicode escapes are scanned before strict decoding can reject a
 frame; secret receipts survive a death-unconfirmed hold. A stream scanner failure

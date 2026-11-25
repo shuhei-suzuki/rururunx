@@ -1002,11 +1002,41 @@ fn store_exited(f: &Fixture, kind: &str) -> String {
     id
 }
 
-fn planned_release(f: &Fixture, approved: bool) -> String {
-    let id = staged_test(f);
+fn planned_release(f: &Fixture, approved: bool) -> (String, PipelineJournal) {
+    let (id, head) = adopted_implementation(f);
+    let mut test = planned(&id, 3, 1, "test");
+    test.step_base = head.clone();
     let cursor = f.cursor(&id);
-    let review = planned(&id, 3, 1, "review");
-    let release = planned(&id, 4, 1, "release");
+    f.store()
+        .pipeline_plan_next(&f.owner, &cursor, &test, true)
+        .unwrap();
+    let cursor = f.cursor(&id);
+    f.store()
+        .pipeline_begin_launch(
+            &f.owner,
+            &cursor,
+            Some("0123456789abcdef"),
+            Some(&rrx_process_tracker::launch_mark().unwrap()),
+            &json!({}),
+        )
+        .unwrap();
+    let cursor = f.cursor(&id);
+    f.store()
+        .pipeline_record_exit(&f.owner, &cursor, &death(), None, &passing_exit())
+        .unwrap();
+    let cursor = f.cursor(&id);
+    f.store()
+        .pipeline_stage_round_result(
+            &f.owner,
+            &cursor,
+            &json!({"command_id":"test","result":"pass"}),
+        )
+        .unwrap();
+    let cursor = f.cursor(&id);
+    let mut review = planned(&id, 4, 1, "review");
+    review.step_base = head.clone();
+    let mut release = planned(&id, 5, 1, "release");
+    release.step_base = head.clone();
     {
         let mut store = f.store();
         assert_eq!(
@@ -1073,16 +1103,17 @@ fn planned_release(f: &Fixture, approved: bool) -> String {
         f.adopt_staged(&id);
         f.seed_next(&id, &release);
     }
-    id
+    let mut journal = release_journal(f, &id);
+    journal.new_commit = head;
+    (id, journal)
 }
 
 /// A release intent records the adopted round decision and exact run head with its journal.
 #[tokio::test]
 async fn release_intent_records_pinned_round() {
     let (_owner_dir, f) = fixture_with_modeled_qualification(None).await;
-    let id = planned_release(&f, true);
+    let (id, journal) = planned_release(&f, true);
     let cursor = f.cursor(&id);
-    let journal = release_journal(&f, &id);
     let mut store = f.store();
     store
         .pipeline_release_begin(&f.owner, &cursor, &journal)
@@ -1090,8 +1121,21 @@ async fn release_intent_records_pinned_round() {
     let view = store.pipeline_goal_view(f.goal).unwrap();
     let started = view.steps.last().unwrap();
     assert_eq!(started.state, "running");
-    assert_eq!(started.body["approval"]["seq"], cursor.seq - 1);
-    assert_eq!(started.body["approval"]["head_commit"], journal.new_commit);
+    let decision = view
+        .steps
+        .iter()
+        .find(|step| step.kind == "review" && step.state == "adopted")
+        .unwrap();
+    assert_ne!(journal.old_commit, journal.new_commit);
+    assert_eq!(
+        started.body["approval"],
+        json!({
+            "seq": decision.seq,
+            "attempt": decision.attempt,
+            "round": decision.round,
+            "head_commit": decision.step_base,
+        })
+    );
     assert!(
         view.journals
             .iter()
@@ -1103,9 +1147,8 @@ async fn release_intent_records_pinned_round() {
 #[tokio::test]
 async fn release_intent_rejects_nonrelease_decision() {
     let (_owner_dir, f) = fixture_with_modeled_qualification(None).await;
-    let id = planned_release(&f, false);
+    let (id, journal) = planned_release(&f, false);
     let cursor = f.cursor(&id);
-    let journal = release_journal(&f, &id);
     let mut store = f.store();
     let before = store.pipeline_goal_view(f.goal).unwrap();
     assert_eq!(
@@ -1125,10 +1168,18 @@ async fn release_intent_rejects_nonrelease_decision() {
 async fn release_intent_holds_changed_context() {
     for reason in ["tests_profile_changed", "task_scope_unresolved"] {
         let (_owner_dir, f) = fixture_with_modeled_qualification(None).await;
-        let id = planned_release(&f, true);
+        let (id, journal) = planned_release(&f, true);
         let cursor = f.cursor(&id);
-        let journal = release_journal(&f, &id);
-        let _scope_failure = if reason == "task_scope_unresolved" {
+        let catalog: String = f
+            .store()
+            .connection
+            .query_row(
+                "SELECT body FROM verification_profiles WHERE project_id=?1 AND digest=?2",
+                params![f.project.to_string(), f.profile.tests_profile_digest],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let scope_failure = if reason == "task_scope_unresolved" {
             Some(super::b9::ScopeFailure::new())
         } else {
             change_catalog(&f);
@@ -1149,6 +1200,35 @@ async fn release_intent_holds_changed_context() {
         assert_eq!(step.body["reason"], reason);
         assert_eq!(after.runs[0].state, "held");
         assert_eq!(after.journals, before.journals);
+        drop(store);
+        let request = recovery(&f, &id, "retry");
+        {
+            let mut store = f.store();
+            assert_eq!(
+                store
+                    .pipeline_recover(&f.owner, &f.ingress, &request, &recovery_evidence())
+                    .unwrap_err()
+                    .to_string(),
+                reason
+            );
+            assert_eq!(store.pipeline_goal_view(f.goal).unwrap().steps, after.steps);
+            if reason == "tests_profile_changed" {
+                store.connection.execute(
+                    "INSERT OR REPLACE INTO verification_profiles(project_id,digest,body) VALUES (?1,?2,?3)",
+                    params![f.project.to_string(), f.profile.tests_profile_digest, catalog],
+                ).unwrap();
+            }
+        }
+        drop(scope_failure);
+        let retried = f
+            .store()
+            .pipeline_recover(&f.owner, &f.ingress, &request, &recovery_evidence())
+            .unwrap();
+        assert_eq!(retried.next_attempt, Some(step.attempt + 1));
+        let cursor = f.cursor(&id);
+        f.store()
+            .pipeline_release_begin(&f.owner, &cursor, &journal)
+            .unwrap();
     }
 }
 

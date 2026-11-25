@@ -517,6 +517,7 @@ async fn b4_prepare_not_counted() {
 async fn b4_release_not_counted() {
     let h = Harness::new("implement").await;
     h.fake.control("exec-last", "complete\n");
+    h.fake.control("exec-pause", "");
     let other = fixture_with_service(
         true,
         true,
@@ -531,8 +532,22 @@ async fn b4_release_not_counted() {
     other
         .seed_release_begin(&cursor, &release_journal(&other, &id))
         .unwrap();
-    h.started().await.wait().await.unwrap();
-    assert_eq!(h.step().body["provider_outcome"], "success");
+    let custody = h.started().await;
+    wait_for_file(&h.fake.directory.join("exec-entered")).await;
+    assert_eq!(h.step().state, "running");
+    assert_eq!(
+        other
+            .store()
+            .pipeline_task_view(other.goal, other.task)
+            .unwrap()
+            .steps
+            .last()
+            .unwrap()
+            .state,
+        "running"
+    );
+    h.fake.control("exec-release", "");
+    custody.wait().await.unwrap();
     h.close().await;
 }
 

@@ -2048,6 +2048,9 @@ fn recovery_rows(
         ensure!(step.attempt < 16, "pipeline attempts exhausted");
         if run.kind == "task" {
             executor_scopes(tx, &run)?;
+            if step.kind == "release" {
+                admitted_profile(tx, run.goal_id).context("tests_profile_changed")?;
+            }
         } else if step.kind == "test" {
             let profile = admitted_profile(tx, run.goal_id)?;
             ensure!(

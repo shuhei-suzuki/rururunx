@@ -1995,7 +1995,7 @@ async fn b2_inventory_is_read_only() {
 }
 
 #[cfg(target_os = "macos")]
-fn held_release(f: &Fixture) -> (String, PipelineJournal) {
+fn adopted_implementation(f: &Fixture) -> (String, String) {
     let id = f.claim();
     f.launching(&id, "implement");
     let cursor = f.cursor(&id);
@@ -2009,24 +2009,25 @@ fn held_release(f: &Fixture) -> (String, PipelineJournal) {
         )
         .unwrap();
     let cursor = f.cursor(&id);
+    let head = "b".repeat(40);
     f.store()
-        .pipeline_record_commit(
-            &f.owner,
-            &cursor,
-            &"b".repeat(40),
-            &"c".repeat(40),
-            &json!({}),
-        )
+        .pipeline_record_commit(&f.owner, &cursor, &head, &"c".repeat(40), &json!({}))
         .unwrap();
     let cursor = f.cursor(&id);
     f.store()
         .pipeline_adopt(&f.owner, &cursor, &json!({}))
         .unwrap();
+    (id, head)
+}
+
+#[cfg(target_os = "macos")]
+fn held_release(f: &Fixture) -> (String, PipelineJournal) {
+    let (id, head) = adopted_implementation(f);
     let mut next = planned(&id, 3, 1, "release");
-    next.step_base = "b".repeat(40);
+    next.step_base = head.clone();
     f.seed_next(&id, &next);
     let mut j = release_journal(f, &id);
-    j.new_commit = "b".repeat(40);
+    j.new_commit = head;
     let cursor = f.cursor(&id);
     f.seed_release_begin(&cursor, &j).unwrap();
     let cursor = f.cursor(&id);
