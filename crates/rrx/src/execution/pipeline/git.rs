@@ -30,6 +30,7 @@ const OPTIONS: &[&str] = &[
 pub struct PipelineGit {
     root: PathBuf,
     home: OsString,
+    project_git_dir: Option<PathBuf>,
     #[cfg(all(test, target_os = "macos"))]
     spawns: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
@@ -39,6 +40,7 @@ impl PipelineGit {
         Ok(Self {
             root: root.into(),
             home: std::env::var_os("HOME").context("HOME missing")?,
+            project_git_dir: None,
             #[cfg(all(test, target_os = "macos"))]
             spawns: Default::default(),
         })
@@ -47,32 +49,54 @@ impl PipelineGit {
         &self.root
     }
 
-    pub(crate) async fn verify_project_repository(
-        &self,
-        project: &crate::domain::Project,
-    ) -> Result<()> {
+    /// Resolve the registered source once and use the same routing for every Git child.
+    pub(crate) async fn for_project(project: &crate::domain::Project) -> Result<Self> {
+        let mut git = Self::new(&project.root)?;
         ensure!(
-            self.root == project.root
-                && Path::new(&self.text(&["rev-parse", "--show-toplevel"]).await?)
-                    .canonicalize()?
-                    == project.root,
+            Path::new(&git.text(&["rev-parse", "--show-toplevel"]).await?).canonicalize()?
+                == project.root,
             "pipeline Project root changed"
         );
-        let common = self.common_dir().await?.canonicalize()?;
-        let git_dir = self
+        let common = git.common_dir().await?.canonicalize()?;
+        let git_dir = git
             .text(&["rev-parse", "--path-format=absolute", "--git-dir"])
             .await?;
         ensure!(
             Path::new(&git_dir).canonicalize()? == common,
             "pipeline Project root cannot be a linked worktree"
         );
-        reject_grafts(&common)?;
+        let (registered, _): (PathBuf, Vec<String>) =
+            serde_json::from_str(&project.repository_identity)?;
+        ensure!(
+            common == registered,
+            "pipeline Project metadata path changed"
+        );
+        git.project_git_dir = Some(common);
+        git.verify_project_repository(project).await?;
+        Ok(git)
+    }
+
+    pub(crate) async fn verify_project_repository(
+        &self,
+        project: &crate::domain::Project,
+    ) -> Result<()> {
+        let common = self
+            .project_git_dir
+            .as_deref()
+            .context("Git Project not bound")?;
+        ensure!(
+            self.root == project.root
+                && self.root.canonicalize()? == self.root
+                && common.canonicalize()? == common,
+            "pipeline Project path changed"
+        );
+        reject_grafts(common)?;
         let base = format!("refs/heads/{}", project.base_branch);
         let roots = self
             .text(&["rev-list", "--max-parents=0", &base, "--"])
             .await?;
         ensure!(
-            crate::git::encode_repository_identity(&common, &roots)? == project.repository_identity,
+            crate::git::encode_repository_identity(common, &roots)? == project.repository_identity,
             "pipeline Project repository identity changed"
         );
         Ok(())
@@ -102,6 +126,12 @@ impl PipelineGit {
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_NO_LAZY_FETCH", "1")
             .env("GIT_ATTR_NOSYSTEM", "1");
+        if let Some(dir) = &self.project_git_dir {
+            command
+                .env("GIT_DIR", dir)
+                .env("GIT_COMMON_DIR", dir)
+                .env("GIT_WORK_TREE", &self.root);
+        }
         if let Some(index) = index {
             command.env("GIT_INDEX_FILE", index);
         }
@@ -400,6 +430,11 @@ impl PipelineGit {
                 self.text(&["show-ref", "--verify", "--hash", name]).await? == oid,
                 "Git ref changed during observation"
             );
+            let bytes = self.run(&["cat-file", "commit", oid]).await?;
+            ensure!(
+                super::review_snapshot::object_id("commit", &bytes, oid.len())? == oid,
+                "Git ref commit integrity unconfirmed"
+            );
             return Ok(Some(oid.into()));
         }
         Ok(None)
@@ -529,6 +564,11 @@ impl PipelineGit {
             Ok::<_, anyhow::Error>(committed)
         })
         .await;
+        if !matches!(&outcome, Ok(Ok(_))) {
+            // Dropping the exchange closed stdin. Give Git's EOF abort time to
+            // release its ref lock before the forced group cleanup.
+            let _ = tokio::time::timeout(Duration::from_secs(1), child.exited()).await;
+        }
         let receipt = child.stop_and_reap_probe().await?;
         let committed = outcome.context("Git ref transaction timed out")??;
         ensure!(

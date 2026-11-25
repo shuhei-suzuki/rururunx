@@ -1478,6 +1478,40 @@ impl Store {
         Ok(())
     }
 
+    /// Verify the creation intent while Git holds the Goal ref lock.
+    pub(crate) fn pipeline_goal_create_recheck(
+        &self,
+        owner: &RuntimeOwner,
+        cursor: &PipelineCursor,
+        expected: &PipelineJournal,
+    ) -> Result<()> {
+        let tx = self.connection.unchecked_transaction()?;
+        pipeline_owner_current(&tx, owner)?;
+        pipeline_startup_current(&tx, owner)?;
+        let (run, step) = cursor_rows(&tx, owner, cursor, true)?;
+        require_last_step(&tx, &step)?;
+        ensure_project_registered(&tx, run.project_id)?;
+        let journal = tx.query_row(
+            &format!("SELECT {JOURNAL_COLUMNS} FROM pipeline_ref_journal WHERE id=?1"),
+            [&expected.id],
+            journal_row,
+        )?;
+        ensure!(
+            journal == *expected
+                && journal.kind == "goal_create"
+                && journal.state == "pending"
+                && journal.owner_epoch == owner.epoch
+                && journal.goal_id == run.goal_id
+                && journal.project_id == run.project_id
+                && journal.ref_name == format!("refs/heads/rrx/goal/{}", run.goal_id)
+                && journal.new_commit == run.base_commit
+                && journal_step_matches(&journal, &run, &step),
+            "Goal creation intent changed"
+        );
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Records the observed ref only; it never performs update-ref.
     pub fn pipeline_release_settle(
         &mut self,

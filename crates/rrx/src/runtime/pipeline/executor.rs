@@ -284,7 +284,6 @@ impl Runtime {
             .map_err(|_| anyhow::anyhow!("state poisoned"))?
             .project(run.project_id)?
             .context("Project missing")?;
-        let git = PipelineGit::new(&project.root)?;
         let work_path = Path::new(run.worktree.as_deref().context("Task worktree missing")?);
         let branch = run.branch.as_deref().context("Task branch missing")?;
         let root = &self
@@ -313,7 +312,7 @@ impl Runtime {
             cursor.step_version += 1;
         }
         let result = async {
-            git.verify_project_repository(&project).await?;
+            let git = PipelineGit::for_project(&project).await?;
             ensure!(
                 work_path.starts_with(root)
                     && work_path != root
@@ -351,8 +350,39 @@ impl Runtime {
             );
             let task_ref = format!("refs/heads/{branch}");
             git.require_direct_ref(&goal_ref).await?;
-            git.require_direct_ref(&task_ref).await?;
             let observed = git.direct_branch_oid(&goal_ref).await?;
+            let settle = |commit: &str| -> Result<()> {
+                self.owner
+                    .store
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("state poisoned"))?
+                    .pipeline_release_settle(
+                        &self.owner,
+                        &cursor,
+                        &create.id,
+                        create.version,
+                        commit,
+                    )
+                    .context("pipeline_progress_write_failed")
+            };
+            let needs_goal_ref = if create.state == "pending" {
+                ensure!(
+                    create.body["creator_run_id"] == run.id && create.new_commit == run.base_commit,
+                    "Goal journal mismatch"
+                );
+                if let Some(commit) = observed.as_deref() {
+                    ensure!(commit == create.new_commit, "ref_moved");
+                    settle(commit)?;
+                }
+                observed.is_none()
+            } else {
+                ensure!(
+                    create.state == "done" && observed.as_deref() == Some(&run.base_commit),
+                    "ref_moved"
+                );
+                false
+            };
+            git.require_direct_ref(&task_ref).await?;
             let task_commit = git.direct_branch_oid(&task_ref).await?;
             let registered = git.run(&["worktree", "list", "--porcelain", "-z"]).await?;
             let present = registered
@@ -363,49 +393,33 @@ impl Runtime {
             if !fresh && absent {
                 anyhow::bail!("prepare_absent");
             }
-            if create.state == "pending" {
-                ensure!(
-                    create.body["creator_run_id"] == run.id && create.new_commit == run.base_commit,
-                    "Goal journal mismatch"
-                );
-                if observed.is_none() {
-                    ensure!(fresh, "materialization_partial");
-                    git.update_goal_ref(
+            if needs_goal_ref {
+                ensure!(fresh, "materialization_partial");
+                let update = git
+                    .update_goal_ref(
                         &goal_ref,
                         &create.old_commit,
                         &create.new_commit,
                         || async {
                             git.verify_project_repository(&project).await?;
                             ensure!(!git.branch_in_use(&goal_ref).await?, "Goal branch in use");
+                            self.owner
+                                .store
+                                .lock()
+                                .map_err(|_| anyhow::anyhow!("state poisoned"))?
+                                .pipeline_goal_create_recheck(&self.owner, &cursor, create)?;
                             Ok(true)
                         },
                     )
-                    .await?;
-                    ensure!(
-                        git.direct_branch_oid(&goal_ref).await?.as_deref()
-                            == Some(&create.new_commit),
-                        "ref_moved"
-                    );
-                } else {
-                    ensure!(observed.as_deref() == Some(&create.new_commit), "ref_moved");
+                    .await;
+                // A missing receipt does not prove that Git skipped the update.
+                git.verify_project_repository(&project).await?;
+                let observed = git.direct_branch_oid(&goal_ref).await?;
+                if observed.as_deref() != Some(&create.new_commit) {
+                    update?;
+                    anyhow::bail!("ref_moved");
                 }
-                self.owner
-                    .store
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("state poisoned"))?
-                    .pipeline_release_settle(
-                        &self.owner,
-                        &cursor,
-                        &create.id,
-                        create.version,
-                        &create.new_commit,
-                    )
-                    .context("pipeline_progress_write_failed")?;
-            } else {
-                ensure!(
-                    create.state == "done" && observed.as_deref() == Some(&run.base_commit),
-                    "ref_moved"
-                );
+                settle(&create.new_commit)?;
             }
             if absent {
                 ensure!(fresh, "prepare_absent");

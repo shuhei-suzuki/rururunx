@@ -958,3 +958,34 @@ registered repository identity, and recovery after a held release.
 The two passing host cases establish the normal release path on this
 revision. Runtime release acceptance remains open while these findings
 are addressed.
+
+### Runtime release, second implementation review
+
+The ordinary macOS terminal ran nine cases on clean
+`039686329cec90f5105e16e6756e164d3eb9b0d9`. Eight passed in a 15.27-second
+run, covering Git ref transactions, worktree use, prepare, cancellation
+settlement and release retry. `b8_runtime_fix_flow` stopped at Executor
+adoption before Task release, after process custody could not confirm
+death within the deadline. The first scan reported one unconfirmed
+ancestry candidate with a birth before the leader mark. This run provides
+no end-to-end Task release result. The managed checks on the same SHA
+passed all six selected Store and status tests, workspace Clippy, formatting
+and diff checks.
+
+Sol and Opus completed the high-effort second review on that same clean HEAD.
+
+| Review | Prompt SHA256 | Review body SHA256 |
+| --- | --- | --- |
+| Sol | `fbc764a3f6c952d221f9304f418a2c5ce93aaa164bc685d3713979f86af33a19` | `485b7ebd14ca3b2b9989e6d3d90c5c745b04670d84c0f7f2a5aa9d2d255d3b43` |
+| Opus | `30bd1164997c66abeee846785fb6ba4ba84301cfe85fd8a58aa2a5e409b83161` | `82fb7db3b1337180376850ece5adbffa8f56076566eb89f2065465e3b1cacdda` |
+
+The scoped follow-up binds Git children to the registered canonical
+metadata directory, reads and hashes observed commit objects, reconciles
+Goal creation receipts independently of Task worktree presence, and lets
+Git close its prepared transaction after a lost exchange before forced
+cleanup. Git probes in isolated synthetic repositories confirmed that
+explicit routing survived a changed checkout pointer, that a linked
+worktree used the registered metadata, and that ref lookup could succeed
+with an unreadable commit. The empty probe directories
+`i114-git-binding-sjujzs87` and `i114-commit-read-rg9oz7fd` under
+`.rrx/mvp/` could not be removed in the managed session.

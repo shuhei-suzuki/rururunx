@@ -178,13 +178,9 @@ async fn b9_release_ref_observation() {
     let identity = crate::git::repository_identity(&source, "main").unwrap();
     let mut project =
         crate::domain::Project::new("release".into(), source.clone(), identity, "main".into());
-    PipelineGit::new(&source)
-        .unwrap()
-        .verify_project_repository(&project)
-        .await
-        .unwrap();
+    PipelineGit::for_project(&project).await.unwrap();
     project.root = f.git.root().to_owned();
-    assert!(f.git.verify_project_repository(&project).await.is_err());
+    assert!(PipelineGit::for_project(&project).await.is_err());
     assert_eq!(
         f.git.direct_branch_oid("refs/heads/main").await.unwrap(),
         Some(f.base.clone())
@@ -208,6 +204,109 @@ async fn b9_release_ref_observation() {
         std::fs::write(&broken, contents).unwrap();
         assert!(f.git.direct_branch_oid("refs/heads/broken").await.is_err());
     }
+}
+
+/// A checkout's Git pointer cannot redirect a bound Goal ref update.
+#[tokio::test]
+async fn b9_release_project_git_binding() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let source = root.join("source");
+    let registered = root.join("registered.git");
+    let foreign = root.join("foreign.git");
+    let fixture = PipelineGit::new(&root).unwrap();
+    fixture
+        .run(&[
+            "init",
+            "-b",
+            "main",
+            "--separate-git-dir",
+            registered.to_str().unwrap(),
+            source.to_str().unwrap(),
+        ])
+        .await
+        .unwrap();
+    fixture
+        .run(&["init", "--bare", foreign.to_str().unwrap()])
+        .await
+        .unwrap();
+    let git = PipelineGit::new(&source).unwrap();
+    let tree = git.text(&["mktree"]).await.unwrap();
+    let base = git
+        .invoke(&["commit-tree", &tree], b"fixture\n", None, true, 4096)
+        .await
+        .unwrap();
+    let base = std::str::from_utf8(&base).unwrap().trim();
+    git.run(&["update-ref", "refs/heads/main", base])
+        .await
+        .unwrap();
+    let identity = crate::git::repository_identity(&source, "main").unwrap();
+    let project =
+        crate::domain::Project::new("release".into(), source.clone(), identity, "main".into());
+    let bound = PipelineGit::for_project(&project).await.unwrap();
+    std::fs::write(
+        source.join(".git"),
+        format!("gitdir: {}\n", foreign.display()),
+    )
+    .unwrap();
+    let goal = format!("refs/heads/rrx/goal/{}", uuid::Uuid::new_v4());
+    assert!(
+        bound
+            .update_goal_ref(&goal, &"0".repeat(base.len()), base, || async {
+                bound.verify_project_repository(&project).await?;
+                Ok(true)
+            })
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        bound.direct_branch_oid(&goal).await.unwrap().as_deref(),
+        Some(base)
+    );
+    assert_eq!(git.direct_branch_oid(&goal).await.unwrap(), None);
+}
+
+/// A ref lookup cannot certify a commit whose existing object is unreadable.
+#[tokio::test]
+async fn b9_release_unreadable_commit() {
+    let f = Fixture::new().await;
+    let (directory, file) = f.base.split_at(2);
+    let object = f
+        .git
+        .common_dir()
+        .await
+        .unwrap()
+        .join("objects")
+        .join(directory)
+        .join(file);
+    std::fs::remove_file(&object).unwrap();
+    std::fs::write(&object, b"corrupt object\n").unwrap();
+    assert_eq!(
+        f.git
+            .text(&["show-ref", "--verify", "--hash", "refs/heads/main"])
+            .await
+            .unwrap(),
+        f.base
+    );
+    assert!(f.git.direct_branch_oid("refs/heads/main").await.is_err());
+}
+
+/// A timed-out authorization lets Git release an uncommitted ref lock.
+#[tokio::test]
+async fn b9_release_timeout_aborts_prepared_ref() {
+    let f = Fixture::new().await;
+    let goal = format!("refs/heads/rrx/goal/{}", uuid::Uuid::new_v4());
+    let zero = "0".repeat(f.base.len());
+    let error = f
+        .git
+        .update_goal_ref(&goal, &zero, &f.base, || async {
+            std::future::pending::<Result<bool>>().await
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(error.to_string(), "Git ref transaction timed out");
+    f.git.verify_ref_before_abort(&goal, &zero).await.unwrap();
+    assert_eq!(f.git.direct_branch_oid(&goal).await.unwrap(), None);
 }
 
 /// A checkout through a symbolic branch and a detached operation both guard the ref.

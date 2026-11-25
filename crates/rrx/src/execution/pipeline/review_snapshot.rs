@@ -309,7 +309,7 @@ fn digest(root: &Path, oid_len: usize) -> Result<String> {
     anyhow::bail!("review_snapshot_changed")
 }
 
-fn object_id(kind: &str, bytes: &[u8], oid_len: usize) -> Result<String> {
+pub(super) fn object_id(kind: &str, bytes: &[u8], oid_len: usize) -> Result<String> {
     let header = format!("{kind} {}\0", bytes.len());
     match oid_len {
         40 => {

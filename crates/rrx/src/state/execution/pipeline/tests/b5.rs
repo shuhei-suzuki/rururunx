@@ -519,6 +519,38 @@ async fn b5_prepare_absence() {
     runtime.shutdown().await.unwrap();
 }
 
+/// Recovery settles an applied Goal creation even when Task materialization never began.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn b5_prepare_reconciles_applied_creation() {
+    use crate::execution::pipeline::PipelineGit;
+    let (f, runtime, id) = prepare_fixture().await;
+    let cursor = f.cursor(&id);
+    f.store()
+        .pipeline_begin_launch(&f.owner, &cursor, None, None, &json!({}))
+        .unwrap();
+    let before = f.store().pipeline_goal_view(f.goal).unwrap();
+    let create = &before.journals[0];
+    let project = f.store().project(f.project).unwrap().unwrap();
+    PipelineGit::new(&project.root)
+        .unwrap()
+        .run(&[
+            "update-ref",
+            &create.ref_name,
+            &create.new_commit,
+            &create.old_commit,
+        ])
+        .await
+        .unwrap();
+    assert!(!runtime.prepare_pipeline_task(f.cursor(&id)).await.unwrap());
+    let after = f.store().pipeline_goal_view(f.goal).unwrap();
+    assert_eq!(after.journals[0].state, "done");
+    assert_eq!(after.steps[0].state, "interrupted");
+    let run = &after.runs[0];
+    assert!(!Path::new(run.worktree.as_deref().unwrap()).exists());
+    runtime.shutdown().await.unwrap();
+}
+
 /// A dirty planned checkout cannot launch the Executor through its Runtime entry point.
 #[cfg(target_os = "macos")]
 #[tokio::test]

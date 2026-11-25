@@ -29,8 +29,7 @@ impl Runtime {
             return Ok(false);
         };
         let run = context.run;
-        let git = PipelineGit::new(&context.project.root)?;
-        git.verify_project_repository(&context.project).await?;
+        let git = PipelineGit::for_project(&context.project).await?;
         let journal = match context.journal {
             Some(journal) => journal,
             None => {

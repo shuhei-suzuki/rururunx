@@ -1173,13 +1173,13 @@ kind=task と kind=goal の両方の run を対象にする（Goal 完了確認�
   3. **前提の検査**（読み取りの tx。ファイルを変えない）: **最初に再送の照会をやり直す**（1 と 2 の間に、同じ request ID の別の要求が guard の中で成功していれば、ここで保存した応答を返す）。ack がなければ: 現在の owner。run が held で `version == v`。対象の step が run の最後の step で、unknown / held / rejected で `version == w`。`retry` なら Goal が Running で `k < 16`。`abandon-run` は Goal の状態を問わない（終わらせる書込みだけで、起動・採用をしないため。規則 G の観測の書込み）。`abandon-run` なら、その run の `task_release` の journal が pending / held かを読み、あれば id・version・old・new を控える。一致しなければ `SnapshotChanged` か理由付きで拒否し、何も変えない。
   4. process の kind で cookie があれば、`body.launch` と記録した birth で `discover_launched` を行い直す。1 件でも見つかれば、pid を示して拒否する（運用者に止めてもらう）。coverage が limited の場合も拒否し、応答に `unconfirmed` の PID を含める。
   5. `retry` のときだけ、§6.4 で作業領域を初期化して検証する。失敗すれば拒否する（初期化は rrx が所有する領域だけを対象とし、繰り返しても同じ結果になる）。
-  6. `abandon-run` で開いた journal があれば、`PipelineGit` で journal の ref を読む（guard の中、10 秒の timeout、ref は変えない）。ref == old なら「中止」、ref == new なら「release 済み」とする。それ以外なら `ref_unexpected` で拒否し、何も変えない（run は held のまま。journal は §9 の settle の規則に従う）。
+  6. 開いた Task release の journal があれば、登録済みの Git directory に束縛した `PipelineGit` で journal の ref と commit を読む（guard の中、ref は変えない）。old の証拠を使う場合は同じ Git directory で旧値を `verify/prepare` し、先行する Git 更新を排除する。`retry` は old と現在の承認が確認できるときだけ許す。`abandon-run` は old なら「中止」、old と new が異なり new なら「release 済み」とする。それ以外は拒否し、run は held のままとする。
   7. **最終の tx**: **最初に再送の照会をやり直す**（ack があれば何も書かずに保存した応答を返す）。続いて 3 の検査（journal の version を含む）をすべてやり直し、次の順に書く。この順序は FK と trigger の条件に合わせたものである。
      - `runtime_control_acks`（応答の body。新しい attempt の番号、各 version、`abandon-run` の結果（abandoned / completed）を含む）
      - `pipeline_recoveries`（UID、request、reason、`then_action`、`consumed_version = v+1`、discovery の要約、初期化の結果、journal の決着と観測した ref）
      - `abandon-run` で開いた journal があれば: 「中止」は journal を aborted に、「release 済み」は done に（期待 version で CAS。どちらも journal の更新の権限をここで閉じる）
      - step を abandoned に（期待 version `w` で CAS。trigger が recoveries の行を確かめる）
-     - `retry`: run を held → running に（期待 version `v` で CAS。trigger が `consumed_version` を確かめる）。続いて attempt k+1 の planned を INSERT する（trigger は run が running で、前の attempt が abandoned であることを確かめる）
+     - `retry`: run を held → running に（期待 version `v` で CAS。trigger が `consumed_version` を確かめる）。続いて attempt k+1 の planned を INSERT する。Task release に開いた journal がある場合は、同じ tx で journal を pending に戻し、現在の承認を記録して新しい attempt を running にする。
      - `abandon-run`（journal なし、または「中止」）: run を held → abandoned に（期待 version `v` で CAS。trigger が、生きているかもしれない step と開いた journal がないことを確かめる）
      - `abandon-run`（「release 済み」）: run を held → completed に（期待 version `v` で CAS。trigger が done の journal・recoveries の行・生きているかもしれない step がないことを確かめる）。Goal branch はすでにこの Task の承認済みの commit を指している（journal は §9 の手順 1 で承認の後にだけ作る）ので、放棄すると Git と DB が食い違う。completed にしてその事実を記録する。応答は completed（`release_applied`）で、`wake` で次の Task へ進む
      - 監査イベント `rrx.private.pipeline.step_abandoned`
@@ -1595,7 +1595,7 @@ blocking の指摘のうち、次をすべて満たすものだけを confirm �
 - **release の step**（tick の中、規則 G）:
   1. tx: Goal と run が Running、release が最後の planned step であることを確認する。直前の採用済み review / confirm と同じ head・round の検査結果から release の判定を再計算し、根拠と pending journal（old=run.base、new=run.head）を記録する。TestsProfile や Task の scope を確認できない場合はジャーナル作成前に held にし、再試行は両方の照合が通ったときだけ新しい attempt を作る。
   2. Goal branch がどこかの worktree で checkout されていれば（`git worktree list --porcelain -z`）、held。どの ref に影響するか確定できない rebase・bisect・sequencer の作業が Project の worktree に残る場合も held にする。old が new の祖先であることを確かめる。更新の直前に現在の owner、Goal、step、journal と承認の根拠を再照合する。Goal branch の作成と release では、Git の操作対象を登録済みの source root、正規化済み common-dir、base branch のルートコミットに照合する。linked worktree、grafts、登録内容と一致しないリポジトリを拒否する。
-  3. `git update-ref --stdin` の `option no-deref` と旧 OID 付き `update` で ref をロックし、`prepare` の応答後に直接 ref、Project identity、承認を照合してから `commit` を送る。Git がエラーを返した場合も直接 ref を読み直す。観測不能なら journal を pending に残す。Goal branch の作成にも同じ ref トランザクションを使う。
+  3. 登録済みの canonical Git directory と worktree を Git 子プロセスに明示する。`git update-ref --stdin` の `option no-deref` と旧 OID 付き `update` で ref をロックし、`prepare` の応答後に直接 ref、Project identity、承認を照合してから `commit` を送る。タイムアウトや通信失敗時は入力を閉じ、上限付きで Git の abort を待ってから強制回収する。Git の応答を失った場合も同じ directory で ref を読み直し、OID に対応する commit の内容を検証する。観測不能なら journal を pending に残す。Goal branch の作成も同じ ref トランザクションと pending intent の照合を使い、適用済みの作成は Task worktree の有無より先に決着する。
   4. tx: Goal が Running であることを確かめ直し、ref == new なら journal を done、step を adopted、run を completed にする。ref が old でも new でもなければ held。
   - Project の slot は 1 つなので、Goal branch が release 以外で動くことはなく、常に fast-forward になる。
   - 実行境界は rrxd 内の制御を直列化し、Git の old 値の照合は別の書き手が先端コミットを動かした場合に更新を拒否する。外部 Git の checkout と worktree 一覧の照合は原子的ではない。

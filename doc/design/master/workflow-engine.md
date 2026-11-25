@@ -334,8 +334,9 @@ reference and pending journal in one transaction. A TestsProfile or Task scope
 that no longer verifies holds the release before a journal is created.
 Recovery rechecks both inputs before consuming a release attempt. The runtime
 release operation holds control admission while reading the Goal branch and
-its journal. Goal branch creation and release check the registered repository's
-source root, canonical Git common directory and base branch root commits.
+its journal. Goal branch creation and release bind Git children to the
+registered canonical Git and worktree paths and verify the base branch history.
+The observed ref must name a readable commit whose content matches its OID.
 Release prepares a Git ref transaction with an explicit old OID, checks the
 direct ref, fast-forward ancestry, worktree use and approval, then sends commit.
 A checkout of the Goal branch or any pending rebase, bisect or sequencer in
@@ -345,7 +346,10 @@ The Store can retry an unapplied held release on verified old-ref evidence
 and current approval. The retry reuses the journal on a new attempt.
 Release settles from a fresh ref observation even when the update command
 returns an error. A ref already at the new commit can be settled without
-another update. Automatic scheduling is separate.
+another update. Recovery records an applied Goal branch creation before it
+classifies an absent Task worktree. A timed-out Git exchange closes stdin and
+allows bounded abort cleanup before forcing child termination. Automatic
+scheduling is separate.
 Verdict evidence carries its source result SHA-256, which the Store compares with the
 stdout receipt. Raw Unicode escapes are scanned before strict decoding can reject a
 frame; secret receipts survive a death-unconfirmed hold. A stream scanner failure
