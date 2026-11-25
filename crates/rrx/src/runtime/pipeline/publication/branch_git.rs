@@ -1,13 +1,14 @@
 use crate::{
     execution::{
-        pipeline::{PipelineGit, SecretScanner, ensure_private_directory},
+        pipeline::{
+            PipelineGit, SecretScanner, ensure_private_directory, review_snapshot::object_id,
+        },
         process::{OwnedProcess, bounded_read},
         valid_oid,
     },
     runtime::control::{PipelinePrPlan, valid_github_repository},
 };
 use anyhow::{Context, Result, ensure};
-use sha1::{Digest, Sha1};
 use std::{path::Path, process::Stdio, time::Duration};
 
 const OBJECT_LIMIT: usize = 100_000;
@@ -217,11 +218,8 @@ fn check_objects(oids: &[&str], mut records: &[u8]) -> Result<()> {
             "publication object incomplete"
         );
         let object = &data[..size];
-        let mut hash = Sha1::new();
-        hash.update(format!("{kind} {size}\0"));
-        hash.update(object);
         ensure!(
-            format!("{:x}", hash.finalize()) == *oid,
+            object_id(kind, object, 40)? == *oid,
             "publication object hash differs"
         );
         SecretScanner::check(object)?;
@@ -259,8 +257,8 @@ mod tests {
         String::from_utf8(result.stdout).unwrap().trim().to_owned()
     }
 
-    #[test]
-    fn pr_push_creation_lease_refuses_even_existing_fast_forward() {
+    #[tokio::test]
+    async fn pr_push_creation_lease_refuses_even_existing_fast_forward() {
         let fixture = tempfile::tempdir().unwrap();
         let directory = fixture.path();
         success(directory, &["init", "--bare", "--template=", "remote.git"]);
@@ -284,17 +282,39 @@ mod tests {
         };
         let base = commit(&[], "base");
         let successor = commit(&["-p", &base], "approved head");
+        let staging = tempfile::tempdir_in(directory).unwrap();
+        let initialized = git(staging.path())
+            .unwrap()
+            .args(["init", "--bare", "--template=", "--object-format=sha1"])
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            initialized.status.success(),
+            "{}",
+            String::from_utf8_lossy(&initialized.stderr)
+        );
+        let objects = root.join(".git/objects").canonicalize().unwrap();
+        std::fs::write(
+            staging.path().join("objects/info/alternates"),
+            format!("{}\n", objects.display()),
+        )
+        .unwrap();
         let branch = "rrx/goal/00000000-0000-4000-8000-000000000001";
         let push = |oid: &str| {
             let [lease, canonical_url, refspec] = create_branch_args("team/project", branch, oid);
             assert_eq!(canonical_url, "https://github.com/team/project.git");
-            git_fixture(
-                &root,
-                &["push", &lease, "--", remote.to_str().unwrap(), &refspec],
-            )
+            let mut push = git(staging.path()).unwrap();
+            push.args(["push", &lease, "--", remote.to_str().unwrap(), &refspec]);
+            push
         };
-        assert!(push(&base).status.success());
-        assert!(!push(&successor).status.success());
+        let created = push(&base).output().await.unwrap();
+        assert!(
+            created.status.success(),
+            "{}",
+            String::from_utf8_lossy(&created.stderr)
+        );
+        assert!(!push(&successor).output().await.unwrap().status.success());
         assert_eq!(
             success(&remote, &["rev-parse", &format!("refs/heads/{branch}")]),
             base
@@ -304,9 +324,7 @@ mod tests {
     #[test]
     fn pr_push_checks_raw_object_identity_and_content() {
         let batch = |text: &str| {
-            let mut hash = Sha1::new();
-            hash.update(format!("blob {}\0{text}", text.len()));
-            let oid = format!("{:x}", hash.finalize());
+            let oid = object_id("blob", text.as_bytes(), 40).unwrap();
             let output = format!("{oid} blob {}\n{text}\n", text.len());
             (oid, output)
         };
