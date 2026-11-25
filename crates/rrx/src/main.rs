@@ -12,8 +12,8 @@ use rrx::{
     runtime::{
         control::{
             ControlAction, ControlResponse, GoalControl, MAX_ISSUE_SPEC_BYTES,
-            PipelineIssueRequest, PipelinePrAuthorization, PipelinePrPlanRequest,
-            PipelineRecoveryAction,
+            PipelineIssueRequest, PipelinePrAuthorization, PipelinePrCheckOutcome,
+            PipelinePrPlanRequest, PipelineRecoveryAction,
         },
         goal::GoalPlan,
     },
@@ -233,6 +233,16 @@ enum PipelineCommand {
     PrAuthorize(PipelinePrApprovedArgs),
     /// Observe the GitHub branches, PR and checks for an approved plan.
     PrStatus(PipelinePrApprovedArgs),
+    /// Verify a named GitHub Actions workflow for the exact approved PR.
+    PrCheck {
+        #[command(flatten)]
+        source: PipelinePrApprovedArgs,
+        #[arg(long)]
+        workflow: String,
+        /// Continue read-only observation after a pending result.
+        #[arg(long, default_value = "0", value_parser = clap::value_parser!(u64).range(0..=1800))]
+        wait_seconds: u64,
+    },
     /// Publish or reconcile the exact approved Goal branch.
     PrPush(PipelinePrApprovedArgs),
     /// Create or reconcile a draft PR for an approved and already published branch.
@@ -430,6 +440,13 @@ async fn pipeline_control(state: &Path, command: PipelineCommand) -> Result<Exit
         PipelineCommand::PrStatus(args) => {
             return pipeline_pr_intent(state, args, PipelinePrOperation::Status).await;
         }
+        PipelineCommand::PrCheck {
+            source,
+            workflow,
+            wait_seconds,
+        } => {
+            return pipeline_pr_check(state, source, workflow, wait_seconds).await;
+        }
         PipelineCommand::PrPush(args) => {
             return pipeline_pr_intent(state, args, PipelinePrOperation::Push).await;
         }
@@ -623,12 +640,7 @@ async fn pipeline_pr_intent(
     args: PipelinePrApprovedArgs,
     operation: PipelinePrOperation,
 ) -> Result<ExitCode> {
-    let mut source = resolve_pipeline_pr_source(state, args.source).await?;
-    source.expected_project = args.expected_project_version;
-    let authorization = PipelinePrAuthorization {
-        source,
-        plan_sha256: args.plan_sha256,
-    };
+    let authorization = resolve_pipeline_pr_authorization(state, args).await?;
     let action = match operation {
         PipelinePrOperation::Status => ControlAction::PipelinePrStatus {
             authorization: authorization.clone(),
@@ -671,6 +683,71 @@ async fn pipeline_pr_intent(
         }
         _ => anyhow::bail!("unexpected PR operation response"),
     }
+}
+
+async fn resolve_pipeline_pr_authorization(
+    state: &Path,
+    args: PipelinePrApprovedArgs,
+) -> Result<PipelinePrAuthorization> {
+    let mut source = resolve_pipeline_pr_source(state, args.source).await?;
+    source.expected_project = args.expected_project_version;
+    Ok(PipelinePrAuthorization {
+        source,
+        plan_sha256: args.plan_sha256,
+    })
+}
+
+async fn pipeline_pr_check(
+    state: &Path,
+    args: PipelinePrApprovedArgs,
+    workflow: String,
+    wait_seconds: u64,
+) -> Result<ExitCode> {
+    use std::time::Duration;
+    use tokio::time::{Instant, sleep_until, timeout_at};
+    let authorization = resolve_pipeline_pr_authorization(state, args).await?;
+    let observe = || async {
+        match client::request(
+            state,
+            ControlAction::PipelinePrCheck {
+                authorization: authorization.clone(),
+                workflow: workflow.clone(),
+            },
+        )
+        .await?
+        {
+            ControlResponse::PipelinePrChecked { report }
+                if report.observation.intent.source == authorization.source
+                    && report.observation.intent.plan_sha256 == authorization.plan_sha256
+                    && report.workflow == workflow =>
+            {
+                Ok(report)
+            }
+            ControlResponse::PipelinePrPlanRefused { reason } => {
+                anyhow::bail!("PR verification refused, {reason}")
+            }
+            _ => anyhow::bail!("unexpected PR verification response"),
+        }
+    };
+    let mut report = observe().await?;
+    let deadline = Instant::now() + Duration::from_secs(wait_seconds);
+    while report.outcome == PipelinePrCheckOutcome::Pending && Instant::now() < deadline {
+        let next = Instant::now() + Duration::from_secs(10);
+        sleep_until(next.min(deadline)).await;
+        if Instant::now() >= deadline {
+            break;
+        }
+        match timeout_at(deadline, observe()).await {
+            Ok(result) => report = result?,
+            Err(_) => break,
+        }
+    }
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    Ok(if report.outcome == PipelinePrCheckOutcome::Passed {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
 }
 
 async fn goal_control(

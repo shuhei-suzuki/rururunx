@@ -110,6 +110,22 @@ fn dispatch_marker(dispatch: &PrDispatch) -> String {
 }
 
 pub(super) async fn graphql(executable: &Path, input: &[u8]) -> Result<Vec<u8>> {
+    api(executable, "graphql", "POST", Some(input)).await
+}
+
+pub(super) async fn get(executable: &Path, endpoint: &str) -> Result<serde_json::Value> {
+    let output = api(executable, endpoint, "GET", None)
+        .await
+        .map_err(|_| GithubUnavailable)?;
+    decode_response(&output)
+}
+
+async fn api(
+    executable: &Path,
+    endpoint: &str,
+    method: &str,
+    input: Option<&[u8]>,
+) -> Result<Vec<u8>> {
     ensure!(
         executable.canonicalize()? == executable && executable.is_file(),
         "GitHub CLI path changed or is not a regular file"
@@ -123,13 +139,11 @@ pub(super) async fn graphql(executable: &Path, input: &[u8]) -> Result<Vec<u8>> 
     command
         .args([
             "api",
-            "graphql",
+            endpoint,
             "--hostname",
             "github.com",
             "--method",
-            "POST",
-            "--input",
-            "-",
+            method,
         ])
         .current_dir("/")
         .env_clear()
@@ -141,6 +155,9 @@ pub(super) async fn graphql(executable: &Path, input: &[u8]) -> Result<Vec<u8>> 
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if input.is_some() {
+        command.args(["--input", "-"]);
+    }
     let mut child = OwnedProcess::spawn(command)?;
     let mut stdin = child
         .child
@@ -159,7 +176,9 @@ pub(super) async fn graphql(executable: &Path, input: &[u8]) -> Result<Vec<u8>> 
         .context("GitHub CLI stderr missing")?;
     let observed = tokio::time::timeout(Duration::from_secs(15), async {
         let write = async move {
-            stdin.write_all(input).await?;
+            if let Some(input) = input {
+                stdin.write_all(input).await?;
+            }
             stdin.shutdown().await?;
             Ok::<_, anyhow::Error>(())
         };
@@ -263,15 +282,7 @@ struct Count {
 }
 
 pub(super) fn graphql_data(output: &[u8]) -> Result<serde_json::Value> {
-    let mut json = strict_json::decode(
-        output,
-        Limits {
-            frame_bytes: MAX_OUTPUT,
-            total_string_bytes: MAX_OUTPUT,
-            ..Limits::CEILINGS
-        },
-    )
-    .map_err(|_| GithubUnavailable)?;
+    let mut json = decode_response(output)?;
     ensure!(
         json.get("errors").is_none_or(serde_json::Value::is_null),
         GithubUnavailable
@@ -280,6 +291,18 @@ pub(super) fn graphql_data(output: &[u8]) -> Result<serde_json::Value> {
         .filter(|data| data.is_object())
         .map(serde_json::Value::take)
         .ok_or_else(|| GithubUnavailable.into())
+}
+
+fn decode_response(output: &[u8]) -> Result<serde_json::Value> {
+    strict_json::decode(
+        output,
+        Limits {
+            frame_bytes: MAX_OUTPUT,
+            total_string_bytes: MAX_OUTPUT,
+            ..Limits::CEILINGS
+        },
+    )
+    .map_err(|_| GithubUnavailable.into())
 }
 
 fn classify(

@@ -125,6 +125,25 @@ evidence are held. A successful check rollup requires visible check contexts.
 The observation can still locate a merged PR after its branch is deleted.
 The check rollup is an observation. Merge policy requires separate evidence.
 
+`rrx pipeline pr-check --workflow <file.yml>` checks the selected GitHub
+Actions workflow for the recorded PR. It requires the same approval
+arguments as `pr-status` and requires an open or draft PR with the exact
+approved remote base and head. The workflow file is a basename under
+`.github/workflows/`. The daemon reads GitHub Actions runs for that file
+at the approved SHA, verifies the repository, branch, PR, and its base
+and head commits, and uses the latest workflow run. It then rechecks the
+approved PR and remote refs. A passing report requires a successful
+workflow conclusion and a successful exact-head check rollup.
+
+An absent run or a run in progress reports pending. A run without a PR
+association reports unlinked. A completed cancellation, failure, or
+skipped workflow reports failure. Truncated listings and conflicting
+identities are refused. The JSON report includes the run and attempt URL
+when observed. The command exits zero only for a passing report.
+`--wait-seconds` bounds optional repeat reads after an initial pending
+report. The command only reads CI. GitHub Actions permissions for the
+authenticated account must include workflow-run reads.
+
 Set `github_cli` under the runtime-global `[pipeline]` table to the
 absolute path of the operator's authenticated GitHub CLI. The daemon runs
 one fixed read query through `gh api graphql` on `github.com` with the
@@ -136,7 +155,7 @@ keeps GitHub PR bodies and diagnostics out of control responses.
 
 ## Impact analysis
 
-- The CLI and daemon use control protocol 13 and the existing endpoint
+- The CLI and daemon use control protocol 14 and the existing endpoint
   handshake. Previous same-state stopped descriptors can still be replaced.
 - The new read reuses the Goal completion digest and the ordered check
   validation from the writer. Schema 17 adds `pipeline_issue_dispatches`

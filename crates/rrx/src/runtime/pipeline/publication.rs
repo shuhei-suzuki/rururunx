@@ -12,6 +12,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use std::path::PathBuf;
 mod branch_git;
+mod checks;
 mod github;
 mod issue;
 

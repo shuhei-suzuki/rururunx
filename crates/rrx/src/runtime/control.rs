@@ -61,6 +61,10 @@ pub enum ControlAction {
     PipelinePrStatus {
         authorization: PipelinePrAuthorization,
     },
+    PipelinePrCheck {
+        authorization: PipelinePrAuthorization,
+        workflow: String,
+    },
     PipelinePrCreate {
         authorization: PipelinePrAuthorization,
     },
@@ -281,6 +285,9 @@ pub enum ControlResponse {
     },
     PipelinePrObserved {
         observation: Box<PipelinePrObservation>,
+    },
+    PipelinePrChecked {
+        report: Box<PipelinePrCheckReport>,
     },
     PipelineRecovered {
         receipt: crate::state::pipeline::PipelineRecoveryResponse,
@@ -844,6 +851,15 @@ impl Runtime {
         }
         if let ControlAction::PipelinePrStatus { authorization } = &request.action {
             return Ok(self.observe_pipeline_pr(&ingress, authorization).await);
+        }
+        if let ControlAction::PipelinePrCheck {
+            authorization,
+            workflow,
+        } = &request.action
+        {
+            return Ok(self
+                .check_pipeline_pr(&ingress, authorization, workflow)
+                .await);
         }
         if let ControlAction::PipelinePrCreate { authorization } = &request.action {
             return Ok(self.create_pipeline_pr(&ingress, authorization).await);

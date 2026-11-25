@@ -121,6 +121,44 @@ pub struct PipelinePrObservation {
     pub checks: PipelineObservedChecks,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PipelinePrCheckReport {
+    pub observation: PipelinePrObservation,
+    pub workflow: String,
+    pub run: Option<PipelineWorkflowRun>,
+    pub outcome: PipelinePrCheckOutcome,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PipelineWorkflowRun {
+    pub id: u64,
+    pub attempt: u64,
+    pub url: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PipelinePrCheckOutcome {
+    Pending,
+    Passed,
+    Failed,
+    Unlinked,
+}
+
+pub(crate) fn valid_workflow_file(file: &str) -> bool {
+    file.len() <= 100
+        && file
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        && (file.ends_with(".yaml") || file.ends_with(".yml"))
+        && file
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PipelinePrBranchObservation {
@@ -180,6 +218,7 @@ pub enum PipelinePrPlanRefusal {
     IssueSubmissionPending,
     IssueSubmissionConflict,
     IssueContentRefused,
+    PrVerificationUnavailable,
 }
 
 impl std::fmt::Display for PipelinePrPlanRefusal {
@@ -217,6 +256,9 @@ impl std::fmt::Display for PipelinePrPlanRefusal {
                 "Issue submission or observed Issue differs from the recorded request"
             }
             Self::IssueContentRefused => "Issue specification did not pass validation",
+            Self::PrVerificationUnavailable => {
+                "the approved PR and exact remote branches could not be verified"
+            }
         };
         f.write_str(detail)
     }

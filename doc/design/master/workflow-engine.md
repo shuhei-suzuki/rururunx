@@ -859,6 +859,11 @@ uses the approved plan to submit a draft from an already published Goal ref
 in a private repository. One durable dispatch binds the GitHub repository ID
 and attempt marker. Only the first claim can send the mutation. Subsequent
 calls reconcile the retained claim with the observed GitHub PR.
+`rrx pipeline pr-check` certifies a Pilot CI observation only when the
+requested GitHub Actions workflow is successful for the exact recorded PR,
+repository, and approved SHA, and GitHub's exact-head check rollup is also
+successful. The report includes the checked run attempt. Pending and
+unverified evidence cannot pass this gate.
 
 Issue #14 must reconcile orphaned undispatched attempts, dropped futures/crashes,
 inactive-owner preparation errors, definitive-decision publication conflicts,
