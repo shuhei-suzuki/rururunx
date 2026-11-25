@@ -592,7 +592,7 @@ fn native_exhaustion(c: &Connection) -> Result<Vec<Value>> {
 }
 
 /// Independently observed row versions; a missing wait row is expected absence.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PipelineCursor {
     pub run_id: String,
@@ -2246,6 +2246,14 @@ pub struct PipelineRecoveryRequest {
     pub then_action: String,
     pub reason: String,
 }
+
+pub fn valid_pipeline_run_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte))
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PipelineRecoveryEvidence {
     pub discovery_complete: bool,
@@ -2304,6 +2312,7 @@ fn recovery_identity(
     );
     ensure!(
         !request.request_id.is_nil()
+            && valid_pipeline_run_id(&request.cursor.run_id)
             && !request.reason.trim().is_empty()
             && request.reason.len() <= 16384
             && matches!(request.then_action.as_str(), "retry" | "abandon_run"),

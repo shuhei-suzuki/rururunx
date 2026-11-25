@@ -400,7 +400,11 @@ impl Store {
         }
         let goal = current_goal(&tx, project, id)?;
         let tasks = scoped_tasks(&tx, &goal)?;
-        let pipeline = pipeline_status::goal_status(&tx, project, id)?;
+        let mut pipeline = pipeline_status::goal_status(&tx, project, id)?;
+        if let Some(status) = &mut pipeline {
+            status.goal_check =
+                pipeline_status::run_status(&tx, &goal, None, ingress.identity().1)?;
+        }
         let pipeline_states = pipeline
             .as_ref()
             .map(|status| pipeline_status::task_states(&tx, &goal, status.provider_wait.is_some()))
@@ -687,6 +691,11 @@ impl Store {
                             detail: "workflow held".into(),
                         })
                     })
+                } else {
+                    None
+                },
+                pipeline: if pipeline_states.is_some() {
+                    pipeline_status::run_status(&tx, &goal, Some(task.id), ingress.identity().1)?
                 } else {
                     None
                 },

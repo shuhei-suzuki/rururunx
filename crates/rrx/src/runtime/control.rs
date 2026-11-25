@@ -415,6 +415,8 @@ pub struct TaskFacts {
     /// Read-only Workflow wait derived from durable rows; never a grant.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workflow_wait: Option<WorkflowWait>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pipeline: Option<PipelineRunStatus>,
 }
 
 /// Compact observation of one accepted pipeline Goal, not its raw persistence model.
@@ -425,6 +427,23 @@ pub struct PipelineGoalStatus {
     pub pending_cleanup: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_wait: Option<PipelineWaitStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal_check: Option<PipelineRunStatus>,
+}
+
+/// The current tail of one scoped run, including every version needed for recovery.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PipelineRunStatus {
+    pub cursor: crate::state::pipeline::PipelineCursor,
+    pub kind: String,
+    pub state: String,
+    pub round: u32,
+    pub head: String,
+    pub step_kind: String,
+    pub step_state: String,
+    pub recovery_target: bool,
+    pub wire_unmapped: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

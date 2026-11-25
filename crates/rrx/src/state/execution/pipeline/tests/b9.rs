@@ -22,6 +22,12 @@ async fn b9_goal_status_reports_pipeline_hold() {
     assert_eq!(tasks[0].state, stored_task.state);
     let id = f.claim();
     f.unknown(&id);
+    {
+        let mut store = f.store();
+        let tx = store.connection.transaction().unwrap();
+        write_wait(&tx, &f.owner, &initial_wait(&f.owner)).unwrap();
+        tx.commit().unwrap();
+    }
     let before = f.store().pipeline_goal_view(f.goal).unwrap();
     let status = f
         .store()
@@ -51,9 +57,7 @@ async fn b9_goal_status_reports_pipeline_hold() {
     let rendered = crate::cli::goal_facts::render(&status, false).unwrap();
     assert!(rendered.contains("Pipeline attention: \"pipeline_held\""));
     assert!(rendered.contains("Pipeline Tasks \"WAITING_HUMAN\": 1"));
-    let ControlResponse::GoalTaskPage {
-        tasks, recorded, ..
-    } = f
+    let page = f
         .store()
         .runtime_goal_task_page(
             &f.ingress,
@@ -63,14 +67,27 @@ async fn b9_goal_status_reports_pipeline_hold() {
             1,
             Some(GoalReadView::RecordedV1),
         )
-        .unwrap()
+        .unwrap();
+    let ControlResponse::GoalTaskPage {
+        tasks, recorded, ..
+    } = &page
     else {
         panic!("expected Task page with pipeline hold");
     };
     assert_eq!(tasks[0].state, TaskState::WaitingHuman);
     assert_eq!(tasks[0].scope, stored_task.scope());
     assert_eq!(tasks[0].version, stored_task.version);
-    assert_eq!(recorded.unwrap().nodes[0].stored_state, stored_task.state);
+    assert_eq!(
+        recorded.as_ref().unwrap().nodes[0].stored_state,
+        stored_task.state
+    );
+    let run = tasks[0].pipeline.as_ref().unwrap();
+    assert!(run.recovery_target);
+    assert_eq!(run.cursor, f.cursor(&id));
+    assert_eq!(run.cursor.wait_version, Some(1));
+    let rendered = crate::cli::goal_facts::render(&page, false).unwrap();
+    assert!(rendered.contains(&format!("Recovery cursor: \"{id}\"")));
+    assert!(rendered.contains("--expected-wait-version 1"));
     assert_eq!(
         f.store().task(f.task).unwrap().unwrap().state,
         stored_task.state
@@ -925,6 +942,44 @@ async fn b10_recovery_control_retries_prepare() {
     assert_eq!(recovered.steps[1].state, "planned");
     assert!(runtime.prepare_pipeline_task(f.cursor(&id)).await.unwrap());
     runtime.shutdown().await.unwrap();
+}
+
+/// Goal status provides the Goal check cursor without requiring a Task ID.
+#[tokio::test]
+async fn b10_recovery_cursor_identifies_goal_check() {
+    use crate::runtime::control::GoalReadView;
+    let (_owner_dir, f) = fixture_with_modeled_qualification(None).await;
+    let cursor = claim_goal_check(&f, goal_check_run(&f));
+    f.store()
+        .pipeline_hold(&f.owner, &cursor, "test checkout stopped", None)
+        .unwrap();
+    let status = f
+        .store()
+        .runtime_goal_facts(
+            &f.ingress,
+            f.project,
+            f.goal,
+            Some(GoalReadView::RecordedV1),
+        )
+        .unwrap();
+    let ControlResponse::GoalFacts {
+        pipeline: Some(ref pipeline),
+        ..
+    } = status
+    else {
+        panic!("expected Goal check status")
+    };
+    let run = pipeline.goal_check.as_ref().unwrap();
+    assert_eq!(run.kind, "goal");
+    assert_eq!(run.cursor.run_id, cursor.run_id);
+    assert_eq!(run.cursor.run_version, cursor.run_version + 1);
+    assert_eq!(run.cursor.step_version, cursor.step_version + 1);
+    assert!(run.recovery_target);
+    assert!(
+        crate::cli::goal_facts::render(&status, false)
+            .unwrap()
+            .contains(&format!("Recovery cursor: \"{}\"", cursor.run_id))
+    );
 }
 
 /// Reviewer preparation, launch and adoption hold unresolved scopes without changing verdict stage.

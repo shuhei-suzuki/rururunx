@@ -223,7 +223,7 @@ struct GoalLifecycle {
 enum PipelineCommand {
     /// Abandon the observed attempt and either retry or settle the run.
     Recover {
-        run_id: uuid::Uuid,
+        run_id: String,
         /// Confirm that the exact observed attempt will be abandoned.
         #[arg(long, required = true)]
         abandon_step: bool,
@@ -354,7 +354,7 @@ async fn pipeline_control(state: &Path, command: PipelineCommand) -> Result<Exit
         request_id,
     } = command;
     ensure!(
-        abandon_step && !run_id.is_nil(),
+        abandon_step && rrx::state::pipeline::valid_pipeline_run_id(&run_id),
         "recovery requires an exact attempt and --abandon-step"
     );
     ensure!(
@@ -371,7 +371,6 @@ async fn pipeline_control(state: &Path, command: PipelineCommand) -> Result<Exit
         !request_id.is_nil(),
         "pipeline recovery request ID must be nonzero"
     );
-    let run_id = run_id.to_string();
     let response = client::request_with_id(
         state,
         request_id,

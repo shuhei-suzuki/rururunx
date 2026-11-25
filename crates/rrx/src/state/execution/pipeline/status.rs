@@ -1,6 +1,8 @@
 //! Bounded, read-only control projection. No raw pipeline body reaches clients.
 use super::*;
-use crate::runtime::control::{PipelineGoalStatus, PipelineWaitStatus, UnavailableReason};
+use crate::runtime::control::{
+    PipelineGoalStatus, PipelineRunStatus, PipelineWaitStatus, UnavailableReason,
+};
 use std::collections::BTreeMap;
 
 pub(in crate::state) fn is_pipeline_goal(
@@ -48,7 +50,66 @@ pub(in crate::state) fn goal_status(
         runs: counts,
         pending_cleanup,
         provider_wait: provider_wait(tx)?,
+        goal_check: None,
     }))
+}
+
+/// Reads the exact run tail and wait version inside the caller's authenticated read snapshot.
+pub(in crate::state) fn run_status(
+    tx: &Transaction<'_>,
+    goal: &Goal,
+    task: Option<TaskId>,
+    epoch: u64,
+) -> Result<Option<PipelineRunStatus>> {
+    let status = tx.query_row(
+        "SELECT r.id,r.version,r.kind,r.state,r.round,r.head_commit,s.seq,s.attempt,s.version,s.kind,s.state,
+                r.state='held' AND s.state IN ('unknown','held','rejected') AND r.owner_epoch=?4 AND s.owner_epoch=?4,
+                COALESCE(json_extract(s.body,'$.exit.wire')='unmapped',0),
+                (SELECT version FROM pipeline_limit_wait WHERE singleton=1)
+           FROM pipeline_runs r
+           JOIN pipeline_steps s ON s.rowid=(SELECT latest.rowid FROM pipeline_steps latest
+                WHERE latest.run_id=r.id ORDER BY latest.seq DESC,latest.attempt DESC LIMIT 1)
+          WHERE r.goal_id=?1 AND r.project_id=?2 AND r.task_id IS ?3 AND r.kind=?5",
+        params![goal.id.to_string(), goal.project_id.to_string(), task.map(|id| id.to_string()), epoch,
+                if task.is_some() { "task" } else { "goal" }],
+        |r| Ok(PipelineRunStatus {
+            cursor: PipelineCursor { run_id: r.get(0)?, run_version: r.get(1)?, seq: r.get(6)?,
+                attempt: r.get(7)?, step_version: r.get(8)?, wait_version: r.get(13)? },
+            kind: r.get(2)?, state: r.get(3)?, round: r.get(4)?, head: r.get(5)?,
+            step_kind: r.get(9)?, step_state: r.get(10)?, recovery_target: r.get(11)?, wire_unmapped: r.get(12)?,
+        }),
+    ).optional()?;
+    if let Some(status) = &status {
+        ensure!(
+            valid_pipeline_run_id(&status.cursor.run_id)
+                && valid_oid(&status.head)
+                && matches!(
+                    status.state.as_str(),
+                    "running" | "held" | "abandoned" | "completed"
+                )
+                && matches!(
+                    status.step_kind.as_str(),
+                    "prepare" | "implement" | "fix" | "test" | "review" | "confirm" | "release"
+                )
+                && matches!(
+                    status.step_state.as_str(),
+                    "planned"
+                        | "launching"
+                        | "running"
+                        | "exited"
+                        | "committed"
+                        | "adopted"
+                        | "interrupted"
+                        | "limited"
+                        | "unknown"
+                        | "held"
+                        | "rejected"
+                        | "abandoned"
+                ),
+            "invalid pipeline run projection"
+        );
+    }
+    Ok(status)
 }
 
 pub(in crate::state) fn provider_wait(tx: &Transaction<'_>) -> Result<Option<PipelineWaitStatus>> {

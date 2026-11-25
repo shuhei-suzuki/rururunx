@@ -451,8 +451,14 @@ before resuming the existing run. A mode mismatch returns
 `ExecutionModeMismatch`. An unavailable qualification or changed policy returns
 `GoalResumeHeld`.
 
-The CLI marks pipeline-derived Task states unavailable when displaying legacy
-Task counts. The read surface has no mode field, Goal branch/journal head, Goal
-check run view, completion receipt, native exhaustion detail, qualification or
-mode-mismatch attention, active dispatch, per-Task pipeline view, cleanup
-obligation details, or scoped pipeline event projection.
+Goal status includes the Goal check run. Task pages include each Task's run.
+Both show the last step, its run and step versions, and the provider wait
+version when a wait row exists. The CLI prints a recovery cursor for a held
+run with an eligible tail. Use it with `rrx pipeline recover --abandon-step`,
+`--then retry|abandon-run`, and an explicit reason. A committed request can be
+replayed with its original `--request-id`. The daemon rechecks the cursor and
+observes process custody and any pending ref before committing the decision.
+
+The read surface still needs the execution mode, Goal branch and journal
+head, completion receipt, native exhaustion detail, qualification and active
+dispatch status, cleanup obligation details, and scoped pipeline events.
