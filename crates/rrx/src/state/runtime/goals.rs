@@ -442,7 +442,7 @@ impl Store {
             dispatch_available: attention == UnavailableReason::PipelineActive,
             attention,
             project_limit_stored,
-            pipeline,
+            pipeline: pipeline.map(Box::new),
         };
         if view.is_some() {
             recorded::enrich_status(&mut response, &goal, project)?;

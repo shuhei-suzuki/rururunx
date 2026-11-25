@@ -331,7 +331,7 @@ pub enum ControlResponse {
         project_limit_stored: Option<usize>,
         /// Sanitized pipeline observations; never a launch or completion grant.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pipeline: Option<PipelineGoalStatus>,
+        pipeline: Option<Box<PipelineGoalStatus>>,
     },
     GoalLifecycleChanged {
         goal: GoalId,
