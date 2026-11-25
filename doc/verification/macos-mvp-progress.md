@@ -1086,3 +1086,29 @@ Review body SHA256 was
 The targeted runtime release and recovery verification and its independent
 review are complete. The daemon's automatic `pipeline_tick`, B10 operator
 recovery and full local CI remain open.
+
+### Daemon tick baseline
+
+The CLI pipeline service loop currently checks startup qualification and
+sweeps test cleanup. The individual launch, adoption and release entry
+points acquire `control_admission` themselves. The scheduler must share
+that boundary with action selection and dispatch, so it cannot hold the
+lock and call an entry point that tries to reacquire it. The service must
+also retain the `StepCustody` returned by a launch. Dropping that handle
+closes the stop channel. The selection, dispatch and custody paths need
+integration coverage before the sweep is enabled.
+
+On clean `c10b8b8b`, the managed session established a baseline with the
+following locked, offline tests and the four GitHub token variables removed:
+
+```sh
+cargo test --locked --offline -p rrx --lib -- \
+  b2_fix1_cancel_before_prepare b2_fix1_goal_base_release \
+  goal_check_successor_is_atomic f_k2d_store_retry \
+  b2_pipeline_refuses_native_goal --test-threads=1
+```
+
+`goal_check_successor_is_atomic` passed. The other four fixtures were refused
+by startup qualification before reaching their assertions. This run took
+1.38 seconds and exited 101. The native release and checkout results above
+are separate runs.
