@@ -69,22 +69,23 @@ impl Runtime {
         };
 
         let mut observed = git.direct_branch_oid(&journal.ref_name).await?;
-        if observed.as_deref() == Some(journal.old_commit.as_str())
-            && journal.old_commit != journal.new_commit
-        {
+        if observed.as_deref() == Some(journal.old_commit.as_str()) {
             match context.goal_state {
                 GoalState::Running => {}
                 GoalState::Cancelled => {
-                    return self.settle_release(&cursor, &journal, observed.as_deref());
+                    self.settle_release(&cursor, &journal, observed.as_deref())?;
+                    return Ok(false);
                 }
                 _ => return Ok(false),
             }
-            let hold_reason = if !git
-                .is_ancestor(&journal.old_commit, &journal.new_commit)
-                .await?
+            let changes_ref = journal.old_commit != journal.new_commit;
+            let hold_reason = if changes_ref
+                && !git
+                    .is_ancestor(&journal.old_commit, &journal.new_commit)
+                    .await?
             {
                 Some("release_not_fast_forward")
-            } else if git.branch_checked_out(&journal.ref_name).await? {
+            } else if changes_ref && git.branch_checked_out(&journal.ref_name).await? {
                 Some("release_ref_checked_out")
             } else {
                 None
@@ -108,6 +109,9 @@ impl Runtime {
             {
                 self.wake.notify_one();
                 return Ok(false);
+            }
+            if !changes_ref {
+                return self.settle_release(&cursor, &journal, observed.as_deref());
             }
             let update = git
                 .run(&[

@@ -203,4 +203,9 @@ async fn b9_release_ref_observation() {
             .unwrap(),
         None
     );
+    let broken = f.git.common_dir().await.unwrap().join("refs/heads/broken");
+    for contents in ["invalid\n".into(), format!("{}\n", "f".repeat(40))] {
+        std::fs::write(&broken, contents).unwrap();
+        assert!(f.git.direct_branch_oid("refs/heads/broken").await.is_err());
+    }
 }

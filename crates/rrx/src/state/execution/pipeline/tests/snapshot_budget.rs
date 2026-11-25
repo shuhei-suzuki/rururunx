@@ -111,6 +111,13 @@ async fn b7_snapshot_listing_bound() {
         assert!(listing.len().abs_diff(LISTING_LIMIT) < row_bytes);
 
         // No Task checkout is needed: plan review directly on this committed tree.
+        fixture_git(
+            &project.root,
+            &["update-ref", "refs/heads/main", &commit],
+            &[],
+        )
+        .await
+        .unwrap();
         let (f, runtime, id) = super::b5::prepare_fixture_at(f, commit.clone())
             .await
             .unwrap();
@@ -213,6 +220,13 @@ async fn b7_snapshot_directory_bound() {
         branches
     );
 
+    fixture_git(
+        &project.root,
+        &["update-ref", "refs/heads/main", &commit],
+        &[],
+    )
+    .await
+    .unwrap();
     let (f, runtime, id) = super::b5::prepare_fixture_at(f, commit.clone())
         .await
         .unwrap();

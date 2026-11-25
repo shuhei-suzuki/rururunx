@@ -139,7 +139,7 @@ impl PipelineGit {
         identity: bool,
         limit: usize,
     ) -> Result<Vec<u8>> {
-        let (out, status) = self.execute(args, input, index, identity, limit).await?;
+        let (out, status, _) = self.execute(args, input, index, identity, limit).await?;
         ensure!(status.success(), "Git command refused");
         Ok(out)
     }
@@ -150,7 +150,7 @@ impl PipelineGit {
         index: Option<&Path>,
         identity: bool,
         limit: usize,
-    ) -> Result<(Vec<u8>, std::process::ExitStatus)> {
+    ) -> Result<(Vec<u8>, std::process::ExitStatus, bool)> {
         #[cfg(all(test, target_os = "macos"))]
         self.spawns
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -176,7 +176,7 @@ impl PipelineGit {
                 out.len().saturating_add(err.len()) <= limit,
                 "Git combined output exceeds bound"
             );
-            Ok::<_, anyhow::Error>(out)
+            Ok::<_, anyhow::Error>((out, err.is_empty()))
         })
         .await;
         let receipt = child.stop_and_reap_probe().await?;
@@ -184,8 +184,8 @@ impl PipelineGit {
             receipt.group_error.is_none(),
             "Git group cleanup unconfirmed"
         );
-        let out = observed.context("Git timeout")??;
-        Ok((out, receipt.status))
+        let (out, stderr_empty) = observed.context("Git timeout")??;
+        Ok((out, receipt.status, stderr_empty))
     }
     #[cfg(all(test, target_os = "macos"))]
     pub(crate) fn spawn_count(&self) -> usize {
@@ -350,7 +350,7 @@ impl PipelineGit {
     }
     pub(crate) async fn require_direct_ref(&self, name: &str) -> Result<()> {
         // Exit 1 proves a direct or absent ref; dangling symrefs also exit 0.
-        let (_, status) = self
+        let (_, status, _) = self
             .execute(
                 &["symbolic-ref", "--quiet", "--no-recurse", name],
                 &[],
@@ -365,14 +365,26 @@ impl PipelineGit {
 
     /// A missing or symbolic branch is never evidence of a release commit.
     pub(crate) async fn direct_branch_oid(&self, name: &str) -> Result<Option<String>> {
-        let refs = self
-            .text(&[
-                "for-each-ref",
-                "--format=%(refname) %(objectname) %(symref)",
-                "--",
-                name,
-            ])
+        let (output, status, stderr_empty) = self
+            .execute(
+                &[
+                    "for-each-ref",
+                    "--format=%(refname) %(objectname) %(symref)",
+                    "--",
+                    name,
+                ],
+                &[],
+                None,
+                false,
+                OUTPUT_BYTES,
+            )
             .await?;
+        // for-each-ref can skip a broken loose ref and still exit successfully.
+        ensure!(
+            status.success() && stderr_empty,
+            "Git ref observation incomplete"
+        );
+        let refs = std::str::from_utf8(&output)?;
         for line in refs.lines() {
             let mut fields = line.splitn(3, ' ');
             if fields.next() != Some(name) {
@@ -383,6 +395,11 @@ impl PipelineGit {
                 return Ok(None);
             }
             ensure!(crate::execution::valid_oid(oid), "invalid Git ref OID");
+            // The listing alone can name an object that is missing from the repository.
+            ensure!(
+                self.text(&["show-ref", "--verify", "--hash", name]).await? == oid,
+                "Git ref changed during observation"
+            );
             return Ok(Some(oid.into()));
         }
         Ok(None)
@@ -398,7 +415,7 @@ impl PipelineGit {
 
     pub(crate) async fn is_ancestor(&self, ancestor: &str, descendant: &str) -> Result<bool> {
         reject_grafts(&self.common_dir().await?)?;
-        let (_, status) = self
+        let (_, status, _) = self
             .execute(
                 &["merge-base", "--is-ancestor", ancestor, descendant],
                 &[],

@@ -1062,7 +1062,11 @@ fn store_exited(f: &Fixture, kind: &str) -> String {
 }
 
 fn planned_release(f: &Fixture, approved: bool) -> (String, PipelineJournal) {
-    let (id, head) = adopted_implementation(f);
+    planned_release_at(f, approved, "b".repeat(40))
+}
+
+fn planned_release_at(f: &Fixture, approved: bool, head: String) -> (String, PipelineJournal) {
+    let (id, head) = adopt_implementation_at(f, head);
     let mut test = planned(&id, 3, 1, "test");
     test.step_base = head.clone();
     let cursor = f.cursor(&id);
@@ -1330,9 +1334,9 @@ async fn release_intent_holds_changed_context() {
 /// Cancellation settles the observed ref before disposing of the pending run.
 #[tokio::test]
 async fn release_journal_reconciles_cancelled_goal() {
-    for applied in [false, true] {
+    for (head, applied) in [('b', false), ('b', true), ('a', false)] {
         let (_owner_dir, f) = fixture_with_modeled_qualification(None).await;
-        let (id, journal) = planned_release(&f, true);
+        let (id, journal) = planned_release_at(&f, true, head.to_string().repeat(40));
         let cursor = f.cursor(&id);
         f.store()
             .pipeline_release_begin(&f.owner, &cursor, &journal)

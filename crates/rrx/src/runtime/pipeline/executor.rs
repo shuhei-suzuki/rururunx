@@ -349,29 +349,16 @@ impl Runtime {
                 create.ref_name == goal_ref && create.project_id == run.project_id,
                 "Goal journal mismatch"
             );
-            let refs = git
-                .text(&[
-                    "for-each-ref",
-                    "--format=%(refname) %(objectname)",
-                    "refs/heads/",
-                ])
-                .await?;
-            let find = |name: &str| {
-                refs.lines().find_map(|l| {
-                    l.split_once(' ')
-                        .filter(|(r, _)| *r == name)
-                        .map(|(_, sha)| sha.to_owned())
-                })
-            };
-            let observed = find(&goal_ref);
             let task_ref = format!("refs/heads/{branch}");
             git.require_direct_ref(&goal_ref).await?;
             git.require_direct_ref(&task_ref).await?;
+            let observed = git.direct_branch_oid(&goal_ref).await?;
+            let task_commit = git.direct_branch_oid(&task_ref).await?;
             let registered = git.run(&["worktree", "list", "--porcelain", "-z"]).await?;
             let present = registered
                 .split(|b| *b == 0)
                 .any(|field| field == format!("worktree {}", work_path.display()).as_bytes());
-            let absent = !work_path.try_exists()? && find(&task_ref).is_none() && !present;
+            let absent = !work_path.try_exists()? && task_commit.is_none() && !present;
             ensure!(!fresh || absent, "materialization_partial");
             if !fresh && absent {
                 anyhow::bail!("prepare_absent");
@@ -398,6 +385,11 @@ impl Runtime {
                         &create.old_commit,
                     ])
                     .await?;
+                    ensure!(
+                        git.direct_branch_oid(&goal_ref).await?.as_deref()
+                            == Some(&create.new_commit),
+                        "ref_moved"
+                    );
                 } else {
                     ensure!(observed.as_deref() == Some(&create.new_commit), "ref_moved");
                 }

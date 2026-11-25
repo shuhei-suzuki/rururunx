@@ -1510,7 +1510,9 @@ impl Store {
             "pipeline journal step mismatch"
         );
         let goal = pipeline_goal(&tx, &run, false)?;
-        if observed_commit == j.new_commit {
+        if observed_commit == j.new_commit
+            && (j.old_commit != j.new_commit || goal.state == GoalState::Running)
+        {
             // A held run requires an operator recovery record before completion.
             ensure!(
                 run.state == "running",
@@ -2315,7 +2317,9 @@ impl Store {
                         &j.id,
                         observed.version,
                     )?;
-                    let applied = if observed.observed_commit == j.new_commit {
+                    let applied = if observed.observed_commit == j.new_commit
+                        && j.old_commit != j.new_commit
+                    {
                         true
                     } else if observed.observed_commit == j.old_commit {
                         false

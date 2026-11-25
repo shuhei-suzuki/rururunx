@@ -1996,6 +1996,10 @@ async fn b2_inventory_is_read_only() {
 
 #[cfg(target_os = "macos")]
 fn adopted_implementation(f: &Fixture) -> (String, String) {
+    adopt_implementation_at(f, "b".repeat(40))
+}
+
+fn adopt_implementation_at(f: &Fixture, head: String) -> (String, String) {
     let id = f.claim();
     f.launching(&id, "implement");
     let cursor = f.cursor(&id);
@@ -2009,7 +2013,6 @@ fn adopted_implementation(f: &Fixture) -> (String, String) {
         )
         .unwrap();
     let cursor = f.cursor(&id);
-    let head = "b".repeat(40);
     f.store()
         .pipeline_record_commit(&f.owner, &cursor, &head, &"c".repeat(40), &json!({}))
         .unwrap();
