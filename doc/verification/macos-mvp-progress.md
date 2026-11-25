@@ -1112,3 +1112,36 @@ cargo test --locked --offline -p rrx --lib -- \
 by startup qualification before reaching their assertions. This run took
 1.38 seconds and exited 101. The native release and checkout results above
 are separate runs.
+
+### Shared admission for daemon dispatch
+
+`0653d389` moves Fix context and input validation into `control_admission`.
+These reads can commit a hold, so the control boundary starts before the
+first read. Each launch role can now pass the same acquired guard through
+preflight and launch. `cc1ab3af` supplies corresponding guarded entry points
+for prepare, Executor initialization, result adoption, round advancement and
+release. The daemon sweep still needs the action selector, dispatcher and
+retained custody.
+
+On clean `b04e7420`, with the four GitHub token variables removed, this run
+passed six tests, including the new contention regression and its positive
+control after the guard is released:
+
+```sh
+cargo test --locked --offline -p rrx --lib -- \
+  b9_fix_preflight_waits_for_admission f_k2f_reviewer_late_scope_holds_before_intent \
+  goal_check_successor_is_atomic b5_f1_preflight_reasons b7_review_budget_reasons \
+  --test-threads=1
+```
+
+An isolated archive restored the earlier Fix preflight in an ignored copy.
+The mutation stopped during local dependency compilation because rustc could
+not remove its temporary archive directories. No mutated test ran. Reusing
+the Cargo target for that archive invalidated the worktree's local dependency
+cache. The `cc1ab3af` focused test build then hit the same removal error with
+and without formal permission. Formatting, diff checks and locked offline
+workspace Clippy with `--all-targets -- -D warnings` passed at `cc1ab3af`.
+Test and mutation logs are named `b04e7420-pipeline-admission*` and
+`cc1ab3af-pipeline-admission*` under `.rrx/mvp/test-results/`. All files and
+symlinks in the mutation copy were removed. The empty directory tree
+`.rrx/mvp/i114-admission-mutation.gkWlqn` remains because removal was denied.
