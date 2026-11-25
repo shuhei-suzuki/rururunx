@@ -73,6 +73,8 @@ impl Runtime {
             match context.goal_state {
                 GoalState::Running => {}
                 GoalState::Cancelled => {
+                    git.verify_ref_before_abort(&journal.ref_name, &journal.old_commit)
+                        .await?;
                     self.settle_release(&cursor, &journal, observed.as_deref())?;
                     return Ok(false);
                 }
@@ -99,29 +101,33 @@ impl Runtime {
                 self.wake.notify_one();
                 return Ok(false);
             }
-            git.verify_project_repository(&context.project).await?;
-            if !self
-                .owner
-                .store
-                .lock()
-                .map_err(|_| anyhow::anyhow!("state poisoned"))?
-                .pipeline_release_recheck(&self.owner, &cursor, &journal)?
-            {
-                self.wake.notify_one();
-                return Ok(false);
-            }
+            let authorize = || async {
+                git.verify_project_repository(&context.project).await?;
+                self.owner
+                    .store
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("state poisoned"))?
+                    .pipeline_release_recheck(&self.owner, &cursor, &journal)
+            };
             if !changes_ref {
+                if !authorize().await? {
+                    self.wake.notify_one();
+                    return Ok(false);
+                }
                 return self.settle_release(&cursor, &journal, observed.as_deref());
             }
             let update = git
-                .run(&[
-                    "update-ref",
-                    "--no-deref",
+                .update_goal_ref(
                     &journal.ref_name,
-                    &journal.new_commit,
                     &journal.old_commit,
-                ])
+                    &journal.new_commit,
+                    authorize,
+                )
                 .await;
+            if matches!(update, Ok(false)) {
+                self.wake.notify_one();
+                return Ok(false);
+            }
             // A failed or interrupted Git operation may have reached the ref update.
             git.verify_project_repository(&context.project).await?;
             observed = git.direct_branch_oid(&journal.ref_name).await?;

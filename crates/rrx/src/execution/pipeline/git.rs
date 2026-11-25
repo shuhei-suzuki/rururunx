@@ -7,7 +7,7 @@ use std::{
     process::Stdio,
     time::Duration,
 };
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 pub(crate) const DIFF_BYTES: usize = 8 * 1024 * 1024;
 const OUTPUT_BYTES: usize = 4 * 1024 * 1024;
@@ -413,6 +413,94 @@ impl PipelineGit {
             .any(|field| field == branch.as_bytes()))
     }
 
+    /// Fence a previous writer before treating the old ref as an unapplied release.
+    pub(crate) async fn verify_ref_before_abort(&self, name: &str, old: &str) -> Result<()> {
+        check_goal_ref_input(name, old)?;
+        self.require_direct_ref(name).await?;
+        let input = format!("start\noption no-deref\nverify {name} {old}\nprepare\nabort\n");
+        let output = self
+            .invoke(
+                &["update-ref", "--stdin"],
+                input.as_bytes(),
+                None,
+                false,
+                128,
+            )
+            .await?;
+        ensure!(
+            output == b"start: ok\nprepare: ok\nabort: ok\n",
+            "Git ref verification incomplete"
+        );
+        Ok(())
+    }
+
+    /// Authorize the commit only once Git holds the ref transaction lock.
+    pub(crate) async fn update_goal_ref<F, Fut>(
+        &self,
+        name: &str,
+        old: &str,
+        new: &str,
+        authorize: F,
+    ) -> Result<bool>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<bool>>,
+    {
+        check_goal_ref_input(name, old)?;
+        ensure!(
+            crate::execution::valid_oid(new)
+                && new.bytes().any(|byte| byte != b'0')
+                && old.len() == new.len()
+                && old != new,
+            "invalid Goal ref update OIDs"
+        );
+        let input = format!("start\noption no-deref\nupdate {name} {new} {old}\nprepare\n");
+        let mut child = OwnedProcess::spawn(self.command(&["update-ref", "--stdin"], None, false))?;
+        let mut stdin = child.child.stdin.take().context("Git stdin missing")?;
+        let mut stdout = child.child.stdout.take().context("Git stdout missing")?;
+        let stderr = child.child.stderr.take().context("Git stderr missing")?;
+        let outcome = tokio::time::timeout(Duration::from_secs(10), async {
+            let exchange = async move {
+                stdin.write_all(input.as_bytes()).await?;
+                let mut prepared = [0; b"start: ok\nprepare: ok\n".len()];
+                stdout.read_exact(&mut prepared).await?;
+                ensure!(
+                    prepared == *b"start: ok\nprepare: ok\n",
+                    "Git ref preparation incomplete"
+                );
+                // The OID comparison alone can admit a symbolic ref with the same target OID.
+                let authorized = async {
+                    self.require_direct_ref(name).await?;
+                    authorize().await
+                }
+                .await;
+                let commit = matches!(authorized, Ok(true));
+                let (request, ack): (&[u8], &[u8]) = if commit {
+                    (b"commit\n", b"commit: ok\n")
+                } else {
+                    (b"abort\n", b"abort: ok\n")
+                };
+                stdin.write_all(request).await?;
+                stdin.shutdown().await?;
+                drop(stdin);
+                let output = bounded_read(stdout, 128).await?;
+                ensure!(output == ack, "Git ref transaction receipt incomplete");
+                Ok::<_, anyhow::Error>(authorized)
+            };
+            let (committed, _, ()) =
+                tokio::try_join!(exchange, bounded_read(stderr, OUTPUT_BYTES), child.exited())?;
+            Ok::<_, anyhow::Error>(committed)
+        })
+        .await;
+        let receipt = child.stop_and_reap_probe().await?;
+        let committed = outcome.context("Git ref transaction timed out")??;
+        ensure!(
+            receipt.status.success() && receipt.group_error.is_none(),
+            "Git ref transaction cleanup unconfirmed"
+        );
+        committed
+    }
+
     pub(crate) async fn is_ancestor(&self, ancestor: &str, descendant: &str) -> Result<bool> {
         reject_grafts(&self.common_dir().await?)?;
         let (_, status, _) = self
@@ -430,6 +518,17 @@ impl PipelineGit {
             _ => anyhow::bail!("Git ancestry check failed"),
         }
     }
+}
+
+fn check_goal_ref_input(name: &str, oid: &str) -> Result<()> {
+    let id = name.strip_prefix("refs/heads/rrx/goal/");
+    ensure!(
+        id.and_then(|id| uuid::Uuid::parse_str(id).ok())
+            .is_some_and(|id| name == format!("refs/heads/rrx/goal/{id}"))
+            && crate::execution::valid_oid(oid),
+        "invalid Goal ref transaction input"
+    );
+    Ok(())
 }
 
 fn reject_grafts(common: &Path) -> Result<()> {

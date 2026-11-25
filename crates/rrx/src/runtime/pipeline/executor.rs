@@ -377,13 +377,15 @@ impl Runtime {
                             .any(|field| field == format!("branch {goal_ref}").as_bytes()),
                         "Goal branch checked out"
                     );
-                    git.run(&[
-                        "update-ref",
-                        "--no-deref",
+                    git.update_goal_ref(
                         &goal_ref,
-                        &create.new_commit,
                         &create.old_commit,
-                    ])
+                        &create.new_commit,
+                        || async {
+                            git.verify_project_repository(&project).await?;
+                            Ok(true)
+                        },
+                    )
                     .await?;
                     ensure!(
                         git.direct_branch_oid(&goal_ref).await?.as_deref()

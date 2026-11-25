@@ -337,8 +337,10 @@ release operation holds control admission while reading the Goal branch and
 its journal. Goal branch creation and release check the registered repository's
 source root, canonical Git common directory and base branch root commits.
 Release refuses a checked-out branch or a non-fast-forward change,
-rechecks recorded approval, and updates only the Goal ref with an explicit
-old OID. It settles from a fresh ref observation even when the update command
+prepares a Git ref transaction with an explicit old OID, then rechecks recorded
+approval and the direct ref before sending commit. Cancellation at the old OID
+verifies the ref under the same Git lock before aborting the journal.
+Release settles from a fresh ref observation even when the update command
 returns an error. A ref already at the new commit can be settled without
 another update. Automatic scheduling is separate.
 Verdict evidence carries its source result SHA-256, which the Store compares with the

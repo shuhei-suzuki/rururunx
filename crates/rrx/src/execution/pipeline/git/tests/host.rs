@@ -209,3 +209,53 @@ async fn b9_release_ref_observation() {
         assert!(f.git.direct_branch_oid("refs/heads/broken").await.is_err());
     }
 }
+
+/// An uncommitted writer fences cancellation while leaving the old ref visible.
+#[tokio::test]
+async fn b9_goal_ref_prepared_transaction() {
+    let f = Fixture::new().await;
+    let name = format!("refs/heads/rrx/goal/{}", uuid::Uuid::new_v4());
+    assert!(
+        f.git
+            .update_goal_ref(&name, &"0".repeat(f.base.len()), &f.base, || async {
+                Ok(true)
+            })
+            .await
+            .unwrap()
+    );
+    let tree = f.git.text(&["mktree"]).await.unwrap();
+    let new = f
+        .git
+        .invoke(
+            &["commit-tree", &tree, "-p", &f.base],
+            b"next\n",
+            None,
+            true,
+            4096,
+        )
+        .await
+        .unwrap();
+    let new = std::str::from_utf8(&new).unwrap().trim();
+    assert!(
+        !f.git
+            .update_goal_ref(&name, &f.base, new, || async {
+                assert_eq!(f.git.direct_branch_oid(&name).await?, Some(f.base.clone()));
+                assert!(f.git.verify_ref_before_abort(&name, &f.base).await.is_err());
+                Ok(false)
+            })
+            .await
+            .unwrap()
+    );
+    f.git.verify_ref_before_abort(&name, &f.base).await.unwrap();
+    assert!(
+        f.git
+            .update_goal_ref(&name, &f.base, new, || async { Ok(true) })
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        f.git.direct_branch_oid(&name).await.unwrap(),
+        Some(new.into())
+    );
+    assert!(f.git.verify_ref_before_abort(&name, &f.base).await.is_err());
+}
