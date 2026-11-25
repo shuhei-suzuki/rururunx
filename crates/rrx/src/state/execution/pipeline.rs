@@ -1127,7 +1127,7 @@ impl Store {
             );
             ensure!(first.kind == "prepare", "Task run must begin with prepare");
             ensure!(
-                history.prerequisites_complete(&goal, task),
+                history.prerequisites_complete(task),
                 "pipeline hard prerequisite incomplete"
             );
             let base = create

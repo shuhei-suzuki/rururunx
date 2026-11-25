@@ -1,6 +1,6 @@
 //! Read-only claim selection. The writer rechecks claim authority in its transaction.
 use super::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 const CLAIM_PAGE_SIZE: usize = 32;
 
@@ -41,6 +41,7 @@ pub(super) fn project_occupied(c: &Connection, project: ProjectId) -> Result<boo
 
 pub(super) struct ClaimHistory {
     tasks: BTreeMap<TaskId, bool>,
+    blocked_tasks: BTreeSet<TaskId>,
     creation: Option<(String, String)>,
     last_release: Option<String>,
 }
@@ -59,6 +60,13 @@ impl ClaimHistory {
         while let Some(row) = rows.next()? {
             tasks.insert(row.get::<_, String>(0)?.parse()?, row.get(1)?);
         }
+        let blocked_tasks = goal
+            .dag
+            .edges
+            .iter()
+            .filter(|edge| edge.hard && tasks.get(&edge.prerequisite) != Some(&true))
+            .map(|edge| edge.dependent)
+            .collect();
         let creation = c
             .query_row(
                 "SELECT state,new_commit FROM pipeline_ref_journal
@@ -78,17 +86,14 @@ impl ClaimHistory {
         ).optional()?;
         Ok(Self {
             tasks,
+            blocked_tasks,
             creation,
             last_release,
         })
     }
 
-    pub(super) fn prerequisites_complete(&self, goal: &Goal, task: TaskId) -> bool {
-        goal.dag
-            .edges
-            .iter()
-            .filter(|edge| edge.hard && edge.dependent == task)
-            .all(|edge| self.tasks.get(&edge.prerequisite) == Some(&true))
+    pub(super) fn prerequisites_complete(&self, task: TaskId) -> bool {
+        !self.blocked_tasks.contains(&task)
     }
 
     pub(super) fn all_tasks_complete(&self, goal: &Goal) -> bool {
@@ -117,10 +122,12 @@ impl ClaimHistory {
         if self.has_creation() && self.goal_head().is_none() {
             return Ok(None);
         }
-        if let Some(task) =
-            goal.dag.nodes.iter().copied().find(|task| {
-                !self.tasks.contains_key(task) && self.prerequisites_complete(goal, *task)
-            })
+        if let Some(task) = goal
+            .dag
+            .nodes
+            .iter()
+            .copied()
+            .find(|task| !self.tasks.contains_key(task) && self.prerequisites_complete(*task))
         {
             return Ok(Some(PipelineClaimTarget::Task {
                 task,
