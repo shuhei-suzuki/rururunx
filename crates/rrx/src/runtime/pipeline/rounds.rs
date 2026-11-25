@@ -34,12 +34,17 @@ impl Runtime {
 
     /// Begin the re-test using the existing admitted test producer after an rrx commit.
     pub async fn plan_pipeline_round_test(&self, cursor: PipelineCursor) -> Result<bool> {
-        let Ok(_boundary) = self.control_admission.try_lock() else {
+        let Some(admission) = self.try_pipeline_admission()? else {
             return Ok(false);
         };
-        if !self.round_ready()? {
-            return Ok(false);
-        }
+        self.plan_pipeline_round_test_admitted(&admission, cursor)
+    }
+
+    pub(super) fn plan_pipeline_round_test_admitted(
+        &self,
+        _admission: &PipelineAdmission,
+        cursor: PipelineCursor,
+    ) -> Result<bool> {
         let ctx = match self.round_context(&cursor) {
             // The Store held the planned re-test; nothing runs (§7.2).
             Err(error) if store_hold_reason(&error).is_some() => {
@@ -64,14 +69,20 @@ impl Runtime {
     /// Apply the ordered table to stored decoded observations; no LLM chooses the next kind.
     pub async fn decide_pipeline_round(
         &self,
-        mut cursor: PipelineCursor,
+        cursor: PipelineCursor,
     ) -> Result<Option<RoundDecision>> {
-        let Ok(_boundary) = self.control_admission.try_lock() else {
+        let Some(admission) = self.try_pipeline_admission()? else {
             return Ok(None);
         };
-        if !self.round_ready()? {
-            return Ok(None);
-        }
+        self.decide_pipeline_round_admitted(&admission, cursor)
+            .await
+    }
+
+    pub(super) async fn decide_pipeline_round_admitted(
+        &self,
+        _admission: &PipelineAdmission,
+        mut cursor: PipelineCursor,
+    ) -> Result<Option<RoundDecision>> {
         let mut ctx = match self.round_context(&cursor) {
             Err(error) if store_hold_reason(&error).is_some() => {
                 self.wake.notify_one();
@@ -303,12 +314,18 @@ impl Runtime {
 
     /// Accept only strict labels and source-matching evidence, keeping exited until decision.
     pub async fn adopt_pipeline_confirm(&self, cursor: PipelineCursor) -> Result<bool> {
-        let Ok(_boundary) = self.control_admission.try_lock() else {
+        let Some(admission) = self.try_pipeline_admission()? else {
             return Ok(false);
         };
-        if !self.round_ready()? {
-            return Ok(false);
-        }
+        self.adopt_pipeline_confirm_admitted(&admission, cursor)
+            .await
+    }
+
+    pub(super) async fn adopt_pipeline_confirm_admitted(
+        &self,
+        _admission: &PipelineAdmission,
+        cursor: PipelineCursor,
+    ) -> Result<bool> {
         let ctx = match self.round_context(&cursor) {
             Err(error) if store_hold_reason(&error).is_some() => {
                 self.wake.notify_one();

@@ -7,18 +7,20 @@ use serde_json::json;
 
 impl Runtime {
     /// Start or reconcile one release. Returns true once the Task run is completed.
-    pub async fn release_pipeline_task(&self, mut cursor: PipelineCursor) -> Result<bool> {
-        ensure!(
-            self.config.execution.mode == ExecutionMode::CliPipeline,
-            "ExecutionModeMismatch"
-        );
-        let Ok(_boundary) = self.control_admission.try_lock() else {
+    pub async fn release_pipeline_task(&self, cursor: PipelineCursor) -> Result<bool> {
+        self.require_pipeline_mode()?;
+        let Some(admission) = self.try_pipeline_admission()? else {
             return Ok(false);
         };
-        if !self.service_running() || self.stopping.load(Ordering::SeqCst) {
-            return Ok(false);
-        }
+        self.release_pipeline_task_admitted(&admission, cursor)
+            .await
+    }
 
+    pub(super) async fn release_pipeline_task_admitted(
+        &self,
+        _admission: &PipelineAdmission,
+        mut cursor: PipelineCursor,
+    ) -> Result<bool> {
         let context = self
             .owner
             .store

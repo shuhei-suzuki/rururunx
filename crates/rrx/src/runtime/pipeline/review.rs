@@ -150,12 +150,18 @@ impl Runtime {
     /// Reviews exist only in Task rounds, so the step stays exited until the round decision
     /// atomically adopts or holds it.
     pub async fn adopt_pipeline_round_review(&self, cursor: PipelineCursor) -> Result<bool> {
-        let Ok(_boundary) = self.control_admission.try_lock() else {
+        let Some(admission) = self.try_pipeline_admission()? else {
             return Ok(false);
         };
-        if !self.reviewer_ready()? {
-            return Ok(false);
-        }
+        self.adopt_pipeline_round_review_admitted(&admission, cursor)
+            .await
+    }
+
+    pub(super) async fn adopt_pipeline_round_review_admitted(
+        &self,
+        _admission: &PipelineAdmission,
+        cursor: PipelineCursor,
+    ) -> Result<bool> {
         let (run, step) = self.review_snapshot(&cursor)?;
         ensure!(
             step.kind == "review" && step.state == "exited",

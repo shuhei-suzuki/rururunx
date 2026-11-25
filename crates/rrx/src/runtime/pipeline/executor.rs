@@ -4,25 +4,14 @@ use crate::execution::pipeline::{
     AdoptionChecker, LaunchResult, PipelineGit, SecretHit, StepInput, TaskWorkspace, adoption,
 };
 use crate::{
-    config::ExecutionMode,
     runtime::Runtime,
     state::pipeline::{PipelineCursor, PipelineLaunch, PipelineRun, PipelineStep},
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::json;
-use std::{
-    path::{Path, PathBuf},
-    sync::atomic::Ordering,
-};
+use std::path::{Path, PathBuf};
 
 impl Runtime {
-    fn executor_ready(&self) -> Result<bool> {
-        ensure!(
-            self.config.execution.mode == ExecutionMode::CliPipeline,
-            "ExecutionModeMismatch"
-        );
-        Ok(self.service_running() && !self.stopping.load(Ordering::SeqCst))
-    }
     fn executor_snapshot(&self, cursor: &PipelineCursor) -> Result<(PipelineRun, PipelineStep)> {
         self.owner
             .store
@@ -110,13 +99,19 @@ impl Runtime {
     }
 
     /// Records SHA/tree before ref-CAS; resumed committed steps use only that recorded identity.
-    pub async fn adopt_pipeline_executor(&self, mut cursor: PipelineCursor) -> Result<bool> {
-        let Ok(_boundary) = self.control_admission.try_lock() else {
+    pub async fn adopt_pipeline_executor(&self, cursor: PipelineCursor) -> Result<bool> {
+        let Some(admission) = self.try_pipeline_admission()? else {
             return Ok(false);
         };
-        if !self.executor_ready()? {
-            return Ok(false);
-        }
+        self.adopt_pipeline_executor_admitted(&admission, cursor)
+            .await
+    }
+
+    pub(super) async fn adopt_pipeline_executor_admitted(
+        &self,
+        _admission: &PipelineAdmission,
+        mut cursor: PipelineCursor,
+    ) -> Result<bool> {
         let (run, mut step) = self.executor_snapshot(&cursor)?;
         ensure!(
             matches!(step.kind.as_str(), "implement" | "fix")
@@ -242,12 +237,18 @@ impl Runtime {
 
     /// Resets only the bound worktree after certified death, then verifies the saved controls.
     pub async fn initialize_pipeline_executor(&self, cursor: &PipelineCursor) -> Result<bool> {
-        let Ok(_boundary) = self.control_admission.try_lock() else {
+        let Some(admission) = self.try_pipeline_admission()? else {
             return Ok(false);
         };
-        if !self.executor_ready()? {
-            return Ok(false);
-        }
+        self.initialize_pipeline_executor_admitted(&admission, cursor)
+            .await
+    }
+
+    pub(super) async fn initialize_pipeline_executor_admitted(
+        &self,
+        _admission: &PipelineAdmission,
+        cursor: &PipelineCursor,
+    ) -> Result<bool> {
         let context = self
             .owner
             .store
@@ -266,13 +267,19 @@ impl Runtime {
     }
 
     /// Materializes a new prepare once; recovery accepts complete state and holds partial state.
-    pub async fn prepare_pipeline_task(&self, mut cursor: PipelineCursor) -> Result<bool> {
-        let Ok(_boundary) = self.control_admission.try_lock() else {
+    pub async fn prepare_pipeline_task(&self, cursor: PipelineCursor) -> Result<bool> {
+        let Some(admission) = self.try_pipeline_admission()? else {
             return Ok(false);
         };
-        if !self.executor_ready()? {
-            return Ok(false);
-        }
+        self.prepare_pipeline_task_admitted(&admission, cursor)
+            .await
+    }
+
+    pub(super) async fn prepare_pipeline_task_admitted(
+        &self,
+        _admission: &PipelineAdmission,
+        mut cursor: PipelineCursor,
+    ) -> Result<bool> {
         let (run, step) = self.executor_snapshot(&cursor)?;
         ensure!(
             step.kind == "prepare" && matches!(step.state.as_str(), "planned" | "running"),

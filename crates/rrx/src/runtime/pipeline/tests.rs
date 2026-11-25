@@ -89,16 +89,20 @@ impl Runtime {
     }
 
     async fn adopt_test_result(&self, cursor: PipelineCursor, defer: bool) -> Result<bool> {
-        ensure!(
-            self.config.execution.mode == ExecutionMode::CliPipeline,
-            "ExecutionModeMismatch"
-        );
-        let Ok(_boundary) = self.control_admission.try_lock() else {
+        self.require_pipeline_mode()?;
+        let Some(admission) = self.try_pipeline_admission()? else {
             return Ok(false);
         };
-        if !self.service_running() || self.stopping.load(Ordering::SeqCst) {
-            return Ok(false);
-        }
+        self.adopt_test_result_admitted(&admission, cursor, defer)
+            .await
+    }
+
+    pub(super) async fn adopt_test_result_admitted(
+        &self,
+        _admission: &PipelineAdmission,
+        cursor: PipelineCursor,
+        defer: bool,
+    ) -> Result<bool> {
         let profile = self
             .owner
             .store
