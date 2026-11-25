@@ -814,8 +814,9 @@ async fn b10_recovery_control_scope_and_replay() {
     let (_owner_dir, f) = fixture_with_modeled_qualification(None).await;
     let id = f.claim();
     f.process_step(&id, "implement");
+    let cursor = f.cursor(&id);
     f.store()
-        .pipeline_hold(&f.owner, &f.cursor(&id), "workspace stopped", None)
+        .pipeline_hold(&f.owner, &cursor, "workspace stopped", None)
         .unwrap();
     let runtime = Arc::new(Runtime::new(f.owner.clone(), f.config.clone()).unwrap());
     runtime.start_pipeline_fixture().await.unwrap();
@@ -898,8 +899,9 @@ async fn b10_recovery_control_retries_prepare() {
 
     let (_owner_dir, f) = fixture_with_modeled_qualification(None).await;
     let (f, runtime, id) = super::b5::prepare_fixture_from(f, false).await;
+    let cursor = f.cursor(&id);
     f.store()
-        .pipeline_hold(&f.owner, &f.cursor(&id), "prepare interrupted", None)
+        .pipeline_hold(&f.owner, &cursor, "prepare interrupted", None)
         .unwrap();
     let before = f.store().pipeline_goal_view(f.goal).unwrap();
     let request = ControlRequest {
