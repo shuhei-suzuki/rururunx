@@ -1231,3 +1231,47 @@ The same prerequisite prevented starting the second reviewer. Both reviews
 are pending. Actual child-process E2E through the new loop, startup and
 operator recovery, automatic retry, status availability and full local CI
 also remain open.
+
+### Startup takeover and automatic retry
+
+`8cfae065` reconciles old ownership before the qualified daemon begins
+dispatching. It transfers current run tails, open journals and provider waits
+to the new epoch. A launching attempt becomes unknown, and a running process
+without a retained monitor is held using the recorded launch, birth and
+cookie observation. A matching orphan retains a PID observation and its
+process slot. Startup can resume reconciliation after a partial initialization
+without incrementing versions on rows already fenced in the same epoch.
+On takeover, an unknown probe returns to waiting with backoff.
+
+`026f19c5` schedules a new attempt from a certified interruption or limit.
+Executor and Fix retries initialize the verified Task workspace. Reviewer
+and Confirmer retries rebuild from the pinned diff. Prior attempt evidence
+stays intact. A failed verification produces a held successor, and the
+provider wait remains authoritative when a planned Agent can launch.
+
+The clean `026f19c5` direct library build, using the unchanged locked dependency
+archives, passed all 13 selected tests:
+
+```sh
+python3 -I .rrx/mvp/run-rrx-lib-with-cached-deps.py \
+  b9_retry_ b9_startup_ b9_tick_ b9_claim_ b9_fix_preflight_waits_for_admission \
+  f_k2f_reviewer_late_scope_holds_before_intent goal_check_successor_is_atomic \
+  b9_goal_status_reports_pipeline_hold --test-threads=1
+```
+
+Locked offline workspace Clippy with `--all-targets -- -D warnings`, formatting
+and diff checks passed. See `026f19c5-recovery-rustc.log` and
+`026f19c5-recovery-clippy.log` in `.rrx/mvp/test-results/`.
+
+The first pair of isolated mutation builds failed at linkage. Serial builds
+with one codegen unit reached both expected assertions. Removing startup
+reconciliation left the old-epoch launch in place. Removing the provider
+wait predicate selected a planned retry too early. The logs are
+`026f19c5-startup-mutation-serial.log` and
+`026f19c5-provider-wait-mutation-serial.log`. Mutation source files and binaries
+were removed. The managed session could not remove four empty directory trees
+under `.rrx/mvp/` with suffixes `KahXXE`, `aR2mGC`, `GEcQ9m` and `dbriHK`.
+
+The B10 CLI recovery command and lifecycle resume/cancel settlement still
+need daemon wiring. Native multi-Task acceptance, independent review and
+full local CI remain pending.
