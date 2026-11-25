@@ -1007,6 +1007,66 @@ async fn b9_tick_advances_prepared_task() {
     runtime.shutdown().await.unwrap();
 }
 
+/// Cancellation abandons unstarted work and holds an attempt with uncertain custody.
+#[tokio::test]
+async fn b9_tick_settles_cancelled_run() {
+    use crate::runtime::control::GoalControl;
+    use std::time::Duration;
+
+    for unknown in [false, true] {
+        let (_owner_dir, f) = fixture_with_modeled_qualification(None).await;
+        let id = f.claim();
+        if unknown {
+            f.unknown(&id);
+        }
+        let runtime = Arc::new(Runtime::new(f.owner.clone(), f.config.clone()).unwrap());
+        let (stream, _peer) = tokio::net::UnixStream::pair().unwrap();
+        let version = f.store().goal(f.goal).unwrap().unwrap().version;
+        let request = ControlRequest {
+            request_id: Uuid::new_v4(),
+            action: ControlAction::SetGoalLifecycle {
+                target: GoalControl::Cancel,
+                project: f.project,
+                goal: f.goal,
+                expected_goal: version,
+                reason: "cancel pipeline work".into(),
+            },
+            ..f.accepted.clone()
+        };
+        runtime.handle_control(&stream, request).await.unwrap();
+        runtime.start_qualified_service().await.unwrap();
+        let view = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let view = f.store().pipeline_goal_view(f.goal).unwrap();
+                let run = &view.runs[0];
+                if run.state == "abandoned" || run.body["held"]["reason"] == "cancel_pending" {
+                    break view;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("daemon sweep must settle a cancelled run");
+        if unknown {
+            assert_eq!(view.runs[0].state, "held");
+            assert_eq!(view.steps.last().unwrap().state, "unknown");
+            assert!(process_slot_occupied(&f.store().connection).unwrap());
+        } else {
+            assert_eq!(view.runs[0].state, "abandoned");
+            assert_eq!(view.steps[0].state, "abandoned");
+            assert_eq!(view.journals[0].state, "aborted");
+            assert!(!schedule::project_occupied(&f.store().connection, f.project).unwrap());
+        }
+        assert!(
+            f.store()
+                .pipeline_next_step(&f.owner, None)
+                .unwrap()
+                .is_none()
+        );
+        runtime.shutdown().await.unwrap();
+    }
+}
+
 /// The first Executor prompt is bound to the Task and a lost scope is held before launch.
 #[tokio::test]
 async fn b9_tick_implementation_input_uses_admitted_scope() {

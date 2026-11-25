@@ -1,10 +1,10 @@
 //! Select and execute at most one persisted change per pipeline sweep.
 use super::{PipelineAdmission, Runtime};
 use crate::{
-    domain::GoalId,
-    execution::pipeline::{LaunchResult, StepCustody},
+    domain::{GoalId, GoalState},
+    execution::pipeline::{LaunchResult, PipelineGit, StepCustody},
     runtime::stop::{ShutdownPending, ShutdownSite},
-    state::pipeline::schedule::PipelineSelectedStep,
+    state::pipeline::{PipelineCursor, schedule::PipelineSelectedStep},
 };
 use anyhow::{Result, bail};
 use std::time::Duration;
@@ -58,9 +58,42 @@ impl Runtime {
         let PipelineSelectedStep {
             cursor,
             goal,
+            goal_state,
             run_kind,
             step,
         } = selected;
+        if goal_state == GoalState::Cancelled {
+            if let Some(retained) = self
+                .pipeline_custody
+                .lock()
+                .await
+                .as_ref()
+                .filter(|step| step.goal == goal)
+            {
+                retained.custody.request_stop();
+                return Ok(());
+            }
+            if step.state == "running" {
+                match step.kind.as_str() {
+                    "release" => {
+                        self.release_pipeline_task_admitted(&admission, cursor)
+                            .await?;
+                        return Ok(());
+                    }
+                    "prepare" if self.settle_cancelled_creation(&cursor).await? => {
+                        return Ok(());
+                    }
+                    _ => {}
+                }
+            }
+            self.owner
+                .store
+                .lock()
+                .map_err(|_| anyhow::anyhow!("state poisoned"))?
+                .pipeline_cancel_run(&self.owner, &cursor, None)?;
+            self.wake.notify_one();
+            return Ok(());
+        }
         match (step.state.as_str(), step.kind.as_str()) {
             ("interrupted" | "limited", _) => {
                 self.retry_pipeline_step_admitted(&admission, cursor)
@@ -149,6 +182,39 @@ impl Runtime {
             _ => bail!("pipeline step action invalid"),
         }
         Ok(())
+    }
+
+    /// Observe a prepare that might already have created the Goal ref.
+    async fn settle_cancelled_creation(&self, cursor: &PipelineCursor) -> Result<bool> {
+        let context = self
+            .owner
+            .store
+            .lock()
+            .map_err(|_| anyhow::anyhow!("state poisoned"))?
+            .pipeline_cancelled_creation(&self.owner, cursor)?;
+        let Some((project, journal)) = context else {
+            return Ok(false);
+        };
+        let git = PipelineGit::for_project(&project).await?;
+        git.require_direct_ref(&journal.ref_name).await?;
+        let observed = git.direct_branch_oid(&journal.ref_name).await?;
+        if observed.is_none() {
+            git.verify_ref_before_abort(&journal.ref_name, &journal.old_commit)
+                .await?;
+        }
+        self.owner
+            .store
+            .lock()
+            .map_err(|_| anyhow::anyhow!("state poisoned"))?
+            .pipeline_release_settle(
+                &self.owner,
+                cursor,
+                &journal.id,
+                journal.version,
+                observed.as_deref().unwrap_or(&journal.old_commit),
+            )?;
+        self.wake.notify_one();
+        Ok(true)
     }
 
     async fn reap_pipeline_custody(&self) -> Result<()> {

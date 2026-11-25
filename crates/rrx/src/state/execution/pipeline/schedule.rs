@@ -34,6 +34,7 @@ pub struct PipelineClaimPage {
 pub(crate) struct PipelineSelectedStep {
     pub cursor: PipelineCursor,
     pub goal: GoalId,
+    pub goal_state: GoalState,
     pub run_kind: String,
     pub step: PipelineStep,
 }
@@ -182,15 +183,18 @@ impl Store {
              JOIN goals g ON g.id=r.goal_id AND g.project_id=r.project_id
              JOIN projects p ON p.id=r.project_id
              JOIN pipeline_steps s ON s.rowid=(SELECT tail.rowid FROM pipeline_steps tail WHERE tail.run_id=r.id ORDER BY tail.seq DESC,tail.attempt DESC LIMIT 1)
-             WHERE r.owner_epoch=?1 AND s.owner_epoch=?1 AND r.state='running'
-               AND json_extract(g.body,'$.state')='RUNNING' AND (?2 IS NULL OR r.id>?2)
-               AND json_extract(p.body,'$.state')='REGISTERED'
-               AND json_extract(p.body,'$.max_tasks')=?5
-               AND (s.state IN ('exited','committed')
-                 OR (s.state IN ('interrupted','limited') AND s.kind<>'release')
-                 OR (s.state='adopted' AND s.kind IN ('prepare','implement','fix'))
-                 OR (s.state IN ('planned','running') AND s.kind IN ('prepare','release'))
-                 OR (s.state='planned' AND ?3 AND (s.kind='test' OR ?4)))
+             WHERE r.owner_epoch=?1 AND s.owner_epoch=?1 AND (?2 IS NULL OR r.id>?2)
+               AND ((json_extract(g.body,'$.state')='RUNNING' AND r.state='running'
+                 AND json_extract(p.body,'$.state')='REGISTERED'
+                 AND json_extract(p.body,'$.max_tasks')=?5
+                 AND (s.state IN ('exited','committed')
+                   OR (s.state IN ('interrupted','limited') AND s.kind<>'release')
+                   OR (s.state='adopted' AND s.kind IN ('prepare','implement','fix'))
+                   OR (s.state IN ('planned','running') AND s.kind IN ('prepare','release'))
+                   OR (s.state='planned' AND ?3 AND (s.kind='test' OR ?4))))
+               OR (json_extract(g.body,'$.state')='CANCELLED'
+                 AND (r.state='running' OR (r.state='held'
+                   AND json_extract(r.body,'$.held.reason') IS NOT 'cancel_pending'))))
              ORDER BY r.id LIMIT 1",
             params![owner.epoch, after, process_free, agent_available, crate::config::MVP_PROJECT_TASKS],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
@@ -198,7 +202,11 @@ impl Store {
         let selected = if let Some((id, seq, attempt)) = row {
             let run = read_run(&tx, &id)?;
             let step = read_step(&tx, &id, seq, attempt)?;
-            pipeline_goal(&tx, &run, true)?;
+            let goal = pipeline_goal(&tx, &run, false)?;
+            ensure!(
+                matches!(goal.state, GoalState::Running | GoalState::Cancelled),
+                "pipeline sweep Goal state changed"
+            );
             Some(PipelineSelectedStep {
                 cursor: PipelineCursor {
                     run_id: id,
@@ -209,6 +217,7 @@ impl Store {
                     wait_version: wait.map(|w| w.version),
                 },
                 goal: run.goal_id,
+                goal_state: goal.state,
                 run_kind: run.kind,
                 step,
             })

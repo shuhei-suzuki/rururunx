@@ -1409,6 +1409,42 @@ fn pending_release_journal(
 }
 
 impl Store {
+    pub(crate) fn pipeline_cancelled_creation(
+        &self,
+        owner: &RuntimeOwner,
+        cursor: &PipelineCursor,
+    ) -> Result<Option<(Project, PipelineJournal)>> {
+        let tx = self.connection.unchecked_transaction()?;
+        pipeline_owner_current(&tx, owner)?;
+        let (run, step) = cursor_rows(&tx, owner, cursor, false)?;
+        require_last_step(&tx, &step)?;
+        ensure!(
+            pipeline_goal(&tx, &run, false)?.state == GoalState::Cancelled,
+            "Goal creation settlement requires Cancelled Goal"
+        );
+        let journal = tx.query_row(
+            &format!("SELECT {JOURNAL_COLUMNS} FROM pipeline_ref_journal
+                      WHERE goal_id=?1 AND project_id=?2 AND kind='goal_create' AND state IN ('pending','held')"),
+            params![run.goal_id.to_string(), run.project_id.to_string()],
+            journal_row,
+        ).optional()?;
+        let Some(journal) = journal else {
+            return Ok(None);
+        };
+        ensure!(
+            journal.owner_epoch == owner.epoch
+                && journal.ref_name == format!("refs/heads/rrx/goal/{}", run.goal_id)
+                && journal.new_commit == run.base_commit
+                && journal.old_commit == "0".repeat(journal.new_commit.len())
+                && journal_step_matches(&journal, &run, &step),
+            "cancelled Goal creation journal changed"
+        );
+        let project: Project = read_tx(&tx, "projects", &run.project_id.to_string())?
+            .context("creation Project missing")?;
+        tx.commit()?;
+        Ok(Some((project, journal)))
+    }
+
     pub(crate) fn pipeline_release_context(
         &mut self,
         owner: &RuntimeOwner,
@@ -1650,6 +1686,7 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         pipeline_owner_current(&tx, owner)?;
         let (mut run, mut step) = cursor_rows(&tx, owner, cursor, false)?;
+        require_last_step(&tx, &step)?;
         let goal = pipeline_goal(&tx, &run, false)?;
         ensure!(
             goal.state == GoalState::Cancelled && matches!(run.state.as_str(), "running" | "held"),
