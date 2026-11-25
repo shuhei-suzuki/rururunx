@@ -5,8 +5,8 @@ use super::recorded::{self, GOAL_TASK_PAGE_BYTES};
 use crate::runtime::{
     control::{
         ControlAction, ControlRequest, ControlResponse, CriterionEvaluation, GoalReadView,
-        HumanIngress, PipelineGoalStatus, PipelineServiceState, RecordedGoalTaskPage,
-        RunnableAdmission, UnavailableReason,
+        HumanIngress, PipelineGoalStatus, PipelinePrPlanRefusal, PipelinePrPlanRequest,
+        PipelineServiceState, RecordedGoalTaskPage, RunnableAdmission, UnavailableReason,
     },
     goal::{CriterionEvaluator, ValidatedGoalPlan},
 };
@@ -376,6 +376,47 @@ fn observed_task_state(
 }
 
 impl Store {
+    pub(crate) fn pipeline_pr_source(
+        &self,
+        ingress: &HumanIngress,
+        query: &PipelinePrPlanRequest,
+    ) -> Result<(
+        Project,
+        crate::state::pipeline::publication::PublicationEvidence,
+    )> {
+        use PipelinePrPlanRefusal::*;
+        let issue_url = query.issue_url().map_err(|_| InvalidRequest)?;
+        let tx = self.connection.unchecked_transaction()?;
+        owner_current(&tx, ingress)?;
+        let project: Project =
+            read_tx(&tx, "projects", &query.project.to_string())?.ok_or(SnapshotChanged)?;
+        ensure!(
+            project.id == query.project
+                && project.version == query.expected_project
+                && project.state == ProjectState::Registered,
+            SnapshotChanged
+        );
+        let goal =
+            current_goal(&tx, query.project, query.goal).map_err(|_| GoalEvidenceUnavailable)?;
+        ensure!(goal.version == query.expected_goal, SnapshotChanged);
+        ensure!(
+            goal.source_refs
+                .iter()
+                .any(|source| source.eq_ignore_ascii_case(&issue_url)),
+            IssueNotLinked
+        );
+        scoped_tasks(&tx, &goal).map_err(|_| GoalEvidenceUnavailable)?;
+        let evidence = crate::state::pipeline::publication::publication_evidence(
+            &tx,
+            &goal,
+            ingress.identity().1,
+        )
+        .map_err(|_| GoalEvidenceUnavailable)?;
+        ensure!(evidence.completion.head == query.expected_head, HeadChanged);
+        tx.commit()?;
+        Ok((project, evidence))
+    }
+
     pub(crate) fn runtime_goal_facts(
         &self,
         ingress: &HumanIngress,

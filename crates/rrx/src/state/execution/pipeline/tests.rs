@@ -988,6 +988,11 @@ async fn release_intent_requires_round_approval() {
 #[cfg(target_os = "macos")]
 fn goal_check_run(f: &Fixture) -> PipelineRun {
     complete_task(f);
+    goal_check_run_at(f, "a".repeat(40))
+}
+
+#[cfg(target_os = "macos")]
+fn goal_check_run_at(f: &Fixture, head: String) -> PipelineRun {
     PipelineRun {
         id: Uuid::new_v4().to_string(),
         kind: "goal".into(),
@@ -998,8 +1003,8 @@ fn goal_check_run(f: &Fixture) -> PipelineRun {
         version: 0,
         state: "running".into(),
         round: 0,
-        base_commit: "a".repeat(40),
-        head_commit: "a".repeat(40),
+        base_commit: head.clone(),
+        head_commit: head,
         worktree: None,
         branch: None,
         body: json!({}),

@@ -838,6 +838,13 @@ Observation/audit metadata retain authority digests without copied Context Pack 
 Cleanup freezes the reserved class/phases, independent of later runtime policy capture.
 Project risk-mapping recommendations can strengthen but cannot weaken runtime mappings.
 
+For a completed CLI pipeline Goal, `rrx pipeline pr-plan` prepares a draft
+from the Issue bound at Goal acceptance and the head recorded by the applied
+Git journal. The daemon rechecks the Goal check run, Task release approvals,
+registered repository identity, origin URLs and observed refs. The draft
+uses scoped evidence and records GitHub checks as pending. Preparation has
+no external effects.
+
 Issue #14 must reconcile orphaned undispatched attempts, dropped futures/crashes,
 inactive-owner preparation errors, definitive-decision publication conflicts,
 marker Project/Goal-version conflicts (including Project/Goal metadata edits and

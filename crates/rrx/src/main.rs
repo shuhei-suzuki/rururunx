@@ -10,7 +10,10 @@ use rrx::{
     domain::{GoalId, ProjectId, SessionId, TaskId},
     project::{AddProject, default_state_path},
     runtime::{
-        control::{ControlAction, ControlResponse, GoalControl, PipelineRecoveryAction},
+        control::{
+            ControlAction, ControlResponse, GoalControl, PipelinePrPlanRequest,
+            PipelineRecoveryAction,
+        },
         goal::GoalPlan,
     },
     state::pipeline::PipelineCursor,
@@ -221,6 +224,8 @@ struct GoalLifecycle {
 
 #[derive(Subcommand)]
 enum PipelineCommand {
+    /// Prepare a PR from a completed Goal and its verified local Git head.
+    PrPlan(PipelinePrPlanArgs),
     /// Abandon the observed attempt and either retry or settle the run.
     Recover {
         run_id: String,
@@ -246,6 +251,24 @@ enum PipelineCommand {
         #[arg(long)]
         request_id: Option<uuid::Uuid>,
     },
+}
+
+#[derive(Args)]
+struct PipelinePrPlanArgs {
+    goal: GoalId,
+    #[arg(long)]
+    project: String,
+    /// Exact GitHub owner/repository for the Issue and both origin URLs.
+    #[arg(long)]
+    repo: String,
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    issue: u64,
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    expected_goal_version: u64,
+    #[arg(long)]
+    expected_head: String,
+    #[arg(long)]
+    json: bool,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -341,6 +364,9 @@ fn print_decision(response: ControlResponse, json: bool) -> Result<()> {
 }
 
 async fn pipeline_control(state: &Path, command: PipelineCommand) -> Result<ExitCode> {
+    if let PipelineCommand::PrPlan(args) = command {
+        return pipeline_pr_plan(state, args).await;
+    }
     let PipelineCommand::Recover {
         run_id,
         abandon_step,
@@ -352,7 +378,10 @@ async fn pipeline_control(state: &Path, command: PipelineCommand) -> Result<Exit
         then,
         reason,
         request_id,
-    } = command;
+    } = command
+    else {
+        unreachable!()
+    };
     ensure!(
         abandon_step && rrx::state::pipeline::valid_pipeline_run_id(&run_id),
         "recovery requires an exact attempt and --abandon-step"
@@ -408,6 +437,51 @@ async fn pipeline_control(state: &Path, command: PipelineCommand) -> Result<Exit
             );
         }
         _ => anyhow::bail!("Unexpected pipeline recovery response for request {request_id}"),
+    }
+}
+
+async fn pipeline_pr_plan(state: &Path, args: PipelinePrPlanArgs) -> Result<ExitCode> {
+    let (project, expected_project) = resolve_project(state, Some(args.project)).await?;
+    let query = PipelinePrPlanRequest {
+        project,
+        expected_project,
+        goal: args.goal,
+        expected_goal: args.expected_goal_version,
+        repository: args.repo,
+        issue: args.issue,
+        expected_head: args.expected_head,
+    };
+    let response = client::request(
+        state,
+        ControlAction::PipelinePrPlan {
+            query: query.clone(),
+        },
+    )
+    .await?;
+    match response {
+        ControlResponse::PipelinePrPlanned { plan }
+            if plan.source == query && plan.completion.head == query.expected_head =>
+        {
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&plan)?);
+            } else {
+                println!(
+                    "# {}\n\nRepository {}\nBase {:?} at `{}`\nHead {:?} at `{}`\n\n{}",
+                    plan.title,
+                    plan.source.repository,
+                    plan.base_branch,
+                    plan.base_commit,
+                    plan.head_branch,
+                    plan.completion.head,
+                    plan.body
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        ControlResponse::PipelinePrPlanRefused { reason } => {
+            anyhow::bail!("PR plan refused, {reason}")
+        }
+        _ => anyhow::bail!("unexpected PR plan response"),
     }
 }
 

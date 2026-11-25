@@ -7,8 +7,10 @@ use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, path::PathBuf, time::Duration};
 use tokio::net::UnixStream;
 use uuid::Uuid;
+mod publication;
 mod read;
 mod recorded;
+pub use publication::*;
 pub use read::*;
 pub use recorded::*;
 
@@ -44,6 +46,9 @@ pub enum PipelineRecoveryRefusal {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ControlAction {
+    PipelinePrPlan {
+        query: PipelinePrPlanRequest,
+    },
     PipelineRecover {
         cursor: crate::state::pipeline::PipelineCursor,
         then: PipelineRecoveryAction,
@@ -244,6 +249,12 @@ pub struct ControlRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "outcome", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ControlResponse {
+    PipelinePrPlanned {
+        plan: Box<PipelinePrPlan>,
+    },
+    PipelinePrPlanRefused {
+        reason: PipelinePrPlanRefusal,
+    },
     PipelineRecovered {
         receipt: crate::state::pipeline::PipelineRecoveryResponse,
     },
@@ -789,6 +800,9 @@ impl Runtime {
     ) -> Result<ControlResponse> {
         let ingress = HumanIngress::from_connection(self, accepted)?;
         ingress.check(&request)?;
+        if let ControlAction::PipelinePrPlan { query } = &request.action {
+            return Ok(self.prepare_pipeline_pr(&ingress, query).await);
+        }
         if let ControlAction::PipelineRecover {
             cursor,
             then,

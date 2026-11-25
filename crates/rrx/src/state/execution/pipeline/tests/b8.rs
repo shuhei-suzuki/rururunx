@@ -1171,6 +1171,96 @@ fn planned_release_at(f: &Fixture, approved: bool, head: String) -> (String, Pip
     (id, journal)
 }
 
+/// A publication plan only uses the Issue and verified head bound to the completed Goal.
+#[tokio::test]
+async fn pr_plan_checks_issue_versions_and_approved_completion() {
+    use crate::runtime::control::{PipelinePrPlanRefusal, PipelinePrPlanRequest};
+    let (_owner_dir, mut f) = fixture_with_modeled_qualification(None).await;
+    let mut request = f.accepted.clone();
+    request.request_id = Uuid::new_v4();
+    let ControlAction::CreateGoal { plan, .. } = &mut request.action else {
+        unreachable!()
+    };
+    plan.definition
+        .source_refs
+        .push("https://github.com/team/project/issues/17".into());
+    let validated = plan.clone().validate(&f.config).unwrap();
+    let ControlResponse::GoalAccepted { goal, .. } = f
+        .store()
+        .pipeline_accept_goal(&f.ingress, &request, &validated, &f.profile)
+        .unwrap()
+    else {
+        panic!("expected linked Goal")
+    };
+    let task = f.store().tasks(f.project, Some(goal)).unwrap()[0].id;
+    f.goal = goal;
+    f.task = task;
+
+    let project = f.store().project(f.project).unwrap().unwrap();
+    let mut query = PipelinePrPlanRequest {
+        project: f.project,
+        expected_project: project.version,
+        goal,
+        expected_goal: 1,
+        repository: "team/project".into(),
+        issue: 17,
+        expected_head: "b".repeat(40),
+    };
+    let refusal = |query: &PipelinePrPlanRequest| {
+        *f.store()
+            .pipeline_pr_source(&f.ingress, query)
+            .unwrap_err()
+            .downcast_ref::<PipelinePrPlanRefusal>()
+            .unwrap()
+    };
+    assert_eq!(
+        refusal(&query),
+        PipelinePrPlanRefusal::GoalEvidenceUnavailable
+    );
+
+    let (task_run, journal) = planned_release(&f, true);
+    let cursor = f.cursor(&task_run);
+    f.store()
+        .pipeline_release_begin(&f.owner, &cursor, &journal)
+        .unwrap();
+    let cursor = f.cursor(&task_run);
+    f.store()
+        .pipeline_release_settle(&f.owner, &cursor, &journal.id, 1, &journal.new_commit)
+        .unwrap();
+    let goal_run = goal_check_run_at(&f, journal.new_commit.clone());
+    let check = exit_goal_check(&f, claim_goal_check(&f, goal_run));
+    f.store()
+        .pipeline_complete_goal(&f.owner, &check, 1, "test")
+        .unwrap();
+
+    assert_eq!(refusal(&query), PipelinePrPlanRefusal::SnapshotChanged);
+    query.expected_goal = 2;
+    assert_eq!(
+        refusal(&PipelinePrPlanRequest {
+            issue: 18,
+            ..query.clone()
+        }),
+        PipelinePrPlanRefusal::IssueNotLinked
+    );
+    assert_eq!(
+        refusal(&PipelinePrPlanRequest {
+            expected_head: "c".repeat(40),
+            ..query.clone()
+        }),
+        PipelinePrPlanRefusal::HeadChanged
+    );
+    let store = f.store();
+    let before = store.connection.total_changes();
+    let (_, evidence) = store.pipeline_pr_source(&f.ingress, &query).unwrap();
+    assert_eq!(evidence.completion.head, query.expected_head);
+    assert_eq!(
+        evidence.tests_profile_sha256,
+        f.profile.tests_profile_digest
+    );
+    assert_eq!((evidence.tasks, evidence.goal_checks), (1, 1));
+    assert_eq!(store.connection.total_changes(), before);
+}
+
 /// A release intent records the adopted round decision and exact run head with its journal.
 #[tokio::test]
 async fn release_intent_records_pinned_round() {

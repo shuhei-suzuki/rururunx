@@ -7,6 +7,7 @@ mod bindings;
 use bindings::executor_scopes;
 pub(in crate::state) use bindings::{accept_bindings, validate_acceptance};
 mod implement;
+pub(crate) mod publication;
 pub(crate) mod retry;
 mod review;
 mod rounds;
@@ -1820,7 +1821,6 @@ impl Store {
         expected_goal: u64,
         last_command: &str,
     ) -> Result<()> {
-        use sha2::{Digest, Sha256};
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1856,14 +1856,7 @@ impl Store {
             step.seq as usize == profile.proposal.commands.len(),
             "pipeline Goal commands incomplete"
         );
-        let mut runs = Vec::new();
-        for task in &goal.dag.nodes {
-            let (id,head):(String,String)=tx.query_row("SELECT id,head_commit FROM pipeline_runs WHERE task_id=?1 AND goal_id=?2 AND project_id=?3 AND state='completed'",params![task.to_string(),goal.id.to_string(),goal.project_id.to_string()],|r|Ok((r.get(0)?,r.get(1)?)))?;
-            runs.push((id, head));
-        }
-        runs.push((run.id.clone(), run.head_commit.clone()));
-        runs.sort();
-        let runs_sha256 = format!("{:x}", Sha256::digest(serde_json::to_vec(&runs)?));
+        let (runs, runs_sha256) = completion_digest(&tx, &goal, &run)?;
         step.state = "adopted".into();
         step.body["adoption"] = json!({"command_id":last_command,"result":"pass"});
         write_step(&tx, owner, &step)?;
@@ -1897,6 +1890,26 @@ impl Store {
         tx.commit()?;
         Ok(())
     }
+}
+
+fn completion_digest(
+    tx: &Transaction<'_>,
+    goal: &Goal,
+    run: &PipelineRun,
+) -> Result<(Vec<(String, String)>, String)> {
+    let mut runs = Vec::with_capacity(goal.dag.nodes.len() + 1);
+    for task in &goal.dag.nodes {
+        let evidence = tx.query_row(
+            "SELECT id,head_commit FROM pipeline_runs WHERE task_id=?1 AND goal_id=?2 AND project_id=?3 AND state='completed'",
+            params![task.to_string(), goal.id.to_string(), goal.project_id.to_string()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        runs.push(evidence);
+    }
+    runs.push((run.id.clone(), run.head_commit.clone()));
+    runs.sort();
+    let digest = crate::execution::verification::hash(&serde_json::to_vec(&runs)?);
+    Ok((runs, digest))
 }
 
 fn admitted_profile(
@@ -1990,11 +2003,20 @@ fn goal_check_prefix_valid(
     if step.body["command_index"].as_u64() != Some(u64::from(step.seq) - 1) {
         return Ok(false);
     }
+    goal_check_adopted_prefix(tx, run, step.seq - 1, profile)
+}
+
+fn goal_check_adopted_prefix(
+    tx: &Transaction<'_>,
+    run: &PipelineRun,
+    count: u32,
+    profile: &crate::execution::verification::AdmittedProfile,
+) -> Result<bool> {
     let mut query = tx.prepare(&format!(
         "SELECT {STEP_COLUMNS} FROM pipeline_steps
          WHERE run_id=?1 AND state='adopted' ORDER BY seq,attempt LIMIT ?2"
     ))?;
-    let mut prior_steps = query.query(params![run.id, step.seq])?;
+    let mut prior_steps = query.query(params![run.id, u64::from(count) + 1])?;
     let mut expected_seq = 1;
     while let Some(row) = prior_steps.next()? {
         let prior = step_row(row)?;
@@ -2011,7 +2033,7 @@ fn goal_check_prefix_valid(
         }
         expected_seq += 1;
     }
-    Ok(expected_seq == step.seq)
+    Ok(expected_seq == count + 1)
 }
 
 /// A bounded but incomplete capture is a known failure only after timeout or overflow.
