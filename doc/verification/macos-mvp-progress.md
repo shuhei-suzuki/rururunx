@@ -1557,3 +1557,48 @@ The GitHub tests used synthetic responses. No live branch or PR was changed.
 Managed GitHub CLI access and the independent review process prerequisites
 remain unavailable here. Publishing the remote Goal branch and exercising
 the full flow on a macOS Pilot Project remain open.
+
+### Create-only publication of the Goal branch
+
+`f6db196c` adds `rrx pipeline pr-push`. The runtime verifies the
+approved SHA and new Git objects, checks the exact remote base, records the
+GitHub repository identity, and submits a create-only refspec from an
+isolated bare repository. A new observation binds the result to the
+recorded destination and head. The branch and draft dispatches must agree
+on their GitHub repository ID. Schema 16 adds the branch dispatch table
+and control protocol 12 exposes the command and its recorded state.
+
+`4a56ad76` reuses the existing Git object hash implementation after the
+initial build exposed the SHA-1 digest formatting mismatch. `6349c053`
+uses the project spawn-hygiene boundary for the isolated Git fixture.
+
+On clean `6349c053d1fb6e438c229ce5a0c365219b78aa37`, a direct library
+build against unchanged locked dependencies passed 31 tests:
+
+```sh
+python3 -I .rrx/mvp/run-rrx-lib-with-cached-deps.py pr_push_ pr_create_ \
+  pr_status_ pr_plan_ b2_upgrade_ b2_rollback_ read_index_tests \
+  cli::transport::tests --test-threads=1
+```
+
+Apple Git 2.54.0 created the exact ref in an isolated local remote and
+refused an attempted fast-forward of that ref while preserving its original
+head. The focused cohort also covered raw object verification, attempts
+with an uncertain outcome, destination agreement, schema 15 migration and
+rollback, and the PR approval, draft and check paths. The empty expected
+lease syntax is documented by [Git](https://git-scm.com/docs/git-push).
+
+Locked offline workspace Clippy with `--all-targets -- -D warnings`,
+format and diff checks passed. Logs are
+`6349c053-pr-push-{rustc,clippy}.log` in `.rrx/mvp/test-results/`.
+Removing the creation lease in an isolated archive allowed the
+fast-forward and made the regression test fail. Its files and binary were
+removed. The managed session retained empty directories under
+`.rrx/mvp/i114-rustc-mutation.8zd0w2tn`. See
+`6349c053-pr-push-lease-mutation.log`.
+
+The fixture exercised actual local Git. GitHub responses in the focused
+tests were synthetic. The authenticated HTTPS push, draft creation, and CI
+observation still need a macOS Pilot run against an authorized private test
+repository. Independent review and the Pilot and full MVP acceptance
+remain open.
