@@ -298,18 +298,11 @@ async fn registered(project: &PipelineGit, checkout: &Path) -> Result<PipelineGi
         "test gitfile changed"
     );
     ensure!(
-        co.text(&["rev-parse", "--path-format=absolute", "--git-common-dir"])
-            .await?
-            == project
-                .text(&["rev-parse", "--path-format=absolute", "--git-common-dir"])
-                .await?,
-        "test checkout common dir changed"
-    );
-    ensure!(
         co.text(&["rev-parse", "--show-toplevel"]).await?
             == checkout.to_str().context("checkout encoding")?,
         "test checkout root changed"
     );
+    co.verify_worktree_binding()?;
     Ok(co)
 }
 async fn clean(project: &PipelineGit, checkout: &Path, commit: &str) -> Result<()> {

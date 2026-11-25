@@ -125,23 +125,22 @@ impl PipelineGit {
             namespace.canonicalize()? == namespace && git_dir.parent() == Some(&namespace),
             "git_control_changed"
         );
-        ensure!(
-            read_git_link(&git_dir.join("gitdir"), "")? == marker,
-            "git_control_changed"
-        );
         git.directories = Some(GitDirectories {
             git: git_dir,
             common: directories.common.clone(),
         });
+        git.verify_worktree_binding()?;
         Ok(git)
     }
 
     pub(super) fn verify_worktree_binding(&self) -> Result<()> {
         if let Some(directories) = &self.directories {
             let marker = self.root.join(".git");
+            // The agent will use Git's on-disk routing, independently of our env.
             ensure!(
                 read_git_link(&marker, "gitdir: ")? == directories.git
-                    && read_git_link(&directories.git.join("gitdir"), "")? == marker,
+                    && read_git_link(&directories.git.join("gitdir"), "")? == marker
+                    && read_git_link(&directories.git.join("commondir"), "")? == directories.common,
                 "git_control_changed"
             );
         }

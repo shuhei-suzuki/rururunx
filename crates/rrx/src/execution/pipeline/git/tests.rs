@@ -1,5 +1,38 @@
 use super::*;
 
+/// Binding and revalidation reject a changed native common-directory link.
+#[test]
+fn b9_linked_worktree_rejects_foreign_commondir() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let source = root.join("project");
+    let common = source.join(".git");
+    let admin = common.join("worktrees/task");
+    let task = root.join("task");
+    let foreign = root.join("foreign");
+    for dir in [&admin, &task, &foreign] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    std::fs::write(task.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
+    std::fs::write(
+        admin.join("gitdir"),
+        format!("{}\n", task.join(".git").display()),
+    )
+    .unwrap();
+    let link = admin.join("commondir");
+    std::fs::write(&link, "../..\n").unwrap();
+    let mut source = PipelineGit::new(&source).unwrap();
+    source.directories = Some(GitDirectories {
+        git: common.clone(),
+        common,
+    });
+    let bound = source.for_linked_worktree(&task).unwrap();
+    bound.verify_worktree_binding().unwrap();
+    std::fs::write(link, format!("{}\n", foreign.display())).unwrap();
+    assert!(source.for_linked_worktree(&task).is_err());
+    assert!(bound.verify_worktree_binding().is_err());
+}
+
 /// Index flags cannot hide any entry while ordinary tags and arbitrary path bytes remain valid.
 #[test]
 fn b5_f3_index_flags() {

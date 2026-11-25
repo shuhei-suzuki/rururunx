@@ -60,7 +60,9 @@ impl Runtime {
         let prepared = PipelineTestRunner::prepare(&self.owner, config, &run, &step, profile).await;
         let test = match prepared {
             Ok(test) => test,
-            Err(_) => {
+            Err(_error) => {
+                #[cfg(test)]
+                eprintln!("pipeline test checkout failed: {_error:#}");
                 self.owner
                     .store
                     .lock()

@@ -24,6 +24,44 @@ use crate::runtime::{
 };
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 
+#[cfg(target_os = "macos")]
+fn step_observation(f: &Fixture, cursor: &PipelineCursor) -> (String, u64) {
+    let view = f.store().pipeline_goal_view(f.goal).unwrap();
+    let step = view
+        .steps
+        .iter()
+        .find(|s| s.run_id == cursor.run_id && s.seq == cursor.seq && s.attempt == cursor.attempt)
+        .expect("test cursor step missing");
+    (step.state.clone(), step.version)
+}
+
+#[cfg(target_os = "macos")]
+async fn launch_ready(
+    f: &Fixture,
+    runtime: &Runtime,
+    cursor: PipelineCursor,
+) -> crate::execution::pipeline::LaunchResult {
+    use crate::execution::pipeline::LaunchResult;
+    let mut waited = false;
+    loop {
+        let before = step_observation(f, &cursor);
+        match runtime.launch_pipeline_test(cursor.clone()).await.unwrap() {
+            LaunchResult::Waiting => {
+                if step_observation(f, &cursor) != before {
+                    return LaunchResult::Waiting;
+                }
+                assert!(
+                    !waited,
+                    "launch returned Waiting with a free boundary and unchanged step"
+                );
+                runtime.wait_pipeline_test_boundary().await;
+                waited = true;
+            }
+            result => return result,
+        }
+    }
+}
+
 /// Death proof requires every observation and zero matching cookie processes.
 #[test]
 fn b4_death_requires_every_observation() {

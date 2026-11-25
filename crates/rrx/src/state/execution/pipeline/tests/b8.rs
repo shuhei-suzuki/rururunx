@@ -209,14 +209,14 @@ impl Harness {
                 .await
                 .unwrap()
         );
-        self.runtime.wait_pipeline_test_boundary().await;
-        let LaunchResult::Started(custody) = self
-            .runtime
-            .launch_pipeline_test(self.f.cursor(&self.id))
-            .await
-            .unwrap()
+        let LaunchResult::Started(custody) =
+            launch_ready(&self.f, &self.runtime, self.f.cursor(&self.id)).await
         else {
-            panic!("test did not launch");
+            let step = self.step();
+            panic!(
+                "test did not launch: round={} state={} reason={}",
+                step.round, step.state, step.body["reason"]
+            );
         };
         custody.wait().await.unwrap();
         self.runtime.wait_pipeline_test_boundary().await;

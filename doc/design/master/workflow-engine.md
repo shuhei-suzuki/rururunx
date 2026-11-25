@@ -348,8 +348,9 @@ Release settles from a fresh ref observation even when the update command
 returns an error. A ref already at the new commit can be settled without
 another update. Recovery records an applied Goal branch creation before it
 checks the Task worktree path and materialization. Task and test checkout
-writes bind to the registered linked-worktree metadata and check its reverse
-link to the checkout. Initial materialization writes the index and files
+writes bind to the registered linked-worktree metadata and validate the
+on-disk links from the checkout to its metadata, back to the checkout, and
+to the common directory that an agent's Git will use. Initial materialization writes the index and files
 without resetting a branch through HEAD. A timed-out Git exchange closes stdin and
 allows bounded abort cleanup before forcing child termination. Automatic
 scheduling is separate.

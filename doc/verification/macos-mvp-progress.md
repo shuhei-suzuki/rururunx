@@ -1020,3 +1020,25 @@ uses it for writing the Task and test checkouts. It settles applied Goal
 creation before inspecting Task materialization paths. The recovery
 procedure now describes the journal inventory for both recovery
 actions and the requirements for settling a Goal creation.
+
+### Linked checkout verification and scoped Sol follow-up
+
+The ordinary macOS terminal passed all five selected checkout and recovery
+cases on clean `f5aaad039c19187c5650568c4c3380e9c4f8a4f0` in 26.79 seconds.
+The isolated reverse-link mutation failed at the expected
+`for_linked_worktree(...).is_err()` assertion, and the copy was removed.
+The script used `rg`, which was unavailable in the operator's shell. The
+saved log establishes the expected failure, and the script now uses the
+system `grep`. The separate end-to-end test stopped when a test launch
+did not return `Started`. The log did not report its launch state or
+reason. The fixture now shares the existing single admission-wait retry
+and reports the step state and reason on failure.
+
+Sol completed the scoped follow-up on that same SHA. Prompt SHA256 was
+`354baceb7558c4bbbe437da318fd0bf43ab5be16c9659ed28bb0acf1a83e8179`.
+Review body SHA256 was
+`dccdda6e89dd73f38230339282c283e78029509c5d815ad73b0e066be10ab9c8`.
+It confirmed the previous two fixes and found one missing on-disk link
+check. The next change validates all three Git routing files during
+binding and revalidation, so Git children and the ordinary Git that an
+agent may invoke agree on the Project common directory.
