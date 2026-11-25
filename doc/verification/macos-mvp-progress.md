@@ -9,7 +9,7 @@ continuation and two isolated Projects, then a 48-hour window covering at least
 five real Issues. These observations do not close full MVP Issue #16, whose
 four-Project, review, ownership and other acceptance obligations remain intact.
 
-Current phase is B9 Goal observation and D28 acceptance. The design reviewer
+At the B9 Goal observation and D28 acceptance checkpoint, the design reviewer
 confirmed the corrected observation scope at `bb6f2b20`, and the operator's 14
 compiled B9/D28 tests passed on the same source. The observation exposes scoped
 run/cleanup counts and sanitized global wait metadata. Goal status and existing
@@ -1272,6 +1272,49 @@ wait predicate selected a planned retry too early. The logs are
 were removed. The managed session could not remove four empty directory trees
 under `.rrx/mvp/` with suffixes `KahXXE`, `aR2mGC`, `GEcQ9m` and `dbriHK`.
 
-The B10 CLI recovery command and lifecycle resume/cancel settlement still
-need daemon wiring. Native multi-Task acceptance, independent review and
-full local CI remain pending.
+### Goal resume and cancellation
+
+`b694908c` enables a qualified pipeline daemon to resume an eligible Goal
+using the policy accepted for that Goal. It recomputes the policy with the
+current CLI pins and validates the admitted TestsProfile. The attention queue
+and lifecycle request share the pipeline resume predicate. A replayed Pause
+acknowledgement only signals custody if the Goal is still at that version.
+
+`69e9f40f` includes cancelled runs in the normal service sweep. The sweep
+waits for retained custody to finish and releases the Project slot when the
+Store can safely abandon the run. Unknown custody keeps its process slot.
+The sweep observes pending creation and release refs without issuing a new
+ref update. Existing held journals can still require operator recovery.
+
+On clean `69e9f40f`, ten focused tests passed in a direct library build using
+the unchanged locked dependency artifacts:
+
+```sh
+python3 -I .rrx/mvp/run-rrx-lib-with-cached-deps.py \
+  b9_tick_ b9_goal_status_reports_pipeline_hold \
+  c_s4d_attention_queue_derives_typed_items_and_operations \
+  b9_startup_ b9_retry_ release_journal_reconciles_cancelled_goal --test-threads=1
+```
+
+The log `69e9f40f-lifecycle-focused.log` records the focused rerun of that
+binary. Locked offline workspace Clippy with `--all-targets -- -D warnings`,
+formatting and diff checks passed. The broader cancellation run recorded
+ten passes and eight failures at fixture startup qualification. All eight
+fixtures failed at the same point on baseline `026f19c5`. The earlier broad
+Resume run passed 15 tests and failed to acquire a Native Driver in one
+fixture, also reproduced on `026f19c5`. See `69e9f40f-lifecycle-rustc.log`,
+`69e9f40f-lifecycle-clippy.log`, `b694908c-resume-rustc.log` and the
+`026f19c5-*-baseline.log` files in `.rrx/mvp/test-results/`.
+
+In an isolated archive, removing the accepted policy comparison failed the
+pin-mismatch assertion. Removing cancelled runs from the selector timed out
+at the cancellation assertion. `69e9f40f-lifecycle-mutation.log` records both
+failures. Mutation files and binaries were removed. The empty directory tree
+`.rrx/mvp/i114-rustc-mutation.tbxbccq4` remains because directory removal is
+denied in the managed session.
+
+The B10 operator recovery command remains open. Native macOS multi-Task
+acceptance, real Git reconciliation of cancelled prepare/release through the
+service, independent review and full local CI also remain pending. This
+session still refuses the `ps` operation required by the independent review
+runner.
