@@ -1313,8 +1313,60 @@ failures. Mutation files and binaries were removed. The empty directory tree
 `.rrx/mvp/i114-rustc-mutation.tbxbccq4` remains because directory removal is
 denied in the managed session.
 
-The B10 operator recovery command remains open. Native macOS multi-Task
-acceptance, real Git reconciliation of cancelled prepare/release through the
-service, independent review and full local CI also remain pending. This
-session still refuses the `ps` operation required by the independent review
-runner.
+### Operator recovery and its read surface
+
+`f8c049f4` connects `rrx pipeline recover` to same-UID daemon ingress. A
+committed request can be replayed by its request ID before awaiting the
+admission lock. An uncommitted request rechecks the run, step and wait
+versions under that lock. Retry verifies Task binding before initializing an
+owned workspace. Recovery reconnects only to the registered Git repository,
+checks the journal ref and uses the existing transactional recovery writer.
+Matching processes or incomplete discovery refuse recovery. The response
+contains a fixed refusal category and at most 16 observed PIDs.
+
+`829d8faf` gives Goal checks and Task runs the same typed status projection.
+A held run shows the exact latest attempt and versions needed by the
+recovery command. The wait version is available in the cursor even for a
+clear wait row. The optional projections and the recovery action use
+control protocol 6. A stopped service's eligible older descriptor can
+still be replaced by a matching local daemon and CLI.
+
+On clean `829d8faf`, the direct library build against unchanged locked
+dependencies passed 14 tests in the focused cohort:
+
+```sh
+python3 -I .rrx/mvp/run-rrx-lib-with-cached-deps.py \
+  b10_recovery_control_scope_and_replay b10_recovery_cursor_ b9_tick_ \
+  b9_startup_ b9_retry_ b9_goal_status_reports_pipeline_hold \
+  release_retry_reuses_pending_journal release_journal_reconciles_cancelled_goal \
+  goal_check_successor_is_atomic status_scopes_rows_and_omits_raw_bodies --test-threads=1
+```
+
+Locked offline workspace Clippy with `--all-targets -- -D warnings`, format
+and diff checks passed. The broader run included seven control endpoint
+tests, all refused at socket setup here. Formal local execution returned the
+same result, and all seven also failed at setup on protocol-5 baseline
+`eff3c758`. See `829d8faf-recovery-status-{rustc,focused,clippy,endpoint-host}.log`
+and `eff3c758-protocol5-endpoint-baseline.log` under `.rrx/mvp/test-results/`.
+
+On `eff3c758`, the CLI parser test passed in a direct build using the archive
+emitted before Cargo refused temporary-directory cleanup. The pure
+control/recovery cohort also passed 12 tests. An isolated mutation removing
+the early replay lookup hit the expected timeout while the admission lock
+was held. The mutation's files and binary were removed. The managed session
+left the empty directory tree `.rrx/mvp/i114-rustc-mutation.d__8ctj3`.
+The host-only recovery test `b10_recovery_control_retries_prepare` stopped
+at Git fixture setup (`Git group cleanup unconfirmed`) in both execution
+modes, before it could exercise recovery. Logs are
+`eff3c758-recover-cli-parser.log`, `eff3c758-recover-rustc.log`,
+`eff3c758-recovery-replay-mutation.log` and
+`eff3c758-recover-prepare-host.log`.
+
+The installed CLI probes reported `codex-cli 0.171.0` and
+`2.1.332 (Claude Code)`. Both are outside the current exact wire-profile
+table. Qualification of those profiles requires real output observations
+under the existing owner-run conditions. Independent review remains pending
+because the session refuses the runner's `ps` prerequisite. Native macOS
+multi-Task acceptance, real Git reconciliation of cancelled prepare/release
+through the service, remaining status and event work, and full local CI
+remain open.
