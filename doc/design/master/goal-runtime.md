@@ -436,13 +436,14 @@ backoff are daemon-global observations. The response omits probe references,
 raw bodies, account data, paths and process identifiers. Native Goals omit the
 pipeline field.
 
-GoalStatus and existing Goal items in the attention queue share the Goal-level
-reason. Priority runs from an unsupported Project limit to held work, then a
-provider wait on the latest planned Agent step of a running run in a Running
-Goal, then the legacy continuation-unavailable reason. The service can now
-advance current-epoch runs through its pipeline tick. The legacy status
-reason still leaves dispatch availability unreported. A status read grants
-no launch, retry, cleanup or completion authority.
+Goal status and the attention queue share the same pipeline reason. Goal
+status reports dispatch available for a Running Goal in a registered Project
+when the daemon has current qualification, recognizes both CLI wire profiles,
+and has enabled the automatic sweep. Mode mismatch, held runs, inactive
+Projects, missing qualification, unmapped wire profiles, and planned Agent
+steps waiting on the provider are reported as distinct reasons. Running
+pipeline Goals that require attention also appear in the queue. These are
+read-time observations. Launch and recovery still check their own admission.
 The queue and lifecycle IPC allow Resume for an eligible paused or held Goal
 with a registered Project and a matching execution mode. For pipeline Goals,
 the daemon must be running with current CLI qualification. The Store verifies
@@ -459,6 +460,8 @@ run with an eligible tail. Use it with `rrx pipeline recover --abandon-step`,
 replayed with its original `--request-id`. The daemon rechecks the cursor and
 observes process custody and any pending ref before committing the decision.
 
-The read surface still needs the execution mode, Goal branch and journal
-head, completion receipt, native exhaustion detail, qualification and active
-dispatch status, cleanup obligation details, and scoped pipeline events.
+The Goal read reports the intended Goal ref, the head from its applied Git
+journal, and the completion receipt. It does not run Git. Scoped events
+identify pipeline holds, step abandonment, takeover and completion by kind
+without exposing the stored event body. Native exhaustion detail and per-attempt
+cleanup obligations remain to be exposed.

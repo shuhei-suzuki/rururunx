@@ -444,7 +444,7 @@ mod tests {
     /// An older-protocol Hello is refused before the client sends a request.
     #[tokio::test]
     async fn c_s1e_protocol_1_hello_is_refused_before_any_request() {
-        for protocol in [1, 2, 3, 4] {
+        for protocol in [1, 2, 3, 4, transport::PROTOCOL_VERSION - 1] {
             let dir = tempfile::tempdir().unwrap();
             let owner = RuntimeOwner::open(&dir.path().join("state.db")).unwrap();
             let endpoint = ControlEndpoint::bind(owner.clone()).unwrap();
@@ -503,7 +503,14 @@ mod tests {
         let path = endpoint.descriptor_path.clone();
         let left = endpoint.descriptor.clone();
         drop(endpoint);
-        for protocol in [1, 2, 3, 4, transport::PROTOCOL_VERSION] {
+        for protocol in [
+            1,
+            2,
+            3,
+            4,
+            transport::PROTOCOL_VERSION - 1,
+            transport::PROTOCOL_VERSION,
+        ] {
             let mut leftover = left.clone();
             leftover.protocol = protocol;
             write_private(&path, &serde_json::to_vec(&leftover).unwrap());

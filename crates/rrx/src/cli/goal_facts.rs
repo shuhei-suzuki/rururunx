@@ -160,6 +160,7 @@ pub fn render(response: &ControlResponse, json: bool) -> Result<String> {
             pipeline,
             states,
             attention,
+            dispatch_available,
             ..
         } => {
             writeln!(
@@ -198,7 +199,22 @@ pub fn render(response: &ControlResponse, json: bool) -> Result<String> {
             }
             counts(&mut output, r.dag);
             if let Some(status) = pipeline {
+                writeln!(output, "Execution mode: {}", wire(&status.mode))?;
                 writeln!(output, "Pipeline attention: {}", wire(attention))?;
+                writeln!(output, "Pipeline dispatch available: {dispatch_available}")?;
+                writeln!(output, "Goal ref: {}", quoted(&status.goal_ref))?;
+                if let Some(head) = &status.journal_head {
+                    writeln!(output, "Goal journal head: {}", quoted(head))?;
+                }
+                if let Some(receipt) = &status.completion {
+                    writeln!(
+                        output,
+                        "Pipeline completion: head {} runs sha256 {} epoch {}",
+                        quoted(&receipt.head),
+                        quoted(&receipt.runs_sha256),
+                        receipt.epoch
+                    )?;
+                }
                 for (state, count) in states {
                     writeln!(output, "Pipeline Tasks {}: {}", quoted(state), count)?;
                 }

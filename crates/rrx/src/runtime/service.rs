@@ -132,6 +132,8 @@ impl Runtime {
                 .pipeline_take_over_test_cleanup(&self.owner)?;
         }
         self.started.store(true, Ordering::SeqCst);
+        self.pipeline_dispatch_enabled
+            .store(dispatch_pipeline, Ordering::SeqCst);
         let retained = Arc::downgrade(self);
         let running = self.running.clone();
         running.store(true, Ordering::SeqCst);

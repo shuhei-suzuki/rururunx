@@ -5,8 +5,8 @@ use super::recorded::{self, GOAL_TASK_PAGE_BYTES};
 use crate::runtime::{
     control::{
         ControlAction, ControlRequest, ControlResponse, CriterionEvaluation, GoalReadView,
-        HumanIngress, PipelineGoalStatus, RecordedGoalTaskPage, RunnableAdmission,
-        UnavailableReason,
+        HumanIngress, PipelineGoalStatus, PipelineServiceState, RecordedGoalTaskPage,
+        RunnableAdmission, UnavailableReason,
     },
     goal::{CriterionEvaluator, ValidatedGoalPlan},
 };
@@ -382,6 +382,7 @@ impl Store {
         project: ProjectId,
         id: GoalId,
         view: Option<GoalReadView>,
+        service: PipelineServiceState,
     ) -> Result<ControlResponse> {
         let tx = self.connection.unchecked_transaction()?;
         owner_current(&tx, ingress)?;
@@ -402,8 +403,7 @@ impl Store {
         let tasks = scoped_tasks(&tx, &goal)?;
         let mut pipeline = pipeline_status::goal_status(&tx, project, id)?;
         if let Some(status) = &mut pipeline {
-            status.goal_check =
-                pipeline_status::run_status(&tx, &goal, None, ingress.identity().1)?;
+            pipeline_status::enrich_goal_status(&tx, &goal, ingress.identity().1, status)?;
         }
         let pipeline_states = pipeline
             .as_ref()
@@ -421,13 +421,16 @@ impl Store {
                 )
                 .or_insert(0) += 1;
         }
-        let project_limit_stored = project_limit_stored(&tx, project)?;
+        let current_project: Project =
+            read_tx(&tx, "projects", &project.to_string())?.context("unknown Project")?;
+        let project_limit_stored = limit_of(&current_project);
         let attention = goal_attention(
             &tx,
             &goal,
+            &current_project,
             ingress.identity().1,
-            project_limit_stored,
             pipeline.as_ref(),
+            service,
         )?;
         let mut response = ControlResponse::GoalFacts {
             goal: id,
@@ -436,7 +439,7 @@ impl Store {
             task_count: tasks.len(),
             states,
             recorded: None,
-            dispatch_available: false,
+            dispatch_available: attention == UnavailableReason::PipelineActive,
             attention,
             project_limit_stored,
             pipeline,
@@ -743,16 +746,17 @@ impl Store {
 pub(super) fn goal_attention(
     tx: &Transaction<'_>,
     goal: &Goal,
+    project: &Project,
     epoch: u64,
-    project_limit_stored: Option<usize>,
     pipeline: Option<&PipelineGoalStatus>,
+    service: PipelineServiceState,
 ) -> Result<crate::runtime::control::UnavailableReason> {
     use crate::runtime::control::UnavailableReason;
-    if project_limit_stored.is_some() {
+    if limit_of(project).is_some() {
         return Ok(UnavailableReason::ProjectLimitUnsupported);
     }
     if let Some(status) = pipeline {
-        return crate::state::pipeline::status::goal_attention(tx, goal, status);
+        return pipeline_status::goal_attention(tx, goal, project.state, status, service);
     }
     let initial_driver:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM scheduler_tasks s JOIN task_drivers d ON d.task_id=s.task_id AND d.goal_id=s.goal_id AND d.project_id=s.project_id WHERE s.goal_id=?1 AND s.project_id=?2 AND s.attention IS NULL AND d.owner_epoch=?3 AND d.state='driving')",params![goal.id.to_string(),goal.project_id.to_string(),epoch],|r|r.get(0))?;
     Ok(if initial_driver {

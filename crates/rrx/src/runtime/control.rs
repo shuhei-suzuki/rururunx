@@ -423,12 +423,26 @@ pub struct TaskFacts {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PipelineGoalStatus {
+    pub mode: crate::config::ExecutionMode,
+    pub goal_ref: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub journal_head: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion: Option<PipelineGoalCompletion>,
     pub runs: std::collections::BTreeMap<String, u64>,
     pub pending_cleanup: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_wait: Option<PipelineWaitStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub goal_check: Option<PipelineRunStatus>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PipelineGoalCompletion {
+    pub head: String,
+    pub runs_sha256: String,
+    pub epoch: u64,
 }
 
 /// The current tail of one scoped run, including every version needed for recovery.
@@ -473,8 +487,11 @@ pub struct WorkflowWait {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UnavailableReason {
-    /// The pipeline has not installed automatic progression; status is observation only.
     PipelineContinuationUnavailable,
+    PipelineActive,
+    PipelineUnqualified,
+    PipelineWireProfileUnmapped,
+    PipelineProjectInactive,
     PipelineHeld,
     PipelineProviderWait,
     /// The requested operation belongs to a different Goal execution mode.
@@ -512,6 +529,16 @@ pub enum UnavailableReason {
     /// S4 D6: the Goal lifecycle resume predicate (accepted policy,
     /// registered Project, Runtime not stopping) does not hold now.
     GoalResumeHeld,
+}
+
+/// Process-local facts sampled before the authenticated Store read.
+#[derive(Clone, Copy)]
+pub(crate) enum PipelineServiceState {
+    ModeMismatch,
+    Inactive,
+    Unqualified,
+    Unmapped,
+    Active,
 }
 
 // Bounds the response wait; a timed-out filesystem worker is not claimed stopped.
@@ -645,17 +672,37 @@ impl Runtime {
         Ok(format!("{:x}", Sha256::digest(&policy)))
     }
 
-    fn qualified_pipeline_clis_digest(&self) -> Result<Option<String>> {
-        let Some(config) = self.config.pipeline.as_ref().filter(|_| {
-            self.config.execution.mode == crate::config::ExecutionMode::CliPipeline
-                && self.service_running()
-        }) else {
-            return Ok(None);
-        };
-        if crate::execution::pipeline::CliQualifier::current(&self.owner, config).is_err() {
-            return Ok(None);
+    fn observe_pipeline_service(&self) -> Result<(PipelineServiceState, Option<String>)> {
+        use crate::execution::pipeline::{CliQualifier, WireProvider, wire_profile};
+        use PipelineServiceState::*;
+        use std::sync::atomic::Ordering::SeqCst;
+        if self.config.execution.mode != crate::config::ExecutionMode::CliPipeline {
+            return Ok((ModeMismatch, None));
         }
-        Ok(Some(pipeline_clis_digest(config)?))
+        if self.stopping.load(SeqCst) {
+            return Ok((Inactive, None));
+        }
+        let config = self
+            .config
+            .pipeline
+            .as_ref()
+            .context("pipeline config missing")?;
+        if CliQualifier::current(&self.owner, config).is_err() {
+            return Ok((Unqualified, None));
+        }
+        if !self.service_running() {
+            return Ok((Inactive, None));
+        }
+        let status = if !self.pipeline_dispatch_enabled.load(SeqCst) {
+            Inactive
+        } else if wire_profile(WireProvider::Codex, &config.clis.codex.version).is_none()
+            || wire_profile(WireProvider::Claude, &config.clis.claude.version).is_none()
+        {
+            Unmapped
+        } else {
+            Active
+        };
+        Ok((status, Some(pipeline_clis_digest(config)?)))
     }
     /// S4 (D1–D9): the read-only surface; `None` for every other action.
     /// Each reader holds only the short Store lock and performs no Git,
@@ -693,14 +740,21 @@ impl Runtime {
                 maximum,
             } => {
                 let policy = self.policy_digest()?;
-                let pipeline_clis_sha256 = self.qualified_pipeline_clis_digest()?;
+                let (pipeline_service, pipeline_clis_sha256) = self.observe_pipeline_service()?;
                 let resume = crate::state::ResumeInputs {
                     policy_sha256: &policy,
                     stopping: self.stopping.load(std::sync::atomic::Ordering::SeqCst),
                     mode: self.config.execution.mode,
                     pipeline_clis_sha256: pipeline_clis_sha256.as_deref(),
                 };
-                store()?.runtime_attention_queue(ingress, *project, *after, *maximum, &resume)?
+                store()?.runtime_attention_queue(
+                    ingress,
+                    *project,
+                    *after,
+                    *maximum,
+                    &resume,
+                    pipeline_service,
+                )?
             }
             ControlAction::Events {
                 scope,
@@ -884,12 +938,13 @@ impl Runtime {
             view,
         } = &request.action
         {
+            let (pipeline_service, _) = self.observe_pipeline_service()?;
             return self
                 .owner
                 .store
                 .lock()
                 .map_err(|_| anyhow::anyhow!("state poisoned"))?
-                .runtime_goal_facts(&ingress, *project, *goal, *view);
+                .runtime_goal_facts(&ingress, *project, *goal, *view, pipeline_service);
         }
         if let ControlAction::GoalTasks {
             project,
@@ -917,7 +972,7 @@ impl Runtime {
             let stopping = self.stopping.load(std::sync::atomic::Ordering::SeqCst);
             let pipeline_clis_sha256 = if matches!(target, GoalControl::Resume) {
                 ensure!(!stopping, "Runtime stopping; Goal resume refused");
-                self.qualified_pipeline_clis_digest()?
+                self.observe_pipeline_service()?.1
             } else {
                 None
             };

@@ -1,7 +1,104 @@
 use super::*;
 use crate::execution::pipeline::{CliQualifier, LaunchResult};
+use crate::runtime::control::PipelineServiceState;
 use std::collections::BTreeSet;
 use std::sync::Arc;
+
+/// Dispatch is observed from the live daemon and completion from the scoped journal.
+#[tokio::test]
+async fn b9_status_reports_dispatch_and_completion() {
+    use crate::runtime::control::{EventKindView, GoalReadView, UnavailableReason};
+
+    let (_owner_dir, f) = fixture_with_modeled_qualification(None).await;
+    let runtime = Arc::new(Runtime::new(f.owner.clone(), f.config.clone()).unwrap());
+    let (stream, _peer) = tokio::net::UnixStream::pair().unwrap();
+    let request = ControlRequest {
+        request_id: Uuid::new_v4(),
+        action: ControlAction::GoalStatus {
+            project: f.project,
+            goal: f.goal,
+            view: Some(GoalReadView::RecordedV1),
+        },
+        ..f.accepted.clone()
+    };
+    let status = runtime
+        .handle_control(&stream, request.clone())
+        .await
+        .unwrap();
+    assert!(matches!(
+        status,
+        ControlResponse::GoalFacts {
+            attention: UnavailableReason::PipelineContinuationUnavailable,
+            dispatch_available: false,
+            ..
+        }
+    ));
+    runtime.start_qualified_service().await.unwrap();
+    let lock = runtime.hold_pipeline_test_boundary().await;
+    let status = runtime
+        .handle_control(&stream, request.clone())
+        .await
+        .unwrap();
+    assert!(matches!(
+        status,
+        ControlResponse::GoalFacts {
+            attention: UnavailableReason::PipelineActive,
+            dispatch_available: true,
+            ..
+        }
+    ));
+    complete_goal(&f);
+    let status = runtime.handle_control(&stream, request).await.unwrap();
+    let ControlResponse::GoalFacts {
+        state: GoalState::Completed,
+        dispatch_available: false,
+        pipeline: Some(ref pipeline),
+        ..
+    } = status
+    else {
+        panic!("expected completed Goal status")
+    };
+    let receipt = pipeline.completion.as_ref().unwrap();
+    assert_eq!(pipeline.goal_ref, format!("refs/heads/rrx/goal/{}", f.goal));
+    assert_eq!(
+        pipeline.journal_head.as_deref(),
+        Some(receipt.head.as_str())
+    );
+    assert_eq!(receipt.epoch, f.owner.epoch());
+    let rendered = crate::cli::goal_facts::render(&status, false).unwrap();
+    assert!(rendered.contains("Pipeline completion"));
+
+    let events = ControlRequest {
+        request_id: Uuid::new_v4(),
+        action: ControlAction::Events {
+            scope: Scope {
+                project_id: f.project,
+                goal_id: Some(f.goal),
+                task_id: None,
+            },
+            after: None,
+            maximum: 16,
+        },
+        ..f.accepted.clone()
+    };
+    let ControlResponse::EventPage { events, .. } =
+        runtime.handle_control(&stream, events).await.unwrap()
+    else {
+        panic!("expected scoped pipeline events")
+    };
+    assert!(
+        events
+            .iter()
+            .any(|event| event.kind == EventKindView::PipelineGoalCompleted)
+    );
+    assert!(
+        !serde_json::to_string(&events)
+            .unwrap()
+            .contains(&receipt.runs_sha256)
+    );
+    drop(lock);
+    runtime.shutdown().await.unwrap();
+}
 
 /// Authenticated Goal status exposes held pipeline work without changing its cursor or granting dispatch.
 #[tokio::test]
@@ -36,6 +133,7 @@ async fn b9_goal_status_reports_pipeline_hold() {
             f.project,
             f.goal,
             Some(GoalReadView::RecordedV1),
+            PipelineServiceState::Inactive,
         )
         .unwrap();
     let ControlResponse::GoalFacts {
@@ -104,7 +202,13 @@ async fn b9_goal_status_reports_pipeline_hold() {
     f.store().put_project(&mut other).unwrap();
     assert!(
         f.store()
-            .runtime_goal_facts(&f.ingress, other.id, f.goal, None)
+            .runtime_goal_facts(
+                &f.ingress,
+                other.id,
+                f.goal,
+                None,
+                PipelineServiceState::Inactive
+            )
             .is_err()
     );
     assert!(
@@ -136,7 +240,14 @@ async fn b9_goal_status_reports_pipeline_hold() {
         .unwrap();
     let ControlResponse::AttentionPage { items, .. } = f
         .store()
-        .runtime_attention_queue(&f.ingress, Some(f.project), None, 8, &resume)
+        .runtime_attention_queue(
+            &f.ingress,
+            Some(f.project),
+            None,
+            8,
+            &resume,
+            PipelineServiceState::Inactive,
+        )
         .unwrap()
         .unwrap()
     else {
@@ -195,7 +306,13 @@ async fn b9_goal_status_reports_pipeline_hold() {
     store.put_project(&mut project).unwrap();
     assert!(matches!(
         store
-            .runtime_goal_facts(&f.ingress, f.project, f.goal, None)
+            .runtime_goal_facts(
+                &f.ingress,
+                f.project,
+                f.goal,
+                None,
+                PipelineServiceState::Inactive
+            )
             .unwrap(),
         ControlResponse::GoalFacts {
             attention: UnavailableReason::ProjectLimitUnsupported,
@@ -960,6 +1077,7 @@ async fn b10_recovery_cursor_identifies_goal_check() {
             f.project,
             f.goal,
             Some(GoalReadView::RecordedV1),
+            PipelineServiceState::Inactive,
         )
         .unwrap();
     let ControlResponse::GoalFacts {
@@ -1832,7 +1950,13 @@ async fn f_k4_native_execution_refused() {
     let f = fixture_mode(false).await;
     assert!(matches!(
         f.store()
-            .runtime_goal_facts(&f.ingress, f.project, f.goal, None)
+            .runtime_goal_facts(
+                &f.ingress,
+                f.project,
+                f.goal,
+                None,
+                PipelineServiceState::ModeMismatch
+            )
             .unwrap(),
         ControlResponse::GoalFacts {
             pipeline: None,

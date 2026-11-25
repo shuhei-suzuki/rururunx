@@ -216,12 +216,20 @@ pub enum EventKindView {
     VerificationAccepted,
     VerificationTerminal,
     VerificationAbandoned,
+    PipelineRunHeld,
+    PipelineStepAbandoned,
+    PipelineTakenOver,
+    PipelineGoalCompleted,
     EventUnavailable,
 }
 impl EventKindView {
     /// Exact-kind allowlist; no prefix, pattern or printable pass-through.
     pub(crate) fn of(kind: &str) -> Self {
         match kind {
+            "rrx.private.pipeline.run_held" => Self::PipelineRunHeld,
+            "rrx.private.pipeline.step_abandoned" => Self::PipelineStepAbandoned,
+            "rrx.private.pipeline.taken_over" => Self::PipelineTakenOver,
+            "rrx.private.pipeline.goal_completed" => Self::PipelineGoalCompleted,
             "project.saved" => Self::ProjectSaved,
             "task.saved" => Self::TaskSaved,
             "session.saved" => Self::SessionSaved,

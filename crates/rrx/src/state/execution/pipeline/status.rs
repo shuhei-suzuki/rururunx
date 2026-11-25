@@ -1,7 +1,8 @@
 //! Bounded, read-only control projection. No raw pipeline body reaches clients.
 use super::*;
 use crate::runtime::control::{
-    PipelineGoalStatus, PipelineRunStatus, PipelineWaitStatus, UnavailableReason,
+    PipelineGoalCompletion, PipelineGoalStatus, PipelineRunStatus, PipelineServiceState,
+    PipelineWaitStatus, UnavailableReason,
 };
 use std::collections::BTreeMap;
 
@@ -47,11 +48,60 @@ pub(in crate::state) fn goal_status(
         |row| row.get(0),
     )?;
     Ok(Some(PipelineGoalStatus {
+        mode: crate::config::ExecutionMode::CliPipeline,
+        goal_ref: format!("refs/heads/rrx/goal/{goal}"),
+        journal_head: None,
+        completion: None,
         runs: counts,
         pending_cleanup,
         provider_wait: provider_wait(tx)?,
         goal_check: None,
     }))
+}
+
+/// Attach journal facts without observing or changing a Git ref.
+pub(in crate::state) fn enrich_goal_status(
+    tx: &Transaction<'_>,
+    goal: &Goal,
+    epoch: u64,
+    status: &mut PipelineGoalStatus,
+) -> Result<()> {
+    let history = schedule::ClaimHistory::read(tx, goal)?;
+    if let Some(head) = history.goal_head() {
+        ensure!(valid_oid(head), "invalid pipeline journal head");
+        status.journal_head = Some(head.into());
+    }
+    status.goal_check = run_status(tx, goal, None, epoch)?;
+    let completion = tx
+        .query_row(
+            "SELECT goal_branch_head,runs_sha256,completed_epoch FROM pipeline_goal_completions
+          WHERE goal_id=?1 AND project_id=?2",
+            params![goal.id.to_string(), goal.project_id.to_string()],
+            |row| {
+                Ok(PipelineGoalCompletion {
+                    head: row.get(0)?,
+                    runs_sha256: row.get(1)?,
+                    epoch: row.get(2)?,
+                })
+            },
+        )
+        .optional()?;
+    if let Some(receipt) = &completion {
+        ensure!(
+            goal.state == GoalState::Completed
+                && status.journal_head.as_deref() == Some(receipt.head.as_str())
+                && status
+                    .goal_check
+                    .as_ref()
+                    .is_some_and(|run| run.state == "completed" && run.head == receipt.head)
+                && receipt.runs_sha256.len() == 64
+                && valid_oid(&receipt.runs_sha256)
+                && (1..=epoch).contains(&receipt.epoch),
+            "invalid pipeline completion receipt"
+        );
+    }
+    status.completion = completion;
+    Ok(())
 }
 
 /// Reads the exact run tail and wait version inside the caller's authenticated read snapshot.
@@ -205,12 +255,29 @@ pub(in crate::state) fn task_states(
 pub(in crate::state) fn goal_attention(
     tx: &Transaction<'_>,
     goal: &Goal,
+    project_state: ProjectState,
     status: &PipelineGoalStatus,
+    service: PipelineServiceState,
 ) -> Result<UnavailableReason> {
+    if matches!(service, PipelineServiceState::ModeMismatch) {
+        return Ok(UnavailableReason::ExecutionModeMismatch);
+    }
     if status.runs.contains_key("held") {
         return Ok(UnavailableReason::PipelineHeld);
     }
-    if goal.state == GoalState::Running && status.provider_wait.is_some() {
+    if goal.state != GoalState::Running {
+        return Ok(UnavailableReason::PipelineContinuationUnavailable);
+    }
+    if project_state != ProjectState::Registered {
+        return Ok(UnavailableReason::PipelineProjectInactive);
+    }
+    if matches!(service, PipelineServiceState::Unqualified) {
+        return Ok(UnavailableReason::PipelineUnqualified);
+    }
+    if matches!(service, PipelineServiceState::Unmapped) {
+        return Ok(UnavailableReason::PipelineWireProfileUnmapped);
+    }
+    if status.provider_wait.is_some() {
         let blocked: bool = tx.query_row(
             "SELECT EXISTS(
                 SELECT 1 FROM pipeline_runs r JOIN pipeline_steps s ON s.run_id=r.id
@@ -228,7 +295,11 @@ pub(in crate::state) fn goal_attention(
             return Ok(UnavailableReason::PipelineProviderWait);
         }
     }
-    Ok(UnavailableReason::PipelineContinuationUnavailable)
+    Ok(if matches!(service, PipelineServiceState::Active) {
+        UnavailableReason::PipelineActive
+    } else {
+        UnavailableReason::PipelineContinuationUnavailable
+    })
 }
 
 #[cfg(test)]
@@ -396,11 +467,13 @@ mod tests {
             params![GoalId::new().to_string(), project_id],
         )
         .unwrap();
-        let read = |goal: &Goal| {
+        let read_service = |goal: &Goal, service| {
             let status = goal_status(&tx, goal.project_id, goal.id).unwrap().unwrap();
-            let attention = goal_attention(&tx, goal, &status).unwrap();
+            let attention =
+                goal_attention(&tx, goal, ProjectState::Registered, &status, service).unwrap();
             (attention, status.provider_wait.map(|wait| wait.state))
         };
+        let read = |goal: &Goal| read_service(goal, PipelineServiceState::Inactive);
         assert_eq!(
             read(&goal),
             (PipelineContinuationUnavailable, Some("probing".into()))
@@ -439,6 +512,22 @@ mod tests {
         )
         .unwrap();
         assert_eq!(read(&goal), (PipelineContinuationUnavailable, None));
+        assert_eq!(
+            read_service(&goal, PipelineServiceState::ModeMismatch).0,
+            ExecutionModeMismatch
+        );
+        assert_eq!(
+            read_service(&goal, PipelineServiceState::Unqualified).0,
+            PipelineUnqualified
+        );
+        assert_eq!(
+            read_service(&goal, PipelineServiceState::Unmapped).0,
+            PipelineWireProfileUnmapped
+        );
+        assert_eq!(
+            read_service(&goal, PipelineServiceState::Active).0,
+            PipelineActive
+        );
     }
 
     /// A Goal sees only its own counts and the explicitly global wait metadata.
