@@ -152,13 +152,9 @@ pub(super) async fn prepare_fixture_at(
     let runtime = std::sync::Arc::new(Runtime::new(f.owner.clone(), f.config.clone())?);
     runtime.start_qualified_service().await?;
     let id = Uuid::new_v4().to_string();
-    let work = f
-        .config
-        .pipeline
-        .as_ref()
-        .unwrap()
-        .work_root
-        .join(format!("task_{id}"));
+    let parent = f.config.pipeline.as_ref().unwrap().work_root.join("wt");
+    std::fs::create_dir_all(&parent)?;
+    let work = parent.join(format!("task_{id}"));
     let run = PipelineRun {
         id: id.clone(),
         kind: "task".into(),
@@ -519,7 +515,7 @@ async fn b5_prepare_absence() {
     runtime.shutdown().await.unwrap();
 }
 
-/// Recovery settles an applied Goal creation even when Task materialization never began.
+/// Recovery settles an applied Goal creation even when the Task worktree parent is missing.
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn b5_prepare_reconciles_applied_creation() {
@@ -531,6 +527,8 @@ async fn b5_prepare_reconciles_applied_creation() {
         .unwrap();
     let before = f.store().pipeline_goal_view(f.goal).unwrap();
     let create = &before.journals[0];
+    let work = Path::new(before.runs[0].worktree.as_deref().unwrap());
+    std::fs::remove_dir(work.parent().unwrap()).unwrap();
     let project = f.store().project(f.project).unwrap().unwrap();
     PipelineGit::new(&project.root)
         .unwrap()
@@ -545,9 +543,8 @@ async fn b5_prepare_reconciles_applied_creation() {
     assert!(!runtime.prepare_pipeline_task(f.cursor(&id)).await.unwrap());
     let after = f.store().pipeline_goal_view(f.goal).unwrap();
     assert_eq!(after.journals[0].state, "done");
-    assert_eq!(after.steps[0].state, "interrupted");
-    let run = &after.runs[0];
-    assert!(!Path::new(run.worktree.as_deref().unwrap()).exists());
+    assert_eq!(after.steps[0].state, "held");
+    assert!(!work.exists());
     runtime.shutdown().await.unwrap();
 }
 

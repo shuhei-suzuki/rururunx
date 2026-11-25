@@ -291,6 +291,39 @@ async fn b9_release_unreadable_commit() {
     assert!(f.git.direct_branch_oid("refs/heads/main").await.is_err());
 }
 
+/// A linked worktree must point back to the exact registered checkout.
+#[tokio::test]
+async fn b9_release_linked_worktree_binding() {
+    let f = Fixture::new().await;
+    let root = f._dir.path().canonicalize().unwrap();
+    let source = root.join("project");
+    let identity = crate::git::repository_identity(&source, "main").unwrap();
+    let project = crate::domain::Project::new("release".into(), source, identity, "main".into());
+    let project = PipelineGit::for_project(&project).await.unwrap();
+    let task = project.for_linked_worktree(f.git.root()).unwrap();
+    let sibling = root.join("sibling");
+    project
+        .run(&[
+            "worktree",
+            "add",
+            "--detach",
+            sibling.to_str().unwrap(),
+            &f.base,
+        ])
+        .await
+        .unwrap();
+    let other = std::fs::read(sibling.join(".git")).unwrap();
+    std::fs::write(f.git.root().join(".git"), other).unwrap();
+    assert!(project.for_linked_worktree(f.git.root()).is_err());
+    assert!(task.verify_worktree_binding().is_err());
+    assert_eq!(
+        task.text(&["symbolic-ref", "--no-recurse", "HEAD"])
+            .await
+            .unwrap(),
+        "refs/heads/task"
+    );
+}
+
 /// A timed-out authorization lets Git release an uncommitted ref lock.
 #[tokio::test]
 async fn b9_release_timeout_aborts_prepared_ref() {

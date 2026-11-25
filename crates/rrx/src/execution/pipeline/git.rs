@@ -27,10 +27,16 @@ const OPTIONS: &[&str] = &[
 ];
 
 #[derive(Clone)]
+struct GitDirectories {
+    git: PathBuf,
+    common: PathBuf,
+}
+
+#[derive(Clone)]
 pub struct PipelineGit {
     root: PathBuf,
     home: OsString,
-    project_git_dir: Option<PathBuf>,
+    directories: Option<GitDirectories>,
     #[cfg(all(test, target_os = "macos"))]
     spawns: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
@@ -40,7 +46,7 @@ impl PipelineGit {
         Ok(Self {
             root: root.into(),
             home: std::env::var_os("HOME").context("HOME missing")?,
-            project_git_dir: None,
+            directories: None,
             #[cfg(all(test, target_os = "macos"))]
             spawns: Default::default(),
         })
@@ -71,7 +77,10 @@ impl PipelineGit {
             common == registered,
             "pipeline Project metadata path changed"
         );
-        git.project_git_dir = Some(common);
+        git.directories = Some(GitDirectories {
+            git: common.clone(),
+            common,
+        });
         git.verify_project_repository(project).await?;
         Ok(git)
     }
@@ -80,14 +89,13 @@ impl PipelineGit {
         &self,
         project: &crate::domain::Project,
     ) -> Result<()> {
-        let common = self
-            .project_git_dir
-            .as_deref()
-            .context("Git Project not bound")?;
+        let directories = self.directories.as_ref().context("Git Project not bound")?;
+        let common = &directories.common;
         ensure!(
-            self.root == project.root
+            directories.git == *common
+                && self.root == project.root
                 && self.root.canonicalize()? == self.root
-                && common.canonicalize()? == common,
+                && common.canonicalize()? == *common,
             "pipeline Project path changed"
         );
         reject_grafts(common)?;
@@ -99,6 +107,44 @@ impl PipelineGit {
             crate::git::encode_repository_identity(common, &roots)? == project.repository_identity,
             "pipeline Project repository identity changed"
         );
+        Ok(())
+    }
+
+    /// Resolve the worktree marker only into this Project's Git registration.
+    pub(super) fn for_linked_worktree(&self, work: &Path) -> Result<Self> {
+        let directories = self.directories.as_ref().context("Git Project not bound")?;
+        ensure!(
+            directories.git == directories.common,
+            "Git Project not bound"
+        );
+        let mut git = Self::new(work)?;
+        let marker = work.join(".git");
+        let git_dir = read_git_link(&marker, "gitdir: ")?;
+        let namespace = directories.common.join("worktrees");
+        ensure!(
+            namespace.canonicalize()? == namespace && git_dir.parent() == Some(&namespace),
+            "git_control_changed"
+        );
+        ensure!(
+            read_git_link(&git_dir.join("gitdir"), "")? == marker,
+            "git_control_changed"
+        );
+        git.directories = Some(GitDirectories {
+            git: git_dir,
+            common: directories.common.clone(),
+        });
+        Ok(git)
+    }
+
+    pub(super) fn verify_worktree_binding(&self) -> Result<()> {
+        if let Some(directories) = &self.directories {
+            let marker = self.root.join(".git");
+            ensure!(
+                read_git_link(&marker, "gitdir: ")? == directories.git
+                    && read_git_link(&directories.git.join("gitdir"), "")? == marker,
+                "git_control_changed"
+            );
+        }
         Ok(())
     }
 
@@ -126,10 +172,10 @@ impl PipelineGit {
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_NO_LAZY_FETCH", "1")
             .env("GIT_ATTR_NOSYSTEM", "1");
-        if let Some(dir) = &self.project_git_dir {
+        if let Some(directories) = &self.directories {
             command
-                .env("GIT_DIR", dir)
-                .env("GIT_COMMON_DIR", dir)
+                .env("GIT_DIR", &directories.git)
+                .env("GIT_COMMON_DIR", &directories.common)
                 .env("GIT_WORK_TREE", &self.root);
         }
         if let Some(index) = index {
@@ -595,6 +641,22 @@ impl PipelineGit {
             _ => anyhow::bail!("Git ancestry check failed"),
         }
     }
+}
+
+fn read_git_link(file: &Path, prefix: &str) -> Result<PathBuf> {
+    let bytes = super::adoption::read_regular(file, 4096).context("git_control_changed")?;
+    let value = std::str::from_utf8(&bytes)?;
+    let value = value.strip_suffix('\n').unwrap_or(value);
+    let value = value.strip_prefix(prefix).context("git_control_changed")?;
+    ensure!(
+        !value.is_empty() && !value.contains(['\n', '\r', '\0']),
+        "git_control_changed"
+    );
+    Ok(file
+        .parent()
+        .context("git_control_changed")?
+        .join(value)
+        .canonicalize()?)
 }
 
 fn ref_operation_in_progress(git_dir: &Path) -> Result<bool> {

@@ -34,9 +34,9 @@ impl Runtime {
         &self,
         run: &PipelineRun,
         step: &PipelineStep,
-        project: &Path,
+        project: &PipelineGit,
     ) -> Result<TaskWorkspace> {
-        TaskWorkspace::bound(
+        TaskWorkspace::for_project(
             project,
             &self
                 .config
@@ -140,7 +140,8 @@ impl Runtime {
                     .context("pipeline_progress_write_failed")?;
                 return Ok(false);
             }
-            let work = self.task_workspace(&run, &step, &project.root)?;
+            let git = PipelineGit::for_project(&project).await?;
+            let work = self.task_workspace(&run, &step, &git)?;
             let attempt = self.executor_attempt(&step)?;
             adoption::evidence(&step, &attempt)?;
             if step.state == "exited" {
@@ -258,7 +259,8 @@ impl Runtime {
             self.wake.notify_one();
             return Ok(false);
         };
-        let work = self.task_workspace(&run, &step, &project.root)?;
+        let git = PipelineGit::for_project(&project).await?;
+        let work = self.task_workspace(&run, &step, &git)?;
         let controls = serde_json::from_value(controls)?;
         work.initialize(&controls).await?;
         Ok(true)
@@ -313,25 +315,6 @@ impl Runtime {
         }
         let result = async {
             let git = PipelineGit::for_project(&project).await?;
-            ensure!(
-                work_path.starts_with(root)
-                    && work_path != root
-                    && work_path
-                        .parent()
-                        .context("work parent missing")?
-                        .canonicalize()?
-                        == work_path.parent().context("work parent missing")?,
-                "materialization_partial"
-            );
-            ensure!(
-                branch.starts_with("rrx/")
-                    && branch.split('/').all(|part| !part.is_empty()
-                        && part
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))),
-                "materialization_partial"
-            );
-            git.reject_tree_drivers(&run.base_commit).await?;
             let journals = self
                 .owner
                 .store
@@ -348,7 +331,6 @@ impl Runtime {
                 create.ref_name == goal_ref && create.project_id == run.project_id,
                 "Goal journal mismatch"
             );
-            let task_ref = format!("refs/heads/{branch}");
             git.require_direct_ref(&goal_ref).await?;
             let observed = git.direct_branch_oid(&goal_ref).await?;
             let settle = |commit: &str| -> Result<()> {
@@ -382,6 +364,26 @@ impl Runtime {
                 );
                 false
             };
+            ensure!(
+                work_path.starts_with(root)
+                    && work_path != root
+                    && work_path
+                        .parent()
+                        .context("work parent missing")?
+                        .canonicalize()?
+                        == work_path.parent().context("work parent missing")?,
+                "materialization_partial"
+            );
+            ensure!(
+                branch.starts_with("rrx/")
+                    && branch.split('/').all(|part| !part.is_empty()
+                        && part
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))),
+                "materialization_partial"
+            );
+            git.reject_tree_drivers(&run.base_commit).await?;
+            let task_ref = format!("refs/heads/{branch}");
             git.require_direct_ref(&task_ref).await?;
             let task_commit = git.direct_branch_oid(&task_ref).await?;
             let registered = git.run(&["worktree", "list", "--porcelain", "-z"]).await?;
@@ -434,10 +436,14 @@ impl Runtime {
                 ])
                 .await?;
             }
-            let work = self.task_workspace(&run, &step, &project.root)?;
+            let work = self.task_workspace(&run, &step, &git)?;
+            work.identity().await?;
             work.git.reject_drivers(&step.step_base).await?;
             if absent {
-                work.git.run(&["reset", "--hard", &run.base_commit]).await?;
+                ensure!(work.ref_value().await? == run.base_commit, "ref_moved");
+                work.git
+                    .run(&["read-tree", "--reset", "-u", &run.base_commit])
+                    .await?;
             }
             work.clean_at(&run.base_commit).await?;
             let controls = work.controls().await?;

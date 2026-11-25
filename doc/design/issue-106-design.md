@@ -1170,10 +1170,10 @@ kind=task と kind=goal の両方の run を対象にする（Goal 完了確認�
 - daemon は次の順に行う。
   1. **再送の照会**（guard の前、副作用の前）。ここまで何も変えない。
   2. `control_admission.lock().await` を取る。以下は guard の中で行う。
-  3. **前提の検査**（読み取りの tx。ファイルを変えない）: **最初に再送の照会をやり直す**（1 と 2 の間に、同じ request ID の別の要求が guard の中で成功していれば、ここで保存した応答を返す）。ack がなければ: 現在の owner。run が held で `version == v`。対象の step が run の最後の step で、unknown / held / rejected で `version == w`。`retry` なら Goal が Running で `k < 16`。`abandon-run` は Goal の状態を問わない（終わらせる書込みだけで、起動・採用をしないため。規則 G の観測の書込み）。`abandon-run` なら、その run の `task_release` の journal が pending / held かを読み、あれば id・version・old・new を控える。一致しなければ `SnapshotChanged` か理由付きで拒否し、何も変えない。
+  3. **前提の検査**（読み取りの tx。ファイルを変えない）: **最初に再送の照会をやり直す**（1 と 2 の間に、同じ request ID の別の要求が guard の中で成功していれば、ここで保存した応答を返す）。ack がなければ: 現在の owner。run が held で `version == v`。対象の step が run の最後の step で、unknown / held / rejected で `version == w`。`retry` なら Goal が Running で `k < 16`。`abandon-run` は Goal の状態を問わない（規則 G の観測の書込み）。どちらの操作も、pending / held の Task release または Goal 作成の journal を照会し、あれば kind・id・version・old・new を控える。一致しなければ `SnapshotChanged` か理由付きで拒否する。
   4. process の kind で cookie があれば、`body.launch` と記録した birth で `discover_launched` を行い直す。1 件でも見つかれば、pid を示して拒否する（運用者に止めてもらう）。coverage が limited の場合も拒否し、応答に `unconfirmed` の PID を含める。
   5. `retry` のときだけ、§6.4 で作業領域を初期化して検証する。失敗すれば拒否する（初期化は rrx が所有する領域だけを対象とし、繰り返しても同じ結果になる）。
-  6. 開いた Task release の journal があれば、登録済みの Git directory に束縛した `PipelineGit` で journal の ref と commit を読む（guard の中、ref は変えない）。old の証拠を使う場合は同じ Git directory で旧値を `verify/prepare` し、先行する Git 更新を排除する。`retry` は old と現在の承認が確認できるときだけ許す。`abandon-run` は old なら「中止」、old と new が異なり new なら「release 済み」とする。それ以外は拒否し、run は held のままとする。
+  6. Task release の journal があれば、登録済みの Git directory に束縛した `PipelineGit` で journal の ref と commit を読む（guard の中、ref は変えない）。old の証拠を使う場合は同じ Git directory で旧値を `verify/prepare` し、先行する Git 更新を排除する。`retry` は old と現在の承認が確認できるときだけ許す。`abandon-run` は old なら「中止」、old と new が異なり new なら「release 済み」とする。それ以外は拒否し、run は held のままとする。Goal 作成の journal の `retry` は作成元 run の新しい prepare に引き継ぐ。`abandon-run` は new を観測した場合に done にし、未作成の場合は Cancelled の Goal に限り同じ Git directory で不在を `verify/prepare` してから aborted にする。
   7. **最終の tx**: **最初に再送の照会をやり直す**（ack があれば何も書かずに保存した応答を返す）。続いて 3 の検査（journal の version を含む）をすべてやり直し、次の順に書く。この順序は FK と trigger の条件に合わせたものである。
      - `runtime_control_acks`（応答の body。新しい attempt の番号、各 version、`abandon-run` の結果（abandoned / completed）を含む）
      - `pipeline_recoveries`（UID、request、reason、`then_action`、`consumed_version = v+1`、discovery の要約、初期化の結果、journal の決着と観測した ref）
@@ -1186,7 +1186,7 @@ kind=task と kind=goal の両方の run を対象にする（Goal 完了確認�
 - 同じ request ID の要求を重複して送った場合、guard が要求を直列にし、後の要求は 3 の再照会で保存した応答を受け取る。cookie の探索・作業領域の初期化・ref の読取り・書込みは、最初の要求の 1 回だけである。
 - 古い attempt は再実行しない。cookie も再利用しない。最終の tx のどこかで失敗すれば、全体が rollback される。
 - 放棄の後は、その run に開いた journal は残らず、§9 の settle は abandoned の run の journal に `update-ref` を実行しない。どの tick・再起動も、その run を理由に ref を変えない。
-- `goal_create` の journal は run ではなく Goal に属するので、run の放棄では変えない（Goal が Running なら §9 の settle が作成を終え、Cancelled なら aborted にする）。
+- `goal_create` の journal は Goal に属する。運用者の放棄は手順6で決着し、適用済みの作成は Goal のために保持する。
 
 ## 5. CLI の契約
 
@@ -1591,7 +1591,7 @@ blocking の指摘のうち、次をすべて満たすものだけを confirm �
 ## 9. release と Goal の完了
 
 - **Goal branch**: 最初の Task の claim tx で、`goal_create` の journal（`refs/heads/rrx/goal/<goal-id>`、old=0、new=Project の `base_branch` の head）を作る。その run の prepare の step で、実行境界の中で `git update-ref <ref> <new> 0000…` を行い、ref == new を観測したら done にする。
-- **Task branch と worktree**: prepare の step で、`git worktree add -b rrx/pipeline/<task-id> <work_root>/wt/<run> <Goal head>` を行う。run の base は claim tx で記録した Goal の head。
+- **Task branch と worktree**: prepare の step で、`git worktree add -b rrx/pipeline/<task-id> <work_root>/wt/<run> <Goal head>` を行う。run の base は claim tx で記録した Goal の head。Task とテストの Git 子は、登録済みの common-dir 内にあり checkout へ逆参照する管理ディレクトリを使う。初期 checkout は `read-tree --reset -u` で index とファイルを作る。
 - **release の step**（tick の中、規則 G）:
   1. tx: Goal と run が Running、release が最後の planned step であることを確認する。直前の採用済み review / confirm と同じ head・round の検査結果から release の判定を再計算し、根拠と pending journal（old=run.base、new=run.head）を記録する。TestsProfile や Task の scope を確認できない場合はジャーナル作成前に held にし、再試行は両方の照合が通ったときだけ新しい attempt を作る。
   2. Goal branch がどこかの worktree で checkout されていれば（`git worktree list --porcelain -z`）、held。どの ref に影響するか確定できない rebase・bisect・sequencer の作業が Project の worktree に残る場合も held にする。old が new の祖先であることを確かめる。更新の直前に現在の owner、Goal、step、journal と承認の根拠を再照合する。Goal branch の作成と release では、Git の操作対象を登録済みの source root、正規化済み common-dir、base branch のルートコミットに照合する。linked worktree、grafts、登録内容と一致しないリポジトリを拒否する。

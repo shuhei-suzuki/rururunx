@@ -98,8 +98,9 @@ impl StepLauncher {
             run.worktree.as_deref().map(Path::new) == Some(input.work.as_path()),
             "worktree_drift"
         );
-        let work = TaskWorkspace::bound(
-            &project.root,
+        let project_git = super::PipelineGit::for_project(&project).await?;
+        let work = TaskWorkspace::for_project(
+            &project_git,
             &self.config.work_root,
             &input.work,
             run.branch.as_deref().context("Task branch missing")?,

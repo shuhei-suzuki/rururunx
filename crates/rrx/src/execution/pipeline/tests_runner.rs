@@ -68,7 +68,7 @@ impl PipelineTestRunner {
             .iter()
             .find(|p| p.id == run.project_id)
             .context("test Project missing")?;
-        let git = PipelineGit::new(&project.root)?;
+        let git = PipelineGit::for_project(project).await?;
         git.reject_tree_drivers(&step.step_base).await?;
         let common = PathBuf::from(
             git.text(&["rev-parse", "--path-format=absolute", "--git-common-dir"])
@@ -111,9 +111,10 @@ impl PipelineTestRunner {
                 &step.step_base,
             ])
             .await?;
-            let co = PipelineGit::new(&checkout)?;
+            let co = registered(&git, &checkout).await?;
             co.reject_tree_drivers(&step.step_base).await?;
-            co.run(&["reset", "--hard", &step.step_base]).await?;
+            co.run(&["read-tree", "--reset", "-u", &step.step_base])
+                .await?;
         }
         clean(&git, &checkout, &step.step_base).await?;
         let cwd = checkout.join(&command.cwd).canonicalize()?;
@@ -268,7 +269,7 @@ pub(crate) fn selected<'a>(
     Ok(command)
 }
 
-async fn registered(project: &PipelineGit, checkout: &Path) -> Result<()> {
+async fn registered(project: &PipelineGit, checkout: &Path) -> Result<PipelineGit> {
     ensure!(
         checkout.canonicalize()? == checkout,
         "test checkout aliases"
@@ -281,25 +282,14 @@ async fn registered(project: &PipelineGit, checkout: &Path) -> Result<()> {
         listing.split(|b| *b == 0).any(|b| b == field.as_bytes()),
         "test checkout registration missing"
     );
-    let co = PipelineGit::new(checkout)?;
+    let co = project.for_linked_worktree(checkout)?;
     let common = PathBuf::from(
         project
             .text(&["rev-parse", "--path-format=absolute", "--git-common-dir"])
             .await?,
     )
     .canonicalize()?;
-    let gitfile = checkout.join(".git");
-    ensure!(
-        std::fs::symlink_metadata(&gitfile)?.file_type().is_file(),
-        "test gitfile is not regular"
-    );
-    let contents = std::fs::read_to_string(&gitfile)?;
-    let gitdir = PathBuf::from(
-        contents
-            .trim_end()
-            .strip_prefix("gitdir: ")
-            .context("test gitfile malformed")?,
-    );
+    let gitdir = PathBuf::from(co.text(&["rev-parse", "--absolute-git-dir"]).await?);
     let expected = common
         .join("worktrees")
         .join(checkout.file_name().context("checkout name missing")?);
@@ -320,12 +310,11 @@ async fn registered(project: &PipelineGit, checkout: &Path) -> Result<()> {
             == checkout.to_str().context("checkout encoding")?,
         "test checkout root changed"
     );
-    Ok(())
+    Ok(co)
 }
 async fn clean(project: &PipelineGit, checkout: &Path, commit: &str) -> Result<()> {
-    registered(project, checkout).await?;
+    let co = registered(project, checkout).await?;
     check_checkout_links(checkout)?;
-    let co = PipelineGit::new(checkout)?;
     co.reject_drivers(commit).await?;
     co.reject_unsafe_index().await?;
     co.reject_ignored_protected().await?;

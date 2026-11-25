@@ -1,18 +1,14 @@
 use super::{PipelineGit, adoption::read_regular, launcher::hash};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::BTreeMap,
-    os::unix::fs::PermissionsExt,
-    path::{Path, PathBuf},
-};
+use std::{collections::BTreeMap, os::unix::fs::PermissionsExt, path::Path};
 
 /// Only a bound, private task worktree may be reset by the pipeline.
 pub struct TaskWorkspace {
     pub(crate) git: PipelineGit,
     pub(crate) branch: String,
     pub(crate) base: String,
-    project: PathBuf,
+    project: PipelineGit,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -54,12 +50,27 @@ impl TaskWorkspace {
             git: PipelineGit::new(work)?,
             branch: format!("refs/heads/{branch}"),
             base: base.into(),
-            project: project.into(),
+            project: PipelineGit::new(project)?,
         })
     }
+
+    pub(crate) fn for_project(
+        project: &PipelineGit,
+        work_root: &Path,
+        work: &Path,
+        branch: &str,
+        base: &str,
+    ) -> Result<Self> {
+        let mut workspace = Self::bound(project.root(), work_root, work, branch, base)?;
+        workspace.git = project.for_linked_worktree(work)?;
+        workspace.project = project.clone();
+        Ok(workspace)
+    }
+
     pub(crate) async fn identity(&self) -> Result<()> {
-        let project_git = PipelineGit::new(&self.project)?;
-        let common = project_git
+        self.git.verify_worktree_binding()?;
+        let common = self
+            .project
             .text(&["rev-parse", "--path-format=absolute", "--git-common-dir"])
             .await?;
         ensure!(
@@ -74,7 +85,8 @@ impl TaskWorkspace {
                 == self.git.root().to_str().context("work path encoding")?,
             "worktree_drift"
         );
-        let listing = project_git
+        let listing = self
+            .project
             .run(&["worktree", "list", "--porcelain", "-z"])
             .await?;
         let expected = format!("worktree {}", self.git.root().display());
@@ -85,9 +97,13 @@ impl TaskWorkspace {
             "worktree registration missing"
         );
         ensure!(
-            self.git.text(&["symbolic-ref", "HEAD"]).await? == self.branch,
+            self.git
+                .text(&["symbolic-ref", "--no-recurse", "HEAD"])
+                .await?
+                == self.branch,
             "agent_commit"
         );
+        self.git.require_direct_ref(&self.branch).await?;
         Ok(())
     }
     pub(crate) async fn ref_value(&self) -> Result<String> {
@@ -150,7 +166,21 @@ impl TaskWorkspace {
     pub(crate) async fn initialize(&self, expected: &ControlImage) -> Result<()> {
         ensure!(&self.controls().await? == expected, "git_control_changed");
         self.git.reject_drivers(&self.base).await?;
-        self.git.run(&["reset", "--hard", &self.base]).await?;
+        let current = self.ref_value().await?;
+        if current != self.base {
+            self.git
+                .run(&[
+                    "update-ref",
+                    "--no-deref",
+                    &self.branch,
+                    &self.base,
+                    &current,
+                ])
+                .await?;
+        }
+        self.git
+            .run(&["read-tree", "--reset", "-u", &self.base])
+            .await?;
         self.git.run(&["clean", "-ffdx"]).await?;
         self.clean_at(&self.base).await?;
         ensure!(&self.controls().await? == expected, "git_control_changed");

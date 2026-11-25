@@ -989,3 +989,34 @@ worktree used the registered metadata, and that ref lookup could succeed
 with an unreadable commit. The empty probe directories
 `i114-git-binding-sjujzs87` and `i114-commit-read-rg9oz7fd` under
 `.rrx/mvp/` could not be removed in the managed session.
+
+### Runtime release, third implementation review
+
+On clean `ca5067df53a36b4408112753f2adb9d5a9b44f3d`, the ordinary macOS
+terminal passed `b8_runtime_fix_flow` in 25.48 seconds and all ten selected
+Goal ref and prepare tests in 29.96 seconds. The tests included the
+prepared-lock timeout, changed Project Git pointer, unreadable commit and
+already-applied Goal creation. The isolated mutation removing the
+commit-content check failed at the expected assertion in
+`b9_release_unreadable_commit`. Its archive and build directory were
+removed. The host logs under `.rrx/mvp/test-results/` are
+`host-ca5067df-release-e2e.TlMEC4`, `host-ca5067df-goal-ref.H1HfKO` and
+`host-ca5067df-mutation.wF47Sv`. On the same SHA, 11 focused rrx tests
+and 29 D20 tracker tests passed in the managed session, together with
+workspace Clippy, formatting and diff checks.
+
+Both reviewers completed on the same clean HEAD.
+
+| Review | Prompt SHA256 | Review body SHA256 |
+| --- | --- | --- |
+| Sol | `b5935564a4fc089f54ffd6fea7ae5faba882d8098c7dd6ca6f985ff435761425` | `26712ea4898d4a45925dafb4770c5953837cabdae508a6450d486c369581ac1f` |
+| Opus | `95b5b80f487a6dcb854f75931bf5402f6ced9a580cdaf2d3cfee66f39b6c25e1` | `7a1d639ebff953a76882ff379fbc9dc9ddae66951811631cfca18e09027e3f6e` |
+
+Opus confirmed the timeout and Goal creation authority changes. Sol
+found a Task-side Git routing gap before the initial checkout and a
+case where a missing Task parent still prevented settling applied Goal
+creation. The follow-up checks the linked worktree registration and
+uses it for writing the Task and test checkouts. It settles applied Goal
+creation before inspecting Task materialization paths. The recovery
+procedure now describes the journal inventory for both recovery
+actions and the requirements for settling a Goal creation.
