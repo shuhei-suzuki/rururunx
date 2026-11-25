@@ -1681,3 +1681,44 @@ The GitHub responses were synthetic. The command still needs a live run
 with the approved private Pilot repository and current CLI wire profiles.
 Independent review, the full local build and the Pilot and full MVP
 acceptance remain open.
+
+### Current CLI evidence and version checks for the owner pass
+
+The installed Codex CLI `0.171.0` and Claude Code `2.1.332` advertise all
+pipeline flags. Claude accepts an empty `--setting-sources` value and
+rejects an invalid one. Existing host review manifests identify those same
+versions. The Sol run on `7253d4c5` exited zero with one completed JSONL turn
+and a nonempty last-message file. The Opus run on `ca5067df` exited zero
+with a JSON success envelope. Its launch did not request `--json-schema` and
+the result did not contain a structured output object. These observations
+cover the review launchers. The subprocess pipeline's exact production
+arguments, custody, result classification and adoption still need a real
+pass. No wire pin was added. The local summary contains structural checks
+only, in `6f1ab1ae-real-cli-structural-evidence.json`.
+
+`6f1ab1ae` makes `scripts/real-cli-pass.sh` record both version banners
+before building, immediately before the pass, and after it. A change during
+the build stops before any model call. A changed, empty or unavailable
+version banner after the pass makes `post-run-check.txt` fail. The worktree
+check must itself succeed before either build or launch. A successful
+post-run check establishes version and worktree stability. The existing
+`summary.json` and exit status report whether the production steps passed.
+
+On clean `6f1ab1aea13100a1a5476e5d62a5708d4e02bc31`, `bash -n`, `git diff
+HEAD^ HEAD --check` and nine isolated shell fixture cases passed. The cases
+covered stable banners, drift before and after launch, failed and empty
+post-run probes, propagation of a failed harness, two Git status failures,
+and owner cancellation. Removing the post-run equality check in an
+isolated copy changed post-run drift from an expected failure to a false
+pass. The logs are `6f1ab1ae-real-cli-version-{fences,mutation}.log`. Fixture
+files were removed. Empty directories under
+`.rrx/mvp/test-results/i114-real-cli-version-fixture.w5vdmejc` and
+`.rrx/mvp/test-results/i114-version-mutation.fq4jpepi` remain under the
+managed directory-removal restriction.
+
+The authenticated owner pass still requires the isolated terminal and
+dedicated Codex home described in [the owner procedure](issue-106-b7.md).
+Use the installed versions for observation. An unmapped Codex result can
+stop the pass before Reviewer starts. Its measured shape informs the next
+exact-pin decision. Keep acceptance open until both roles pass under the
+owner conditions and finish the independent review.
