@@ -10,6 +10,7 @@ mod implement;
 mod review;
 mod rounds;
 pub mod schedule;
+pub(crate) mod startup;
 pub(in crate::state) mod status;
 pub(crate) use rounds::source_review as round_source_review;
 pub(crate) use rounds::{PipelineContextHold, RoundContext, round_action, round_fix_input};
@@ -1026,7 +1027,7 @@ impl Store {
         tx.commit()?;
         Ok(out)
     }
-    /// Compare the complete observed inventory, then fence every retained row atomically.
+    /// Compare the complete observed inventory, then fence retired rows atomically.
     pub fn pipeline_take_over(
         &mut self,
         owner: &RuntimeOwner,
@@ -1042,22 +1043,46 @@ impl Store {
         );
         for run in &expected.runs {
             ensure!(
-                run.owner_epoch < owner.epoch,
-                "pipeline takeover requires older owner"
+                run.owner_epoch <= owner.epoch,
+                "pipeline takeover run has newer owner"
             );
             pipeline_goal(&tx, run, false)?;
-            write_run(&tx, owner, run)?;
+            if run.owner_epoch < owner.epoch {
+                write_run(&tx, owner, run)?;
+            }
         }
         for step in &expected.steps {
-            write_step(&tx, owner, step)?;
+            ensure!(
+                step.owner_epoch <= owner.epoch,
+                "pipeline takeover step has newer owner"
+            );
+            if step.owner_epoch < owner.epoch {
+                write_step(&tx, owner, step)?;
+            }
         }
         for journal in &expected.journals {
-            write_journal(&tx, owner, journal)?;
+            ensure!(
+                journal.owner_epoch <= owner.epoch,
+                "pipeline takeover journal has newer owner"
+            );
+            if journal.owner_epoch < owner.epoch {
+                write_journal(&tx, owner, journal)?;
+            }
         }
         if let Some(wait) = &expected.limit_wait {
-            write_wait(&tx, owner, wait)?;
+            ensure!(
+                wait.owner_epoch <= owner.epoch,
+                "pipeline takeover wait has newer owner"
+            );
+            if wait.owner_epoch < owner.epoch {
+                write_wait(&tx, owner, wait)?;
+            }
         }
-        for run in &expected.runs {
+        for run in expected
+            .runs
+            .iter()
+            .filter(|run| run.owner_epoch < owner.epoch)
+        {
             append_event(
                 &tx,
                 &Scope {
@@ -2527,6 +2552,11 @@ pub struct PipelineExit<'a> {
     pub issue: Option<&'a str>,
 }
 
+enum PipelineStopDetail<'a> {
+    Secret(&'a Value),
+    OrphanPid(u32),
+}
+
 fn certifying_exit(step: &PipelineStep) -> Result<()> {
     ensure!(
         step.body["death_confirmed"] == true,
@@ -2857,7 +2887,7 @@ impl Store {
             "held",
             "secret_detected",
             None,
-            Some(evidence),
+            Some(PipelineStopDetail::Secret(evidence)),
         )
     }
     pub(crate) fn pipeline_hold_death_unconfirmed(
@@ -2866,7 +2896,14 @@ impl Store {
         cursor: &PipelineCursor,
         secret: Option<&Value>,
     ) -> Result<()> {
-        self.pipeline_observe_stop_detail(owner, cursor, "held", "death_unconfirmed", None, secret)
+        self.pipeline_observe_stop_detail(
+            owner,
+            cursor,
+            "held",
+            "death_unconfirmed",
+            None,
+            secret.map(PipelineStopDetail::Secret),
+        )
     }
     fn pipeline_observe_stop_detail(
         &mut self,
@@ -2875,7 +2912,7 @@ impl Store {
         state: &str,
         reason: &str,
         death: Option<&PipelineDeathEvidence>,
-        detail: Option<&Value>,
+        detail: Option<PipelineStopDetail<'_>>,
     ) -> Result<()> {
         let tx = self
             .connection
@@ -2914,8 +2951,10 @@ impl Store {
             step.body["death_confirmed"] = json!(confirmed);
         }
         step.body["reason"] = json!(if at_limit { "attempt_limit" } else { reason });
-        if let Some(detail) = detail {
-            step.body["secret"] = detail.clone();
+        match detail {
+            Some(PipelineStopDetail::Secret(evidence)) => step.body["secret"] = evidence.clone(),
+            Some(PipelineStopDetail::OrphanPid(pid)) => step.body["orphan_pid"] = json!(pid),
+            None => {}
         }
         let wait = check_wait(&tx, owner, cursor.wait_version)?;
         write_step(&tx, owner, &step)?;

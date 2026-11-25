@@ -9,6 +9,7 @@
 | CLI pipeline launch admission and Fix preflight | `b9_fix_preflight_waits_for_admission`, `f_k2f_reviewer_late_scope_holds_before_intent` and native `b8_runtime_fix_flow` |
 | Pipeline claim selection and claim transaction | `b9_claim_` cases and `b2_fix1_goal_base_release` on macOS |
 | Daemon dispatch and accepted Executor input | `b9_tick_` cases and native `b8_runtime_fix_flow` |
+| Startup epoch takeover and orphan process observation | `b9_startup_` cases and existing D20 tracker discovery tests |
 | Executor fixture stops before adoption | `cargo test --locked --offline -p rrx --lib b5_executor_flow -- --nocapture --test-threads=1` exposes the held reason and process-discovery diagnostics |
 | D20 provider-wait host case | `RRX_TEST_D20_ANCESTRY=1 cargo test --locked --offline -p rrx --lib f_w4_executor_missing_last_extends_probe -- --nocapture --test-threads=1` adds birth counts relative to the launch mark when ancestry is incomplete |
 | Mutation controls | Remove Project/Goal predicates separately; remove status call; replace held attention with native attention; verify intended assertions fail, then restore |

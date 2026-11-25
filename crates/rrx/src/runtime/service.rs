@@ -112,22 +112,26 @@ impl Runtime {
             self.check_pipeline_currency()?;
         }
         let _admission = self.control_admission.lock().await;
-        if self.config.execution.mode == crate::config::ExecutionMode::CliPipeline {
-            self.owner
-                .store
-                .lock()
-                .map_err(|_| anyhow::anyhow!("state poisoned"))?
-                .pipeline_take_over_test_cleanup(&self.owner)?;
-        }
         ensure!(
             !self.stopping.load(Ordering::SeqCst),
             "Runtime already stopping"
         );
         let mut slot = self.supervisor.lock().await;
         ensure!(
-            slot.is_none() && !self.started.swap(true, Ordering::SeqCst),
+            slot.is_none() && !self.started.load(Ordering::SeqCst),
             "Runtime already started"
         );
+        if self.config.execution.mode == crate::config::ExecutionMode::CliPipeline {
+            if dispatch_pipeline {
+                self.reconcile_pipeline_startup().await?;
+            }
+            self.owner
+                .store
+                .lock()
+                .map_err(|_| anyhow::anyhow!("state poisoned"))?
+                .pipeline_take_over_test_cleanup(&self.owner)?;
+        }
+        self.started.store(true, Ordering::SeqCst);
         let retained = Arc::downgrade(self);
         let running = self.running.clone();
         running.store(true, Ordering::SeqCst);

@@ -387,17 +387,19 @@ async fn fixture_with_modeled_qualification(
     )
     .unwrap();
     let fixture = fixture_with_commands(true, true, Some(owner), None, false, commands).await;
-    let config = fixture.config.pipeline.as_ref().unwrap();
-    let digest = crate::execution::verification::hash(&serde_json::to_vec(config).unwrap());
-    {
-        let store = fixture.store();
-        store.connection.execute(
-            "INSERT INTO pipeline_qualifications(owner_epoch,subject,state,version_text,body) VALUES
-             (?1,'platform','qualified',NULL,'{}'), (?1,'codex','qualified',?2,?4), (?1,'claude','qualified',?3,?4)",
-            params![fixture.owner.epoch, config.clis.codex.version, config.clis.claude.version, json!({"config_sha256":digest}).to_string()],
-        ).unwrap();
-    }
+    model_pipeline_qualification(&fixture.owner, &fixture.config);
     (dir, fixture)
+}
+
+#[cfg(target_os = "macos")]
+fn model_pipeline_qualification(owner: &RuntimeOwner, config: &Config) {
+    let config = config.pipeline.as_ref().unwrap();
+    let digest = crate::execution::verification::hash(&serde_json::to_vec(config).unwrap());
+    owner.store.lock().unwrap().connection.execute(
+        "INSERT INTO pipeline_qualifications(owner_epoch,subject,state,version_text,body) VALUES
+         (?1,'platform','qualified',NULL,'{}'), (?1,'codex','qualified',?2,?4), (?1,'claude','qualified',?3,?4)",
+        params![owner.epoch, config.clis.codex.version, config.clis.claude.version, json!({"config_sha256":digest}).to_string()],
+    ).unwrap();
 }
 #[cfg(target_os = "macos")]
 async fn fixture_with_modes(

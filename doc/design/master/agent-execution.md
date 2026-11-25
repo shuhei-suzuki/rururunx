@@ -208,6 +208,12 @@ The daemon selects one current-epoch action per sweep and keeps the launch's
 custody handle. Pause and cancel signal the matching Goal's retained monitor.
 Shutdown signals the monitor and waits up to five seconds for it to join.
 The join handle stays retained when that wait times out.
+Qualified startup fences retained rows from the previous epoch before the
+daemon begins dispatch. A previous launching step becomes unknown. For a
+previous running process, the daemon observes the recorded cookie, launch
+mark and leader birth. Whether it observes a matching process, sees a full
+scan without a match, or cannot finish discovery, it holds the step with
+unconfirmed death and preserves its process slot.
 Inside that boundary, launch checks service/stopping state. Its intent transaction
 checks current owner/epoch, independent run and step versions, a Running Goal,
 current qualification, native exhaustion and the daemon-wide process and provider

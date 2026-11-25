@@ -26,6 +26,15 @@ impl Runtime {
         let Some(admission) = self.try_pipeline_admission()? else {
             return Ok(());
         };
+        if self
+            .owner
+            .store
+            .lock()
+            .map_err(|_| anyhow::anyhow!("state poisoned"))?
+            .pipeline_reconcile_limit_probe(&self.owner)?
+        {
+            return Ok(());
+        }
         let selected = self
             .owner
             .store

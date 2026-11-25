@@ -4,6 +4,7 @@ mod release;
 mod review;
 mod rounds;
 mod schedule;
+mod startup;
 mod tests;
 mod tick;
 use super::Runtime;

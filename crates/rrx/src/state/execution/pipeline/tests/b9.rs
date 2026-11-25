@@ -956,6 +956,94 @@ async fn b9_tick_implementation_input_uses_admitted_scope() {
     drop(failure);
 }
 
+/// Restart fences an unknown launch and settles its probe before admitting work.
+#[tokio::test]
+async fn b9_startup_reconciles_retired_launch_probe() {
+    let (_owner_dir, f) = fixture_with_modeled_qualification(None).await;
+    let id = f.claim();
+    // The first eligible Agent becomes the recorded probe after the wait matures.
+    {
+        let mut store = f.store();
+        let tx = store.connection.transaction().unwrap();
+        write_wait(&tx, &f.owner, &initial_wait(&f.owner)).unwrap();
+        tx.commit().unwrap();
+    }
+    f.launching(&id, "implement");
+    let old = f.owner.epoch;
+    let state = f.owner.state_path().to_path_buf();
+    let config = f.config.clone();
+    let goal = f.goal;
+    {
+        let before = f.store().pipeline_takeover_view().unwrap();
+        assert_eq!(before.steps[0].state, "launching");
+        let wait = before.limit_wait.unwrap();
+        assert_eq!(wait.state, "probing");
+        assert_eq!(wait.probe_run.as_deref(), Some(id.as_str()));
+    }
+    drop(f.owner);
+    let owner = RuntimeOwner::open_mode(&state, crate::config::ExecutionMode::CliPipeline).unwrap();
+    assert!(owner.epoch > old);
+    model_pipeline_qualification(&owner, &config);
+    let runtime = Arc::new(Runtime::new(owner.clone(), config).unwrap());
+    runtime.start_qualified_service().await.unwrap();
+    {
+        let mut store = owner.store.lock().unwrap();
+        let snapshot = store.pipeline_takeover_view().unwrap();
+        assert_eq!(
+            (
+                snapshot.runs[0].owner_epoch,
+                snapshot.runs[0].state.as_str()
+            ),
+            (owner.epoch, "held")
+        );
+        assert_eq!(
+            (
+                snapshot.steps[0].owner_epoch,
+                snapshot.steps[0].state.as_str()
+            ),
+            (owner.epoch, "unknown")
+        );
+        assert_eq!(snapshot.steps[0].body["reason"], "launch_unknown");
+        assert_eq!(snapshot.steps[0].body["death_confirmed"], false);
+        let wait = snapshot.limit_wait.as_ref().unwrap();
+        assert_eq!(
+            (wait.owner_epoch, wait.state.as_str()),
+            (owner.epoch, "waiting")
+        );
+        assert!(wait.probe_run.is_none());
+        assert_eq!(store.pipeline_goal_view(goal).unwrap().steps.len(), 2);
+
+        store.pipeline_take_over(&owner, &snapshot).unwrap();
+        assert_eq!(store.pipeline_takeover_view().unwrap(), snapshot);
+    }
+    runtime.shutdown().await.unwrap();
+}
+
+/// Observing a matching orphan records its PID and never certifies its death.
+#[tokio::test]
+async fn b9_startup_orphan_match_keeps_process_slot() {
+    use startup::StartupProcessObservation;
+
+    let (_owner_dir, f) = fixture_with_modeled_qualification(None).await;
+    let id = f.claim();
+    f.launching(&id, "implement");
+    let cursor = f.cursor(&id);
+    f.store()
+        .pipeline_record_running(&f.owner, &cursor, 42, "1:2")
+        .unwrap();
+    let mut store = f.store();
+    let step = store.pipeline_takeover_view().unwrap().steps.remove(0);
+    store
+        .pipeline_reconcile_startup_process(&f.owner, &step, StartupProcessObservation::Alive(77))
+        .unwrap();
+    let after = store.pipeline_takeover_view().unwrap();
+    assert_eq!(after.runs[0].state, "held");
+    assert_eq!(after.steps[0].body["reason"], "alive_orphan");
+    assert_eq!(after.steps[0].body["orphan_pid"], 77);
+    assert_eq!(after.steps[0].body["death_confirmed"], false);
+    assert!(process_slot_occupied(&store.connection).unwrap());
+}
+
 /// Scope loss after Reviewer preparation leaves a recoverable hold before launch intent.
 #[tokio::test]
 async fn f_k2f_reviewer_late_scope_holds_before_intent() {
