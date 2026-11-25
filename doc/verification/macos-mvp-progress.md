@@ -904,3 +904,31 @@ either input, and checks the approval reference at a distinct head.
 | --- | --- | --- |
 | Sol | `9681feef81e3b81ee22ac0bffef1c7b4568cb16ff99fcacbcaedb2a0f59b48da` | `3f3db2e936483ff54b87e5ff35e05341c97fef9e9728d597daf7de7aec2c94e1` |
 | Opus | `efefe24c5a8262c87af89bd50ed165c9900ae9105a4820bbe675dccf0ecdf462` | `a117da9c2478ff83ecd77f4a1b41a57062115d1a501d44e796e25060f3f18d47` |
+
+### Release retry and process-slot acceptance
+
+On clean `37c4067181fe91bd8f691a44385f72b336e5a87b`, the macOS host
+removed the four GitHub token variables and ran:
+
+```sh
+RRX_TEST_D20_ANCESTRY=1 cargo test --locked --offline -p rrx --lib \
+  b4_release_not_counted -- --nocapture --test-threads=1
+```
+
+The case passed in 5.21 seconds. It verified real child entry while the
+other Project's release remained running. The isolated host mutation
+removing the release retry check made `release_intent_holds_changed_context`
+fail at the expected assertion. The temporary archive and build files
+were removed. The unmodified revision passed 19 focused managed tests,
+workspace Clippy with `-D warnings`, formatting, and diff checks.
+
+Sol's high-effort third-round review confirmed both remaining fixes
+without new findings. The runner recorded a successful exit, the fixed
+HEAD before and after, and a clean worktree. The verified prompt and
+review SHA256 values were
+`f5a23d96af2066536b780cc966a5323c8655cfc476d69fbdc29a3423be98d55f`
+and `9aef2116096f7d9cc6074b25e4c42752b4117f23554a648bec3a2edda65f64b1`.
+
+The release intent and retry increment is verified. Git ref updates
+and their settlement under the runtime boundary, the automatic daemon
+tick, and full local CI remain open.
