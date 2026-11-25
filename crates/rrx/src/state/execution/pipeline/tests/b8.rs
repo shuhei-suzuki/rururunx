@@ -487,6 +487,35 @@ async fn b8_runtime_fix_flow() {
         Some(run.base_commit.as_str())
     );
     h.runtime.wait_pipeline_test_boundary().await;
+    let tree = git.text(&["mktree"]).await.unwrap();
+    let foreign = git
+        .invoke(
+            &["commit-tree", &tree],
+            b"unrelated root\n",
+            None,
+            true,
+            4096,
+        )
+        .await
+        .unwrap();
+    let foreign = std::str::from_utf8(&foreign).unwrap().trim();
+    git.run(&["update-ref", "refs/heads/main", foreign, &run.base_commit])
+        .await
+        .unwrap();
+    assert!(
+        h.runtime
+            .release_pipeline_task(h.f.cursor(&h.id))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        git.direct_branch_oid(&goal_ref).await.unwrap().as_deref(),
+        Some(run.base_commit.as_str())
+    );
+    assert_eq!(h.step().state, "planned");
+    git.run(&["update-ref", "refs/heads/main", &run.base_commit, foreign])
+        .await
+        .unwrap();
     assert!(
         h.runtime
             .release_pipeline_task(h.f.cursor(&h.id))

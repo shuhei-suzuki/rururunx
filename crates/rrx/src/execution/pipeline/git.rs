@@ -46,6 +46,44 @@ impl PipelineGit {
     pub(crate) fn root(&self) -> &Path {
         &self.root
     }
+
+    pub(crate) async fn verify_project_repository(
+        &self,
+        project: &crate::domain::Project,
+    ) -> Result<()> {
+        ensure!(
+            self.root == project.root
+                && Path::new(&self.text(&["rev-parse", "--show-toplevel"]).await?)
+                    .canonicalize()?
+                    == project.root,
+            "pipeline Project root changed"
+        );
+        let common = self.common_dir().await?.canonicalize()?;
+        let git_dir = self
+            .text(&["rev-parse", "--path-format=absolute", "--git-dir"])
+            .await?;
+        ensure!(
+            Path::new(&git_dir).canonicalize()? == common,
+            "pipeline Project root cannot be a linked worktree"
+        );
+        reject_grafts(&common)?;
+        let base = format!("refs/heads/{}", project.base_branch);
+        let roots = self
+            .text(&["rev-list", "--max-parents=0", &base, "--"])
+            .await?;
+        ensure!(
+            crate::git::encode_repository_identity(&common, &roots)? == project.repository_identity,
+            "pipeline Project repository identity changed"
+        );
+        Ok(())
+    }
+
+    async fn common_dir(&self) -> Result<PathBuf> {
+        Ok(self
+            .text(&["rev-parse", "--path-format=absolute", "--git-common-dir"])
+            .await?
+            .into())
+    }
     fn command(
         &self,
         args: &[&str],
@@ -359,14 +397,7 @@ impl PipelineGit {
     }
 
     pub(crate) async fn is_ancestor(&self, ancestor: &str, descendant: &str) -> Result<bool> {
-        let common = self
-            .text(&["rev-parse", "--path-format=absolute", "--git-common-dir"])
-            .await?;
-        match std::fs::symlink_metadata(Path::new(&common).join("info/grafts")) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-            Ok(_) => anyhow::bail!("Git ancestry cannot be verified with grafts"),
-        }
+        reject_grafts(&self.common_dir().await?)?;
         let (_, status) = self
             .execute(
                 &["merge-base", "--is-ancestor", ancestor, descendant],
@@ -383,6 +414,15 @@ impl PipelineGit {
         }
     }
 }
+
+fn reject_grafts(common: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(common.join("info/grafts")) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+        Ok(_) => anyhow::bail!("Git ancestry cannot be verified with grafts"),
+    }
+}
+
 /// Compare control names with ASCII casing and Unicode upper-then-lower folding.
 pub(super) fn fold_name(name: &str) -> String {
     name.to_uppercase().to_lowercase()

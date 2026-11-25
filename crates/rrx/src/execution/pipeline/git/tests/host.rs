@@ -174,6 +174,17 @@ async fn b5_f1_dangling_symbolic_ref() {
 #[tokio::test]
 async fn b9_release_ref_observation() {
     let f = Fixture::new().await;
+    let source = f._dir.path().canonicalize().unwrap().join("project");
+    let identity = crate::git::repository_identity(&source, "main").unwrap();
+    let mut project =
+        crate::domain::Project::new("release".into(), source.clone(), identity, "main".into());
+    PipelineGit::new(&source)
+        .unwrap()
+        .verify_project_repository(&project)
+        .await
+        .unwrap();
+    project.root = f.git.root().to_owned();
+    assert!(f.git.verify_project_repository(&project).await.is_err());
     assert_eq!(
         f.git.direct_branch_oid("refs/heads/main").await.unwrap(),
         Some(f.base.clone())

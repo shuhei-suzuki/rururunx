@@ -1594,7 +1594,7 @@ blocking の指摘のうち、次をすべて満たすものだけを confirm �
 - **Task branch と worktree**: prepare の step で、`git worktree add -b rrx/pipeline/<task-id> <work_root>/wt/<run> <Goal head>` を行う。run の base は claim tx で記録した Goal の head。
 - **release の step**（tick の中、規則 G）:
   1. tx: Goal と run が Running、release が最後の planned step であることを確認する。直前の採用済み review / confirm と同じ head・round の検査結果から release の判定を再計算し、根拠と pending journal（old=run.base、new=run.head）を記録する。TestsProfile や Task の scope を確認できない場合はジャーナル作成前に held にし、再試行は両方の照合が通ったときだけ新しい attempt を作る。
-  2. Goal branch がどこかの worktree で checkout されていれば（`git worktree list --porcelain -z`）、held。old が new の祖先であることを確かめる。更新の直前に現在の owner、Goal、step、journal と承認の根拠を再照合する。
+  2. Goal branch がどこかの worktree で checkout されていれば（`git worktree list --porcelain -z`）、held。old が new の祖先であることを確かめる。更新の直前に現在の owner、Goal、step、journal と承認の根拠を再照合する。Goal branch の作成と release では、Git の操作対象を登録済みの source root、正規化済み common-dir、base branch のルートコミットに照合する。linked worktree、grafts、登録内容と一致しないリポジトリを拒否する。
   3. `git update-ref --no-deref refs/heads/rrx/goal/<id> <new> <old>` を実行し、コマンドがエラーを返した場合も直接 ref を読み直す。観測不能なら journal を pending に残す。
   4. tx: Goal が Running であることを確かめ直し、ref == new なら journal を done、step を adopted、run を completed にする。ref が old でも new でもなければ held。
   - Project の slot は 1 つなので、Goal branch が release 以外で動くことはなく、常に fast-forward になる。

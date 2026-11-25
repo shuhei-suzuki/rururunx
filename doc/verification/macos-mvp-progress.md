@@ -932,3 +932,29 @@ and `9aef2116096f7d9cc6074b25e4c42752b4117f23554a648bec3a2edda65f64b1`.
 The release intent and retry increment is verified. Git ref updates
 and their settlement under the runtime boundary, the automatic daemon
 tick, and full local CI remain open.
+
+### Runtime release on the macOS host
+
+On clean `78d44a67d3cf90ea41a6e39b6dd5fc04ef73e54c`, the host ran
+`b9_release_ref_observation` and `b8_runtime_fix_flow` with
+`cargo test --locked --offline -p rrx --lib`, removing the four
+GitHub token variables. Both passed in 24.26 seconds. The isolated
+mutation bypassing the final release approval check failed at the
+expected assertion in `release_intent_records_pinned_round`. The
+unmodified revision also passed 20 focused managed tests, workspace
+Clippy with `-D warnings`, formatting and diff checks.
+
+Sol and Opus completed the first independent review on the same clean
+HEAD. Each runner returned 0 and recorded an unchanged HEAD and clean
+worktree. The prompt hashes match the prepared packet ledger.
+
+| Review | Prompt SHA256 | Review body SHA256 |
+| --- | --- | --- |
+| Sol | `cae01a4d981f7e44041a7c997e83d611ccf67cdbac8eda5f44f926934d8b8e12` | `e9a503a975df1d4d3f868f02a61f3663c6e349d3108c8f19abda37866f959425` |
+| Opus | `9487f232537933c99828c3ddf70939c21121fe8089df16fe3b6a2438214f3ee2` | `627aaa44c21d5fd96482fb118edb8e013a31df629d31dade493932b88137b019` |
+
+The review found gaps in the cross-owner lifetime of the Git writer,
+registered repository identity, and recovery after a held release.
+The two passing host cases establish the normal release path on this
+revision. Runtime release acceptance remains open while these findings
+are addressed.

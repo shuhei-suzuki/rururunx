@@ -29,15 +29,8 @@ impl Runtime {
             return Ok(false);
         };
         let run = context.run;
-        let git = PipelineGit::new(&context.project_root)?;
-        ensure!(
-            git.text(&["rev-parse", "--show-toplevel"]).await?
-                == context
-                    .project_root
-                    .to_str()
-                    .context("release Project path encoding")?,
-            "release Project root changed"
-        );
+        let git = PipelineGit::new(&context.project.root)?;
+        git.verify_project_repository(&context.project).await?;
         let journal = match context.journal {
             Some(journal) => journal,
             None => {
@@ -105,6 +98,7 @@ impl Runtime {
                 self.wake.notify_one();
                 return Ok(false);
             }
+            git.verify_project_repository(&context.project).await?;
             if !self
                 .owner
                 .store
@@ -125,6 +119,7 @@ impl Runtime {
                 ])
                 .await;
             // A failed or interrupted Git operation may have reached the ref update.
+            git.verify_project_repository(&context.project).await?;
             observed = git.direct_branch_oid(&journal.ref_name).await?;
             if observed.as_deref() == Some(journal.old_commit.as_str()) {
                 update?;

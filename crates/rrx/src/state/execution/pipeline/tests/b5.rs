@@ -142,6 +142,13 @@ pub(super) async fn prepare_fixture_at(
     f: Fixture,
     base: String,
 ) -> Result<(Fixture, std::sync::Arc<Runtime>, String)> {
+    let project = f.store().project(f.project)?.context("Project missing")?;
+    let identity = crate::git::repository_identity(&project.root, &project.base_branch)?;
+    // The Store-only fixture predated Git initialization. Bind it to the real source.
+    f.store().connection.execute(
+        "UPDATE projects SET body=json_set(body,'$.repository_identity',?1) WHERE id=?2",
+        params![identity, f.project.to_string()],
+    )?;
     let runtime = std::sync::Arc::new(Runtime::new(f.owner.clone(), f.config.clone())?);
     runtime.start_qualified_service().await?;
     let id = Uuid::new_v4().to_string();

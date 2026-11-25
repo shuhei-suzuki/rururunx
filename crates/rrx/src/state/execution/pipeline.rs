@@ -271,7 +271,7 @@ pub struct PipelineJournal {
 
 pub(crate) struct PipelineReleaseContext {
     pub run: PipelineRun,
-    pub project_root: PathBuf,
+    pub project: Project,
     pub goal_state: GoalState,
     pub journal: Option<PipelineJournal>,
 }
@@ -1387,7 +1387,7 @@ impl Store {
         tx.commit()?;
         Ok(Some(PipelineReleaseContext {
             run,
-            project_root: project.root,
+            project,
             goal_state,
             journal,
         }))

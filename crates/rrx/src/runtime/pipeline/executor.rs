@@ -313,6 +313,7 @@ impl Runtime {
             cursor.step_version += 1;
         }
         let result = async {
+            git.verify_project_repository(&project).await?;
             ensure!(
                 work_path.starts_with(root)
                     && work_path != root

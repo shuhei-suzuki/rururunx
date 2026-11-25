@@ -334,7 +334,9 @@ reference and pending journal in one transaction. A TestsProfile or Task scope
 that no longer verifies holds the release before a journal is created.
 Recovery rechecks both inputs before consuming a release attempt. The runtime
 release operation holds control admission while reading the Goal branch and
-its journal. It refuses a checked-out branch or a non-fast-forward change,
+its journal. Goal branch creation and release check the registered repository's
+source root, canonical Git common directory and base branch root commits.
+Release refuses a checked-out branch or a non-fast-forward change,
 rechecks recorded approval, and updates only the Goal ref with an explicit
 old OID. It settles from a fresh ref observation even when the update command
 returns an error. A ref already at the new commit can be settled without
