@@ -1,7 +1,7 @@
 //! Rule-G entry points; the scheduler selects steps, these methods perform one fenced action.
+use super::PipelineAdmission;
 use crate::execution::pipeline::{
-    AdoptionChecker, LaunchResult, PipelineGit, SecretHit, StepInput, StepLauncher, TaskWorkspace,
-    adoption,
+    AdoptionChecker, LaunchResult, PipelineGit, SecretHit, StepInput, TaskWorkspace, adoption,
 };
 use crate::{
     config::ExecutionMode,
@@ -79,27 +79,26 @@ impl Runtime {
         cursor: PipelineCursor,
         prompt: Vec<u8>,
     ) -> Result<LaunchResult> {
-        let Ok(boundary) = self.control_admission.clone().try_lock_owned() else {
+        let Some(admission) = self.try_pipeline_admission()? else {
             return Ok(LaunchResult::Waiting);
         };
-        if !self.executor_ready()? {
-            return Ok(LaunchResult::Waiting);
-        }
+        self.launch_pipeline_executor_admitted(admission, cursor, prompt)
+            .await
+    }
+
+    pub(super) async fn launch_pipeline_executor_admitted(
+        &self,
+        admission: PipelineAdmission,
+        cursor: PipelineCursor,
+        prompt: Vec<u8>,
+    ) -> Result<LaunchResult> {
         let (run, step) = self.executor_snapshot(&cursor)?;
         ensure!(
             step.state == "planned" && matches!(step.kind.as_str(), "implement" | "fix"),
             "Executor launch state changed"
         );
-        StepLauncher::new(
-            self.owner.clone(),
-            self.config
-                .pipeline
-                .clone()
-                .context("pipeline config missing")?,
-            self.wake.clone(),
-        )
-        .launch(
-            boundary,
+        self.launch_pipeline_step_admitted(
+            admission,
             cursor,
             StepInput {
                 work: run.worktree.context("Task worktree missing")?.into(),

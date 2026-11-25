@@ -201,7 +201,10 @@ No credential inspection, copying or transfer is introduced.
 ## 2. Authority and durable results
 
 The CLI pipeline launches through the Runtime's `control_admission` boundary.
-Inside that boundary, launch checks service/stopping state; its intent transaction
+The same guard covers role-specific preflight and the launch transactions. A Fix
+preflight can hold the planned step if its stored inputs no longer verify, so
+it starts only after acquiring this guard.
+Inside that boundary, launch checks service/stopping state. Its intent transaction
 checks current owner/epoch, independent run and step versions, a Running Goal,
 current qualification, native exhaustion and the daemon-wide process and provider
 wait gates. `StepLauncher` releases the Store mutex before directory work,

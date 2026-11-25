@@ -1,9 +1,10 @@
 //! Rule-G review entry points. Neither a Task checkout nor caller-provided argv is trusted.
 use super::super::Runtime;
+use super::PipelineAdmission;
 use crate::{
     config::ExecutionMode,
     execution::pipeline::{
-        LaunchResult, PipelineGit, SecretHit, StepInput, StepLauncher, VerdictDecoder,
+        LaunchResult, PipelineGit, SecretHit, StepInput, VerdictDecoder,
         review::{self, REVIEW_SCHEMA},
         review_snapshot,
     },
@@ -109,13 +110,19 @@ impl Runtime {
         }
     }
     /// Launch with the fixed Reviewer schema/argv and the Agent's matching-cookie custody.
-    pub async fn launch_pipeline_review(&self, mut cursor: PipelineCursor) -> Result<LaunchResult> {
-        let Ok(boundary) = self.control_admission.clone().try_lock_owned() else {
+    pub async fn launch_pipeline_review(&self, cursor: PipelineCursor) -> Result<LaunchResult> {
+        let Some(admission) = self.try_pipeline_admission()? else {
             return Ok(LaunchResult::Waiting);
         };
-        if !self.reviewer_ready()? {
-            return Ok(LaunchResult::Waiting);
-        }
+        self.launch_pipeline_review_admitted(admission, cursor)
+            .await
+    }
+
+    pub(super) async fn launch_pipeline_review_admitted(
+        &self,
+        admission: PipelineAdmission,
+        mut cursor: PipelineCursor,
+    ) -> Result<LaunchResult> {
         self.review_snapshot(&cursor)?;
         let (input, tree) = match self.prepare_review(&cursor).await {
             Ok(prepared) => prepared,
@@ -135,16 +142,8 @@ impl Runtime {
             return Ok(LaunchResult::Held);
         }
         cursor.step_version += 1;
-        StepLauncher::new(
-            self.owner.clone(),
-            self.config
-                .pipeline
-                .clone()
-                .context("pipeline config missing")?,
-            self.wake.clone(),
-        )
-        .launch(boundary, cursor, input)
-        .await
+        self.launch_pipeline_step_admitted(admission, cursor, input)
+            .await
     }
 
     /// Decode only retained, scan-checked output after death and a second target-tree check.

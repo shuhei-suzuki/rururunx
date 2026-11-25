@@ -1,8 +1,9 @@
 //! Explicit round entry points; the automatic tick and release execution are separate.
+use super::PipelineAdmission;
 use crate::{
     config::ExecutionMode,
     execution::pipeline::{
-        self, LaunchResult, PipelineGit, RoundDecision, StepInput, StepLauncher, confirm, review,
+        self, LaunchResult, PipelineGit, RoundDecision, StepInput, confirm, review,
         review_snapshot, rounds,
     },
     runtime::Runtime,
@@ -251,16 +252,19 @@ impl Runtime {
     }
 
     /// Use the fixed Confirmer argv through the same matching-cookie Agent custody.
-    pub async fn launch_pipeline_confirm(
-        &self,
-        mut cursor: PipelineCursor,
-    ) -> Result<LaunchResult> {
-        let Ok(boundary) = self.control_admission.clone().try_lock_owned() else {
+    pub async fn launch_pipeline_confirm(&self, cursor: PipelineCursor) -> Result<LaunchResult> {
+        let Some(admission) = self.try_pipeline_admission()? else {
             return Ok(LaunchResult::Waiting);
         };
-        if !self.round_ready()? {
-            return Ok(LaunchResult::Waiting);
-        }
+        self.launch_pipeline_confirm_admitted(admission, cursor)
+            .await
+    }
+
+    pub(super) async fn launch_pipeline_confirm_admitted(
+        &self,
+        admission: PipelineAdmission,
+        mut cursor: PipelineCursor,
+    ) -> Result<LaunchResult> {
         match self.round_context(&cursor) {
             Err(error) if store_hold_reason(&error).is_some() => {
                 self.wake.notify_one();
@@ -293,16 +297,8 @@ impl Runtime {
             return Ok(LaunchResult::Held);
         }
         cursor.step_version += 1;
-        StepLauncher::new(
-            self.owner.clone(),
-            self.config
-                .pipeline
-                .clone()
-                .context("pipeline config missing")?,
-            self.wake.clone(),
-        )
-        .launch(boundary, cursor, input)
-        .await
+        self.launch_pipeline_step_admitted(admission, cursor, input)
+            .await
     }
 
     /// Accept only strict labels and source-matching evidence, keeping exited until decision.
@@ -412,7 +408,17 @@ impl Runtime {
 
     /// Fix callers cannot substitute text for the stored confirmed-only or test-summary input.
     pub async fn launch_pipeline_fix(&self, cursor: PipelineCursor) -> Result<LaunchResult> {
-        // launch_pipeline_executor acquires the boundary and the common launcher rechecks this input.
+        let Some(admission) = self.try_pipeline_admission()? else {
+            return Ok(LaunchResult::Waiting);
+        };
+        self.launch_pipeline_fix_admitted(admission, cursor).await
+    }
+
+    pub(super) async fn launch_pipeline_fix_admitted(
+        &self,
+        admission: PipelineAdmission,
+        cursor: PipelineCursor,
+    ) -> Result<LaunchResult> {
         let ctx = match self.round_context(&cursor) {
             Err(error) if store_hold_reason(&error).is_some() => {
                 self.wake.notify_one();
@@ -439,7 +445,8 @@ impl Runtime {
                 .context("review_nonce_invalid")?,
             &input,
         )?;
-        self.launch_pipeline_executor(cursor, prompt).await
+        self.launch_pipeline_executor_admitted(admission, cursor, prompt)
+            .await
     }
 
     fn round_failure(

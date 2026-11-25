@@ -12,24 +12,49 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use std::sync::atomic::Ordering;
+use tokio::sync::OwnedMutexGuard;
+
+struct PipelineAdmission(OwnedMutexGuard<()>);
 
 impl Runtime {
+    fn require_pipeline_mode(&self) -> Result<()> {
+        ensure!(
+            self.config.execution.mode == ExecutionMode::CliPipeline,
+            "ExecutionModeMismatch"
+        );
+        Ok(())
+    }
+
+    fn try_pipeline_admission(&self) -> Result<Option<PipelineAdmission>> {
+        let Ok(boundary) = self.control_admission.clone().try_lock_owned() else {
+            return Ok(None);
+        };
+        self.require_pipeline_mode()?;
+        Ok(self
+            .service_running()
+            .then_some(PipelineAdmission(boundary)))
+    }
+
     /// One launch attempt; scheduling and process cancellation policy live upstream.
     pub async fn launch_pipeline_step(
         &self,
         cursor: PipelineCursor,
         input: StepInput,
     ) -> Result<LaunchResult> {
-        ensure!(
-            self.config.execution.mode == ExecutionMode::CliPipeline,
-            "ExecutionModeMismatch"
-        );
-        let Ok(boundary) = self.control_admission.clone().try_lock_owned() else {
+        self.require_pipeline_mode()?;
+        let Some(admission) = self.try_pipeline_admission()? else {
             return Ok(LaunchResult::Waiting);
         };
-        if !self.service_running() || self.stopping.load(Ordering::SeqCst) {
-            return Ok(LaunchResult::Waiting);
-        }
+        self.launch_pipeline_step_admitted(admission, cursor, input)
+            .await
+    }
+
+    async fn launch_pipeline_step_admitted(
+        &self,
+        admission: PipelineAdmission,
+        cursor: PipelineCursor,
+        input: StepInput,
+    ) -> Result<LaunchResult> {
         StepLauncher::new(
             self.owner.clone(),
             self.config
@@ -38,7 +63,7 @@ impl Runtime {
                 .context("pipeline config missing")?,
             self.wake.clone(),
         )
-        .launch(boundary, cursor, input)
+        .launch(admission.0, cursor, input)
         .await
     }
 

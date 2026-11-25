@@ -27,16 +27,18 @@ impl Runtime {
     }
     /// Prepares only a planned step's detached checkout and launches with the shared custody.
     pub async fn launch_pipeline_test(&self, cursor: PipelineCursor) -> Result<LaunchResult> {
-        ensure!(
-            self.config.execution.mode == ExecutionMode::CliPipeline,
-            "ExecutionModeMismatch"
-        );
-        let Ok(boundary) = self.control_admission.clone().try_lock_owned() else {
+        self.require_pipeline_mode()?;
+        let Some(admission) = self.try_pipeline_admission()? else {
             return Ok(LaunchResult::Waiting);
         };
-        if !self.service_running() || self.stopping.load(Ordering::SeqCst) {
-            return Ok(LaunchResult::Waiting);
-        }
+        self.launch_pipeline_test_admitted(admission, cursor).await
+    }
+
+    pub(super) async fn launch_pipeline_test_admitted(
+        &self,
+        admission: PipelineAdmission,
+        cursor: PipelineCursor,
+    ) -> Result<LaunchResult> {
         let profile = self
             .owner
             .store
@@ -72,7 +74,7 @@ impl Runtime {
             }
         };
         StepLauncher::new(self.owner.clone(), config.clone(), self.wake.clone())
-            .launch_test(boundary, cursor, test)
+            .launch_test(admission.0, cursor, test)
             .await
     }
 

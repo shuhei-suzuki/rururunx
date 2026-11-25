@@ -689,6 +689,38 @@ async fn f_k2f_reviewer() {
     }
 }
 
+/// Fix preflight can only hold a step after it acquires lifecycle admission.
+#[tokio::test]
+async fn b9_fix_preflight_waits_for_admission() {
+    let (_owner_dir, f) = fixture_with_modeled_qualification(None).await;
+    let id = f.claim();
+    f.advance_prepare(&id);
+    f.seed_next(&id, &planned(&id, 2, 1, "fix"));
+    let runtime = Arc::new(Runtime::new(f.owner.clone(), f.config.clone()).unwrap());
+    runtime.start_qualified_service().await.unwrap();
+
+    let boundary = runtime.hold_pipeline_test_boundary().await;
+    let cursor = f.cursor(&id);
+    let before = f.store().pipeline_goal_view(f.goal).unwrap();
+    let failure = ScopeFailure::new();
+    assert!(matches!(
+        runtime.launch_pipeline_fix(cursor.clone()).await.unwrap(),
+        LaunchResult::Waiting
+    ));
+    assert_eq!(f.store().pipeline_goal_view(f.goal).unwrap(), before);
+    drop(boundary);
+
+    runtime.wait_pipeline_test_boundary().await;
+    assert!(matches!(
+        runtime.launch_pipeline_fix(cursor).await.unwrap(),
+        LaunchResult::Held
+    ));
+    let held = assert_hold(&f, &id, "task_scope_unresolved");
+    assert!(held.cookie.is_none() && held.body.get("intent").is_none());
+    drop(failure);
+    runtime.shutdown().await.unwrap();
+}
+
 /// Scope loss after Reviewer preparation leaves a recoverable hold before launch intent.
 #[tokio::test]
 async fn f_k2f_reviewer_late_scope_holds_before_intent() {
