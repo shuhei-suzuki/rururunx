@@ -1594,10 +1594,11 @@ blocking の指摘のうち、次をすべて満たすものだけを confirm �
 - **Task branch と worktree**: prepare の step で、`git worktree add -b rrx/pipeline/<task-id> <work_root>/wt/<run> <Goal head>` を行う。run の base は claim tx で記録した Goal の head。
 - **release の step**（tick の中、規則 G）:
   1. tx: Goal と run が Running、release が最後の planned step であることを確認する。直前の採用済み review / confirm と同じ head・round の検査結果から release の判定を再計算し、根拠と pending journal（old=run.base、new=run.head）を記録する。TestsProfile や Task の scope を確認できない場合はジャーナル作成前に held にし、再試行は両方の照合が通ったときだけ新しい attempt を作る。
-  2. Goal branch がどこかの worktree で checkout されていれば（`git worktree list --porcelain`）、held。
-  3. `git update-ref refs/heads/rrx/goal/<id> <new> <old>` を実行し、結果の ref を読む。
+  2. Goal branch がどこかの worktree で checkout されていれば（`git worktree list --porcelain -z`）、held。old が new の祖先であることを確かめる。更新の直前に現在の owner、Goal、step、journal と承認の根拠を再照合する。
+  3. `git update-ref --no-deref refs/heads/rrx/goal/<id> <new> <old>` を実行し、コマンドがエラーを返した場合も直接 ref を読み直す。観測不能なら journal を pending に残す。
   4. tx: Goal が Running であることを確かめ直し、ref == new なら journal を done、step を adopted、run を completed にする。ref が old でも new でもなければ held。
   - Project の slot は 1 つなので、Goal branch が release 以外で動くことはなく、常に fast-forward になる。
+  - 実行境界は rrxd 内の制御を直列化し、Git の old 値の照合は別の書き手が ref を動かした場合に更新を拒否する。外部 Git の checkout と worktree 一覧の照合は原子的ではない。
 - **settle の規則**（再起動時と、held の journal の各 sweep）: 実行境界の中で ref を読む。
   - `task_release` の journal で、その run が abandoned なら、何もしない（`update-ref` を実行しない。§4.4 で放棄の前に決着させるので、通常は起こらない。trigger も abandoned の run の journal の変更を拒否する）。
   - ref == new: done（update-ref は境界の中で行い、制御は境界を待つので、release は後の pause・cancel より前に起きている）。done を書く tx は Goal の状態に依らない（すでに起きた ref の変化の記録であるため）。run の completed も同じ tx で書く。

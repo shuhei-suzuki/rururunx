@@ -268,6 +268,13 @@ pub struct PipelineJournal {
     pub version: u64,
     pub body: Value,
 }
+
+pub(crate) struct PipelineReleaseContext {
+    pub run: PipelineRun,
+    pub project_root: PathBuf,
+    pub goal_state: GoalState,
+    pub journal: Option<PipelineJournal>,
+}
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct PipelineLimitWait {
     pub owner_epoch: u64,
@@ -1285,6 +1292,14 @@ fn write_release_intent(
     journal: &PipelineJournal,
     approval: Value,
 ) -> Result<()> {
+    check_release_journal(run, journal)?;
+    insert_journal(tx, owner, journal)?;
+    step.state = "running".into();
+    step.body["approval"] = approval;
+    write_step(tx, owner, &step)
+}
+
+fn check_release_journal(run: &PipelineRun, journal: &PipelineJournal) -> Result<()> {
     ensure!(
         journal.kind == "task_release"
             && journal.run_id.as_deref() == Some(&run.id)
@@ -1294,13 +1309,90 @@ fn write_release_intent(
             && journal.new_commit == run.head_commit,
         "pipeline release journal mismatch"
     );
-    insert_journal(tx, owner, journal)?;
-    step.state = "running".into();
-    step.body["approval"] = approval;
-    write_step(tx, owner, &step)
+    ensure!(
+        journal.ref_name == format!("refs/heads/rrx/goal/{}", run.goal_id),
+        "pipeline journal ref mismatch"
+    );
+    ensure!(
+        journal.old_commit.len() == journal.new_commit.len()
+            && [&journal.old_commit, &journal.new_commit]
+                .into_iter()
+                .all(|oid| valid_oid(oid) && oid.bytes().any(|byte| byte != b'0')),
+        "pipeline release journal requires existing commit OIDs"
+    );
+    Ok(())
+}
+
+fn hold_release_journal(
+    tx: &Transaction<'_>,
+    owner: &RuntimeOwner,
+    run: &mut PipelineRun,
+    step: &mut PipelineStep,
+    journal: &mut PipelineJournal,
+    reason: &str,
+) -> Result<()> {
+    journal.state = "held".into();
+    write_journal(tx, owner, journal)?;
+    step.state = "held".into();
+    step.body["reason"] = json!(reason);
+    write_step(tx, owner, step)?;
+    held(tx, owner, run, step, reason)
+}
+
+fn pending_release_journal(
+    tx: &Transaction<'_>,
+    owner: &RuntimeOwner,
+    run: &PipelineRun,
+    step: &PipelineStep,
+) -> Result<PipelineJournal> {
+    let journal = tx.query_row(
+        &format!("SELECT {JOURNAL_COLUMNS} FROM pipeline_ref_journal WHERE run_id=?1 AND kind='task_release'"),
+        [&run.id],
+        journal_row,
+    )?;
+    check_release_journal(run, &journal)?;
+    ensure!(
+        journal.owner_epoch == owner.epoch
+            && journal.state == "pending"
+            && journal_step_matches(&journal, run, step)
+            && step.round == run.round
+            && step.step_base == run.head_commit,
+        "pipeline release journal is not pending on this step"
+    );
+    Ok(journal)
 }
 
 impl Store {
+    pub(crate) fn pipeline_release_context(
+        &mut self,
+        owner: &RuntimeOwner,
+        cursor: &PipelineCursor,
+    ) -> Result<Option<PipelineReleaseContext>> {
+        let tx = self.connection.transaction()?;
+        pipeline_owner_current(&tx, owner)?;
+        let (run, step) = cursor_rows(&tx, owner, cursor, false)?;
+        require_last_step(&tx, &step)?;
+        ensure!(
+            run.kind == "task" && step.kind == "release",
+            "pipeline release state changed"
+        );
+        let goal_state = pipeline_goal(&tx, &run, false)?.state;
+        let journal = match (run.state.as_str(), step.state.as_str()) {
+            ("running", "planned") if goal_state == GoalState::Running => None,
+            ("running", "running") => Some(pending_release_journal(&tx, owner, &run, &step)?),
+            _ => return Ok(None),
+        };
+        let project: Project = read_tx(&tx, "projects", &run.project_id.to_string())?
+            .context("release Project missing")?;
+        tx.commit()?;
+        Ok(Some(PipelineReleaseContext {
+            run,
+            project_root: project.root,
+            goal_state,
+            journal,
+        }))
+    }
+
     /// Binds the release journal to a fresh decision over the last adopted round.
     pub fn pipeline_release_begin(
         &mut self,
@@ -1316,6 +1408,61 @@ impl Store {
         let approval = rounds::release_approval(&tx, &run, &step);
         let (tx, approval) = rounds::commit_context_hold(tx, owner, cursor, approval)?;
         write_release_intent(&tx, owner, &run, step, journal, approval)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Recheck authority immediately before the ref update under control admission.
+    pub(crate) fn pipeline_release_recheck(
+        &mut self,
+        owner: &RuntimeOwner,
+        cursor: &PipelineCursor,
+        expected: &PipelineJournal,
+    ) -> Result<bool> {
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        pipeline_owner_current(&tx, owner)?;
+        pipeline_startup_current(&tx, owner)?;
+        let (mut run, mut step) = cursor_rows(&tx, owner, cursor, true)?;
+        require_last_step(&tx, &step)?;
+        let mut journal = pending_release_journal(&tx, owner, &run, &step)?;
+        ensure!(journal == *expected, "pipeline release journal changed");
+        let reason = match rounds::release_approval(&tx, &run, &step) {
+            Ok(approval) if step.body["approval"] == approval => {
+                tx.commit()?;
+                return Ok(true);
+            }
+            Ok(_) => "release_approval_changed",
+            Err(error) if error.downcast_ref::<rusqlite::Error>().is_some() => return Err(error),
+            Err(error) => match error.to_string().as_str() {
+                "tests_profile_changed" => "tests_profile_changed",
+                "task_scope_unresolved" => "task_scope_unresolved",
+                _ => "release_approval_changed",
+            },
+        };
+        hold_release_journal(&tx, owner, &mut run, &mut step, &mut journal, reason)?;
+        tx.commit()?;
+        Ok(false)
+    }
+
+    /// A Git safety check refused the pending update. Retain the journal for recovery.
+    pub(crate) fn pipeline_release_hold(
+        &mut self,
+        owner: &RuntimeOwner,
+        cursor: &PipelineCursor,
+        expected: &PipelineJournal,
+        reason: &'static str,
+    ) -> Result<()> {
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        pipeline_owner_current(&tx, owner)?;
+        let (mut run, mut step) = cursor_rows(&tx, owner, cursor, false)?;
+        require_last_step(&tx, &step)?;
+        let mut journal = pending_release_journal(&tx, owner, &run, &step)?;
+        ensure!(journal == *expected, "pipeline release journal changed");
+        hold_release_journal(&tx, owner, &mut run, &mut step, &mut journal, reason)?;
         tx.commit()?;
         Ok(())
     }
@@ -1387,6 +1534,11 @@ impl Store {
                 write_journal(&tx, owner, &j)?;
                 step.state = "interrupted".into();
                 write_step(&tx, owner, &step)?;
+                if j.kind == "task_release" {
+                    record_test_cleanup(&tx, &run.id)?;
+                    run.state = "abandoned".into();
+                    write_run(&tx, owner, &run)?;
+                }
             } else if goal.state == GoalState::Running && j.state == "held" {
                 j.state = "pending".into();
                 write_journal(&tx, owner, &j)?;
@@ -1396,12 +1548,7 @@ impl Store {
                 run.state == "running",
                 "held pipeline journal requires recovery"
             );
-            j.state = "held".into();
-            write_journal(&tx, owner, &j)?;
-            step.state = "held".into();
-            step.body["reason"] = json!("ref_unexpected");
-            write_step(&tx, owner, &step)?;
-            held(&tx, owner, &mut run, &step, "ref_unexpected")?;
+            hold_release_journal(&tx, owner, &mut run, &mut step, &mut j, "ref_unexpected")?;
         }
         tx.commit()?;
         Ok(())

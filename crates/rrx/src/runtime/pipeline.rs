@@ -1,5 +1,6 @@
 //! Pipeline entry points share the control service's actual admission boundary.
 mod executor;
+mod release;
 mod review;
 mod rounds;
 mod tests;

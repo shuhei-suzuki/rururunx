@@ -169,3 +169,27 @@ async fn b5_f1_dangling_symbolic_ref() {
             .is_err()
     );
 }
+
+/// Release observes exact direct branches and sees checkouts in other worktrees.
+#[tokio::test]
+async fn b9_release_ref_observation() {
+    let f = Fixture::new().await;
+    assert_eq!(
+        f.git.direct_branch_oid("refs/heads/main").await.unwrap(),
+        Some(f.base.clone())
+    );
+    assert!(f.git.branch_checked_out("refs/heads/main").await.unwrap());
+    let alias = "refs/heads/rrx/goal/test";
+    f.git
+        .run(&["symbolic-ref", alias, "refs/heads/main"])
+        .await
+        .unwrap();
+    assert_eq!(f.git.direct_branch_oid(alias).await.unwrap(), None);
+    assert_eq!(
+        f.git
+            .direct_branch_oid("refs/heads/rrx/goal")
+            .await
+            .unwrap(),
+        None
+    );
+}

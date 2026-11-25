@@ -324,6 +324,64 @@ impl PipelineGit {
         ensure!(status.code() == Some(1), "symbolic_pipeline_ref");
         Ok(())
     }
+
+    /// A missing or symbolic branch is never evidence of a release commit.
+    pub(crate) async fn direct_branch_oid(&self, name: &str) -> Result<Option<String>> {
+        let refs = self
+            .text(&[
+                "for-each-ref",
+                "--format=%(refname) %(objectname) %(symref)",
+                "--",
+                name,
+            ])
+            .await?;
+        for line in refs.lines() {
+            let mut fields = line.splitn(3, ' ');
+            if fields.next() != Some(name) {
+                continue;
+            }
+            let oid = fields.next().context("Git ref OID missing")?;
+            if fields.next() != Some("") {
+                return Ok(None);
+            }
+            ensure!(crate::execution::valid_oid(oid), "invalid Git ref OID");
+            return Ok(Some(oid.into()));
+        }
+        Ok(None)
+    }
+
+    pub(crate) async fn branch_checked_out(&self, name: &str) -> Result<bool> {
+        let listing = self.run(&["worktree", "list", "--porcelain", "-z"]).await?;
+        let branch = format!("branch {name}");
+        Ok(listing
+            .split(|b| *b == 0)
+            .any(|field| field == branch.as_bytes()))
+    }
+
+    pub(crate) async fn is_ancestor(&self, ancestor: &str, descendant: &str) -> Result<bool> {
+        let common = self
+            .text(&["rev-parse", "--path-format=absolute", "--git-common-dir"])
+            .await?;
+        match std::fs::symlink_metadata(Path::new(&common).join("info/grafts")) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+            Ok(_) => anyhow::bail!("Git ancestry cannot be verified with grafts"),
+        }
+        let (_, status) = self
+            .execute(
+                &["merge-base", "--is-ancestor", ancestor, descendant],
+                &[],
+                None,
+                false,
+                OUTPUT_BYTES,
+            )
+            .await?;
+        match status.code() {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            _ => anyhow::bail!("Git ancestry check failed"),
+        }
+    }
 }
 /// Compare control names with ASCII casing and Unicode upper-then-lower folding.
 pub(super) fn fold_name(name: &str) -> String {

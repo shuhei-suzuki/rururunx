@@ -1,8 +1,8 @@
 //! Runtime cases use owned fixtures, admitted tests and native fake CLIs without provider traffic.
 use super::*;
 use crate::execution::pipeline::{
-    LaunchResult, PipelineRole, RoundDecision, VerdictDecoder, confirm, review, review_snapshot,
-    step_arguments, test_support::FakeCli,
+    LaunchResult, PipelineGit, PipelineRole, RoundDecision, VerdictDecoder, confirm, review,
+    review_snapshot, step_arguments, test_support::FakeCli,
 };
 use std::{os::unix::fs::PermissionsExt, path::PathBuf, sync::Arc};
 mod d28;
@@ -476,6 +476,36 @@ async fn b8_runtime_fix_flow() {
     assert_eq!(h.decide().await, RoundDecision::Release);
     assert_eq!(h.step().kind, "release");
     assert_eq!(h.step().state, "planned");
+    let before = h.f.store().pipeline_goal_view(h.f.goal).unwrap();
+    let run = &before.runs[0];
+    let project = h.f.store().project(h.f.project).unwrap().unwrap();
+    let git = PipelineGit::new(&project.root).unwrap();
+    let goal_ref = format!("refs/heads/rrx/goal/{}", h.f.goal);
+    assert_ne!(run.base_commit, run.head_commit);
+    assert_eq!(
+        git.direct_branch_oid(&goal_ref).await.unwrap().as_deref(),
+        Some(run.base_commit.as_str())
+    );
+    h.runtime.wait_pipeline_test_boundary().await;
+    assert!(
+        h.runtime
+            .release_pipeline_task(h.f.cursor(&h.id))
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        git.direct_branch_oid(&goal_ref).await.unwrap().as_deref(),
+        Some(run.head_commit.as_str())
+    );
+    let after = h.f.store().pipeline_goal_view(h.f.goal).unwrap();
+    assert_eq!(after.runs[0].state, "completed");
+    assert_eq!(after.steps.last().unwrap().state, "adopted");
+    assert!(
+        after
+            .journals
+            .iter()
+            .any(|j| j.kind == "task_release" && j.state == "done")
+    );
     h.close().await;
 }
 
@@ -1140,6 +1170,42 @@ async fn release_intent_records_pinned_round() {
         view.journals
             .iter()
             .any(|entry| entry.id == journal.id && entry.state == "pending")
+    );
+    drop(store);
+    let cursor = f.cursor(&id);
+    let mut store = f.store();
+    let pending = store
+        .pipeline_release_context(&f.owner, &cursor)
+        .unwrap()
+        .unwrap()
+        .journal
+        .unwrap();
+    assert!(
+        store
+            .pipeline_release_recheck(&f.owner, &cursor, &pending)
+            .unwrap()
+    );
+    drop(store);
+    change_catalog(&f);
+    let mut store = f.store();
+    assert!(
+        !store
+            .pipeline_release_recheck(&f.owner, &cursor, &pending)
+            .unwrap()
+    );
+    let held = store.pipeline_goal_view(f.goal).unwrap();
+    assert_eq!(held.runs[0].state, "held");
+    assert_eq!(
+        held.steps.last().unwrap().body["reason"],
+        "tests_profile_changed"
+    );
+    assert_eq!(
+        held.journals
+            .iter()
+            .find(|entry| entry.id == journal.id)
+            .unwrap()
+            .state,
+        "held"
     );
 }
 
