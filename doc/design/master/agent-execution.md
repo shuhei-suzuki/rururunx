@@ -214,6 +214,10 @@ previous running process, the daemon observes the recorded cookie, launch
 mark and leader birth. Whether it observes a matching process, sees a full
 scan without a match, or cannot finish discovery, it holds the step with
 unconfirmed death and preserves its process slot.
+The sweep plans new attempts from certified interruptions or rate limits.
+For Executor and Fix it verifies and initializes the bound Task worktree.
+Reviewer and Confirmer inputs are rebuilt against the pinned diff. Provider
+wait still gates the launch of the new attempt.
 Inside that boundary, launch checks service/stopping state. Its intent transaction
 checks current owner/epoch, independent run and step versions, a Running Goal,
 current qualification, native exhaustion and the daemon-wide process and provider

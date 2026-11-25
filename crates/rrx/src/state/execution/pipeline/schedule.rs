@@ -187,6 +187,7 @@ impl Store {
                AND json_extract(p.body,'$.state')='REGISTERED'
                AND json_extract(p.body,'$.max_tasks')=?5
                AND (s.state IN ('exited','committed')
+                 OR (s.state IN ('interrupted','limited') AND s.kind<>'release')
                  OR (s.state='adopted' AND s.kind IN ('prepare','implement','fix'))
                  OR (s.state IN ('planned','running') AND s.kind IN ('prepare','release'))
                  OR (s.state='planned' AND ?3 AND (s.kind='test' OR ?4)))

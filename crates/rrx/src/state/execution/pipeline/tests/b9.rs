@@ -1044,6 +1044,98 @@ async fn b9_startup_orphan_match_keeps_process_slot() {
     assert!(process_slot_occupied(&store.connection).unwrap());
 }
 
+/// Retry regenerates the Executor input and leaves the provider wait in force.
+#[tokio::test]
+async fn b9_retry_regenerates_input_after_certified_limit() {
+    use retry::AutomaticRetryEvidence;
+
+    for verified in [true, false] {
+        let (_owner_dir, f) = fixture_with_modeled_qualification(None).await;
+        let id = f.claim();
+        f.advance_prepare(&id);
+        let cursor = f.cursor(&id);
+        f.store()
+            .pipeline_plan_implementation(&f.owner, &cursor)
+            .unwrap();
+        let cursor = f.cursor(&id);
+        assert_eq!(
+            f.store()
+                .pipeline_begin_launch(
+                    &f.owner,
+                    &cursor,
+                    Some("0123456789abcdef"),
+                    Some(&rrx_process_tracker::launch_mark().unwrap()),
+                    &json!({})
+                )
+                .unwrap(),
+            PipelineLaunch::Started
+        );
+        let cursor = f.cursor(&id);
+        f.store()
+            .pipeline_record_running(&f.owner, &cursor, 42, "1:2")
+            .unwrap();
+        let cursor = f.cursor(&id);
+        f.store()
+            .pipeline_record_exit(&f.owner, &cursor, &death(), Some("limit"), &json!({}))
+            .unwrap();
+        let cursor = f.cursor(&id);
+        f.store()
+            .pipeline_record_limited(&f.owner, &cursor)
+            .unwrap();
+        let cursor = f.cursor(&id);
+        let mut store = f.store();
+        let before = store.pipeline_goal_view(f.goal).unwrap();
+        let prior = before.steps.last().unwrap();
+        let evidence = if verified {
+            AutomaticRetryEvidence::Verified { agent_diff: None }
+        } else {
+            AutomaticRetryEvidence::WorkspaceUnverified
+        };
+        store
+            .pipeline_plan_automatic_retry(&f.owner, &cursor, evidence)
+            .unwrap();
+        let after = store.pipeline_goal_view(f.goal).unwrap();
+        assert_eq!(&after.steps[..before.steps.len()], &before.steps);
+        assert_eq!(after.provider_wait, before.provider_wait);
+        let next = after.steps.last().unwrap();
+        assert_eq!(
+            (next.seq, next.attempt, next.kind.as_str()),
+            (prior.seq, 2, "implement")
+        );
+        assert!(next.cookie.is_none());
+        assert!(store.pipeline_next_step(&f.owner, None).unwrap().is_none());
+        if verified {
+            assert_eq!(next.state, "planned");
+            assert_ne!(next.body["implement_nonce"], prior.body["implement_nonce"]);
+            assert_ne!(next.input_sha256, prior.input_sha256);
+        } else {
+            assert_eq!(after.runs[0].state, "held");
+            assert_eq!(next.state, "held");
+            assert_eq!(next.body["reason"], "worktree_drift");
+        }
+    }
+}
+
+/// An unknown launch cannot authorize a new attempt through the automatic path.
+#[tokio::test]
+async fn b9_retry_refuses_unknown_process() {
+    let (_owner_dir, f) = fixture_with_modeled_qualification(None).await;
+    let id = f.claim();
+    f.unknown(&id);
+    let cursor = f.cursor(&id);
+    let mut store = f.store();
+    let before = store.pipeline_goal_view(f.goal).unwrap();
+    let error = store
+        .pipeline_plan_automatic_retry(
+            &f.owner,
+            &cursor,
+            retry::AutomaticRetryEvidence::Verified { agent_diff: None },
+        )
+        .unwrap_err();
+    assert_eq!(error.to_string(), "pipeline retry source changed");
+    assert_eq!(store.pipeline_goal_view(f.goal).unwrap(), before);
+}
+
 /// Scope loss after Reviewer preparation leaves a recoverable hold before launch intent.
 #[tokio::test]
 async fn f_k2f_reviewer_late_scope_holds_before_intent() {

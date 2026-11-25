@@ -7,6 +7,7 @@ mod bindings;
 use bindings::executor_scopes;
 pub(in crate::state) use bindings::{accept_bindings, validate_acceptance};
 mod implement;
+pub(crate) mod retry;
 mod review;
 mod rounds;
 pub mod schedule;
@@ -2362,16 +2363,8 @@ impl Store {
             }
         }
         let next = if retry {
-            let mut next = step.clone();
-            next.attempt += 1;
-            next.version = 0;
-            next.state = "planned".into();
-            next.cookie = None;
-            next.pid = None;
-            next.birth = None;
-            next.result_commit = None;
-            next.result_tree = None;
-            next.body = json!({"recovery":request.request_id,"command_id":step.body.get("command_id"),"command_index":step.body.get("command_index")});
+            let mut next = retry::next_attempt(&step);
+            next.body["recovery"] = json!(request.request_id);
             rounds::rebuild_agent_retry(
                 &tx,
                 &run,

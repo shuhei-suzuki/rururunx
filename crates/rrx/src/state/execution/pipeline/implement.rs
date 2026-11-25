@@ -2,7 +2,11 @@
 use super::*;
 use crate::execution::pipeline::{SecretHit, rounds::framed_prompt};
 
-fn implementation_prompt(tx: &Transaction<'_>, run: &PipelineRun, nonce: &str) -> Result<Vec<u8>> {
+pub(super) fn implementation_prompt(
+    tx: &Transaction<'_>,
+    run: &PipelineRun,
+    nonce: &str,
+) -> Result<Vec<u8>> {
     let scope = executor_scopes(tx, run)?;
     let task_id = run.task_id.context("implementation Task missing")?;
     let task: Task =

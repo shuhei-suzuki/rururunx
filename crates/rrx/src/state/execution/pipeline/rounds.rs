@@ -364,6 +364,24 @@ pub(super) fn rebuild_agent_retry(
     next: &mut PipelineStep,
     diff: Option<&[u8]>,
 ) -> Result<()> {
+    if next.kind == "implement" {
+        if let Some(previous_nonce) = prior.body["implement_nonce"].as_str() {
+            let hash = crate::execution::verification::hash;
+            let nonce = Uuid::new_v4().simple().to_string();
+            if prior.input_sha256 != hash(&[]) {
+                let prior_prompt =
+                    super::implement::implementation_prompt(tx, run, previous_nonce)?;
+                ensure!(
+                    hash(&prior_prompt) == prior.input_sha256,
+                    "implementation input changed"
+                );
+            }
+            let prompt = super::implement::implementation_prompt(tx, run, &nonce)?;
+            next.body["implement_nonce"] = json!(nonce);
+            next.input_sha256 = hash(&prompt);
+        }
+        return Ok(());
+    }
     let nonce_field = match next.kind.as_str() {
         "review" => "review_nonce",
         "confirm" => "confirm_nonce",

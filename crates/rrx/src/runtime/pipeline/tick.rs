@@ -62,6 +62,10 @@ impl Runtime {
             step,
         } = selected;
         match (step.state.as_str(), step.kind.as_str()) {
+            ("interrupted" | "limited", _) => {
+                self.retry_pipeline_step_admitted(&admission, cursor)
+                    .await?;
+            }
             ("planned" | "running", "prepare") => {
                 self.prepare_pipeline_task_admitted(&admission, cursor)
                     .await?;
