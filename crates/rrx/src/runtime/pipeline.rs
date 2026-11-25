@@ -3,6 +3,7 @@ mod executor;
 mod release;
 mod review;
 mod rounds;
+mod schedule;
 mod tests;
 use super::Runtime;
 use crate::{

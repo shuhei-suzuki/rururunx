@@ -1,0 +1,204 @@
+//! Read-only claim selection. The writer rechecks claim authority in its transaction.
+use super::*;
+use std::collections::BTreeMap;
+
+const CLAIM_PAGE_SIZE: usize = 32;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum PipelineClaimTarget {
+    Task {
+        task: TaskId,
+        /// None means the first Task pins the registered Project base branch.
+        goal_head: Option<String>,
+    },
+    GoalCheck {
+        goal_head: String,
+        first_command: String,
+    },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct PipelineClaimCandidate {
+    pub goal: GoalId,
+    pub project: ProjectId,
+    pub goal_version: u64,
+    pub target: PipelineClaimTarget,
+}
+
+pub struct PipelineClaimPage {
+    pub candidate: Option<PipelineClaimCandidate>,
+    /// Resume after this Goal, or wrap when the scan reaches the end.
+    pub next_after: Option<GoalId>,
+}
+
+pub(super) fn project_occupied(c: &Connection, project: ProjectId) -> Result<bool> {
+    Ok(c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pipeline_runs WHERE project_id=?1 AND state IN ('running','held'))",
+        [project.to_string()],
+        |row| row.get(0),
+    )?)
+}
+
+pub(super) struct ClaimHistory {
+    tasks: BTreeMap<TaskId, bool>,
+    creation: Option<(String, String)>,
+    last_release: Option<String>,
+}
+
+impl ClaimHistory {
+    pub(super) fn read(c: &Connection, goal: &Goal) -> Result<Self> {
+        let scope = [goal.id.to_string(), goal.project_id.to_string()];
+        let mut q = c.prepare(
+            "SELECT task_id, state='completed' FROM pipeline_runs
+             WHERE goal_id=?1 AND project_id=?2 AND kind='task'",
+        )?;
+        let mut tasks = BTreeMap::new();
+        let mut rows = q.query(&scope)?;
+        while let Some(row) = rows.next()? {
+            tasks.insert(row.get::<_, String>(0)?.parse()?, row.get(1)?);
+        }
+        let creation = c
+            .query_row(
+                "SELECT state,new_commit FROM pipeline_ref_journal
+             WHERE goal_id=?1 AND project_id=?2 AND kind='goal_create'",
+                &scope,
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let last_release = c.query_row(
+            "SELECT j.new_commit FROM pipeline_ref_journal j
+             JOIN pipeline_runs r ON r.id=j.run_id AND r.goal_id=j.goal_id AND r.project_id=j.project_id
+             WHERE j.goal_id=?1 AND j.project_id=?2 AND j.kind='task_release' AND j.state='done'
+               AND r.kind='task' AND r.state='completed'
+             ORDER BY r.rowid DESC LIMIT 1",
+            &scope,
+            |row| row.get(0),
+        ).optional()?;
+        Ok(Self {
+            tasks,
+            creation,
+            last_release,
+        })
+    }
+
+    pub(super) fn prerequisites_complete(&self, goal: &Goal, task: TaskId) -> bool {
+        goal.dag
+            .edges
+            .iter()
+            .filter(|edge| edge.hard && edge.dependent == task)
+            .all(|edge| self.tasks.get(&edge.prerequisite) == Some(&true))
+    }
+
+    pub(super) fn all_tasks_complete(&self, goal: &Goal) -> bool {
+        !goal.dag.nodes.is_empty()
+            && goal
+                .dag
+                .nodes
+                .iter()
+                .all(|task| self.tasks.get(task) == Some(&true))
+    }
+
+    pub(super) fn has_creation(&self) -> bool {
+        self.creation.is_some()
+    }
+
+    pub(super) fn last_release(&self) -> Option<&str> {
+        self.last_release.as_deref()
+    }
+
+    pub(super) fn goal_head(&self) -> Option<&str> {
+        let (state, initial) = self.creation.as_ref()?;
+        (state == "done").then(|| self.last_release().unwrap_or(initial))
+    }
+
+    fn target(&self, c: &Connection, goal: &Goal) -> Result<Option<PipelineClaimTarget>> {
+        if self.has_creation() && self.goal_head().is_none() {
+            return Ok(None);
+        }
+        if let Some(task) =
+            goal.dag.nodes.iter().copied().find(|task| {
+                !self.tasks.contains_key(task) && self.prerequisites_complete(goal, *task)
+            })
+        {
+            return Ok(Some(PipelineClaimTarget::Task {
+                task,
+                goal_head: self.goal_head().map(str::to_owned),
+            }));
+        }
+        if !self.all_tasks_complete(goal) {
+            return Ok(None);
+        }
+        let profile = admitted_profile(c, goal.id)?;
+        let first = profile
+            .proposal
+            .commands
+            .first()
+            .context("pipeline TestsProfile has no commands")?;
+        Ok(Some(PipelineClaimTarget::GoalCheck {
+            goal_head: self
+                .last_release()
+                .context("pipeline Goal has no completed release")?
+                .into(),
+            first_command: first.id.clone(),
+        }))
+    }
+}
+
+impl Store {
+    /// Pick one ready Task or Goal check from at most one page of open Goals.
+    pub fn pipeline_next_claim(
+        &self,
+        owner: &RuntimeOwner,
+        after: Option<GoalId>,
+    ) -> Result<PipelineClaimPage> {
+        let tx = self.connection.unchecked_transaction()?;
+        pipeline_owner_current(&tx, owner)?;
+        pipeline_startup_current(&tx, owner)?;
+        let goals = {
+            let mut q = tx.prepare(
+                "SELECT g.id,g.project_id FROM goals g
+                 JOIN goal_execution_profiles ep ON ep.goal_id=g.id AND ep.project_id=g.project_id
+                 JOIN projects p ON p.id=g.project_id
+                 WHERE json_extract(g.body,'$.state')='RUNNING'
+                   AND json_extract(p.body,'$.state')='REGISTERED'
+                   AND (?1 IS NULL OR g.id>?1)
+                   AND NOT EXISTS (SELECT 1 FROM pipeline_runs r
+                                   WHERE r.project_id=g.project_id AND r.state IN ('running','held'))
+                   AND NOT EXISTS (SELECT 1 FROM pipeline_runs r WHERE r.goal_id=g.id AND r.kind='goal')
+                 ORDER BY g.id LIMIT ?2",
+            )?;
+            q.query_map(
+                params![after.map(|id| id.to_string()), CLAIM_PAGE_SIZE],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let mut page = PipelineClaimPage {
+            candidate: None,
+            next_after: None,
+        };
+        for (id, project) in &goals {
+            let project = project.parse()?;
+            let goal = runtime::goals::current_goal(&tx, project, id.parse()?)?;
+            ensure!(
+                goal.state == GoalState::Running,
+                "pipeline Goal is not Running"
+            );
+            if let Some(target) = ClaimHistory::read(&tx, &goal)?.target(&tx, &goal)? {
+                page.candidate = Some(PipelineClaimCandidate {
+                    goal: goal.id,
+                    project,
+                    goal_version: goal.version,
+                    target,
+                });
+                page.next_after = Some(goal.id);
+                break;
+            }
+            if goals.len() == CLAIM_PAGE_SIZE {
+                page.next_after = Some(goal.id);
+            }
+        }
+        tx.commit()?;
+        Ok(page)
+    }
+}

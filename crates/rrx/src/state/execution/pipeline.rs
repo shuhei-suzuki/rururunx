@@ -8,6 +8,7 @@ use bindings::executor_scopes;
 pub(in crate::state) use bindings::{accept_bindings, validate_acceptance};
 mod review;
 mod rounds;
+pub mod schedule;
 pub(in crate::state) mod status;
 pub(crate) use rounds::source_review as round_source_review;
 pub(crate) use rounds::{PipelineContextHold, RoundContext, round_action, round_fix_input};
@@ -1101,13 +1102,15 @@ impl Store {
             expected_goal,
         )?;
         ensure_project_registered(&tx, run.project_id)?;
-        let occupied:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM pipeline_runs WHERE project_id=?1 AND state IN ('running','held'))",[run.project_id.to_string()],|r|r.get(0))?;
-        ensure!(!occupied, "pipeline Project slot occupied");
+        ensure!(
+            !schedule::project_occupied(&tx, run.project_id)?,
+            "pipeline Project slot occupied"
+        );
+        let history = schedule::ClaimHistory::read(&tx, &goal)?;
         if let Some(task) = run.task_id {
-            let create_state: Option<String> = tx.query_row("SELECT state FROM pipeline_ref_journal WHERE goal_id=?1 AND kind='goal_create'", [run.goal_id.to_string()], |r| r.get(0)).optional()?;
-            let has_create = create_state.is_some();
+            let has_create = history.has_creation();
             ensure!(
-                !has_create || create_state.as_deref() == Some("done"),
+                !has_create || history.goal_head().is_some(),
                 "pipeline Goal create journal is not done"
             );
             ensure!(
@@ -1123,15 +1126,17 @@ impl Store {
                 "pipeline Task scope mismatch"
             );
             ensure!(first.kind == "prepare", "Task run must begin with prepare");
-            for edge in goal
-                .dag
-                .edges
-                .iter()
-                .filter(|e| e.hard && e.dependent == task)
-            {
-                let complete:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM pipeline_runs WHERE task_id=?1 AND goal_id=?2 AND project_id=?3 AND state='completed')",params![edge.prerequisite.to_string(),goal.id.to_string(),goal.project_id.to_string()],|r|r.get(0))?;
-                ensure!(complete, "pipeline hard prerequisite incomplete");
-            }
+            ensure!(
+                history.prerequisites_complete(&goal, task),
+                "pipeline hard prerequisite incomplete"
+            );
+            let base = create
+                .map(|journal| journal.new_commit.as_str())
+                .or_else(|| history.goal_head());
+            ensure!(
+                base == Some(run.base_commit.as_str()),
+                "pipeline Task base differs from Goal head"
+            );
         } else {
             ensure!(
                 run.kind == "goal"
@@ -1139,15 +1144,14 @@ impl Store {
                     && first.body["command_index"].as_u64() == Some(0),
                 "Goal run must begin with the first test"
             );
-            let last_release: String = tx.query_row("SELECT j.new_commit FROM pipeline_ref_journal j JOIN pipeline_runs r ON r.id=j.run_id WHERE j.goal_id=?1 AND j.kind='task_release' AND j.state='done' ORDER BY r.rowid DESC LIMIT 1", [goal.id.to_string()], |r| r.get(0))?;
             ensure!(
-                run.base_commit == last_release,
+                history.last_release() == Some(run.base_commit.as_str()),
                 "pipeline Goal base differs from last release"
             );
-            for task in &goal.dag.nodes {
-                let complete:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM pipeline_runs WHERE task_id=?1 AND goal_id=?2 AND project_id=?3 AND state='completed')",params![task.to_string(),goal.id.to_string(),goal.project_id.to_string()],|r|r.get(0))?;
-                ensure!(complete, "pipeline Goal has incomplete Tasks");
-            }
+            ensure!(
+                history.all_tasks_complete(&goal),
+                "pipeline Goal has incomplete Tasks"
+            );
         }
         let mut body = run.body.clone();
         body["id"] = json!(run.id);

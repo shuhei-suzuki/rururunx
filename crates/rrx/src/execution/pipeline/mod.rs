@@ -34,7 +34,7 @@ pub use qualification::{CliQualifier, QualifiedCli};
 mod argv;
 pub use argv::{PipelineRole, step_arguments};
 
-fn ensure_private_directory(path: &std::path::Path) -> anyhow::Result<()> {
+pub(crate) fn ensure_private_directory(path: &std::path::Path) -> anyhow::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 
     match std::fs::DirBuilder::new().mode(0o700).create(path) {

@@ -554,6 +554,8 @@ v1 は CLI の account と provider の account を対応付けないので、�
 
 **不変条件**: run が held のとき、最後の step はちょうど 1 つの held / unknown / rejected の step である。運用者は常にその step を `rrx pipeline recover` の対象にできる。
 
+claim の候補は、登録済み Project の Running な pipeline Goal を ID 順に 32 件ずつ読み、Goal 内では受理した DAG の順で選ぶ。実行歴のある Task は再 claim せず、hard prerequisite が同じ Goal・Project で全て completed のときだけ選ぶ。最初の Task は登録済み Project の base ref を固定し、後続 Task は直近の完了済み release（release 前は完了済み `goal_create`）の head を使う。claim の書き込み transaction は Goal の version、Project の slot、依存関係と base を照合し直す。
+
 ### 3.2 step
 
 | 遷移 | 主体 | 必要な根拠 |

@@ -267,6 +267,12 @@ waits, qualifications, operator recovery records, and completion evidence persis
 in SQLite. Store writes validate the current Runtime instance and epoch inside
 an immediate transaction; advancing writes also require a Running Goal.
 
+The claim operation selects Tasks in the accepted DAG order, after their hard
+prerequisites have completed. Running and held runs occupy their Project's slot.
+The first Task pins the registered Project base, later Tasks use the settled Goal
+head, and a Goal check uses the final completed release and the first admitted
+test command. Claim writes recheck the Goal version, slot and dependency state.
+
 Recovery checks a saved request acknowledgement before examining current row
 versions. It then writes the acknowledgement, operator record, journal decision,
 abandoned step, updated run, and optional new attempt atomically. A repeated

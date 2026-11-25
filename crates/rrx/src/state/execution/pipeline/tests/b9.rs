@@ -336,6 +336,170 @@ fn read_run_fixture(f: &Fixture) -> PipelineRun {
     }
 }
 
+/// Claim selection reserves a Project through release and then schedules its Goal check.
+#[tokio::test]
+async fn b9_claim_selects_goal_check_after_release() {
+    use schedule::PipelineClaimTarget;
+
+    let (_owner_dir, f) = fixture_with_modeled_qualification(None).await;
+    let first = f.store().pipeline_next_claim(&f.owner, None).unwrap();
+    assert_eq!(first.next_after, Some(f.goal));
+    assert_eq!(
+        first.candidate.unwrap().target,
+        PipelineClaimTarget::Task {
+            task: f.task,
+            goal_head: None
+        }
+    );
+    let tail = f
+        .store()
+        .pipeline_next_claim(&f.owner, first.next_after)
+        .unwrap();
+    assert!(tail.candidate.is_none() && tail.next_after.is_none());
+
+    let id = f.claim();
+    assert!(
+        f.store()
+            .pipeline_next_claim(&f.owner, None)
+            .unwrap()
+            .candidate
+            .is_none()
+    );
+    f.advance_prepare(&id);
+    f.seed_next(&id, &planned(&id, 2, 1, "release"));
+    let journal = release_journal(&f, &id);
+    f.seed_release_begin(&f.cursor(&id), &journal).unwrap();
+    let cursor = f.cursor(&id);
+    f.store()
+        .pipeline_release_settle(&f.owner, &cursor, &journal.id, 1, &journal.new_commit)
+        .unwrap();
+
+    let next = f
+        .store()
+        .pipeline_next_claim(&f.owner, None)
+        .unwrap()
+        .candidate
+        .unwrap();
+    assert_eq!((next.goal, next.project), (f.goal, f.project));
+    assert_eq!(
+        next.target,
+        PipelineClaimTarget::GoalCheck {
+            goal_head: journal.new_commit,
+            first_command: "test".into(),
+        }
+    );
+}
+
+/// A claimed Task uses the same creation base the prepare journal will authorize.
+#[tokio::test]
+async fn b9_claim_rejects_unbound_task_base() {
+    let (_owner_dir, f) = fixture_with_modeled_qualification(None).await;
+    let mut run = read_run_fixture(&f);
+    run.version = 0;
+    run.base_commit = "b".repeat(40);
+    run.head_commit.clone_from(&run.base_commit);
+    let first = planned(&run.id, 1, 1, "prepare");
+    let error = f
+        .store()
+        .pipeline_claim_run(&f.owner, &run, 1, &first, Some(&create_journal(&f)))
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "pipeline Task base differs from Goal head"
+    );
+    let view = f.store().pipeline_goal_view(f.goal).unwrap();
+    assert!(view.runs.is_empty() && view.steps.is_empty() && view.journals.is_empty());
+}
+
+/// Claimed or incomplete prerequisites cannot authorize a dependent Task.
+#[tokio::test]
+async fn b9_claim_advances_hard_dependencies() {
+    use schedule::PipelineClaimTarget;
+
+    let (_owner_dir, mut f) = fixture_with_modeled_qualification(None).await;
+    super::fix1::cancel(&f);
+    let mut plan = plan(&f);
+    let mut first = plan.tasks[0].clone();
+    first.key = "first".into();
+    first.title = "Prerequisite".into();
+    let dependent_key = plan.tasks[0].key.clone();
+    plan.tasks.push(first);
+    plan.dependencies = vec![PlanDependency {
+        prerequisite: "first".into(),
+        dependent: dependent_key.clone(),
+        hard: true,
+    }];
+    plan.execution.as_mut().unwrap()["task_scopes"] =
+        json!({"first":["src/first/**"],(dependent_key):["src/second/**"]});
+    let validated = plan.clone().validate(&f.config).unwrap();
+    let profile = profile(&f, &plan);
+    let request = request(&f, plan);
+    let ControlResponse::GoalAccepted { goal, .. } = f
+        .store()
+        .pipeline_accept_goal(&f.ingress, &request, &validated, &profile)
+        .unwrap()
+    else {
+        panic!("expected accepted Goal");
+    };
+    let tasks = f.store().tasks(f.project, Some(goal)).unwrap();
+    let prerequisite = tasks
+        .iter()
+        .find(|task| task.title == "Prerequisite")
+        .unwrap()
+        .id;
+    let dependent = tasks
+        .iter()
+        .find(|task| task.id != prerequisite)
+        .unwrap()
+        .id;
+    f.goal = goal;
+    f.task = prerequisite;
+
+    let first = f
+        .store()
+        .pipeline_next_claim(&f.owner, None)
+        .unwrap()
+        .candidate
+        .unwrap();
+    assert_eq!(
+        first.target,
+        PipelineClaimTarget::Task {
+            task: prerequisite,
+            goal_head: None
+        }
+    );
+    let mut run = read_run_fixture(&f);
+    run.version = 0;
+    run.task_id = Some(dependent);
+    let step = planned(&run.id, 1, 1, "prepare");
+    let error = f
+        .store()
+        .pipeline_claim_run(
+            &f.owner,
+            &run,
+            first.goal_version,
+            &step,
+            Some(&create_journal(&f)),
+        )
+        .unwrap_err();
+    assert_eq!(error.to_string(), "pipeline hard prerequisite incomplete");
+
+    complete_task(&f);
+    let second = f
+        .store()
+        .pipeline_next_claim(&f.owner, None)
+        .unwrap()
+        .candidate
+        .unwrap();
+    assert_eq!(
+        second.target,
+        PipelineClaimTarget::Task {
+            task: dependent,
+            goal_head: Some("a".repeat(40))
+        }
+    );
+}
+
 /// Executor preflight holds unresolved scope before creating an attempt or spawning a CLI.
 #[tokio::test]
 async fn f_k2a_preflight() {
