@@ -77,3 +77,38 @@ mappings and terminal run precedence. The two authenticated Task readouts
 are checked against the same persisted hold and unchanged Task row.
 The access-control and information-leakage security references apply.
 Record compiled tests, mutations and independent reviews in the verification log.
+
+## Goal operator watch
+
+The Pilot operator needs a single command that reports a held or completed
+Goal while the daemon advances it. Add `rrx goal status <goal> --project
+<project> --watch` on top of the existing authenticated `recorded_v1`
+snapshot. This addresses the operator's repeated status queries in #115 and
+contributes to #16's requirement to surface ordinary wait states.
+
+Resolve the Project once and pin its ID and the requested Goal ID for the
+entire watch. Each request uses the normal same-UID daemon handshake and the
+normal scope and response-shape checks. Print the first snapshot immediately,
+then print a new one when the rendered observation changes. Use one request
+at a time, with at least two seconds between completed reads and the next
+request. A long-running hold or pause remains visible and the watch continues.
+Completed, cancelled and failed Goals send their terminal snapshot and end
+the watch. A refused or failed read ends with the existing diagnostic and
+error status. A terminal observation itself is a successful read.
+
+With `--json --watch`, print one compact JSON object per line and flush each
+record so a caller may consume it immediately. Use the same envelope and
+scope as plain `--json`. A watch reports sampled state and can coalesce a
+short transition. Use scoped `rrx events` for persisted event history.
+
+### Watch impact and verification
+
+- The new option belongs to the Goal status client. Retain one-shot text and
+  pretty JSON output and the existing Goal tasks pagination.
+- Reuse the current control action and view. No protocol/schema update,
+  daemon subscriber, external destination, or executor authority is needed.
+  Each snapshot is already bounded and contains the same fields as status.
+- Test unchanged status suppression, hold-to-terminal output, live flushing,
+  scoped read refusal, and JSON record framing. Exercise the real CLI path
+  against an isolated daemon. Verify that starting and ending a watch writes
+  no rows and that a watcher cannot follow a Goal from a different Project.
