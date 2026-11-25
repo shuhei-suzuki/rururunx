@@ -5,6 +5,7 @@ mod review;
 mod rounds;
 mod schedule;
 mod tests;
+mod tick;
 use super::Runtime;
 use crate::{
     config::ExecutionMode,
@@ -13,6 +14,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use std::sync::atomic::Ordering;
+pub(super) use tick::{PipelineTick, RetainedPipelineStep};
 use tokio::sync::OwnedMutexGuard;
 
 struct PipelineAdmission(OwnedMutexGuard<()>);

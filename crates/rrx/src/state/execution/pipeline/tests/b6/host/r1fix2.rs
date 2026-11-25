@@ -340,7 +340,7 @@ async fn b6_f4_goal_abandon_restart_cleanup() {
         }
         let work_root = config.pipeline.as_ref().unwrap().work_root.clone();
         let runtime = Arc::new(Runtime::new(owner.clone(), config).unwrap());
-        runtime.start_qualified_service().await.unwrap();
+        runtime.start_pipeline_fixture().await.unwrap();
         super::r4fix::wait_clean(&owner, goal, &id, &checkout, Some(&tmp)).await;
         if action == "retry" {
             let view = owner

@@ -835,6 +835,14 @@ impl Runtime {
                 .lock()
                 .map_err(|_| anyhow::anyhow!("state poisoned"))?
                 .set_runtime_goal_lifecycle(&ingress, &request, &policy_digest)?;
+            if let ControlResponse::GoalLifecycleChanged {
+                goal,
+                state: GoalState::Paused | GoalState::Cancelled,
+                ..
+            } = &response
+            {
+                self.request_pipeline_stop(Some(*goal)).await;
+            }
             self.wake.notify_one();
             return Ok(response);
         }

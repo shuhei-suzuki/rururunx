@@ -94,11 +94,16 @@ impl StepCustody {
     pub fn request_stop(&self) {
         self.stop.send_replace(true);
     }
-    pub async fn wait(self) -> Result<()> {
-        let Self { stop, task } = self;
-        let result = task.await.context("pipeline supervisor join failed")?;
-        drop(stop);
-        result
+    pub async fn wait(mut self) -> Result<()> {
+        self.join().await
+    }
+    pub(crate) fn is_finished(&self) -> bool {
+        self.task.is_finished()
+    }
+    pub(crate) async fn join(&mut self) -> Result<()> {
+        (&mut self.task)
+            .await
+            .context("pipeline supervisor join failed")?
     }
     pub(super) fn start(monitor: Monitor) -> Self {
         let (stop, receiver) = watch::channel(false);

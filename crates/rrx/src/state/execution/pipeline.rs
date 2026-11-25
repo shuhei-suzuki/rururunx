@@ -6,6 +6,7 @@ use std::path::PathBuf;
 mod bindings;
 use bindings::executor_scopes;
 pub(in crate::state) use bindings::{accept_bindings, validate_acceptance};
+mod implement;
 mod review;
 mod rounds;
 pub mod schedule;
@@ -1102,6 +1103,12 @@ impl Store {
             expected_goal,
         )?;
         ensure_project_registered(&tx, run.project_id)?;
+        let project: Project = read_tx(&tx, "projects", &run.project_id.to_string())?
+            .context("pipeline Project missing")?;
+        ensure!(
+            project.id == run.project_id && project.max_tasks == crate::config::MVP_PROJECT_TASKS,
+            "pipeline Project facts changed"
+        );
         ensure!(
             !schedule::project_occupied(&tx, run.project_id)?,
             "pipeline Project slot occupied"

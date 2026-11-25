@@ -385,7 +385,7 @@ async fn b6_f5_sweep_continues() {
     runs.sort_by(|a, b| a.0.cmp(&b.0));
     let (bad_id, bad) = &runs[0];
     let (good_id, good) = &runs[1];
-    runtime.start_qualified_service().await.unwrap();
+    runtime.start_pipeline_fixture().await.unwrap();
     let denied = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let observed = denied.clone();
     // A one-shot denial injects a real Store read error without changing persisted data.

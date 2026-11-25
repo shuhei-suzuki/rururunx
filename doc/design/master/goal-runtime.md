@@ -439,9 +439,10 @@ pipeline field.
 GoalStatus and existing Goal items in the attention queue share the Goal-level
 reason. Priority runs from an unsupported Project limit to held work, then a
 provider wait on the latest planned Agent step of a running run in a Running
-Goal, then unavailable automatic continuation. Dispatch remains unavailable until
-the service installs and qualifies its pipeline tick. A status read grants no
-launch, retry, cleanup or completion authority.
+Goal, then the legacy continuation-unavailable reason. The service can now
+advance current-epoch runs through its pipeline tick. The legacy status
+reason still leaves dispatch availability unreported. A status read grants
+no launch, retry, cleanup or completion authority.
 The queue and lifecycle IPC report Resume as unavailable with
 `ExecutionModeMismatch` for an accepted pipeline Goal. The pipeline lifecycle
 does not yet provide a resume operation after Pause.

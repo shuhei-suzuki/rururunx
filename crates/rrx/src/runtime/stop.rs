@@ -1,4 +1,4 @@
-//! Typed "remains pending" shutdown outcomes. Only the six classified pending
+//! Typed "remains pending" shutdown outcomes. Only the classified pending
 //! exits construct the marker; poison and every other error stay unmarked.
 use serde::{Deserialize, Serialize};
 
@@ -17,6 +17,8 @@ pub enum ShutdownSite {
     NativeJobs,
     /// P6: retained Source handoffs.
     SourceHandoffs,
+    /// A CLI pipeline custody monitor has not joined by the shutdown deadline.
+    PipelineSteps,
 }
 
 /// Held owned work, not a failure and never cleanup evidence.
@@ -45,6 +47,7 @@ impl std::fmt::Display for ShutdownPending {
             ShutdownSite::SourceHandoffs => {
                 "Source handoff shutdown remains pending with retained originals"
             }
+            ShutdownSite::PipelineSteps => "Pipeline shutdown remains pending with retained steps",
         })
     }
 }

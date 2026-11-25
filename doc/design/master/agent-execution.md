@@ -204,6 +204,10 @@ The CLI pipeline launches through the Runtime's `control_admission` boundary.
 The same guard covers role-specific preflight and the launch transactions. A Fix
 preflight can hold the planned step if its stored inputs no longer verify, so
 it starts only after acquiring this guard.
+The daemon selects one current-epoch action per sweep and keeps the launch's
+custody handle. Pause and cancel signal the matching Goal's retained monitor.
+Shutdown signals the monitor and waits up to five seconds for it to join.
+The join handle stays retained when that wait times out.
 Inside that boundary, launch checks service/stopping state. Its intent transaction
 checks current owner/epoch, independent run and step versions, a Running Goal,
 current qualification, native exhaustion and the daemon-wide process and provider

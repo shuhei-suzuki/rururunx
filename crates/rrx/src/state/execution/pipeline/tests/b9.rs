@@ -863,7 +863,7 @@ async fn b9_fix_preflight_waits_for_admission() {
     fix.round = 1;
     f.seed_next(&id, &fix);
     let runtime = Arc::new(Runtime::new(f.owner.clone(), f.config.clone()).unwrap());
-    runtime.start_qualified_service().await.unwrap();
+    runtime.start_pipeline_fixture().await.unwrap();
 
     let boundary = runtime.hold_pipeline_test_boundary().await;
     let cursor = f.cursor(&id);
@@ -885,6 +885,75 @@ async fn b9_fix_preflight_waits_for_admission() {
     assert!(held.cookie.is_none() && held.body.get("intent").is_none());
     drop(failure);
     runtime.shutdown().await.unwrap();
+}
+
+/// The service sweep automatically plans the first Executor after prepare adoption.
+#[tokio::test]
+async fn b9_tick_advances_prepared_task() {
+    use std::time::Duration;
+
+    let (_owner_dir, f) = fixture_with_modeled_qualification(None).await;
+    let id = f.claim();
+    f.advance_prepare(&id);
+    let runtime = Arc::new(Runtime::new(f.owner.clone(), f.config.clone()).unwrap());
+    runtime.start_qualified_service().await.unwrap();
+    let planned = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let view = f.store().pipeline_goal_view(f.goal).unwrap();
+            if let Some(step) = view.steps.into_iter().find(|step| step.kind == "implement") {
+                break step;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("daemon sweep must plan implementation after prepare");
+    assert_eq!(planned.seq, 2);
+    assert_eq!(planned.step_base, "a".repeat(40));
+    assert_ne!(
+        planned.input_sha256,
+        crate::execution::verification::hash(&[])
+    );
+    assert!(planned.body["implement_nonce"].as_str().is_some());
+    runtime.shutdown().await.unwrap();
+}
+
+/// The first Executor prompt is bound to the Task and a lost scope is held before launch.
+#[tokio::test]
+async fn b9_tick_implementation_input_uses_admitted_scope() {
+    let (_owner_dir, f) = fixture_with_modeled_qualification(None).await;
+    let id = f.claim();
+    f.advance_prepare(&id);
+    let cursor = f.cursor(&id);
+    f.store()
+        .pipeline_plan_implementation(&f.owner, &cursor)
+        .unwrap();
+    let cursor = f.cursor(&id);
+    let prompt = f
+        .store()
+        .pipeline_implementation_prompt(&f.owner, &cursor)
+        .unwrap()
+        .unwrap();
+    let view = f.store().pipeline_goal_view(f.goal).unwrap();
+    let step = view.steps.last().unwrap();
+    assert_eq!(
+        step.input_sha256,
+        crate::execution::verification::hash(&prompt)
+    );
+    let prompt = String::from_utf8(prompt).unwrap();
+    assert!(prompt.contains(r#""scope":["src/**"]"#));
+    assert!(prompt.contains(r#""acceptance_criteria":["pass"]"#));
+
+    let failure = ScopeFailure::new();
+    assert!(
+        f.store()
+            .pipeline_implementation_prompt(&f.owner, &cursor)
+            .unwrap()
+            .is_none()
+    );
+    let held = assert_hold(&f, &id, "task_scope_unresolved");
+    assert!(held.cookie.is_none() && held.body.get("intent").is_none());
+    drop(failure);
 }
 
 /// Scope loss after Reviewer preparation leaves a recoverable hold before launch intent.
@@ -915,7 +984,7 @@ async fn f_k2f_reviewer_late_scope_holds_before_intent() {
         schema: REVIEW_SCHEMA.into(),
     };
     let runtime = Arc::new(Runtime::new(f.owner.clone(), f.config.clone()).unwrap());
-    runtime.start_qualified_service().await.unwrap();
+    runtime.start_pipeline_fixture().await.unwrap();
     runtime.wait_pipeline_test_boundary().await;
     let (_release, intent_attempted) = pause_launch(LaunchPhase::BeforeIntent);
     let failure = ScopeFailure::new();

@@ -52,6 +52,7 @@ pub struct Runtime {
     control_admission: Arc<tokio::sync::Mutex<()>>,
     /// Only one maintenance sweep may remove a given attempt at a time.
     pipeline_cleanup_sweep: tokio::sync::Mutex<()>,
+    pipeline_custody: tokio::sync::Mutex<Option<pipeline::RetainedPipelineStep>>,
     /// S3 D5: Projects whose bounded preflight has not yet joined.
     project_preflights: Arc<std::sync::Mutex<std::collections::BTreeSet<crate::domain::ProjectId>>>,
     #[cfg(test)]
@@ -112,6 +113,7 @@ impl Runtime {
             wake: Arc::new(tokio::sync::Notify::new()),
             control_admission,
             pipeline_cleanup_sweep: tokio::sync::Mutex::new(()),
+            pipeline_custody: tokio::sync::Mutex::new(None),
             project_preflights: Arc::default(),
             #[cfg(test)]
             goal_admission_pause: std::sync::Mutex::new(None),

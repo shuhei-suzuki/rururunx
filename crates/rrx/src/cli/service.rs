@@ -147,12 +147,18 @@ pub(super) async fn serve_with_environment(
         Arc::new(Runtime::new(owner.clone(), config).context("Construct Runtime service")?);
     if pipeline {
         runtime
-            .start()
+            .qualify_pipeline_startup()
             .await
             .context("Qualify pipeline Runtime service")?;
     }
     let endpoint =
         ControlEndpoint::bind(owner.clone()).context("Bind private Runtime control endpoint")?;
+    if pipeline {
+        runtime
+            .start_qualified_service()
+            .await
+            .context("Start pipeline Runtime service")?;
+    }
     if detached {
         // Before accepting any connection: the parent ties this line to its
         // own child, then separately to the live identity.

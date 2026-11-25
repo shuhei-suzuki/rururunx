@@ -41,8 +41,9 @@ impl Runtime {
             .project(candidate.project)?
             .context("pipeline Project missing")?;
         ensure!(
-            project.id == candidate.project,
-            "pipeline Project identity changed"
+            project.id == candidate.project
+                && project.max_tasks == crate::config::MVP_PROJECT_TASKS,
+            "pipeline Project facts changed"
         );
         let git = PipelineGit::for_project(&project).await?;
         let goal_ref = format!("refs/heads/rrx/goal/{}", candidate.goal);

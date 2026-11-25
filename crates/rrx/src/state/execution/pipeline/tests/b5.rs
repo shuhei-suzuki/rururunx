@@ -150,7 +150,7 @@ pub(super) async fn prepare_fixture_at(
         params![identity, f.project.to_string()],
     )?;
     let runtime = std::sync::Arc::new(Runtime::new(f.owner.clone(), f.config.clone())?);
-    runtime.start_qualified_service().await?;
+    runtime.start_pipeline_fixture().await?;
     let id = Uuid::new_v4().to_string();
     let parent = f.config.pipeline.as_ref().unwrap().work_root.join("wt");
     std::fs::create_dir_all(&parent)?;
