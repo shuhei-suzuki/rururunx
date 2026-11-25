@@ -1188,3 +1188,46 @@ was denied. Full `cargo test` remains pending.
 The claim operation is implemented. The daemon's service loop still needs
 the dispatch of existing run steps, initial Executor inputs and retained
 custody before it can use the claim operation automatically.
+
+### Daemon dispatch and retained process custody
+
+On `bf8f4190cb7f548d2e131696c89700ea90b9e0c2` the qualified CLI pipeline
+service selects a current-epoch step under `control_admission` and calls its
+existing prepare, launch, adoption, round or release entry point. A Task's
+first Executor input is rebuilt from its admitted scope and accepted Task
+and Goal facts. The step stores the nonce and digest. Scope loss holds the
+step before intent. The service stores one launched monitor and signals it
+on matching Goal pause or cancel and on shutdown. A timed-out shutdown
+leaves the monitor handle retained. The daemon binds its control endpoint
+before enabling automatic dispatch.
+
+On the clean checkpoint, the following direct build ran nine library tests
+against the previously locked libraries and passed all nine:
+
+```sh
+python3 -I .rrx/mvp/run-rrx-lib-with-cached-deps.py \
+  b9_tick_ b9_claim_ b9_fix_preflight_waits_for_admission \
+  f_k2f_reviewer_late_scope_holds_before_intent goal_check_successor_is_atomic \
+  b9_goal_status_reports_pipeline_hold --test-threads=1
+```
+
+Locked offline workspace Clippy with `--all-targets -- -D warnings`, formatting
+and diff checks passed. The logs are `bf8f4190-tick-rustc.log` and
+`bf8f4190-tick-clippy.log` under `.rrx/mvp/test-results/`. Removing the service
+call to `pipeline_tick` in an isolated archive caused the expected timeout in
+`b9_tick_advances_prepared_task`. See `bf8f4190-tick-wiring-mutation.log`.
+The archive's files and mutation binary were removed. The empty directory
+tree `.rrx/mvp/i114-rustc-mutation.1YK4UF` remains under the managed restriction.
+
+The fixed Sol implementation-review runner was attempted after formal
+permission at that clean SHA. Supervisor identity lookup failed at `ps`
+with `Operation not permitted` and exit 3. The output contains the prompt
+and empty streams, with no manifest, state, exit or review body. No child
+was started. The 1343-byte prompt SHA256 is
+`58ba24f425f9bcd0ab29bf9f85d99d4e5168261c4411958a0b4b61ccf515eb16`.
+The 1455-byte Opus contract-review prompt SHA256 is
+`440d0a916be81df46292a8a3960d8b4980ab4ffdaa9d63e7488df354f313d094`.
+The same prerequisite prevented starting the second reviewer. Both reviews
+are pending. Actual child-process E2E through the new loop, startup and
+operator recovery, automatic retry, status availability and full local CI
+also remain open.
