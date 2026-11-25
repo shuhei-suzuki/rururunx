@@ -47,13 +47,15 @@ pub(super) struct ClaimHistory {
 
 impl ClaimHistory {
     pub(super) fn read(c: &Connection, goal: &Goal) -> Result<Self> {
-        let scope = [goal.id.to_string(), goal.project_id.to_string()];
+        let goal_id = goal.id.to_string();
+        let project_id = goal.project_id.to_string();
+        let scope = [goal_id.as_str(), project_id.as_str()];
         let mut q = c.prepare(
             "SELECT task_id, state='completed' FROM pipeline_runs
              WHERE goal_id=?1 AND project_id=?2 AND kind='task'",
         )?;
         let mut tasks = BTreeMap::new();
-        let mut rows = q.query(&scope)?;
+        let mut rows = q.query(scope)?;
         while let Some(row) = rows.next()? {
             tasks.insert(row.get::<_, String>(0)?.parse()?, row.get(1)?);
         }
@@ -61,7 +63,7 @@ impl ClaimHistory {
             .query_row(
                 "SELECT state,new_commit FROM pipeline_ref_journal
              WHERE goal_id=?1 AND project_id=?2 AND kind='goal_create'",
-                &scope,
+                scope,
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
@@ -71,7 +73,7 @@ impl ClaimHistory {
              WHERE j.goal_id=?1 AND j.project_id=?2 AND j.kind='task_release' AND j.state='done'
                AND r.kind='task' AND r.state='completed'
              ORDER BY r.rowid DESC LIMIT 1",
-            &scope,
+            scope,
             |row| row.get(0),
         ).optional()?;
         Ok(Self {
