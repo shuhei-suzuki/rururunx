@@ -443,9 +443,13 @@ Goal, then the legacy continuation-unavailable reason. The service can now
 advance current-epoch runs through its pipeline tick. The legacy status
 reason still leaves dispatch availability unreported. A status read grants
 no launch, retry, cleanup or completion authority.
-The queue and lifecycle IPC report Resume as unavailable with
-`ExecutionModeMismatch` for an accepted pipeline Goal. The pipeline lifecycle
-does not yet provide a resume operation after Pause.
+The queue and lifecycle IPC allow Resume for an eligible paused or held Goal
+with a registered Project and a matching execution mode. For pipeline Goals,
+the daemon must be running with current CLI qualification. The Store verifies
+the accepted policy against the current CLI pins and the admitted TestsProfile
+before resuming the existing run. A mode mismatch returns
+`ExecutionModeMismatch`. An unavailable qualification or changed policy returns
+`GoalResumeHeld`.
 
 The CLI marks pipeline-derived Task states unavailable when displaying legacy
 Task counts. The read surface has no mode field, Goal branch/journal head, Goal

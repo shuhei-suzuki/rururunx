@@ -656,10 +656,13 @@ async fn fixture_build(
         dependencies: vec![],
     };
     let mut profile = fixture_profile(digest);
+    if let Some(pins) = config.pipeline.as_ref() {
+        profile.clis_sha256 = crate::runtime::control::pipeline_clis_digest(pins)?;
+    }
     if let Some(max) = max_fix_rounds {
         profile.body["max_fix_rounds"] = json!(max);
-        profile.policy_sha256 = profile.policy_digest()?;
     }
+    profile.policy_sha256 = profile.policy_digest()?;
     if pipeline {
         plan.execution = Some(profile.body.clone());
     }

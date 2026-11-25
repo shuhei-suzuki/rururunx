@@ -29,6 +29,8 @@ pub(crate) type ReadAnswer = std::result::Result<ControlResponse, UnavailableRea
 pub(crate) struct ResumeInputs<'a> {
     pub(crate) policy_sha256: &'a str,
     pub(crate) stopping: bool,
+    pub(crate) mode: crate::config::ExecutionMode,
+    pub(crate) pipeline_clis_sha256: Option<&'a str>,
 }
 
 pub(crate) enum Packed<T> {
@@ -951,6 +953,11 @@ fn goal_operations(
     ) {
         let availability =
             if crate::state::pipeline::status::is_pipeline_goal(tx, project.id, goal.id)? {
+                match super::goals::pipeline_resume_refusal(tx, goal, project.state, resume)? {
+                    Some(reason) => OperationAvailability::Unavailable { reason },
+                    None => OperationAvailability::Available,
+                }
+            } else if resume.mode == crate::config::ExecutionMode::CliPipeline {
                 OperationAvailability::Unavailable {
                     reason: UnavailableReason::ExecutionModeMismatch,
                 }

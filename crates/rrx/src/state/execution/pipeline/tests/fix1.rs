@@ -23,7 +23,12 @@ pub(super) fn cancel(f: &Fixture) {
                     reason: "cancel fixture".into(),
                 },
             },
-            &f.profile.policy_sha256,
+            &crate::state::ResumeInputs {
+                policy_sha256: &f.profile.policy_sha256,
+                stopping: false,
+                mode: f.config.execution.mode,
+                pipeline_clis_sha256: None,
+            },
         )
         .unwrap();
 }

@@ -1869,6 +1869,35 @@ fn admitted_profile(
     decode_tests_profile(&digest, &body)
 }
 
+pub(in crate::state) fn pipeline_resume_policy_current(
+    tx: &Transaction<'_>,
+    goal: &Goal,
+    clis_sha256: &str,
+) -> Result<bool> {
+    let saved: Option<(String, String, String, String)> = tx
+        .query_row(
+            "SELECT p.policy_sha256,p.tests_profile_digest,p.body,a.policy_sha256
+         FROM goal_execution_profiles p JOIN goal_authority a
+           ON a.goal_id=p.goal_id AND a.project_id=p.project_id
+         WHERE p.goal_id=?1 AND p.project_id=?2 AND length(CAST(p.body AS BLOB))<=65536",
+            params![goal.id.to_string(), goal.project_id.to_string()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    let Some((policy, tests, body, authority)) = saved else {
+        return Ok(false);
+    };
+    let profile = PipelineProfile {
+        body: serde_json::from_str(&body)?,
+        clis_sha256: clis_sha256.into(),
+        policy_sha256: policy,
+        tests_profile_digest: tests,
+    };
+    Ok(profile.policy_sha256 == authority
+        && profile.policy_digest()? == authority
+        && admitted_profile(tx, goal.id).is_ok())
+}
+
 fn decode_tests_profile(
     digest: &str,
     body: &str,

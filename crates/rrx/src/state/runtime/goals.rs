@@ -1,10 +1,12 @@
 //! Accepted definitions originate at the actual local control ingress, not public Goal DTOs.
 use super::super::*;
+use super::read::ResumeInputs;
 use super::recorded::{self, GOAL_TASK_PAGE_BYTES};
 use crate::runtime::{
     control::{
         ControlAction, ControlRequest, ControlResponse, CriterionEvaluation, GoalReadView,
         HumanIngress, PipelineGoalStatus, RecordedGoalTaskPage, RunnableAdmission,
+        UnavailableReason,
     },
     goal::{CriterionEvaluator, ValidatedGoalPlan},
 };
@@ -25,6 +27,28 @@ pub(super) fn owner_current(tx: &Transaction<'_>, ingress: &HumanIngress) -> Res
     );
     Ok(())
 }
+
+pub(super) fn pipeline_resume_refusal(
+    tx: &Transaction<'_>,
+    goal: &Goal,
+    project_state: ProjectState,
+    resume: &ResumeInputs<'_>,
+) -> Result<Option<UnavailableReason>> {
+    if resume.mode != crate::config::ExecutionMode::CliPipeline {
+        return Ok(Some(UnavailableReason::ExecutionModeMismatch));
+    }
+    if resume.stopping || project_state != ProjectState::Registered {
+        return Ok(Some(UnavailableReason::GoalResumeHeld));
+    }
+    let Some(clis_sha256) = resume.pipeline_clis_sha256 else {
+        return Ok(Some(UnavailableReason::GoalResumeHeld));
+    };
+    Ok(
+        (!crate::state::pipeline::pipeline_resume_policy_current(tx, goal, clis_sha256)?)
+            .then_some(UnavailableReason::GoalResumeHeld),
+    )
+}
+
 impl Store {
     pub(crate) fn accept_runtime_goal(
         &mut self,
@@ -423,9 +447,9 @@ impl Store {
         &mut self,
         ingress: &HumanIngress,
         request: &ControlRequest,
-        policy_sha256: &str,
+        resume: &ResumeInputs<'_>,
     ) -> Result<ControlResponse> {
-        use crate::runtime::control::{GoalControl, UnavailableReason};
+        use crate::runtime::control::GoalControl;
         let ControlAction::SetGoalLifecycle {
             project,
             goal: id,
@@ -482,12 +506,6 @@ impl Store {
                 GoalState::Failed
             }
             GoalControl::Resume => {
-                if crate::state::pipeline::status::is_pipeline_goal(&tx, *project, *id)? {
-                    return Ok(ControlResponse::Unavailable {
-                        request_id: request.request_id,
-                        reason: UnavailableReason::ExecutionModeMismatch,
-                    });
-                }
                 ensure!(
                     matches!(
                         goal.state,
@@ -495,24 +513,36 @@ impl Store {
                     ),
                     "Goal not resumable"
                 );
-                let saved_policy: String = tx.query_row(
-                    "SELECT policy_sha256 FROM goal_authority WHERE goal_id=?1 AND project_id=?2",
-                    params![id.to_string(), project.to_string()],
-                    |r| r.get(0),
-                )?;
-                ensure!(
-                    saved_policy == policy_sha256,
-                    "Goal accepted policy changed; resume remains held"
-                );
-                // Only a genuinely never-prepared graph can resume here. A row,
-                // retired Unit or old Session is not a recovery capability.
-                if preparation_history(&tx, *project, *id)? > 0 {
+                let refusal = if pipeline_status::is_pipeline_goal(&tx, *project, *id)? {
+                    let project: Project = read_tx(&tx, "projects", &project.to_string())?
+                        .context("unknown project")?;
+                    pipeline_resume_refusal(&tx, &goal, project.state, resume)?
+                } else if resume.mode == crate::config::ExecutionMode::CliPipeline {
+                    Some(UnavailableReason::ExecutionModeMismatch)
+                } else {
+                    let saved_policy: String = tx.query_row(
+                        "SELECT policy_sha256 FROM goal_authority WHERE goal_id=?1 AND project_id=?2",
+                        params![id.to_string(), project.to_string()],
+                        |r| r.get(0),
+                    )?;
+                    ensure!(
+                        saved_policy == resume.policy_sha256,
+                        "Goal accepted policy changed; resume remains held"
+                    );
+                    // Only a genuinely never-prepared native graph can resume here.
+                    if preparation_history(&tx, *project, *id)? > 0 {
+                        Some(UnavailableReason::FreshBootstrapRecoveryUnavailable)
+                    } else {
+                        ensure_project_registered(&tx, *project)?;
+                        None
+                    }
+                };
+                if let Some(reason) = refusal {
                     return Ok(ControlResponse::Unavailable {
                         request_id: request.request_id,
-                        reason: UnavailableReason::FreshBootstrapRecoveryUnavailable,
+                        reason,
                     });
                 }
-                ensure_project_registered(&tx, *project)?;
                 GoalState::Running
             }
         };

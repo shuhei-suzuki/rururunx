@@ -106,15 +106,17 @@ async fn b9_goal_status_reports_pipeline_hold() {
         },
         ..f.accepted.clone()
     };
-    f.store()
-        .set_runtime_goal_lifecycle(&f.ingress, &pause, &f.profile.policy_sha256)
-        .unwrap();
     let runtime_policy =
         crate::execution::verification::hash(&serde_json::to_vec(&f.config).unwrap());
     let resume = crate::state::ResumeInputs {
         policy_sha256: &runtime_policy,
         stopping: false,
+        mode: f.config.execution.mode,
+        pipeline_clis_sha256: None,
     };
+    f.store()
+        .set_runtime_goal_lifecycle(&f.ingress, &pause, &resume)
+        .unwrap();
     let ControlResponse::AttentionPage { items, .. } = f
         .store()
         .runtime_attention_queue(&f.ingress, Some(f.project), None, 8, &resume)
@@ -138,7 +140,7 @@ async fn b9_goal_status_reports_pipeline_hold() {
     assert_eq!(
         resume.availability,
         OperationAvailability::Unavailable {
-            reason: UnavailableReason::ExecutionModeMismatch
+            reason: UnavailableReason::GoalResumeHeld
         }
     );
     let resume = ControlRequest {
@@ -162,7 +164,7 @@ async fn b9_goal_status_reports_pipeline_hold() {
         runtime.handle_control(&stream, resume).await.unwrap(),
         ControlResponse::Unavailable {
             request_id: actual,
-            reason: UnavailableReason::ExecutionModeMismatch,
+            reason: UnavailableReason::GoalResumeHeld,
         } if actual == request_id
     ));
     let after = f.store().goal(f.goal).unwrap().unwrap();
@@ -887,16 +889,103 @@ async fn b9_fix_preflight_waits_for_admission() {
     runtime.shutdown().await.unwrap();
 }
 
-/// The service sweep automatically plans the first Executor after prepare adoption.
+/// A qualified Resume lets the service advance from a durable paused boundary.
 #[tokio::test]
 async fn b9_tick_advances_prepared_task() {
+    use crate::runtime::control::{
+        AttentionOperationKind, GoalControl, OperationAvailability, UnavailableReason,
+    };
     use std::time::Duration;
 
     let (_owner_dir, f) = fixture_with_modeled_qualification(None).await;
     let id = f.claim();
     f.advance_prepare(&id);
     let runtime = Arc::new(Runtime::new(f.owner.clone(), f.config.clone()).unwrap());
+    let (stream, _peer) = tokio::net::UnixStream::pair().unwrap();
+    let lifecycle = |target, expected_goal| ControlRequest {
+        request_id: Uuid::new_v4(),
+        action: ControlAction::SetGoalLifecycle {
+            project: f.project,
+            goal: f.goal,
+            expected_goal,
+            target,
+            reason: "pause between pipeline steps".into(),
+        },
+        ..f.accepted.clone()
+    };
+    let version = f.store().goal(f.goal).unwrap().unwrap().version;
+    let ControlResponse::GoalLifecycleChanged {
+        version,
+        state: GoalState::Paused,
+        ..
+    } = runtime
+        .handle_control(&stream, lifecycle(GoalControl::Pause, version))
+        .await
+        .unwrap()
+    else {
+        panic!("Goal did not pause")
+    };
     runtime.start_qualified_service().await.unwrap();
+    let resume = lifecycle(GoalControl::Resume, version);
+    let rejected = f
+        .store()
+        .set_runtime_goal_lifecycle(
+            &f.ingress,
+            &resume,
+            &crate::state::ResumeInputs {
+                mode: f.config.execution.mode,
+                policy_sha256: &f.profile.policy_sha256,
+                stopping: false,
+                pipeline_clis_sha256: Some(&"0".repeat(64)),
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        rejected,
+        ControlResponse::Unavailable {
+            reason: UnavailableReason::GoalResumeHeld,
+            ..
+        }
+    ));
+    assert!(
+        f.store()
+            .pipeline_next_step(&f.owner, None)
+            .unwrap()
+            .is_none()
+    );
+
+    let queue = ControlRequest {
+        request_id: Uuid::new_v4(),
+        action: ControlAction::AttentionQueue {
+            project: Some(f.project),
+            after: None,
+            maximum: 8,
+        },
+        ..f.accepted.clone()
+    };
+    let ControlResponse::AttentionPage { items, .. } =
+        runtime.handle_control(&stream, queue).await.unwrap()
+    else {
+        panic!("expected attention page")
+    };
+    assert!(
+        items
+            .iter()
+            .filter(|item| item.goal == f.goal)
+            .flat_map(|item| &item.operations)
+            .any(|op| {
+                op.kind == AttentionOperationKind::GoalResume
+                    && op.expected_version == version
+                    && op.availability == OperationAvailability::Available
+            })
+    );
+    assert!(matches!(
+        runtime.handle_control(&stream, resume).await.unwrap(),
+        ControlResponse::GoalLifecycleChanged {
+            state: GoalState::Running,
+            ..
+        }
+    ));
     let planned = tokio::time::timeout(Duration::from_secs(3), async {
         loop {
             let view = f.store().pipeline_goal_view(f.goal).unwrap();

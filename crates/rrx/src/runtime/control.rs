@@ -509,6 +509,13 @@ impl HumanIngress {
         Ok(())
     }
 }
+pub(crate) fn pipeline_clis_digest(config: &crate::config::PipelineConfig) -> Result<String> {
+    Ok(format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&serde_json::to_value(&config.clis)?)?)
+    ))
+}
+
 impl Runtime {
     /// Read-only Project routing by selector or CWD: the same route checks
     /// `ResolveProject` answers with, shared by S3's `ProjectStatus` (D8).
@@ -584,6 +591,19 @@ impl Runtime {
         ensure!(policy.len() <= 1024 * 1024, "Runtime policy exceeds bound");
         Ok(format!("{:x}", Sha256::digest(&policy)))
     }
+
+    fn qualified_pipeline_clis_digest(&self) -> Result<Option<String>> {
+        let Some(config) = self.config.pipeline.as_ref().filter(|_| {
+            self.config.execution.mode == crate::config::ExecutionMode::CliPipeline
+                && self.service_running()
+        }) else {
+            return Ok(None);
+        };
+        if crate::execution::pipeline::CliQualifier::current(&self.owner, config).is_err() {
+            return Ok(None);
+        }
+        Ok(Some(pipeline_clis_digest(config)?))
+    }
     /// S4 (D1–D9): the read-only surface; `None` for every other action.
     /// Each reader holds only the short Store lock and performs no Git,
     /// process or native I/O.
@@ -620,9 +640,12 @@ impl Runtime {
                 maximum,
             } => {
                 let policy = self.policy_digest()?;
+                let pipeline_clis_sha256 = self.qualified_pipeline_clis_digest()?;
                 let resume = crate::state::ResumeInputs {
                     policy_sha256: &policy,
                     stopping: self.stopping.load(std::sync::atomic::Ordering::SeqCst),
+                    mode: self.config.execution.mode,
+                    pipeline_clis_sha256: pipeline_clis_sha256.as_deref(),
                 };
                 store()?.runtime_attention_queue(ingress, *project, *after, *maximum, &resume)?
             }
@@ -725,10 +748,7 @@ impl Runtime {
                     .pipeline_tests_profile_digest(*project)?;
                 let mut profile = crate::state::pipeline::PipelineProfile {
                     policy_sha256: String::new(),
-                    clis_sha256: format!(
-                        "{:x}",
-                        Sha256::digest(serde_json::to_vec(&serde_json::to_value(&config.clis)?)?)
-                    ),
+                    clis_sha256: pipeline_clis_digest(config)?,
                     tests_profile_digest,
                     body,
                 };
@@ -814,34 +834,58 @@ impl Runtime {
         if let Some(response) = self.handle_read(&ingress, &request)? {
             return Ok(response);
         }
-        if matches!(&request.action, ControlAction::SetGoalLifecycle { .. }) {
+        if let ControlAction::SetGoalLifecycle {
+            project, target, ..
+        } = &request.action
+        {
             let _admission = self.control_admission.lock().await;
-            if matches!(
-                &request.action,
-                ControlAction::SetGoalLifecycle {
-                    target: GoalControl::Resume,
-                    ..
-                }
-            ) {
-                ensure!(
-                    !self.stopping.load(std::sync::atomic::Ordering::SeqCst),
-                    "Runtime stopping; Goal resume refused"
-                );
-            }
+            let stopping = self.stopping.load(std::sync::atomic::Ordering::SeqCst);
+            let pipeline_clis_sha256 = if matches!(target, GoalControl::Resume) {
+                ensure!(!stopping, "Runtime stopping; Goal resume refused");
+                self.qualified_pipeline_clis_digest()?
+            } else {
+                None
+            };
             let policy_digest = self.policy_digest()?;
-            let response = self
-                .owner
-                .store
-                .lock()
-                .map_err(|_| anyhow::anyhow!("state poisoned"))?
-                .set_runtime_goal_lifecycle(&ingress, &request, &policy_digest)?;
-            if let ControlResponse::GoalLifecycleChanged {
-                goal,
-                state: GoalState::Paused | GoalState::Cancelled,
-                ..
-            } = &response
-            {
-                self.request_pipeline_stop(Some(*goal)).await;
+            let resume = crate::state::ResumeInputs {
+                policy_sha256: &policy_digest,
+                stopping,
+                mode: self.config.execution.mode,
+                pipeline_clis_sha256: pipeline_clis_sha256.as_deref(),
+            };
+            let (response, stop) = {
+                let mut store = self
+                    .owner
+                    .store
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("state poisoned"))?;
+                let response = store.set_runtime_goal_lifecycle(&ingress, &request, &resume)?;
+                let stop = match &response {
+                    ControlResponse::GoalLifecycleChanged {
+                        goal,
+                        version,
+                        state,
+                    } if matches!(
+                        state,
+                        GoalState::Paused | GoalState::Cancelled | GoalState::Failed
+                    ) =>
+                    {
+                        // An acknowledgement can be replayed after a later lifecycle change.
+                        store
+                            .goal(*goal)?
+                            .filter(|current| {
+                                current.project_id == *project
+                                    && current.version == *version
+                                    && current.state == *state
+                            })
+                            .map(|current| current.id)
+                    }
+                    _ => None,
+                };
+                (response, stop)
+            };
+            if let Some(goal) = stop {
+                self.request_pipeline_stop(Some(goal)).await;
             }
             self.wake.notify_one();
             return Ok(response);
