@@ -235,16 +235,16 @@ mod tests {
     use std::process::{Command, Output};
 
     fn git_fixture(root: &Path, args: &[&str]) -> Output {
-        Command::new("/usr/bin/git")
+        let mut command = Command::new("/usr/bin/git");
+        command
             .current_dir(root)
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .args(args)
-            .stdin(Stdio::null())
-            .output()
-            .unwrap()
+            .stdin(Stdio::null());
+        rrx_spawn_hygiene::output_std(command).unwrap()
     }
 
     fn success(root: &Path, args: &[&str]) -> String {
@@ -283,12 +283,9 @@ mod tests {
         let base = commit(&[], "base");
         let successor = commit(&["-p", &base], "approved head");
         let staging = tempfile::tempdir_in(directory).unwrap();
-        let initialized = git(staging.path())
-            .unwrap()
-            .args(["init", "--bare", "--template=", "--object-format=sha1"])
-            .output()
-            .await
-            .unwrap();
+        let mut init = git(staging.path()).unwrap();
+        init.args(["init", "--bare", "--template=", "--object-format=sha1"]);
+        let initialized = rrx_spawn_hygiene::output_tokio(init).await.unwrap();
         assert!(
             initialized.status.success(),
             "{}",
@@ -308,13 +305,19 @@ mod tests {
             push.args(["push", &lease, "--", remote.to_str().unwrap(), &refspec]);
             push
         };
-        let created = push(&base).output().await.unwrap();
+        let created = rrx_spawn_hygiene::output_tokio(push(&base)).await.unwrap();
         assert!(
             created.status.success(),
             "{}",
             String::from_utf8_lossy(&created.stderr)
         );
-        assert!(!push(&successor).output().await.unwrap().status.success());
+        assert!(
+            !rrx_spawn_hygiene::output_tokio(push(&successor))
+                .await
+                .unwrap()
+                .status
+                .success()
+        );
         assert_eq!(
             success(&remote, &["rev-parse", &format!("refs/heads/{branch}")]),
             base
