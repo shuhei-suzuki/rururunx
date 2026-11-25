@@ -695,7 +695,9 @@ async fn b9_fix_preflight_waits_for_admission() {
     let (_owner_dir, f) = fixture_with_modeled_qualification(None).await;
     let id = f.claim();
     f.advance_prepare(&id);
-    f.seed_next(&id, &planned(&id, 2, 1, "fix"));
+    let mut fix = planned(&id, 2, 1, "fix");
+    fix.round = 1;
+    f.seed_next(&id, &fix);
     let runtime = Arc::new(Runtime::new(f.owner.clone(), f.config.clone()).unwrap());
     runtime.start_qualified_service().await.unwrap();
 
