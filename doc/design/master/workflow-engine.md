@@ -340,6 +340,8 @@ Release refuses a checked-out branch or a non-fast-forward change,
 prepares a Git ref transaction with an explicit old OID, then rechecks recorded
 approval and the direct ref before sending commit. Cancellation at the old OID
 verifies the ref under the same Git lock before aborting the journal.
+The Store can retry an unapplied held release on verified old-ref evidence
+and current approval. The retry reuses the journal on a new attempt.
 Release settles from a fresh ref observation even when the update command
 returns an error. A ref already at the new commit can be settled without
 another update. Automatic scheduling is separate.

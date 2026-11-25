@@ -1378,6 +1378,73 @@ async fn release_journal_reconciles_cancelled_goal() {
     }
 }
 
+/// A restored old ref lets recovery resume the approved release using the same journal.
+#[tokio::test]
+async fn release_retry_reuses_pending_journal() {
+    let (_owner_dir, f) = fixture_with_modeled_qualification(None).await;
+    let (id, journal) = planned_release(&f, true);
+    f.store()
+        .pipeline_release_begin(&f.owner, &f.cursor(&id), &journal)
+        .unwrap();
+    let cursor = f.cursor(&id);
+    let pending = f
+        .store()
+        .pipeline_release_context(&f.owner, &cursor)
+        .unwrap()
+        .unwrap()
+        .journal
+        .unwrap();
+    f.store()
+        .pipeline_release_hold(&f.owner, &cursor, &pending, "release_ref_checked_out")
+        .unwrap();
+    let request = recovery(&f, &id, "retry");
+    let mut evidence = recovery_evidence();
+    evidence.journal = Some(PipelineRecoveryJournal {
+        id: pending.id,
+        version: pending.version + 1,
+        observed_commit: journal.new_commit.clone(),
+    });
+    assert!(
+        f.store()
+            .pipeline_recover(&f.owner, &f.ingress, &request, &evidence)
+            .is_err()
+    );
+    assert_eq!(f.cursor(&id).attempt, cursor.attempt);
+    evidence.journal.as_mut().unwrap().observed_commit = journal.old_commit;
+    let response = f
+        .store()
+        .pipeline_recover(&f.owner, &f.ingress, &request, &evidence)
+        .unwrap();
+    assert_eq!(response.next_attempt, Some(cursor.attempt + 1));
+    let cursor = f.cursor(&id);
+    let mut store = f.store();
+    let renewed = store
+        .pipeline_release_context(&f.owner, &cursor)
+        .unwrap()
+        .unwrap()
+        .journal
+        .unwrap();
+    assert_eq!(renewed.id, journal.id);
+    assert!(
+        store
+            .pipeline_release_recheck(&f.owner, &cursor, &renewed)
+            .unwrap()
+    );
+    store
+        .pipeline_release_settle(
+            &f.owner,
+            &cursor,
+            &renewed.id,
+            renewed.version,
+            &journal.new_commit,
+        )
+        .unwrap();
+    assert_eq!(
+        store.pipeline_goal_view(f.goal).unwrap().runs[0].state,
+        "completed"
+    );
+}
+
 /// Task-run test, review and confirmation results cannot be adopted without a decision.
 #[tokio::test]
 async fn b8_r1_round_adoption_refused() {

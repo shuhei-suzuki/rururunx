@@ -1288,12 +1288,21 @@ fn write_release_intent(
     tx: &Transaction<'_>,
     owner: &RuntimeOwner,
     run: &PipelineRun,
-    mut step: PipelineStep,
+    step: PipelineStep,
     journal: &PipelineJournal,
     approval: Value,
 ) -> Result<()> {
     check_release_journal(run, journal)?;
     insert_journal(tx, owner, journal)?;
+    start_release_step(tx, owner, step, approval)
+}
+
+fn start_release_step(
+    tx: &Transaction<'_>,
+    owner: &RuntimeOwner,
+    mut step: PipelineStep,
+    approval: Value,
+) -> Result<()> {
     step.state = "running".into();
     step.body["approval"] = approval;
     write_step(tx, owner, &step)
@@ -2214,7 +2223,8 @@ fn recovery_rows(
     ensure!(
         !retry
             || journal.as_ref().is_none_or(|j| {
-                j.kind == "goal_create" && j.body["creator_run_id"].as_str() == Some(&run.id)
+                (j.kind == "goal_create" && j.body["creator_run_id"].as_str() == Some(&run.id))
+                    || (j.kind == "task_release" && step.kind == "release")
             }),
         "pipeline retry requires journal settlement via abandon_run"
     );
@@ -2304,6 +2314,40 @@ impl Store {
             None
         };
         let mut settled = None;
+        let retry_approval = if retry
+            && let Some(mut j) = journal
+                .as_ref()
+                .filter(|j| j.kind == "task_release")
+                .cloned()
+        {
+            check_release_journal(&run, &j)?;
+            pipeline_startup_current(&tx, owner)?;
+            ensure_project_registered(&tx, run.project_id)?;
+            let observed = evidence
+                .journal
+                .as_ref()
+                .context("pipeline recovery journal evidence missing")?;
+            ensure!(
+                j.owner_epoch == owner.epoch
+                    && j.id == observed.id
+                    && j.version == observed.version,
+                "pipeline recovery journal identity changed"
+            );
+            ensure!(
+                observed.observed_commit == j.old_commit,
+                "release retry requires old ref; settle an applied release via abandon_run"
+            );
+            let approval = rounds::release_approval(&tx, &run, &step)?;
+            ensure!(
+                step.body["approval"] == approval,
+                "release_approval_changed"
+            );
+            j.state = "pending".into();
+            settled = Some(j);
+            Some(approval)
+        } else {
+            None
+        };
         let release_applied = if !retry {
             match (journal, evidence.journal.as_ref()) {
                 (Some(mut j), Some(observed)) => {
@@ -2375,6 +2419,10 @@ impl Store {
         write_run(&tx, owner, &run)?;
         if let Some(next) = next {
             insert_step(&tx, owner, &next)?;
+            if let Some(approval) = retry_approval {
+                let next = read_step(&tx, &next.run_id, next.seq, next.attempt)?;
+                start_release_step(&tx, owner, next, approval)?;
+            }
         }
         append_event(
             &tx,

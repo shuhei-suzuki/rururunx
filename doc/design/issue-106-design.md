@@ -1604,7 +1604,7 @@ blocking の指摘のうち、次をすべて満たすものだけを confirm �
   - `task_release` の journal で、その run が abandoned なら、何もしない（`update-ref` を実行しない。§4.4 で放棄の前に決着させるので、通常は起こらない。trigger も abandoned の run の journal の変更を拒否する）。
   - ref == new: done（update-ref は境界の中で行い、制御は境界を待つので、release は後の pause・cancel より前に起きている）。done を書く tx は Goal の状態に依らない（すでに起きた ref の変化の記録であるため）。run の completed も同じ tx で書く。
   - ref == old: Goal が Running なら手順 3 からやり直す。Paused なら pending のまま待つ。Cancelled なら同じ tx で journal を aborted、step を interrupted、run を abandoned にし、テストの後片付けを記録する。old == new の場合は ref の変化が無いためこの Goal 状態の規則を使い、Running の場合は現在の承認を確かめて、Git を更新せずに完了できる。
-  - それ以外: held。運用者が ref を old か new に戻した場合だけ、回復の command で新しい attempt が読み直す（`--then abandon-run` は §4.4 の 6 で決着させる）。
+  - それ以外: held。運用者が ref を old に戻した場合、`--then retry` は承認を再確認し、同じ journal を pending に戻して新しい attempt へ引き継ぐ。ref が new なら、`--then abandon-run` が §4.4 の 6 に従って適用済みとして決着させる。
 - **次の Task**: run が completed になったら `wake.notify_one()` を呼び、次の tick で次の READY な Task を claim する。ユーザーのプロンプトは要らない。次の Task の scope は、その Task ID に結び付いた D28 の不変の行から解決する（§6.2）。前の Task の scope を引き継がず、2 Task 以上でも同じ経路を通す。対応不明なら次の run / step を `task_scope_unresolved` で held にし、Executor を起動しない。
 - **Goal の完了**: DAG の全 Task の run が completed になったら、kind=goal の run を claim する（§3.1）。TestsProfile の各コマンドを、Goal branch の head の clean checkout で test step として実行する。最後のコマンドの採用は tick の中（guard を保持）で行い、その tx で次をすべて確かめる: 現在の owner、**Goal が Running**、run と step の version、全コマンドが pass。満たせば、同じ tx で次を書く:
   - `pipeline_goal_completions` の行（全 run の ID と head を canonical にした sha256）
