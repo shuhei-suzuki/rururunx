@@ -1,4 +1,4 @@
-//! Read only GitHub evidence for an approved Goal publication.
+//! GitHub observations and the draft mutation for a durable dispatch.
 use crate::{
     execution::{
         process::{OwnedProcess, bounded_read},
@@ -7,9 +7,10 @@ use crate::{
     },
     runtime::control::{
         PipelineObservedChecks, PipelineObservedPull, PipelineObservedPullState,
-        PipelinePrBranchObservation, PipelinePrIntent, PipelinePrObservation,
+        PipelinePrBranchObservation, PipelinePrIntent, PipelinePrObservation, PipelinePrPlan,
         PipelinePrPlanRefusal::{GithubUnavailable, RemoteConflict},
     },
+    state::pipeline::publication::PrDispatch,
 };
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
@@ -22,7 +23,7 @@ query GoalPublication($owner: String!, $name: String!, $issue: Int!,
                      $headRef: String!, $baseRef: String!, $headName: String!,
                      $headOid: GitObjectID!) {
   repository(owner: $owner, name: $name) {
-    id nameWithOwner
+    id nameWithOwner isPrivate
     issue(number: $issue) { number }
     head: ref(qualifiedName: $headRef) { name prefix target { __typename oid } }
     base: ref(qualifiedName: $baseRef) { name prefix target { __typename oid } }
@@ -39,10 +40,22 @@ query GoalPublication($owner: String!, $name: String!, $issue: Int!,
   }
 }";
 
+const CREATE_DRAFT: &str = "
+mutation CreateGoalDraft($input: CreatePullRequestInput!) {
+  createPullRequest(input: $input) { clientMutationId }
+}";
+
+pub(super) struct RemoteObservation {
+    pub(super) report: PipelinePrObservation,
+    pub(super) repository_id: String,
+    pub(super) private_repository: bool,
+}
+
 pub(super) async fn observe(
     executable: &Path,
     intent: PipelinePrIntent,
-) -> Result<PipelinePrObservation> {
+    dispatch: Option<&PrDispatch>,
+) -> Result<RemoteObservation> {
     let (owner, name) = intent
         .source
         .repository
@@ -62,13 +75,41 @@ pub(super) async fn observe(
             "headName": intent.head_branch, "headOid": intent.source.expected_head,
         }
     }))?;
-    let output = query(executable, &input)
+    let output = graphql(executable, &input)
         .await
         .map_err(|_| GithubUnavailable)?;
-    classify(&output, intent)
+    classify(&output, intent, dispatch)
 }
 
-async fn query(executable: &Path, input: &[u8]) -> Result<Vec<u8>> {
+pub(super) async fn create_draft(
+    executable: &Path,
+    plan: &PipelinePrPlan,
+    dispatch: &PrDispatch,
+) -> Result<()> {
+    let marker = dispatch_marker(dispatch);
+    let input = serde_json::to_vec(&serde_json::json!({
+        "query": CREATE_DRAFT,
+        "variables": {"input": {
+            "clientMutationId": dispatch.attempt_id,
+            "repositoryId": dispatch.repository_id,
+            "baseRefName": plan.base_branch,
+            "headRefName": plan.head_branch,
+            "headRepositoryId": dispatch.repository_id,
+            "title": plan.title,
+            "body": format!("{}\n{marker}\n", plan.body),
+            "draft": true,
+            "maintainerCanModify": false
+        }}
+    }))?;
+    graphql(executable, &input).await?;
+    Ok(())
+}
+
+fn dispatch_marker(dispatch: &PrDispatch) -> String {
+    format!("<!-- rrx-pr-dispatch:{} -->", dispatch.attempt_id)
+}
+
+async fn graphql(executable: &Path, input: &[u8]) -> Result<Vec<u8>> {
     ensure!(
         executable.canonicalize()? == executable && executable.is_file(),
         "GitHub CLI path changed or is not a regular file"
@@ -134,7 +175,7 @@ async fn query(executable: &Path, input: &[u8]) -> Result<Vec<u8>> {
     let receipt = child.stop_and_reap_probe().await?;
     ensure!(
         receipt.group_error.is_none() && receipt.status.success(),
-        "GitHub CLI query failed"
+        "GitHub CLI request failed"
     );
     observed.context("GitHub CLI deadline elapsed")?
 }
@@ -155,6 +196,7 @@ struct Data {
 struct Repository {
     id: String,
     name_with_owner: String,
+    is_private: bool,
     issue: Option<Issue>,
     head: Option<Branch>,
     base: Option<Branch>,
@@ -226,7 +268,11 @@ struct Count {
     total_count: usize,
 }
 
-fn classify(output: &[u8], intent: PipelinePrIntent) -> Result<PipelinePrObservation> {
+fn classify(
+    output: &[u8],
+    intent: PipelinePrIntent,
+    dispatch: Option<&PrDispatch>,
+) -> Result<RemoteObservation> {
     let json = strict_json::decode(
         output,
         Limits {
@@ -243,7 +289,9 @@ fn classify(output: &[u8], intent: PipelinePrIntent) -> Result<PipelinePrObserva
         .and_then(|data| data.repository)
         .ok_or(GithubUnavailable)?;
     ensure!(
-        !repository.id.is_empty()
+        (1..=256).contains(&repository.id.len())
+            && repository.id.bytes().all(|b| b.is_ascii_graphic())
+            && dispatch.is_none_or(|claim| claim.repository_id == repository.id)
             && repository
                 .name_with_owner
                 .eq_ignore_ascii_case(&intent.source.repository)
@@ -266,7 +314,7 @@ fn classify(output: &[u8], intent: PipelinePrIntent) -> Result<PipelinePrObserva
         .nodes
         .into_iter()
         .next()
-        .map(|candidate| match_pull(candidate, &repository.id, &intent))
+        .map(|candidate| match_pull(candidate, &repository.id, &intent, dispatch))
         .transpose()?;
     let checks = match repository.commit {
         Some(commit) => {
@@ -275,12 +323,17 @@ fn classify(output: &[u8], intent: PipelinePrIntent) -> Result<PipelinePrObserva
         }
         None => PipelineObservedChecks::Unavailable,
     };
-    Ok(PipelinePrObservation {
-        intent,
-        branch,
-        base,
-        pull,
-        checks,
+    Ok(RemoteObservation {
+        report: PipelinePrObservation {
+            intent,
+            submission_recorded: dispatch.is_some(),
+            branch,
+            base,
+            pull,
+            checks,
+        },
+        repository_id: repository.id,
+        private_repository: repository.is_private,
     })
 }
 
@@ -311,6 +364,7 @@ fn match_pull(
     pull: Pull,
     repository_id: &str,
     intent: &PipelinePrIntent,
+    dispatch: Option<&PrDispatch>,
 ) -> Result<PipelineObservedPull> {
     use PipelineObservedPullState::*;
     let link = format!("- Implements work for {}.", intent.source.issue_url()?);
@@ -330,6 +384,10 @@ fn match_pull(
             && pull.body.lines().any(|line| line == link),
         RemoteConflict
     );
+    if let Some(dispatch) = dispatch {
+        let marker = dispatch_marker(dispatch);
+        ensure!(pull.body.lines().any(|line| line == marker), RemoteConflict);
+    }
     let state = match (pull.state.as_str(), pull.is_draft) {
         ("OPEN", true) => Draft,
         ("OPEN", false) => Open,
@@ -401,6 +459,7 @@ mod tests {
         let response = json!({"data":{"repository":{
             "id": "REPO",
             "nameWithOwner": "Team/Project",
+            "isPrivate": true,
             "issue": {"number": 17},
             "head": branch(&intent.head_branch, head),
             "base": branch(&intent.base_branch, &intent.base_commit),
@@ -418,7 +477,7 @@ mod tests {
     }
 
     fn view(response: &Value, intent: &PipelinePrIntent) -> Result<PipelinePrObservation> {
-        classify(&serde_json::to_vec(response)?, intent.clone())
+        Ok(classify(&serde_json::to_vec(response)?, intent.clone(), None)?.report)
     }
 
     #[test]
@@ -485,5 +544,55 @@ mod tests {
                 .unwrap(),
             GithubUnavailable
         );
+    }
+
+    #[test]
+    fn pr_create_adopts_only_the_recorded_submission() {
+        let (intent, mut response) = fixture();
+        let dispatch = PrDispatch {
+            repository_id: "REPO".into(),
+            attempt_id: uuid::Uuid::new_v4(),
+        };
+        let reconcile = |response: &Value| {
+            classify(
+                &serde_json::to_vec(response)?,
+                intent.clone(),
+                Some(&dispatch),
+            )
+        };
+        assert!(reconcile(&response).is_err());
+        let pull = &mut response["data"]["repository"]["pulls"]["nodes"][0];
+        pull["body"] = json!(format!(
+            "{}{}\n",
+            pull["body"].as_str().unwrap(),
+            dispatch_marker(&dispatch)
+        ));
+        let observed = reconcile(&response).unwrap().report;
+        assert!(observed.submission_recorded);
+        assert_eq!(observed.pull.unwrap().number, 23);
+        response["data"]["repository"]["id"] = json!("OTHER");
+        assert!(reconcile(&response).is_err());
+    }
+
+    #[test]
+    fn pr_create_preflight_requires_private_repository_and_exact_refs() {
+        let (intent, mut response) = fixture();
+        let preflight = |response: &Value| {
+            let remote = classify(&serde_json::to_vec(response)?, intent.clone(), None)?;
+            super::super::draft_preflight(&remote)
+        };
+        assert!(preflight(&response).is_err());
+        response["data"]["repository"]["pulls"] = json!({"totalCount": 0, "nodes": []});
+        preflight(&response).unwrap();
+        for (path, value) in [
+            ("/isPrivate", json!(false)),
+            ("/head", Value::Null),
+            ("/head/target/oid", json!("e".repeat(40))),
+            ("/base/target/oid", json!("e".repeat(40))),
+        ] {
+            let mut changed = response.clone();
+            *changed["data"]["repository"].pointer_mut(path).unwrap() = value;
+            assert!(preflight(&changed).is_err(), "{path}");
+        }
     }
 }

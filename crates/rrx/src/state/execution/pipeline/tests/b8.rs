@@ -1294,6 +1294,14 @@ async fn pr_plan_checks_issue_versions_and_approved_completion() {
             .unwrap()
             .is_none()
     );
+    assert_eq!(
+        store
+            .claim_pipeline_pr_dispatch(&f.ingress, &approve, &plan, "REPO")
+            .unwrap_err()
+            .downcast::<PipelinePrPlanRefusal>()
+            .unwrap(),
+        PipelinePrPlanRefusal::IntentMissing
+    );
 
     let receipt = store
         .record_pipeline_pr_intent(&f.ingress, &approve, &plan)
@@ -1324,17 +1332,34 @@ async fn pr_plan_checks_issue_versions_and_approved_completion() {
         store.pipeline_pr_intent(&f.ingress, &approve).unwrap(),
         Some(receipt.clone())
     );
+    let dispatch = store
+        .claim_pipeline_pr_dispatch(&f.ingress, &approve, &plan, "REPO")
+        .unwrap();
+    assert_eq!(dispatch.repository_id, "REPO");
+    assert!(!dispatch.attempt_id.is_nil());
     for sql in [
         "UPDATE pipeline_pr_intents SET body=body",
         "DELETE FROM pipeline_pr_intents",
         "INSERT OR REPLACE INTO pipeline_pr_intents SELECT * FROM pipeline_pr_intents",
+        "UPDATE pipeline_pr_dispatches SET repository_id='OTHER'",
+        "DELETE FROM pipeline_pr_dispatches",
+        "INSERT OR REPLACE INTO pipeline_pr_dispatches SELECT * FROM pipeline_pr_dispatches",
     ] {
         assert!(store.connection.execute(sql, []).is_err());
     }
     drop(store);
+    let mut store = f.store();
     assert_eq!(
-        f.store().pipeline_pr_intent(&f.ingress, &approve).unwrap(),
-        Some(receipt)
+        store.pipeline_pr_dispatch(&f.ingress, &approve).unwrap(),
+        (receipt, Some(dispatch)),
+    );
+    assert_eq!(
+        store
+            .claim_pipeline_pr_dispatch(&f.ingress, &approve, &plan, "OTHER")
+            .unwrap_err()
+            .downcast::<PipelinePrPlanRefusal>()
+            .unwrap(),
+        PipelinePrPlanRefusal::PublicationPending
     );
 }
 

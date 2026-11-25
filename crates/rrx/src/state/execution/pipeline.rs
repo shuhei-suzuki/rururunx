@@ -82,7 +82,13 @@ pub const PIPELINE_TABLES: &[&str] = &{
 pub(crate) fn tables_at(version: i64) -> impl Iterator<Item = &'static str> {
     let publication =
         (version >= crate::state::PIPELINE_PUBLICATION_VERSION).then_some("pipeline_pr_intents");
-    PIPELINE_TABLES.iter().copied().chain(publication)
+    let dispatch =
+        (version >= crate::state::PIPELINE_PR_DISPATCH_VERSION).then_some("pipeline_pr_dispatches");
+    PIPELINE_TABLES
+        .iter()
+        .copied()
+        .chain(publication)
+        .chain(dispatch)
 }
 
 #[cfg(all(test, target_os = "macos"))]
@@ -110,6 +116,9 @@ pub(in crate::state) fn install_schema(tx: &Transaction<'_>, version: i64) -> Re
     tx.execute_batch(include_str!("pipeline.sql"))?;
     if version >= crate::state::PIPELINE_PUBLICATION_VERSION {
         publication::install_schema(tx)?;
+    }
+    if version >= crate::state::PIPELINE_PR_DISPATCH_VERSION {
+        publication::install_dispatch_schema(tx)?;
     }
     let actual = tx.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND (name GLOB 'pipeline_*' OR name='goal_execution_profiles')")?
         .query_map([], |row| row.get::<_, String>(0))?

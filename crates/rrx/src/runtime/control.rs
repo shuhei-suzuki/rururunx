@@ -55,6 +55,9 @@ pub enum ControlAction {
     PipelinePrStatus {
         authorization: PipelinePrAuthorization,
     },
+    PipelinePrCreate {
+        authorization: PipelinePrAuthorization,
+    },
     PipelineRecover {
         cursor: crate::state::pipeline::PipelineCursor,
         then: PipelineRecoveryAction,
@@ -820,6 +823,9 @@ impl Runtime {
         }
         if let ControlAction::PipelinePrStatus { authorization } = &request.action {
             return Ok(self.observe_pipeline_pr(&ingress, authorization).await);
+        }
+        if let ControlAction::PipelinePrCreate { authorization } = &request.action {
+            return Ok(self.create_pipeline_pr(&ingress, authorization).await);
         }
         if let ControlAction::PipelineRecover {
             cursor,

@@ -3,12 +3,14 @@ use super::Runtime;
 use crate::{
     execution::pipeline::{PipelineGit, SecretScanner},
     runtime::control::{
-        ControlResponse, HumanIngress, PipelinePrAuthorization, PipelinePrIntent, PipelinePrPlan,
+        ControlResponse, HumanIngress, PipelineObservedPullState, PipelinePrAuthorization,
+        PipelinePrBranchObservation, PipelinePrIntent, PipelinePrObservation, PipelinePrPlan,
         PipelinePrPlanRefusal, PipelinePrPlanRequest, valid_github_repository,
     },
     state::pipeline::publication::PublicationEvidence,
 };
 use anyhow::{Context, Result, ensure};
+use std::path::PathBuf;
 mod github;
 
 impl Runtime {
@@ -46,29 +48,46 @@ impl Runtime {
         ingress: &HumanIngress,
         approval: &PipelinePrAuthorization,
     ) -> ControlResponse {
-        match self.pipeline_pr_observation(ingress, approval).await {
-            Ok(observation) => ControlResponse::PipelinePrObserved {
-                observation: Box::new(observation),
-            },
-            Err(error) => refuse(&error),
-        }
+        observation_response(self.pipeline_pr_observation(ingress, approval).await)
+    }
+
+    pub(in crate::runtime) async fn create_pipeline_pr(
+        &self,
+        ingress: &HumanIngress,
+        approval: &PipelinePrAuthorization,
+    ) -> ControlResponse {
+        observation_response(self.submit_pipeline_pr(ingress, approval).await)
     }
 
     async fn pipeline_pr_observation(
         &self,
         ingress: &HumanIngress,
         approval: &PipelinePrAuthorization,
-    ) -> Result<crate::runtime::control::PipelinePrObservation> {
+    ) -> Result<PipelinePrObservation> {
         use PipelinePrPlanRefusal::*;
-        let read_intent = || -> Result<PipelinePrIntent> {
-            self.owner
-                .store
-                .lock()
-                .map_err(|_| GoalEvidenceUnavailable)?
-                .pipeline_pr_intent(ingress, approval)?
-                .ok_or_else(|| IntentMissing.into())
-        };
-        let intent = read_intent()?;
+        let (intent, dispatch) = self
+            .owner
+            .store
+            .lock()
+            .map_err(|_| GoalEvidenceUnavailable)?
+            .pipeline_pr_dispatch(ingress, approval)?;
+        let executable = self.publication_executable(&intent)?;
+        let remote = github::observe(&executable, intent, dispatch.as_ref()).await?;
+        let (current, current_dispatch) = self
+            .owner
+            .store
+            .lock()
+            .map_err(|_| GoalEvidenceUnavailable)?
+            .pipeline_pr_dispatch(ingress, approval)?;
+        ensure!(
+            current == remote.report.intent && dispatch == current_dispatch,
+            SnapshotChanged
+        );
+        Ok(remote.report)
+    }
+
+    fn publication_executable(&self, intent: &PipelinePrIntent) -> Result<PathBuf> {
+        use PipelinePrPlanRefusal::*;
         let config = self.config.pipeline.as_ref().ok_or(GithubUnavailable)?;
         let executable = config.github_cli.as_ref().ok_or(GithubUnavailable)?;
         let executable = executable.canonicalize().map_err(|_| GithubUnavailable)?;
@@ -87,9 +106,62 @@ impl Runtime {
                     .any(|path| executable.starts_with(path)),
             GithubUnavailable
         );
-        let observation = github::observe(&executable, intent).await?;
-        ensure!(read_intent()? == observation.intent, SnapshotChanged);
-        Ok(observation)
+        Ok(executable)
+    }
+
+    async fn submit_pipeline_pr(
+        &self,
+        ingress: &HumanIngress,
+        approval: &PipelinePrAuthorization,
+    ) -> Result<PipelinePrObservation> {
+        use PipelinePrPlanRefusal::*;
+        let store = || self.owner.store.lock().map_err(|_| GoalEvidenceUnavailable);
+        let (intent, dispatch) = store()?.pipeline_pr_dispatch(ingress, approval)?;
+        if dispatch.is_some() {
+            let observed = self.pipeline_pr_observation(ingress, approval).await?;
+            ensure!(observed.pull.is_some(), PublicationPending);
+            return Ok(observed);
+        }
+        let executable = self.publication_executable(&intent)?;
+        let plan = self
+            .prepare_pipeline_pr_plan(ingress, &approval.source)
+            .await?;
+        ensure!(plan.sha256()? == approval.plan_sha256, PlanChanged);
+        let remote = github::observe(&executable, intent, None).await?;
+        draft_preflight(&remote)?;
+
+        let dispatch = {
+            let _admission = self.control_admission.lock().await;
+            ensure!(
+                !self.stopping.load(std::sync::atomic::Ordering::SeqCst),
+                RuntimeStopping
+            );
+            store()?.claim_pipeline_pr_dispatch(ingress, approval, &plan, &remote.repository_id)?
+        };
+        // The committed attempt is never dispatched again. A successful HTTP
+        // response is insufficient until an independent read matches the marker.
+        let _ = github::create_draft(&executable, &plan, &dispatch).await;
+        let result = self
+            .pipeline_pr_observation(ingress, approval)
+            .await
+            .map_err(|error| {
+                if error.downcast_ref::<PipelinePrPlanRefusal>() == Some(&GithubUnavailable) {
+                    PublicationPending.into()
+                } else {
+                    error
+                }
+            })?;
+        ensure!(
+            result.branch == PipelinePrBranchObservation::Exact
+                && result.base == PipelinePrBranchObservation::Exact,
+            RemoteConflict
+        );
+        let pull = result.pull.as_ref().ok_or(PublicationPending)?;
+        ensure!(
+            pull.state == PipelineObservedPullState::Draft,
+            RemoteConflict
+        );
+        Ok(result)
     }
 
     async fn record_pipeline_pr_authorization(
@@ -212,6 +284,29 @@ impl Runtime {
             completion: evidence.completion,
             tests_profile_sha256: evidence.tests_profile_sha256,
         })
+    }
+}
+
+fn draft_preflight(remote: &github::RemoteObservation) -> Result<()> {
+    use PipelinePrBranchObservation::{Exact, Missing};
+    use PipelinePrPlanRefusal::*;
+    ensure!(remote.private_repository, PublicationRepositoryRefused);
+    ensure!(remote.report.branch != Missing, RemoteHeadMissing);
+    ensure!(
+        remote.report.branch == Exact
+            && remote.report.base == Exact
+            && remote.report.pull.is_none(),
+        RemoteConflict
+    );
+    Ok(())
+}
+
+fn observation_response(result: Result<PipelinePrObservation>) -> ControlResponse {
+    match result {
+        Ok(observation) => ControlResponse::PipelinePrObserved {
+            observation: Box::new(observation),
+        },
+        Err(error) => refuse(&error),
     }
 }
 

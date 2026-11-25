@@ -851,8 +851,11 @@ exact replay returns the retained receipt. Dispatch would require current
 verification and later GitHub outcome reconciliation.
 `rrx pipeline pr-status` observes the approved remote base, Goal branch, a
 unique matching PR and the exact head's GitHub check rollup. The optional
-runtime-global GitHub CLI uses a fixed GitHub query. Observation does not
-grant approval to push, create a pull request or merge.
+runtime-global GitHub CLI uses a fixed GitHub query. `rrx pipeline pr-create`
+uses the approved plan to submit a draft from an already published Goal ref
+in a private repository. One durable dispatch binds the GitHub repository ID
+and attempt marker. Only the first claim can send the mutation. Subsequent
+calls reconcile the retained claim with the observed GitHub PR.
 
 Issue #14 must reconcile orphaned undispatched attempts, dropped futures/crashes,
 inactive-owner preparation errors, definitive-decision publication conflicts,

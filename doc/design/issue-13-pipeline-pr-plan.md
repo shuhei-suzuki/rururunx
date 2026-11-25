@@ -47,6 +47,25 @@ and persist the specific dispatch transition. Publication must reconcile the
 remote branch and any matching PR after an unknown outcome before retrying a
 write. The macOS Pilot stops at PR and CI observation.
 
+`rrx pipeline pr-create` explicitly submits the approved draft to a private
+GitHub repository. It uses the same source arguments and SHA-256 as
+`pr-authorize`. The operator must already have published the exact Goal
+branch. The daemon rebuilds the plan, confirms the private destination and
+exact remote branch heads, and refuses if a PR already exists. It records
+one immutable dispatch per Goal with the GitHub repository ID and a fresh
+attempt ID, bound to the accepted plan in the same transaction.
+
+The mutation names the same repository for the base and the head and creates
+a draft. The generated body contains the attempt marker. The daemon uses a
+separate GitHub observation to confirm the result. If the client disconnects,
+the CLI times out, or the daemon restarts, a repeated `pr-create` reads
+GitHub and matches the exact repository, head, Issue and marker. A missing
+outcome leaves the attempt pending and calls for operator verification.
+GitHub accepts branch names for PR creation, so another GitHub writer can
+move a ref between the preflight and mutation. Postflight checks detect
+an observed change and withhold success. The Pilot expects operator control
+of the dedicated Goal branch.
+
 `rrx pipeline pr-status` uses the same approved source and digest as
 `pr-authorize`. It observes the remote base, Goal branch, linked PR, and
 GitHub check rollup for the approved commit. A missing ref and a changed
@@ -60,17 +79,19 @@ The check rollup is an observation. Merge policy requires separate evidence.
 Set `github_cli` under the runtime-global `[pipeline]` table to the
 absolute path of the operator's authenticated GitHub CLI. The daemon runs
 one fixed read query through `gh api graphql` on `github.com` with the
-usual host-local authentication. Token and host overrides from the calling
+usual host-local authentication. PR creation uses the same process boundary
+and a fixed draft mutation. Token and host overrides from the calling
 environment are excluded. The query runs outside Project directories with
 bounded input, output and time. It returns an allowlisted observation and
 keeps GitHub PR bodies and diagnostics out of control responses.
 
 ## Impact analysis
 
-- The CLI and daemon use control protocol 10 and the existing endpoint
+- The CLI and daemon use control protocol 11 and the existing endpoint
   handshake. Previous same-state stopped descriptors can still be replaced.
 - The new read reuses the Goal completion digest and the ordered check
-  validation from the writer. Schema 14 adds `pipeline_pr_intents`. Upgrades
+  validation from the writer. Schema 15 adds `pipeline_pr_dispatches` to
+  the schema 14 approval table. Upgrades
   validate the exact older catalog before adding the table and rotating
   writer guards. Goal completion records and prior pipeline journals are retained.
 - The PR renderer takes validated identifiers and fixed evidence. Git emits
@@ -80,6 +101,7 @@ keeps GitHub PR bodies and diagnostics out of control responses.
   substituted or ambiguous GitHub origins. Approval coverage includes plan
   drift, safe replay, conflicting approval, and retention after reopening the
   Store. The GitHub response checks cover wrong Issues, forks, wrong heads,
-  ambiguity, partial responses, branch deletion and empty checks. The
+  ambiguity, partial responses, branch deletion and empty checks. Draft
+  tests cover dispatch claim replay, changed refs and unrelated PRs. The
   positive paths through native Git and authenticated GitHub CLI require a
   macOS host with process-group observation.

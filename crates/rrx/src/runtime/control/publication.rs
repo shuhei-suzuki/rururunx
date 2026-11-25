@@ -113,6 +113,7 @@ pub struct PipelinePrIntent {
 #[serde(deny_unknown_fields)]
 pub struct PipelinePrObservation {
     pub intent: PipelinePrIntent,
+    pub submission_recorded: bool,
     pub branch: PipelinePrBranchObservation,
     pub base: PipelinePrBranchObservation,
     pub pull: Option<PipelineObservedPull>,
@@ -170,6 +171,9 @@ pub enum PipelinePrPlanRefusal {
     IntentMissing,
     GithubUnavailable,
     RemoteConflict,
+    RemoteHeadMissing,
+    PublicationPending,
+    PublicationRepositoryRefused,
 }
 
 impl std::fmt::Display for PipelinePrPlanRefusal {
@@ -189,6 +193,13 @@ impl std::fmt::Display for PipelinePrPlanRefusal {
             Self::IntentMissing => "approved PR intent is missing",
             Self::GithubUnavailable => "GitHub observation unavailable",
             Self::RemoteConflict => "GitHub evidence conflicts with the approved PR intent",
+            Self::RemoteHeadMissing => "approved Goal branch is missing on GitHub",
+            Self::PublicationPending => {
+                "a previous PR submission may have reached GitHub; verify its outcome"
+            }
+            Self::PublicationRepositoryRefused => {
+                "draft PR creation requires a private GitHub repository"
+            }
         };
         f.write_str(detail)
     }

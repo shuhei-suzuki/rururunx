@@ -5,8 +5,9 @@ use crate::{
         HumanIngress, PipelinePrAuthorization, PipelinePrIntent, PipelinePrPlan,
         PipelinePrPlanRefusal::*, PipelinePrPlanRequest,
     },
-    state::pipeline::publication::{PublicationEvidence, publication_evidence},
+    state::pipeline::publication::{PrDispatch, PublicationEvidence, publication_evidence},
 };
+use uuid::Uuid;
 
 impl Store {
     pub(crate) fn pipeline_pr_source(
@@ -54,13 +55,7 @@ impl Store {
             return Ok(intent);
         }
         let (_, epoch, uid) = ingress.identity();
-        let (project, evidence) = snapshot(&tx, &approval.source, epoch)?;
-        ensure!(
-            project.base_branch == plan.base_branch
-                && evidence.completion == plan.completion
-                && evidence.tests_profile_sha256 == plan.tests_profile_sha256,
-            SnapshotChanged
-        );
+        verify_plan_snapshot(&tx, plan, epoch)?;
         let intent = PipelinePrIntent {
             source: approval.source.clone(),
             plan_sha256: approval.plan_sha256.clone(),
@@ -83,6 +78,94 @@ impl Store {
         tx.commit()?;
         Ok(intent)
     }
+
+    pub(crate) fn pipeline_pr_dispatch(
+        &self,
+        ingress: &HumanIngress,
+        approval: &PipelinePrAuthorization,
+    ) -> Result<(PipelinePrIntent, Option<PrDispatch>)> {
+        approval.validate().map_err(|_| InvalidRequest)?;
+        let tx = self.connection.unchecked_transaction()?;
+        owner_current(&tx, ingress)?;
+        let intent = existing_intent(&tx, ingress, approval)?.ok_or(IntentMissing)?;
+        let dispatch = read_dispatch(&tx, &intent)?;
+        tx.commit()?;
+        Ok((intent, dispatch))
+    }
+
+    pub(crate) fn claim_pipeline_pr_dispatch(
+        &mut self,
+        ingress: &HumanIngress,
+        approval: &PipelinePrAuthorization,
+        plan: &PipelinePrPlan,
+        repository_id: &str,
+    ) -> Result<PrDispatch> {
+        approval.validate().map_err(|_| InvalidRequest)?;
+        ensure!(
+            approval.source == plan.source && approval.plan_sha256 == plan.sha256()?,
+            PlanChanged
+        );
+        ensure!(
+            (1..=256).contains(&repository_id.len())
+                && repository_id.bytes().all(|b| b.is_ascii_graphic()),
+            RemoteConflict
+        );
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        owner_current(&tx, ingress)?;
+        let intent = existing_intent(&tx, ingress, approval)?.ok_or(IntentMissing)?;
+        ensure!(
+            intent.head_branch == plan.head_branch
+                && intent.base_branch == plan.base_branch
+                && intent.base_commit == plan.base_commit,
+            PlanChanged
+        );
+        ensure!(read_dispatch(&tx, &intent)?.is_none(), PublicationPending);
+        let epoch = ingress.identity().1;
+        verify_plan_snapshot(&tx, plan, epoch)?;
+        let attempt_id = Uuid::new_v4();
+        tx.execute(
+            "INSERT INTO pipeline_pr_dispatches(goal_id,project_id,repository_id,attempt_id,owner_epoch)
+             VALUES(?1,?2,?3,?4,?5)",
+            params![intent.source.goal.to_string(), intent.source.project.to_string(),
+                repository_id, attempt_id.to_string(), epoch],
+        )?;
+        tx.commit()?;
+        Ok(PrDispatch {
+            repository_id: repository_id.to_owned(),
+            attempt_id,
+        })
+    }
+}
+
+fn read_dispatch(tx: &Transaction<'_>, intent: &PipelinePrIntent) -> Result<Option<PrDispatch>> {
+    let dispatch: Option<(String, String)> = tx.query_row(
+        "SELECT repository_id,attempt_id FROM pipeline_pr_dispatches WHERE goal_id=?1 AND project_id=?2",
+        params![intent.source.goal.to_string(), intent.source.project.to_string()],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional()?;
+    dispatch
+        .map(|(repository_id, attempt)| {
+            let attempt_id = Uuid::parse_str(&attempt)?;
+            ensure!(!attempt_id.is_nil(), "invalid PR dispatch attempt");
+            Ok(PrDispatch {
+                repository_id,
+                attempt_id,
+            })
+        })
+        .transpose()
+}
+
+fn verify_plan_snapshot(tx: &Transaction<'_>, plan: &PipelinePrPlan, epoch: u64) -> Result<()> {
+    let (project, evidence) = snapshot(tx, &plan.source, epoch)?;
+    ensure!(
+        project.base_branch == plan.base_branch
+            && evidence.completion == plan.completion
+            && evidence.tests_profile_sha256 == plan.tests_profile_sha256,
+        SnapshotChanged
+    );
+    Ok(())
 }
 
 fn existing_intent(

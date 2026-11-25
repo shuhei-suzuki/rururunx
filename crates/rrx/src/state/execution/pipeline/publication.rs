@@ -7,6 +7,17 @@ pub(in crate::state) fn install_schema(tx: &Transaction<'_>) -> Result<()> {
     Ok(())
 }
 
+pub(in crate::state) fn install_dispatch_schema(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute_batch(include_str!("pr_dispatch.sql"))?;
+    Ok(())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct PrDispatch {
+    pub(crate) repository_id: String,
+    pub(crate) attempt_id: uuid::Uuid,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct PublicationEvidence {
     pub(crate) completion: PipelineGoalCompletion,

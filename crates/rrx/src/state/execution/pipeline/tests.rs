@@ -199,6 +199,9 @@ fn upgrade(version: i64, fail: bool) {
             AuthAction::CreateTable {
                 table_name: "pipeline_pr_intents",
             } if version == PIPELINE_SLOT_INDEX_VERSION => Authorization::Deny,
+            AuthAction::CreateTable {
+                table_name: "pipeline_pr_dispatches",
+            } if version == PIPELINE_PUBLICATION_VERSION => Authorization::Deny,
             _ => Authorization::Allow,
         }));
         let error = Store::initialize(c)
@@ -270,6 +273,13 @@ fn b2_upgrade_v12() {
 fn b2_upgrade_v13_publication() {
     upgrade(PIPELINE_SLOT_INDEX_VERSION, false);
     upgrade(PIPELINE_SLOT_INDEX_VERSION, true);
+}
+
+/// Dispatch storage upgrades the protected approval schema atomically.
+#[test]
+fn b2_upgrade_v14_dispatch() {
+    upgrade(PIPELINE_PUBLICATION_VERSION, false);
+    upgrade(PIPELINE_PUBLICATION_VERSION, true);
 }
 
 /// A v12 wait survives migration and a v12 writer cannot extend it afterward.
