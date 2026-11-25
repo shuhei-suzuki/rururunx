@@ -1145,3 +1145,46 @@ Test and mutation logs are named `b04e7420-pipeline-admission*` and
 `cc1ab3af-pipeline-admission*` under `.rrx/mvp/test-results/`. All files and
 symlinks in the mutation copy were removed. The empty directory tree
 `.rrx/mvp/i114-admission-mutation.gkWlqn` remains because removal was denied.
+
+### Ready Task and Goal check claims
+
+`5c196b28` adds one admitted claim operation. It reads a bounded page of
+Running pipeline Goals, excludes Projects with a running or held run, and
+selects the first unclaimed Task whose hard prerequisites have completed.
+The claim transaction rechecks the Goal version, Project slot, prerequisites
+and base commit. The first Task pins the Project base and writes a pending
+Goal creation journal. Later Tasks use the settled Goal head. Once every
+Task has completed, the claimant binds the first admitted test to the last
+completed release. On `6463aadb`, the reader builds the blocked Task set
+in one pass over the DAG edges for each candidate Goal.
+
+The managed session compiled the current rrx library tests directly with
+`rustc --test` and previously locked dependency archives. The two local
+dependency crates and the toolchain and Cargo manifests matched `b04e7420`.
+This avoids rebuilding the archives whose temporary-directory cleanup the
+environment refuses. On clean `6463aadb`, these seven tests passed:
+
+```sh
+python3 -I .rrx/mvp/run-rrx-lib-with-cached-deps.py \
+  b9_claim_ b9_fix_preflight_waits_for_admission \
+  f_k2f_reviewer_late_scope_holds_before_intent \
+  b9_goal_status_reports_pipeline_hold goal_check_successor_is_atomic --test-threads=1
+```
+
+Locked offline workspace Clippy with `--all-targets -- -D warnings`, format
+and diff checks passed. The logs are `6463aadb-claim-rustc.log` and
+`6463aadb-claim-clippy.log` under `.rrx/mvp/test-results/`.
+
+Two separate archives of `20cb7adc` built with the same dependency artifacts.
+Removing the hard-prerequisite check selected the dependent Task too early,
+and restoring the old Fix preflight failed the contention assertion. Both
+tests exited 101 at the expected assertion. The logs are
+`20cb7adc-claim-dependency-mutation.log` and
+`20cb7adc-fix-admission-mutation.log`. The mutations' files and symlinks were
+removed. Empty directories `i114-rustc-mutation.D2c9LJ` and
+`i114-rustc-mutation.2XrJPK` remain under `.rrx/mvp` because directory removal
+was denied. Full `cargo test` remains pending.
+
+The claim operation is implemented. The daemon's service loop still needs
+the dispatch of existing run steps, initial Executor inputs and retained
+custody before it can use the claim operation automatically.
