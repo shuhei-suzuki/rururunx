@@ -1042,3 +1042,35 @@ It confirmed the previous two fixes and found one missing on-disk link
 check. The next change validates all three Git routing files during
 binding and revalidation, so Git children and the ordinary Git that an
 agent may invoke agree on the Project common directory.
+
+### Linked worktree routing and final scoped review
+
+On clean `7253d4c55bd8f643a0da54c595577bdd20f489df`, the ordinary macOS
+terminal passed `b9_linked_worktree_rejects_foreign_commondir`,
+`b9_release_linked_worktree_binding` and `b5_prepare_reconciles_applied_creation`.
+The four-case checkout run finished in 14.28 seconds with one failure.
+`b6_checkout_rebuild` stopped at the D20 process death confirmation deadline.
+The separate `b8_runtime_fix_flow` run failed after 21.42 seconds at Executor
+adoption following the same confirmation timeout, before release. Both runs
+used `cargo test --locked --offline -p rrx --lib` with `--nocapture`,
+`--test-threads=1`, `RRX_TEST_D20_ANCESTRY=1` and the four GitHub token
+variables removed. Logs under `.rrx/mvp/test-results/` are
+`host-7253d4c5-checkout.ngdYHG` and `host-7253d4c5-release-e2e.s0XyH0`.
+The two real-process paths still require a passing macOS run.
+
+The host script skipped its Cargo archive mutation after the checkout failure.
+A separate `rustc --test` harness used the binding code, regular-file reader
+and regression test from the same SHA with the locked dependency artifacts.
+The original passed. Removing only the `commondir` check reproduced the
+expected assertion failure in `b9_linked_worktree_rejects_foreign_commondir`.
+The log is `7253d4c5-link-guard-standalone-negative.log` in the same directory.
+On this SHA, 12 focused rrx tests and 29 D20 tracker tests passed in the
+managed session, along with workspace Clippy, formatting and diff checks.
+
+Sol's fifth review of the `f5aaad03` to `7253d4c5` diff completed on the
+unchanged clean HEAD with no required fixes for the routing check or the
+Goal creation recovery contract. The read-only reviewer ran `git diff --check`.
+Prompt SHA256 was
+`3efcbf8d94e410333e02eccd2c79f54e5b431c14ba131b69ea70d7815398fc1d`.
+Review body SHA256 was
+`39eb666caa7c5183a3f0ae397463ff4a6ebdce09dd4f6b870418bc59e65037de`.
