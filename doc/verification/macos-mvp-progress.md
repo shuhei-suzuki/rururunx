@@ -1056,7 +1056,15 @@ used `cargo test --locked --offline -p rrx --lib` with `--nocapture`,
 `--test-threads=1`, `RRX_TEST_D20_ANCESTRY=1` and the four GitHub token
 variables removed. Logs under `.rrx/mvp/test-results/` are
 `host-7253d4c5-checkout.ngdYHG` and `host-7253d4c5-release-e2e.s0XyH0`.
-The two real-process paths still require a passing macOS run.
+
+The ordinary macOS terminal retried only `b6_checkout_rebuild` and
+`b8_runtime_fix_flow` on clean `c651be60`, whose only difference from
+`7253d4c5` is this verification document. The retry used the same Cargo
+options, diagnostic and token exclusions. Both tests passed in 30.49 seconds
+and the command exited 0. The log is `host-7253d4c5-d20-retry.nMEUKY`.
+D20 reported incomplete discovery during both tests and confirmed process
+death within the existing deadline on this run. The initial timeouts are
+retained as evidence of intermittent native confirmation failures.
 
 The host script skipped its Cargo archive mutation after the checkout failure.
 A separate `rustc --test` harness used the binding code, regular-file reader
@@ -1074,3 +1082,7 @@ Prompt SHA256 was
 `3efcbf8d94e410333e02eccd2c79f54e5b431c14ba131b69ea70d7815398fc1d`.
 Review body SHA256 was
 `39eb666caa7c5183a3f0ae397463ff4a6ebdce09dd4f6b870418bc59e65037de`.
+
+The targeted runtime release and recovery verification and its independent
+review are complete. The daemon's automatic `pipeline_tick`, B10 operator
+recovery and full local CI remain open.
