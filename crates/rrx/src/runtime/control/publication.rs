@@ -113,6 +113,7 @@ pub struct PipelinePrIntent {
 #[serde(deny_unknown_fields)]
 pub struct PipelinePrObservation {
     pub intent: PipelinePrIntent,
+    pub branch_submission_recorded: bool,
     pub submission_recorded: bool,
     pub branch: PipelinePrBranchObservation,
     pub base: PipelinePrBranchObservation,
@@ -174,6 +175,8 @@ pub enum PipelinePrPlanRefusal {
     RemoteHeadMissing,
     PublicationPending,
     PublicationRepositoryRefused,
+    BranchPublicationPending,
+    BranchContentUnverified,
 }
 
 impl std::fmt::Display for PipelinePrPlanRefusal {
@@ -198,7 +201,13 @@ impl std::fmt::Display for PipelinePrPlanRefusal {
                 "a previous PR submission may have reached GitHub; verify its outcome"
             }
             Self::PublicationRepositoryRefused => {
-                "draft PR creation requires a private GitHub repository"
+                "publication requires a private GitHub repository"
+            }
+            Self::BranchPublicationPending => {
+                "a previous push may have reached GitHub; verify the Goal branch"
+            }
+            Self::BranchContentUnverified => {
+                "reachable Goal objects could not be verified for publication"
             }
         };
         f.write_str(detail)

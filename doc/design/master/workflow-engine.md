@@ -851,7 +851,10 @@ exact replay returns the retained receipt. Dispatch would require current
 verification and later GitHub outcome reconciliation.
 `rrx pipeline pr-status` observes the approved remote base, Goal branch, a
 unique matching PR and the exact head's GitHub check rollup. The optional
-runtime-global GitHub CLI uses a fixed GitHub query. `rrx pipeline pr-create`
+runtime-global GitHub CLI uses a fixed GitHub query. `rrx pipeline pr-push`
+verifies the approved head's new Git objects and records its destination
+before sending a create-only ref update from an isolated Git repository.
+After dispatch, an exact GitHub read reconciles the result. `rrx pipeline pr-create`
 uses the approved plan to submit a draft from an already published Goal ref
 in a private repository. One durable dispatch binds the GitHub repository ID
 and attempt marker. Only the first claim can send the mutation. Subsequent

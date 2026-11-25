@@ -1177,6 +1177,7 @@ async fn pr_plan_checks_issue_versions_and_approved_completion() {
     use crate::runtime::control::{
         PipelinePrAuthorization, PipelinePrPlan, PipelinePrPlanRefusal, PipelinePrPlanRequest,
     };
+    use crate::state::pipeline::publication::DispatchOperation::{CreateDraft, PushBranch};
     let (_owner_dir, mut f) = fixture_with_modeled_qualification(None).await;
     let mut request = f.accepted.clone();
     request.request_id = Uuid::new_v4();
@@ -1296,7 +1297,7 @@ async fn pr_plan_checks_issue_versions_and_approved_completion() {
     );
     assert_eq!(
         store
-            .claim_pipeline_pr_dispatch(&f.ingress, &approve, &plan, "REPO")
+            .claim_pipeline_publication(&f.ingress, &approve, &plan, "REPO", PushBranch)
             .unwrap_err()
             .downcast::<PipelinePrPlanRefusal>()
             .unwrap(),
@@ -1332,8 +1333,19 @@ async fn pr_plan_checks_issue_versions_and_approved_completion() {
         store.pipeline_pr_intent(&f.ingress, &approve).unwrap(),
         Some(receipt.clone())
     );
+    let branch = store
+        .claim_pipeline_publication(&f.ingress, &approve, &plan, "REPO", PushBranch)
+        .unwrap();
+    assert_eq!(
+        store
+            .claim_pipeline_publication(&f.ingress, &approve, &plan, "OTHER", CreateDraft)
+            .unwrap_err()
+            .downcast::<PipelinePrPlanRefusal>()
+            .unwrap(),
+        PipelinePrPlanRefusal::RemoteConflict
+    );
     let dispatch = store
-        .claim_pipeline_pr_dispatch(&f.ingress, &approve, &plan, "REPO")
+        .claim_pipeline_publication(&f.ingress, &approve, &plan, "REPO", CreateDraft)
         .unwrap();
     assert_eq!(dispatch.repository_id, "REPO");
     assert!(!dispatch.attempt_id.is_nil());
@@ -1344,22 +1356,33 @@ async fn pr_plan_checks_issue_versions_and_approved_completion() {
         "UPDATE pipeline_pr_dispatches SET repository_id='OTHER'",
         "DELETE FROM pipeline_pr_dispatches",
         "INSERT OR REPLACE INTO pipeline_pr_dispatches SELECT * FROM pipeline_pr_dispatches",
+        "UPDATE pipeline_branch_dispatches SET repository_id='OTHER'",
+        "DELETE FROM pipeline_branch_dispatches",
+        "INSERT OR REPLACE INTO pipeline_branch_dispatches SELECT * FROM pipeline_branch_dispatches",
     ] {
         assert!(store.connection.execute(sql, []).is_err());
     }
     drop(store);
     let mut store = f.store();
     assert_eq!(
-        store.pipeline_pr_dispatch(&f.ingress, &approve).unwrap(),
-        (receipt, Some(dispatch)),
+        store.pipeline_publication(&f.ingress, &approve).unwrap(),
+        (receipt, Some(branch), Some(dispatch)),
     );
     assert_eq!(
         store
-            .claim_pipeline_pr_dispatch(&f.ingress, &approve, &plan, "OTHER")
+            .claim_pipeline_publication(&f.ingress, &approve, &plan, "OTHER", CreateDraft)
             .unwrap_err()
             .downcast::<PipelinePrPlanRefusal>()
             .unwrap(),
         PipelinePrPlanRefusal::PublicationPending
+    );
+    assert_eq!(
+        store
+            .claim_pipeline_publication(&f.ingress, &approve, &plan, "REPO", PushBranch)
+            .unwrap_err()
+            .downcast::<PipelinePrPlanRefusal>()
+            .unwrap(),
+        PipelinePrPlanRefusal::BranchPublicationPending
     );
 }
 

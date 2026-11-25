@@ -47,10 +47,35 @@ and persist the specific dispatch transition. Publication must reconcile the
 remote branch and any matching PR after an unknown outcome before retrying a
 write. The macOS Pilot stops at PR and CI observation.
 
+`rrx pipeline pr-push` publishes the approved Goal head to a private GitHub
+repository using the same source arguments and SHA-256. Before claiming the
+push, the daemon rebuilds the plan, verifies the registered Git binding and
+scans the bounded object range that is newly reachable from the approved
+head compared with the approved base. It checks each object's SHA-1 and
+runs the existing fixed secret scanner over the raw bytes. This also
+checks intermediary changes that disappeared from the final diff.
+
+Git runs from a temporary bare repository in the owner's private IPC
+directory. It reads objects from the verified source via an alternate.
+Source and user Git configuration, hooks, submodule recursion, redirects
+and non-HTTPS transports are disabled for the push. A fixed GitHub CLI
+credential helper serves lookup requests. The only refspec names the
+approved SHA and dedicated Goal branch. Its empty expected-old lease
+requires the remote ref to be absent. The daemon records the exact
+GitHub repository ID before giving the new claim to the push process.
+
+A positive GitHub observation with the exact repo and refs can reconcile a
+lost push response. A recorded push with a missing branch needs operator
+verification. A different head is a conflict. The HTTPS Git endpoint is
+addressed by the approved repository name. Identity checks before and
+after the push assume the operator controls that namespace throughout the
+operation. The object scanner recognizes its fixed patterns and has finite
+size limits.
+
 `rrx pipeline pr-create` explicitly submits the approved draft to a private
 GitHub repository. It uses the same source arguments and SHA-256 as
-`pr-authorize`. The operator must already have published the exact Goal
-branch. The daemon rebuilds the plan, confirms the private destination and
+`pr-authorize`. The exact Goal branch must already exist on GitHub, for
+example after `pr-push`. The daemon rebuilds the plan, confirms the private destination and
 exact remote branch heads, and refuses if a PR already exists. It records
 one immutable dispatch per Goal with the GitHub repository ID and a fresh
 attempt ID, bound to the accepted plan in the same transaction.
@@ -87,11 +112,11 @@ keeps GitHub PR bodies and diagnostics out of control responses.
 
 ## Impact analysis
 
-- The CLI and daemon use control protocol 11 and the existing endpoint
+- The CLI and daemon use control protocol 12 and the existing endpoint
   handshake. Previous same-state stopped descriptors can still be replaced.
 - The new read reuses the Goal completion digest and the ordered check
-  validation from the writer. Schema 15 adds `pipeline_pr_dispatches` to
-  the schema 14 approval table. Upgrades
+  validation from the writer. Schema 16 adds `pipeline_branch_dispatches`
+  alongside the approval and draft dispatch tables. Upgrades
   validate the exact older catalog before adding the table and rotating
   writer guards. Goal completion records and prior pipeline journals are retained.
 - The PR renderer takes validated identifiers and fixed evidence. Git emits
@@ -102,6 +127,8 @@ keeps GitHub PR bodies and diagnostics out of control responses.
   drift, safe replay, conflicting approval, and retention after reopening the
   Store. The GitHub response checks cover wrong Issues, forks, wrong heads,
   ambiguity, partial responses, branch deletion and empty checks. Draft
-  tests cover dispatch claim replay, changed refs and unrelated PRs. The
+  tests cover dispatch claim replay, changed refs and unrelated PRs. Push
+  tests cover the create-only lease, complete raw object verification,
+  destination agreement between dispatches and schema migration. The
   positive paths through native Git and authenticated GitHub CLI require a
   macOS host with process-group observation.

@@ -7,9 +7,34 @@ pub(in crate::state) fn install_schema(tx: &Transaction<'_>) -> Result<()> {
     Ok(())
 }
 
-pub(in crate::state) fn install_dispatch_schema(tx: &Transaction<'_>) -> Result<()> {
-    tx.execute_batch(include_str!("pr_dispatch.sql"))?;
+pub(in crate::state) fn install_dispatch_schema(
+    tx: &Transaction<'_>,
+    from: i64,
+    to: i64,
+) -> Result<()> {
+    let schema = include_str!("pr_dispatch.sql");
+    if (from + 1..=to).contains(&crate::state::PIPELINE_PR_DISPATCH_VERSION) {
+        tx.execute_batch(schema)?;
+    }
+    if (from + 1..=to).contains(&crate::state::PIPELINE_BRANCH_DISPATCH_VERSION) {
+        tx.execute_batch(&schema.replace("pipeline_pr_dispatches", "pipeline_branch_dispatches"))?;
+    }
     Ok(())
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum DispatchOperation {
+    PushBranch,
+    CreateDraft,
+}
+
+impl DispatchOperation {
+    pub(crate) fn table(self) -> &'static str {
+        match self {
+            Self::PushBranch => "pipeline_branch_dispatches",
+            Self::CreateDraft => "pipeline_pr_dispatches",
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]

@@ -5,7 +5,9 @@ use crate::{
         HumanIngress, PipelinePrAuthorization, PipelinePrIntent, PipelinePrPlan,
         PipelinePrPlanRefusal::*, PipelinePrPlanRequest,
     },
-    state::pipeline::publication::{PrDispatch, PublicationEvidence, publication_evidence},
+    state::pipeline::publication::{
+        DispatchOperation, PrDispatch, PublicationEvidence, publication_evidence,
+    },
 };
 use uuid::Uuid;
 
@@ -79,26 +81,28 @@ impl Store {
         Ok(intent)
     }
 
-    pub(crate) fn pipeline_pr_dispatch(
+    pub(crate) fn pipeline_publication(
         &self,
         ingress: &HumanIngress,
         approval: &PipelinePrAuthorization,
-    ) -> Result<(PipelinePrIntent, Option<PrDispatch>)> {
+    ) -> Result<(PipelinePrIntent, Option<PrDispatch>, Option<PrDispatch>)> {
         approval.validate().map_err(|_| InvalidRequest)?;
         let tx = self.connection.unchecked_transaction()?;
         owner_current(&tx, ingress)?;
         let intent = existing_intent(&tx, ingress, approval)?.ok_or(IntentMissing)?;
-        let dispatch = read_dispatch(&tx, &intent)?;
+        let branch = read_dispatch(&tx, &intent, DispatchOperation::PushBranch)?;
+        let draft = read_dispatch(&tx, &intent, DispatchOperation::CreateDraft)?;
         tx.commit()?;
-        Ok((intent, dispatch))
+        Ok((intent, branch, draft))
     }
 
-    pub(crate) fn claim_pipeline_pr_dispatch(
+    pub(crate) fn claim_pipeline_publication(
         &mut self,
         ingress: &HumanIngress,
         approval: &PipelinePrAuthorization,
         plan: &PipelinePrPlan,
         repository_id: &str,
+        operation: DispatchOperation,
     ) -> Result<PrDispatch> {
         approval.validate().map_err(|_| InvalidRequest)?;
         ensure!(
@@ -121,15 +125,39 @@ impl Store {
                 && intent.base_commit == plan.base_commit,
             PlanChanged
         );
-        ensure!(read_dispatch(&tx, &intent)?.is_none(), PublicationPending);
+        ensure!(
+            read_dispatch(&tx, &intent, operation)?.is_none(),
+            match operation {
+                DispatchOperation::PushBranch => BranchPublicationPending,
+                DispatchOperation::CreateDraft => PublicationPending,
+            }
+        );
+        for other in [
+            DispatchOperation::PushBranch,
+            DispatchOperation::CreateDraft,
+        ] {
+            ensure!(
+                read_dispatch(&tx, &intent, other)?
+                    .is_none_or(|claim| claim.repository_id == repository_id),
+                RemoteConflict
+            );
+        }
         let epoch = ingress.identity().1;
         verify_plan_snapshot(&tx, plan, epoch)?;
         let attempt_id = Uuid::new_v4();
         tx.execute(
-            "INSERT INTO pipeline_pr_dispatches(goal_id,project_id,repository_id,attempt_id,owner_epoch)
-             VALUES(?1,?2,?3,?4,?5)",
-            params![intent.source.goal.to_string(), intent.source.project.to_string(),
-                repository_id, attempt_id.to_string(), epoch],
+            &format!(
+                "INSERT INTO {}(goal_id,project_id,repository_id,attempt_id,owner_epoch)
+                      VALUES(?1,?2,?3,?4,?5)",
+                operation.table()
+            ),
+            params![
+                intent.source.goal.to_string(),
+                intent.source.project.to_string(),
+                repository_id,
+                attempt_id.to_string(),
+                epoch
+            ],
         )?;
         tx.commit()?;
         Ok(PrDispatch {
@@ -139,12 +167,24 @@ impl Store {
     }
 }
 
-fn read_dispatch(tx: &Transaction<'_>, intent: &PipelinePrIntent) -> Result<Option<PrDispatch>> {
-    let dispatch: Option<(String, String)> = tx.query_row(
-        "SELECT repository_id,attempt_id FROM pipeline_pr_dispatches WHERE goal_id=?1 AND project_id=?2",
-        params![intent.source.goal.to_string(), intent.source.project.to_string()],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    ).optional()?;
+fn read_dispatch(
+    tx: &Transaction<'_>,
+    intent: &PipelinePrIntent,
+    operation: DispatchOperation,
+) -> Result<Option<PrDispatch>> {
+    let dispatch: Option<(String, String)> = tx
+        .query_row(
+            &format!(
+                "SELECT repository_id,attempt_id FROM {} WHERE goal_id=?1 AND project_id=?2",
+                operation.table()
+            ),
+            params![
+                intent.source.goal.to_string(),
+                intent.source.project.to_string()
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
     dispatch
         .map(|(repository_id, attempt)| {
             let attempt_id = Uuid::parse_str(&attempt)?;

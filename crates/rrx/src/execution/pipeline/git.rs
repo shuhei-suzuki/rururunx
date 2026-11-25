@@ -55,6 +55,26 @@ impl PipelineGit {
         &self.root
     }
 
+    pub(crate) fn publication_objects(&self) -> Result<PathBuf> {
+        let common = &self
+            .directories
+            .as_ref()
+            .context("Git Project not bound")?
+            .common;
+        let objects = common.join("objects");
+        ensure!(
+            objects.canonicalize()? == objects && objects.is_dir(),
+            "Git object directory aliases"
+        );
+        for path in [common.join("shallow"), objects.join("info/alternates")] {
+            ensure!(
+                matches!(path.symlink_metadata(), Err(error) if error.kind() == std::io::ErrorKind::NotFound),
+                "publication requires complete unshared Git objects"
+            );
+        }
+        Ok(objects)
+    }
+
     /// Resolve the registered source once and use the same routing for every Git child.
     pub(crate) async fn for_project(project: &crate::domain::Project) -> Result<Self> {
         let mut git = Self::new(&project.root)?;

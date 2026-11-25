@@ -84,11 +84,14 @@ pub(crate) fn tables_at(version: i64) -> impl Iterator<Item = &'static str> {
         (version >= crate::state::PIPELINE_PUBLICATION_VERSION).then_some("pipeline_pr_intents");
     let dispatch =
         (version >= crate::state::PIPELINE_PR_DISPATCH_VERSION).then_some("pipeline_pr_dispatches");
+    let branch = (version >= crate::state::PIPELINE_BRANCH_DISPATCH_VERSION)
+        .then_some("pipeline_branch_dispatches");
     PIPELINE_TABLES
         .iter()
         .copied()
         .chain(publication)
         .chain(dispatch)
+        .chain(branch)
 }
 
 #[cfg(all(test, target_os = "macos"))]
@@ -117,9 +120,7 @@ pub(in crate::state) fn install_schema(tx: &Transaction<'_>, version: i64) -> Re
     if version >= crate::state::PIPELINE_PUBLICATION_VERSION {
         publication::install_schema(tx)?;
     }
-    if version >= crate::state::PIPELINE_PR_DISPATCH_VERSION {
-        publication::install_dispatch_schema(tx)?;
-    }
+    publication::install_dispatch_schema(tx, 0, version)?;
     let actual = tx.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND (name GLOB 'pipeline_*' OR name='goal_execution_profiles')")?
         .query_map([], |row| row.get::<_, String>(0))?
         .collect::<rusqlite::Result<std::collections::BTreeSet<_>>>()?;

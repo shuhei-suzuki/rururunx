@@ -202,6 +202,9 @@ fn upgrade(version: i64, fail: bool) {
             AuthAction::CreateTable {
                 table_name: "pipeline_pr_dispatches",
             } if version == PIPELINE_PUBLICATION_VERSION => Authorization::Deny,
+            AuthAction::CreateTable {
+                table_name: "pipeline_branch_dispatches",
+            } if version == crate::state::PIPELINE_PR_DISPATCH_VERSION => Authorization::Deny,
             _ => Authorization::Allow,
         }));
         let error = Store::initialize(c)
@@ -280,6 +283,13 @@ fn b2_upgrade_v13_publication() {
 fn b2_upgrade_v14_dispatch() {
     upgrade(PIPELINE_PUBLICATION_VERSION, false);
     upgrade(PIPELINE_PUBLICATION_VERSION, true);
+}
+
+/// A protected v15 migrates to a separate branch dispatch journal atomically.
+#[test]
+fn b2_upgrade_v15_branch_dispatch() {
+    upgrade(crate::state::PIPELINE_PR_DISPATCH_VERSION, false);
+    upgrade(crate::state::PIPELINE_PR_DISPATCH_VERSION, true);
 }
 
 /// A v12 wait survives migration and a v12 writer cannot extend it afterward.

@@ -230,6 +230,8 @@ enum PipelineCommand {
     PrAuthorize(PipelinePrApprovedArgs),
     /// Observe the GitHub branches, PR and checks for an approved plan.
     PrStatus(PipelinePrApprovedArgs),
+    /// Publish or reconcile the exact approved Goal branch.
+    PrPush(PipelinePrApprovedArgs),
     /// Create or reconcile a draft PR for an approved and already published branch.
     PrCreate(PipelinePrApprovedArgs),
     /// Abandon the observed attempt and either retry or settle the run.
@@ -282,6 +284,7 @@ struct PipelinePrApprovedArgs {
 enum PipelinePrOperation {
     Authorize,
     Status,
+    Push,
     Create,
 }
 
@@ -401,6 +404,9 @@ async fn pipeline_control(state: &Path, command: PipelineCommand) -> Result<Exit
         }
         PipelineCommand::PrStatus(args) => {
             return pipeline_pr_intent(state, args, PipelinePrOperation::Status).await;
+        }
+        PipelineCommand::PrPush(args) => {
+            return pipeline_pr_intent(state, args, PipelinePrOperation::Push).await;
         }
         PipelineCommand::PrCreate(args) => {
             return pipeline_pr_intent(state, args, PipelinePrOperation::Create).await;
@@ -555,6 +561,9 @@ async fn pipeline_pr_intent(
         PipelinePrOperation::Create => ControlAction::PipelinePrCreate {
             authorization: authorization.clone(),
         },
+        PipelinePrOperation::Push => ControlAction::PipelinePrPush {
+            authorization: authorization.clone(),
+        },
         PipelinePrOperation::Authorize => ControlAction::PipelinePrAuthorize {
             authorization: authorization.clone(),
         },
@@ -574,7 +583,10 @@ async fn pipeline_pr_intent(
                 && observation.intent.source == authorization.source
                 && observation.intent.plan_sha256 == authorization.plan_sha256
                 && (!matches!(operation, PipelinePrOperation::Create)
-                    || (observation.submission_recorded && observation.pull.is_some())) =>
+                    || (observation.submission_recorded && observation.pull.is_some()))
+                && (!matches!(operation, PipelinePrOperation::Push)
+                    || observation.branch
+                        == rrx::runtime::control::PipelinePrBranchObservation::Exact) =>
         {
             println!("{}", serde_json::to_string_pretty(&observation)?);
             Ok(ExitCode::SUCCESS)

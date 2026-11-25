@@ -326,6 +326,7 @@ fn classify(
     Ok(RemoteObservation {
         report: PipelinePrObservation {
             intent,
+            branch_submission_recorded: false,
             submission_recorded: dispatch.is_some(),
             branch,
             base,
@@ -594,5 +595,24 @@ mod tests {
             *changed["data"]["repository"].pointer_mut(path).unwrap() = value;
             assert!(preflight(&changed).is_err(), "{path}");
         }
+    }
+
+    #[test]
+    fn pr_push_pending_dispatch_cannot_publish_again() {
+        let (intent, mut response) = fixture();
+        response["data"]["repository"]["pulls"] = json!({"totalCount": 0, "nodes": []});
+        response["data"]["repository"]["head"] = Value::Null;
+        let mut remote = view(&response, &intent).unwrap();
+        assert!(!super::super::branch_preflight(&remote).unwrap());
+        remote.branch_submission_recorded = true;
+        assert_eq!(
+            super::super::branch_preflight(&remote)
+                .unwrap_err()
+                .downcast::<crate::runtime::control::PipelinePrPlanRefusal>()
+                .unwrap(),
+            crate::runtime::control::PipelinePrPlanRefusal::BranchPublicationPending
+        );
+        remote.branch = PipelinePrBranchObservation::Exact;
+        assert!(super::super::branch_preflight(&remote).unwrap());
     }
 }
