@@ -80,6 +80,9 @@ pub struct PipelineConfig {
     /// Operator-declared writable caches for sandboxed test commands.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub test_cache_dirs: Vec<PathBuf>,
+    /// Operator-installed GitHub CLI for observing approved publications.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github_cli: Option<PathBuf>,
     pub clis: PipelineClis,
 }
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -135,6 +138,15 @@ impl PipelineConfig {
             );
             paths.push(executable);
         }
+        if let Some(cli) = &self.github_cli {
+            let executable = cli.canonicalize()?;
+            paths.push(
+                executable
+                    .parent()
+                    .ok_or_else(|| anyhow::anyhow!("GitHub CLI parent missing"))?
+                    .to_path_buf(),
+            );
+        }
         Ok(paths)
     }
 
@@ -157,9 +169,21 @@ impl PipelineConfig {
                 "Project overlaps pipeline private directory"
             );
         }
+        if let Some(cli) = &self.github_cli {
+            ensure!(
+                !resolve_protected_path(cli)?.starts_with(project),
+                "GitHub CLI must be outside the Project"
+            );
+        }
         Ok(())
     }
     pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.github_cli
+                .as_ref()
+                .is_none_or(|path| path.is_absolute()),
+            "GitHub CLI path must be absolute"
+        );
         ensure!(
             self.test_cache_dirs.len() <= 32
                 && self.test_cache_dirs.iter().all(|p| p.is_absolute()),

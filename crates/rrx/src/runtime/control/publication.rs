@@ -109,6 +109,50 @@ pub struct PipelinePrIntent {
     pub accepted_epoch: u64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PipelinePrObservation {
+    pub intent: PipelinePrIntent,
+    pub branch: PipelinePrBranchObservation,
+    pub base: PipelinePrBranchObservation,
+    pub pull: Option<PipelineObservedPull>,
+    pub checks: PipelineObservedChecks,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PipelinePrBranchObservation {
+    Missing,
+    Exact,
+    Changed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PipelineObservedPull {
+    pub number: u64,
+    pub url: String,
+    pub state: PipelineObservedPullState,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PipelineObservedPullState {
+    Draft,
+    Open,
+    Closed,
+    Merged,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PipelineObservedChecks {
+    Unavailable,
+    Pending,
+    Successful,
+    Failed,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PipelinePrPlanRefusal {
@@ -123,6 +167,9 @@ pub enum PipelinePrPlanRefusal {
     PlanChanged,
     IntentConflict,
     RuntimeStopping,
+    IntentMissing,
+    GithubUnavailable,
+    RemoteConflict,
 }
 
 impl std::fmt::Display for PipelinePrPlanRefusal {
@@ -139,6 +186,9 @@ impl std::fmt::Display for PipelinePrPlanRefusal {
             Self::PlanChanged => "verified PR plan differs from the authorized digest",
             Self::IntentConflict => "Goal already has a different publication intent",
             Self::RuntimeStopping => "runtime is stopping",
+            Self::IntentMissing => "approved PR intent is missing",
+            Self::GithubUnavailable => "GitHub observation unavailable",
+            Self::RemoteConflict => "GitHub evidence conflicts with the approved PR intent",
         };
         f.write_str(detail)
     }

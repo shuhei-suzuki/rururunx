@@ -47,9 +47,27 @@ and persist the specific dispatch transition. Publication must reconcile the
 remote branch and any matching PR after an unknown outcome before retrying a
 write. The macOS Pilot stops at PR and CI observation.
 
+`rrx pipeline pr-status` uses the same approved source and digest as
+`pr-authorize`. It observes the remote base, Goal branch, linked PR, and
+GitHub check rollup for the approved commit. A missing ref and a changed
+ref have distinct outcomes. The daemon matches GitHub's repository identity
+on both sides of the PR, the exact head SHA and branch names, and the Issue
+link from the draft. Multiple candidates, partial API results, and mismatched
+evidence are held. A successful check rollup requires visible check contexts.
+The observation can still locate a merged PR after its branch is deleted.
+The check rollup is an observation. Merge policy requires separate evidence.
+
+Set `github_cli` under the runtime-global `[pipeline]` table to the
+absolute path of the operator's authenticated GitHub CLI. The daemon runs
+one fixed read query through `gh api graphql` on `github.com` with the
+usual host-local authentication. Token and host overrides from the calling
+environment are excluded. The query runs outside Project directories with
+bounded input, output and time. It returns an allowlisted observation and
+keeps GitHub PR bodies and diagnostics out of control responses.
+
 ## Impact analysis
 
-- The CLI and daemon use control protocol 9 and the existing endpoint
+- The CLI and daemon use control protocol 10 and the existing endpoint
   handshake. Previous same-state stopped descriptors can still be replaced.
 - The new read reuses the Goal completion digest and the ordered check
   validation from the writer. Schema 14 adds `pipeline_pr_intents`. Upgrades
@@ -61,5 +79,7 @@ write. The macOS Pilot stops at PR and CI observation.
   approved completed evidence, unchanged Store state, and refusal of
   substituted or ambiguous GitHub origins. Approval coverage includes plan
   drift, safe replay, conflicting approval, and retention after reopening the
-  Store. The positive path through the
-  native Git runtime requires a macOS host with process-group observation.
+  Store. The GitHub response checks cover wrong Issues, forks, wrong heads,
+  ambiguity, partial responses, branch deletion and empty checks. The
+  positive paths through native Git and authenticated GitHub CLI require a
+  macOS host with process-group observation.

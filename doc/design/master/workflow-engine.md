@@ -849,6 +849,10 @@ plan digest in an immutable, Goal-scoped intent. The daemon recomputes the
 digest and revalidates the scoped completion in the write transaction. An
 exact replay returns the retained receipt. Dispatch would require current
 verification and later GitHub outcome reconciliation.
+`rrx pipeline pr-status` observes the approved remote base, Goal branch, a
+unique matching PR and the exact head's GitHub check rollup. The optional
+runtime-global GitHub CLI uses a fixed GitHub query. Observation does not
+grant approval to push, create a pull request or merge.
 
 Issue #14 must reconcile orphaned undispatched attempts, dropped futures/crashes,
 inactive-owner preparation errors, definitive-decision publication conflicts,

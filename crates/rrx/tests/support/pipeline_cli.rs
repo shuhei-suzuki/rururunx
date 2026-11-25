@@ -120,6 +120,7 @@ pub fn config(
     std::fs::set_permissions(&work_root, std::fs::Permissions::from_mode(0o700)).unwrap();
     crate::config::PipelineConfig {
         test_cache_dirs: vec![],
+        github_cli: None,
         // Reuse the existing owner/IPC fixture's short, private directory.
         work_root,
         path_prefix: vec![],

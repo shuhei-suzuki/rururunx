@@ -334,6 +334,7 @@ fn protected_config(root: &Path) -> PipelineConfig {
         work_root: root.join("work"),
         path_prefix: vec![prefix, prefix2],
         test_cache_dirs: vec![],
+        github_cli: None,
         clis: PipelineClis {
             codex,
             claude: cli("claude-bin"),

@@ -796,6 +796,7 @@ fn b7_reviewer_git_environment() {
         work_root: "/work".into(),
         path_prefix: vec![],
         test_cache_dirs: vec![],
+        github_cli: None,
         clis: PipelineClis {
             codex: cli.clone(),
             claude: cli.clone(),

@@ -9,6 +9,7 @@ use crate::{
     state::pipeline::publication::PublicationEvidence,
 };
 use anyhow::{Context, Result, ensure};
+mod github;
 
 impl Runtime {
     pub(in crate::runtime) async fn prepare_pipeline_pr(
@@ -38,6 +39,57 @@ impl Runtime {
             },
             Err(error) => refuse(&error),
         }
+    }
+
+    pub(in crate::runtime) async fn observe_pipeline_pr(
+        &self,
+        ingress: &HumanIngress,
+        approval: &PipelinePrAuthorization,
+    ) -> ControlResponse {
+        match self.pipeline_pr_observation(ingress, approval).await {
+            Ok(observation) => ControlResponse::PipelinePrObserved {
+                observation: Box::new(observation),
+            },
+            Err(error) => refuse(&error),
+        }
+    }
+
+    async fn pipeline_pr_observation(
+        &self,
+        ingress: &HumanIngress,
+        approval: &PipelinePrAuthorization,
+    ) -> Result<crate::runtime::control::PipelinePrObservation> {
+        use PipelinePrPlanRefusal::*;
+        let read_intent = || -> Result<PipelinePrIntent> {
+            self.owner
+                .store
+                .lock()
+                .map_err(|_| GoalEvidenceUnavailable)?
+                .pipeline_pr_intent(ingress, approval)?
+                .ok_or_else(|| IntentMissing.into())
+        };
+        let intent = read_intent()?;
+        let config = self.config.pipeline.as_ref().ok_or(GithubUnavailable)?;
+        let executable = config.github_cli.as_ref().ok_or(GithubUnavailable)?;
+        let executable = executable.canonicalize().map_err(|_| GithubUnavailable)?;
+        let project = self
+            .owner
+            .store
+            .lock()
+            .map_err(|_| GoalEvidenceUnavailable)?
+            .project(intent.source.project)?
+            .ok_or(SnapshotChanged)?;
+        ensure!(
+            !executable.starts_with(&project.root)
+                && !config
+                    .test_writable_paths()?
+                    .iter()
+                    .any(|path| executable.starts_with(path)),
+            GithubUnavailable
+        );
+        let observation = github::observe(&executable, intent).await?;
+        ensure!(read_intent()? == observation.intent, SnapshotChanged);
+        Ok(observation)
     }
 
     async fn record_pipeline_pr_authorization(

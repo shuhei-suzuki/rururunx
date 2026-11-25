@@ -52,6 +52,9 @@ pub enum ControlAction {
     PipelinePrAuthorize {
         authorization: PipelinePrAuthorization,
     },
+    PipelinePrStatus {
+        authorization: PipelinePrAuthorization,
+    },
     PipelineRecover {
         cursor: crate::state::pipeline::PipelineCursor,
         then: PipelineRecoveryAction,
@@ -260,6 +263,9 @@ pub enum ControlResponse {
     },
     PipelinePrAuthorized {
         intent: Box<PipelinePrIntent>,
+    },
+    PipelinePrObserved {
+        observation: Box<PipelinePrObservation>,
     },
     PipelineRecovered {
         receipt: crate::state::pipeline::PipelineRecoveryResponse,
@@ -811,6 +817,9 @@ impl Runtime {
         }
         if let ControlAction::PipelinePrAuthorize { authorization } = &request.action {
             return Ok(self.authorize_pipeline_pr(&ingress, authorization).await);
+        }
+        if let ControlAction::PipelinePrStatus { authorization } = &request.action {
+            return Ok(self.observe_pipeline_pr(&ingress, authorization).await);
         }
         if let ControlAction::PipelineRecover {
             cursor,

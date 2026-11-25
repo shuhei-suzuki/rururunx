@@ -227,15 +227,9 @@ enum PipelineCommand {
     /// Prepare a PR from a completed Goal and its verified local Git head.
     PrPlan(PipelinePrPlanArgs),
     /// Record local authorization for one verified PR plan.
-    PrAuthorize {
-        #[command(flatten)]
-        source: PipelinePrSourceArgs,
-        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
-        expected_project_version: u64,
-        /// Exact digest shown by pr-plan.
-        #[arg(long)]
-        plan_sha256: String,
-    },
+    PrAuthorize(PipelinePrApprovedArgs),
+    /// Observe the GitHub branches, PR and checks for an approved plan.
+    PrStatus(PipelinePrApprovedArgs),
     /// Abandon the observed attempt and either retry or settle the run.
     Recover {
         run_id: String,
@@ -269,6 +263,17 @@ struct PipelinePrPlanArgs {
     source: PipelinePrSourceArgs,
     #[arg(long)]
     json: bool,
+}
+
+#[derive(Args)]
+struct PipelinePrApprovedArgs {
+    #[command(flatten)]
+    source: PipelinePrSourceArgs,
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    expected_project_version: u64,
+    /// Exact digest shown by pr-plan.
+    #[arg(long)]
+    plan_sha256: String,
 }
 
 #[derive(Args)]
@@ -382,14 +387,8 @@ fn print_decision(response: ControlResponse, json: bool) -> Result<()> {
 async fn pipeline_control(state: &Path, command: PipelineCommand) -> Result<ExitCode> {
     let command = match command {
         PipelineCommand::PrPlan(args) => return pipeline_pr_plan(state, args).await,
-        PipelineCommand::PrAuthorize {
-            source,
-            expected_project_version,
-            plan_sha256,
-        } => {
-            return pipeline_pr_authorize(state, source, expected_project_version, plan_sha256)
-                .await;
-        }
+        PipelineCommand::PrAuthorize(args) => return pipeline_pr_intent(state, args, false).await,
+        PipelineCommand::PrStatus(args) => return pipeline_pr_intent(state, args, true).await,
         command => command,
     };
     let PipelineCommand::Recover {
@@ -522,37 +521,48 @@ async fn pipeline_pr_plan(state: &Path, args: PipelinePrPlanArgs) -> Result<Exit
     }
 }
 
-async fn pipeline_pr_authorize(
+async fn pipeline_pr_intent(
     state: &Path,
-    args: PipelinePrSourceArgs,
-    expected_project_version: u64,
-    plan_sha256: String,
+    args: PipelinePrApprovedArgs,
+    observe: bool,
 ) -> Result<ExitCode> {
-    let mut source = resolve_pipeline_pr_source(state, args).await?;
-    source.expected_project = expected_project_version;
+    let mut source = resolve_pipeline_pr_source(state, args.source).await?;
+    source.expected_project = args.expected_project_version;
     let authorization = PipelinePrAuthorization {
         source,
-        plan_sha256,
+        plan_sha256: args.plan_sha256,
     };
-    let response = client::request(
-        state,
+    let action = if observe {
+        ControlAction::PipelinePrStatus {
+            authorization: authorization.clone(),
+        }
+    } else {
         ControlAction::PipelinePrAuthorize {
             authorization: authorization.clone(),
-        },
-    )
-    .await?;
+        }
+    };
+    let response = client::request(state, action).await?;
     match response {
         ControlResponse::PipelinePrAuthorized { intent }
-            if intent.source == authorization.source
+            if !observe
+                && intent.source == authorization.source
                 && intent.plan_sha256 == authorization.plan_sha256 =>
         {
             println!("{}", serde_json::to_string_pretty(&intent)?);
             Ok(ExitCode::SUCCESS)
         }
-        ControlResponse::PipelinePrPlanRefused { reason } => {
-            anyhow::bail!("PR authorization refused, {reason}")
+        ControlResponse::PipelinePrObserved { observation }
+            if observe
+                && observation.intent.source == authorization.source
+                && observation.intent.plan_sha256 == authorization.plan_sha256 =>
+        {
+            println!("{}", serde_json::to_string_pretty(&observation)?);
+            Ok(ExitCode::SUCCESS)
         }
-        _ => anyhow::bail!("unexpected PR authorization response"),
+        ControlResponse::PipelinePrPlanRefused { reason } => {
+            anyhow::bail!("PR operation refused, {reason}")
+        }
+        _ => anyhow::bail!("unexpected PR operation response"),
     }
 }
 
