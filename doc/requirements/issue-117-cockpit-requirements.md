@@ -17,6 +17,9 @@ sessions of two or more registered Projects from one loopback web dashboard,
 without patrolling terminals. rrxd stays the only authority for Project, Goal
 and Task state. Terminals found by the cockpit stay externally owned.
 
+The cockpit runs only on the operator's own Mac, for that operator. It is not
+used remotely.
+
 ## 2. Release criteria (product requirement §4.1a, kept verbatim)
 
 The first release is accepted only when all of the following work together on
@@ -45,9 +48,9 @@ them:
   require the existing proof of ownership.
 
 A child Issue being merged does not satisfy any RC. "Input disabled", "tmux
-unsupported", "Ghostty unsupported" or "view approximate" is a valid safe
-runtime state of a build, but a build in that state does not meet RC4/RC5 and
-the release is not accepted.
+unsupported", "Ghostty unsupported", "server not admitted" or "view approximate"
+is a valid safe runtime state of a build, but a build in that state does not
+meet RC4/RC5 and the release is not accepted.
 
 ## 3. Scope
 
@@ -57,16 +60,18 @@ the release is not accepted.
   (`CockpitProjects`, `CockpitGoals`, `CockpitTasks`), and three binding
   actions (`TerminalBindingList`, `TerminalBindingSet`, `TerminalBindingClear`)
   with Store schema 18.
-- Discovery and observation of tmux panes on the default per-UID socket
-  directory, through one-shot `tmux -N` command clients only.
+- Filesystem-only listing of tmux sockets in the default per-UID socket
+  directory, and tmux commands, through one-shot `tmux -N` command clients
+  only, to a server the operator admitted with `rrx cockpit admit` for its
+  current generation.
 - Viewing one tmux pane as whole-screen snapshot frames, and guarded input to
   exactly one pane after a per-connection browser grant.
 - Listing and focusing regular Ghostty terminals through two fixed embedded
-  AppleScript files.
+  scripts that address one qualified Ghostty process by its process id.
 - Operator-confirmed terminal bindings, created and cleared only from the local
   CLI.
-- `scripts/test-outside.sh` as the single entry for tests that need real
-  processes, sockets, tmux, Ghostty or Chrome.
+- `scripts/test-outside.sh` as the single entry for tests that need a socket
+  outside the sandbox, tmux, Ghostty or Chrome.
 
 ## 4. Non-scope
 
@@ -82,8 +87,14 @@ the release is not accepted.
   `SessionView` is not widened.
 - rrxd-owned Session listing in the dashboard (the cockpit does not read
   `TaskSessions`; design §5.1).
+- System waits (quota, capacity, resource, review scheduling, Workflow gates)
+  as a displayed state (decision Q9).
 - Custom tmux socket directories (`TMUX_TMPDIR`, `-S` elsewhere, `-L` outside
   the default directory).
+- Inspecting or blocking hooks and command aliases that the operator set on an
+  admitted tmux server (decision Q7).
+- Protection against other OS users or other local processes beyond the minimal
+  limits in AC12 and AC20 (decision Q8).
 - Persisted delivery audit (decision Q5: memory ring only).
 - Work-state import (#97) and full workflow dogfood (#16).
 
@@ -96,7 +107,10 @@ the release is not accepted.
 | Q3 | PR details show `unavailable` in this version |
 | Q4 | Provider events for external sessions are not handled in this version |
 | Q5 | The delivery record is a bounded memory ring only; nothing is persisted |
-| Q6 | Limits and intervals in the design's constants table are start values, tuned only after P-T10 has been run and recorded |
+| Q6 | Limits and intervals in the design's constants table are start values, tuned only after P-T10 has been run and recorded. One exception: a limit MAY be lowered before P-T10 to meet a qualification condition (P-T9); the conditions that use that limit are then run again |
+| Q7 | (Operator decision 2026-11-27.) The cockpit sends tmux commands only to a server the operator admitted with `rrx cockpit admit <socket-name>` from the same-UID CLI. An admission is bound to the socket name, its file identity and the server generation (socket path, pid, start time, version) seen at admission; any change ends it and a new admission is needed. Hooks and command aliases that the operator set on an admitted server can run when the cockpit sends commands; this is an accepted risk, shown to the operator at admission. B1 measures and records this; it is not a pass/fail gate. If the admitted server's version is not in the proven list, nothing is sent after the first query |
+| Q8 | The cockpit runs only on the operator's own Mac for that operator. Attacks from other sites in the same browser (other origins, other localhost ports, DNS rebinding) are in scope and keep the Host, Origin, authentication and grant defences. Other OS users and other local processes get only minimal defences (single-use short-lived launch code; caps on unauthenticated connections, read time and frame size); everything beyond is a documented residual risk (design §17) |
+| Q9 | The displayed state is one of `active`, `waiting_for_human`, `stopped`, `failed`, `unknown`. For rrxd rows it is derived only from stored Goal and Task state and from a pipeline run whose Project, Goal and Task equal the row. System waits are not read and not shown. Missing, unreadable or over-limit inputs give `unknown` |
 
 ## 6. Acceptance criteria
 
@@ -109,52 +123,90 @@ the release is not accepted.
   owner change, Git or other subprocess, filesystem canonicalisation), on
   success and on every refusal.
 - AC3. Every cockpit read request has a constant upper bound on index rows
-  examined, bodies decoded and decoded bytes, independent of the Store size;
-  over-bound input yields an early typed refusal or a withheld field, never an
-  unbounded scan. The bound is shown by a work counter, not by a query plan or
-  returned row count.
-- AC4. Paging returns every eligible row exactly once in ascending id order on a
-  static Store, across byte cuts, runs of `Removed` rows and the lookahead row.
-- AC5. A wait is shown as `waiting_for_human` only from rrxd facts
-  (Goal `WaitingHuman`, Task `WaitingHuman`, Task `WaitingApproval`, pipeline
-  `held`) or from a labelled terminal-text inference. System waits are never
-  counted as human waits. "No wait" is shown only for a Task row read in the
-  current freshness window; everything else is `unknown`.
+  examined, bodies fetched, body bytes fetched and decoded bytes, independent of
+  the Store size and of rows outside the requested scope; over-bound input
+  yields an early typed refusal or a withheld field, never an unbounded scan.
+  The bound is shown by work counters, not by a query plan or returned row
+  count.
+- AC4. Paging returns every eligible row exactly once in ascending key order on
+  a static Store, across byte cuts, runs of `Removed` rows, rows with an invalid
+  key, version or body, and the lookahead row.
+- AC5. A Goal or Task is shown `waiting_for_human` only from rrxd facts (Goal
+  `WaitingHuman`, Task `WaitingHuman`, Task `WaitingApproval`, a pipeline run
+  `held` whose Project, Goal and Task equal the row) or from a labelled
+  terminal-text inference. System waits are never read, shown or counted as
+  human waits. Every status shows the observed time of its scope. A status
+  whose scope was later seen changed, refused or unreadable, a status while
+  rrxd is unreachable, and a row never read are `unknown`.
 - AC6. Pipeline `held` Tasks and unresolved Tasks under terminal Goals are
-  visible with their Goal and wait.
-- AC7. No `max_tasks` value, operation candidate, credential, environment value,
-  token, native ref, Session body field, Record or audit data reaches any
-  cockpit response or browser message.
-- AC8. Discovery outcomes are shown as `rrxd_absent`, `rrxd_unavailable`,
-  `rrxd_unreachable`, per-scope `refused` / `too_large` / `unstable`, each from
-  a defined source.
+  visible with their Goal and status.
+- AC7. Three boundaries, each with its own public contract:
+  (a) rrxd projection: no `max_tasks` value, operation candidate, credential,
+  environment value, rrxd token, native ref, Session body field, Record or
+  audit data reaches any cockpit response or browser message;
+  (b) authentication: the launch code and the view token appear only in the
+  messages that carry them (URL fragment, `/api/session`, the WS auth message)
+  and never in any other response, frame, error or log;
+  (c) terminal display: a pane frame shows the screen text that tmux renders,
+  including anything a program printed, after control-sequence sanitising; a
+  frame carries an opaque target token and no socket path, process id or tmux
+  object id. All external strings (titles, paths, names) are rendered as text
+  in the browser and the CLI.
+- AC8. Discovery outcomes are shown as `rrxd_absent`, `rrxd_unavailable`
+  (anything before a valid rrxd identity, including a discovery timeout),
+  `rrxd_unreachable` (a timeout or transport error after a valid identity), and
+  per-scope `refused` / `too_large` / `unstable` / `truncated`, each from a
+  defined source.
 
 ### 6.2 Terminals and browser
 
-- AC9. No tmux command is sent to a server that has not passed admission (B1).
-  No command can start a server, attach, or use control mode.
+- AC9. No tmux command is sent to a server before the operator admitted it with
+  `rrx cockpit admit` and confirmed the displayed warning about the server's own
+  hooks and aliases. Before every later command, the socket file identity and
+  the server generation MUST equal those of the admission; otherwise the
+  admission ends and nothing is sent. After the first query, a server whose
+  version is not proven receives nothing. No command can start a server,
+  attach, or use control mode.
 - AC10. Input reaches only the granted pane identity; a stale identity, a
   synchronised pane, a pane in a mode, a dead pane, a new server generation, a
   revoked or replaced grant, a closed connection and an ended session are
-  refused before dispatch. An uncertain dispatch is `unknown`, final and never
-  replayed.
-- AC11. A frame from a changed identity is never rendered under the old target.
-- AC12. Browser access needs a launch code from the local CLI; input needs an
-  input-eligible session plus an explicit per-connection grant. Only the
-  canonical origin `http://127.0.0.1:<port>` is served.
-- AC13. Ghostty scripts never launch Ghostty, never type text, and focus exactly
-  the chosen terminal or report `stale` / `ambiguous`.
-- AC14. Bindings are created and cleared only from the local CLI, with
-  compare-and-set on record id and version, and a target and worktree re-check
-  immediately before commit.
+  refused before dispatch. A revocation is reported complete only after every
+  delivery of the revoked grants that had already started has an outcome;
+  after completion no input of those grants starts. An uncertain dispatch is
+  `unknown`, final and never replayed.
+- AC11. A frame from a changed identity, or from a view whose session was
+  revoked, is never rendered under the old target.
+- AC12. Browser access needs a single-use launch code from the local CLI, with
+  a short expiry; exchanging one code succeeds at most once, and input
+  eligibility is fixed in the same step. Input needs an input-eligible session
+  plus an explicit per-connection grant. Only the canonical origin
+  `http://127.0.0.1:<port>` is served.
+- AC13. Ghostty scripts address only the one qualified Ghostty process by its
+  process id, never start Ghostty, never type text, and focus exactly the
+  chosen terminal of the same process generation or report `stale` /
+  `ambiguous`.
+- AC14. Bindings are created and cleared only through the local CLI path, with
+  compare-and-set on record id, version and target, and on the Project and Goal
+  versions shown in the confirmation; the target and worktree are re-checked
+  immediately before commit. A same-UID process that sends a binding request to
+  rrxd directly is treated like the CLI (same-UID trust, design §7.2).
 - AC15. Bindings never affect admission, scheduling, occupancy, stop or
   settlement.
+- AC20. Before authentication, the cockpit caps open connections, header read
+  time and size, and WS message assembly; after authentication it caps pane
+  output per frame, queued frames per view, pending browser input and delivery
+  id state per connection. Each cap has a defined behaviour when reached, and a
+  correct session keeps working while a synthetic slow client holds the
+  unauthenticated slots it is allowed.
 
 ### 6.3 Evidence
 
-- AC16. Every real-machine condition in the design (§18.3) has a recorded result
-  in `doc/verification/` with tool versions, binary hashes, rrx commit and
-  synthetic fixtures only, before the path it gates is enabled.
+- AC16. Every pre-qualification condition in the design (§18.3: B1–B3,
+  P-T1–P-T14, P-G1–P-G7) has a recorded result in `doc/verification/` with tool
+  versions, binary hashes, rrx commit and synthetic fixtures only, before the
+  path it gates is enabled in any build. B1 is recorded from a valid run and
+  gates nothing. The acceptance conditions (P-T10–P-T12, P-C1–P-C2, §18.4) are
+  recorded on the product path before the release is accepted.
 - AC17. The proven-version lists for tmux and Ghostty start empty and gain a
   version only in the change that records its passing qualification.
 - AC18. Headed Chrome verification (design §18.4) is run on the product path of
@@ -166,17 +218,29 @@ the release is not accepted.
 ## 7. Constraints
 
 - rrxd stays the only Store writer. The cockpit holds no authoritative state.
-- No request from the browser carries tmux command text, shell text,
-  AppleScript text, a socket path, a pane ID, an executable path or an rrxd
+- No request from the browser carries tmux command text, shell text, script
+  text, a socket path, a pane ID, an executable path or an rrxd
   `ControlAction`.
 - Every limit and interval is defined once as a named constant; tests refer to
   the constant.
-- Tests that need real processes, sockets, tmux, Ghostty or Chrome run only
+- Tests that need a socket outside the sandbox, tmux, Ghostty or Chrome run only
   through the tracked `scripts/test-outside.sh` entry, under the entry rules of
-  the design (§18.2). Evidence uses synthetic fixtures only; no real session is
-  captured.
+  the design (§18.2). Tests that run Git on temporary repositories run in the
+  ordinary `cargo test` entry inside the sandbox (design §19.5). Evidence uses
+  synthetic fixtures only; no real session is captured.
 - The repository is public: no secret, personal absolute path or real resource
   ID in tracked files or evidence.
 - If a real-machine condition fails, the gated path stays disabled and the
   operator decides the next step (design §19.1). Nothing is reported as working
   without a recorded pass.
+
+## 8. Accepted risks
+
+Recorded in design §17 and shown where the operator acts:
+
+- Hooks and command aliases of an admitted tmux server can run when the cockpit
+  sends commands (Q7; shown by `rrx cockpit admit`).
+- Same-UID processes are not defended against (they can already type into any
+  pane). Other OS users get only the minimal defences of Q8.
+- `active` means rrxd records a working state under a running accepted Goal; it
+  does not show whether a system wait holds the Task (Q9).
