@@ -108,7 +108,7 @@ meet RC4/RC5 and the release is not accepted.
 | Q4 | Provider events for external sessions are not handled in this version |
 | Q5 | The delivery record is a bounded memory ring only; nothing is persisted |
 | Q6 | Limits and intervals in the design's constants table are start values, tuned only after P-T10 has been run and recorded. One exception: a limit MAY be lowered before P-T10 to meet a qualification condition (P-T9); the conditions that use that limit are then run again |
-| Q7 | (Operator decision 2026-11-27.) The cockpit sends tmux commands only to a server the operator admitted with `rrx cockpit admit <socket-name>` from the same-UID CLI. An admission is bound to the socket name, its file identity and the server generation (socket path, pid, start time, version) seen at admission; any change ends it and a new admission is needed. Hooks and command aliases that the operator set on an admitted server can run when the cockpit sends commands; this is an accepted risk, shown to the operator at admission. B1 measures and records this; it is not a pass/fail gate. If the admitted server's version is not in the proven list, nothing is sent after the first query |
+| Q7 | (Operator decision 2026-11-27.) The cockpit sends tmux commands only to a server the operator admitted with `rrx cockpit admit <socket-name>` from the same-UID CLI. An admission is bound to the socket name, its file identity and the server generation (socket path, pid, start time, version) seen at admission; any change ends it and a new admission is needed. Hooks and command aliases that the operator set on an admitted server can run when the cockpit sends commands; this is an accepted risk, shown to the operator at admission. B1 measures and records this; it is not a pass/fail gate. If the (client version, server version) pair is not in the proven list, nothing is sent after the first query. `rrx cockpit unadmit` completes only after commands in flight under the admission have ended |
 | Q8 | The cockpit runs only on the operator's own Mac for that operator. Attacks from other sites in the same browser (other origins, other localhost ports, DNS rebinding) are in scope and keep the Host, Origin, authentication and grant defences. Other OS users and other local processes get only minimal defences (single-use short-lived launch code; caps on unauthenticated connections, read time and frame size); everything beyond is a documented residual risk (design §17) |
 | Q9 | The displayed state is one of `active`, `waiting_for_human`, `stopped`, `failed`, `unknown`. For rrxd rows it is derived only from stored Goal and Task state and from a pipeline run whose Project, Goal and Task equal the row. System waits are not read and not shown. Missing, unreadable or over-limit inputs give `unknown` |
 
@@ -127,19 +127,29 @@ meet RC4/RC5 and the release is not accepted.
   the Store size and of rows outside the requested scope; over-bound input
   yields an early typed refusal or a withheld field, never an unbounded scan.
   The bound is shown by work counters, not by a query plan or returned row
-  count.
+  count. Sizes of bodies, paths and keys are decided without reading their
+  content: making stored bodies, `root` paths and run paths larger does not
+  change the page reads of a request before a body is admitted.
 - AC4. Paging returns every eligible row exactly once in ascending key order on
   a static Store, across byte cuts, runs of `Removed` rows, rows with an invalid
-  key, version or body, and the lookahead row.
+  key (including the empty key), version or body, and the lookahead row. Every
+  invalid row is counted exactly once. The lookahead is the next stored row in
+  key order, valid or not.
 - AC5. A Goal or Task is shown `waiting_for_human` only from rrxd facts (Goal
   `WaitingHuman`, Task `WaitingHuman`, Task `WaitingApproval`, a pipeline run
   `held` whose Project, Goal and Task equal the row) or from a labelled
   terminal-text inference. System waits are never read, shown or counted as
-  human waits. Every status shows the observed time of its scope. A status
-  whose scope was later seen changed, refused or unreadable, a status while
-  rrxd is unreachable, and a row never read are `unknown`.
+  human waits. Every status shows the observed time of its scope. A status is
+  `unknown` from the moment the cockpit receives a page (published or not)
+  showing its scope or parent changed, refused or unreadable, or rrxd absent,
+  unavailable or unreachable after an earlier successful read; it stays
+  `unknown` until a read started after that moment completes. A row never read
+  is `unknown`.
 - AC6. Pipeline `held` Tasks and unresolved Tasks under terminal Goals are
-  visible with their Goal and status.
+  visible with their Goal and status. A pipeline Task's Phase is the kind of
+  its latest step with that step's state; a `running` pipeline run is `active`
+  only while its Goal is accepted and Analyzing or Running (a `Paused` Goal's
+  running run is not `active`).
 - AC7. Three boundaries, each with its own public contract:
   (a) rrxd projection: no `max_tasks` value, operation candidate, credential,
   environment value, rrxd token, native ref, Session body field, Record or
@@ -161,21 +171,38 @@ meet RC4/RC5 and the release is not accepted.
 ### 6.2 Terminals and browser
 
 - AC9. No tmux command is sent to a server before the operator admitted it with
-  `rrx cockpit admit` and confirmed the displayed warning about the server's own
-  hooks and aliases. Before every later command, the socket file identity and
-  the server generation MUST equal those of the admission; otherwise the
-  admission ends and nothing is sent. After the first query, a server whose
-  version is not proven receives nothing. No command can start a server,
-  attach, or use control mode.
+  `rrx cockpit admit` and confirmed the displayed warning, which states that
+  the server's own hooks and aliases can run and can change what the cockpit's
+  guards, operations and replies mean, and that a same-UID process can replace
+  the socket between the cockpit's check and the connection. Before every
+  later command, the socket directory MUST pass the ownership and mode check,
+  and the socket file identity and the server generation MUST equal those of
+  the admission; otherwise the admission ends and nothing is sent. After the
+  first query, a server whose (client version, server version) pair is not
+  proven receives nothing. After `rrx cockpit unadmit` reports completion, no
+  command prepared under the ended admission starts. No command can start a
+  server, attach, or use control mode.
 - AC10. Input reaches only the granted pane identity; a stale identity, a
   synchronised pane, a pane in a mode, a dead pane, a new server generation, a
   revoked or replaced grant, a closed connection and an ended session are
   refused before dispatch. A revocation is reported complete only after every
-  delivery of the revoked grants that had already started has an outcome;
-  after completion no input of those grants starts. An uncertain dispatch is
-  `unknown`, final and never replayed.
-- AC11. A frame from a changed identity, or from a view whose session was
-  revoked, is never rendered under the old target.
+  delivery of the revoked grants that had already started has an outcome
+  (`accepted_by_tmux`, `refused` or `unknown`). Completion guarantees that no
+  new delivery of those grants starts and that each started one is reported;
+  it does not guarantee that tmux has finished with an `unknown` delivery,
+  which may still be executed by tmux after completion, at most once, and is
+  shown as "may still arrive". An uncertain dispatch is `unknown`, final and
+  never replayed. Each reported outcome names its connection, so equal
+  delivery ids on two connections are attributed correctly, and a late or
+  repeated outcome never affects a newer grant or delivery.
+- AC11. A frame is written to the browser only if the cockpit's final check
+  before its write (one locked step that marks the write as started) passed
+  while the view's session was live and its identity current. A revocation or
+  identity change aborts a write marked before it, and its completion is
+  reported only after that write has ended; a frame cut by the abort is never
+  delivered. The browser renders nothing after `revoked` or the close, so a
+  frame from a changed identity, or from a view whose session was revoked, is
+  never rendered under the old target.
 - AC12. Browser access needs a single-use launch code from the local CLI, with
   a short expiry; exchanging one code succeeds at most once, and input
   eligibility is fixed in the same step. Input needs an input-eligible session
@@ -184,12 +211,18 @@ meet RC4/RC5 and the release is not accepted.
 - AC13. Ghostty scripts address only the one qualified Ghostty process by its
   process id, never start Ghostty, never type text, and focus exactly the
   chosen terminal of the same process generation or report `stale` /
-  `ambiguous`.
+  `ambiguous`. That no focus happens when the pid has exited or belongs to
+  another process or another Ghostty generation is shown by observation on the
+  product script path, next to a positive control that focuses the chosen
+  terminal; a `stale` reported after the run is not sufficient.
 - AC14. Bindings are created and cleared only through the local CLI path, with
   compare-and-set on record id, version and target, and on the Project and Goal
   versions shown in the confirmation; the target and worktree are re-checked
-  immediately before commit. A same-UID process that sends a binding request to
-  rrxd directly is treated like the CLI (same-UID trust, design §7.2).
+  immediately before commit. This applies to clearing as to creating: if the
+  Project or Goal version, the target or the worktree changed after the
+  confirmation, the old record is kept. A same-UID process that sends a binding
+  request to rrxd directly is treated like the CLI (same-UID trust, design
+  §7.2).
 - AC15. Bindings never affect admission, scheduling, occupancy, stop or
   settlement.
 - AC20. Before authentication, the cockpit caps open connections, header read
@@ -207,8 +240,13 @@ meet RC4/RC5 and the release is not accepted.
   path it gates is enabled in any build. B1 is recorded from a valid run and
   gates nothing. The acceptance conditions (P-T10–P-T12, P-C1–P-C2, §18.4) are
   recorded on the product path before the release is accepted.
-- AC17. The proven-version lists for tmux and Ghostty start empty and gain a
-  version only in the change that records its passing qualification.
+- AC17. The proven lists for tmux and Ghostty start empty and gain an entry
+  only in the change that records its passing qualification. A tmux entry is
+  the exact (client version, server version) pair that was tested, together
+  with the digest of the final limit constants; records made with other
+  constants do not count, and a build whose constants differ matches no entry.
+  A restricted-input entry needs a recorded pass of every allowed byte and a
+  refusal of every other byte through the product input path.
 - AC18. Headed Chrome verification (design §18.4) is run on the product path of
   a build that contains the qualified versions, with screenshots of synthetic
   fixtures.
@@ -239,8 +277,17 @@ meet RC4/RC5 and the release is not accepted.
 Recorded in design §17 and shown where the operator acts:
 
 - Hooks and command aliases of an admitted tmux server can run when the cockpit
-  sends commands (Q7; shown by `rrx cockpit admit`).
+  sends commands, and can change what its guards, operations and replies mean
+  (Q7; shown by `rrx cockpit admit`).
 - Same-UID processes are not defended against (they can already type into any
-  pane). Other OS users get only the minimal defences of Q8.
+  pane). Other OS users get only the minimal defences of Q8. In particular, a
+  same-UID process (or root) can replace a tmux socket in the UID's 0700 socket
+  directory between the cockpit's last check and the connection; then the
+  unguarded first query at admission, or a later guarded command, reaches the
+  substitute server (design §10.2, §17). Other non-root users cannot, because
+  the cockpit checks the directory's owner and mode and the sticky, root-owned
+  `/tmp` before every command.
+- A delivery reported `unknown` may still be executed by tmux after a
+  revocation completes, at most once (design §9.5, §17).
 - `active` means rrxd records a working state under a running accepted Goal; it
   does not show whether a system wait holds the Task (Q9).

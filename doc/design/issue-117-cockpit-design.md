@@ -28,9 +28,9 @@ other local processes get only the minimal limits named in §9 and §17.
 | D4 | Model is `unavailable` (Q2). PR details are `unavailable` (Q3). No provider events for external sessions (Q4). Delivery record is a memory ring only (Q5). Limits are start values (Q6, §15) |
 | D5 | tmux is reached only by one-shot `tmux -N -S <socket>` command clients. No attach, no control mode, no server start. A server receives a command only after the operator admitted its current generation with `rrx cockpit admit` (§10.2, Q7) |
 | D6 | Every tmux command after first contact is one server-side guarded `if-shell -F` command whose result is proven by a begin and an end nonce line (§10.6) |
-| D7 | Browser authority (view session, input grant) is cockpit-local and never becomes rrxd authority. One authority lock orders every check-and-commit against every invalidation; it is never held across subprocess I/O. A revocation completes only after the in-flight deliveries of the revoked grants have outcomes (§9.5) |
-| D8 | Bindings are mutated only from the local CLI path, with compare-and-set on record id, version and target, and on the confirmed Project and Goal versions (§7) |
-| D9 | Shipped proven-version lists for tmux and Ghostty start empty. A version enters only with a recorded qualification (§18.3, B4) |
+| D7 | Browser authority (view session, input grant) is cockpit-local and never becomes rrxd authority. One authority lock orders every check-and-commit against every invalidation; it is never held across subprocess I/O. A revocation completes only after the in-flight deliveries of the revoked grants have outcomes and any frame write of a revoked view has ended; completion promises that no new send or frame write of the revoked authority starts, not that tmux has finished executing an `unknown` delivery (§9.5) |
+| D8 | Bindings are set and cleared only from the local CLI path, with compare-and-set on record id, version and target, and on the confirmed Project and Goal versions (§7) |
+| D9 | Shipped proven lists for tmux and Ghostty start empty. A tmux entry is a qualified (client version, server version, limits digest) triple; a Ghostty entry is a version. An entry enters only with a recorded qualification (§18.3, B4) |
 | D10 | When unsure, the cockpit shows `unknown` with a typed reason, or refuses. It never shows "no wait", "linked" or "delivered" without a source |
 | D11 | Ghostty is addressed only through the one qualified Ghostty process found by process id; scripts never name the application (§12) |
 
@@ -114,7 +114,8 @@ CockpitGoals    { project: ProjectId, after: Option<CockpitCursor>, maximum: usi
 CockpitTasks    { project: ProjectId, goal: GoalId,
                   after: Option<CockpitTaskCursor>, maximum: usize }
 
-pub struct CockpitKey(String);   // stored primary-key text, ≤ COCKPIT_KEY_BYTES; opaque to the client
+pub struct CockpitKey(String);   // stored primary-key text, 0..=COCKPIT_KEY_BYTES bytes (the empty key is
+                                 // representable); opaque to the client. `after: None` = first page
 pub struct CockpitCursor     { epoch: u64, after: CockpitKey }
 pub struct CockpitTaskCursor { epoch: u64, goal_version: u64, after: CockpitKey }
 
@@ -166,8 +167,13 @@ pub struct CockpitTaskFields {
     location_source: CockpitLocationSource,   // task_record | pipeline_run
     updated_at: i64,
 }
-pub enum CockpitPhase { Stored { name: String }, PipelineStep { kind: CockpitPipelineStep } }
+pub enum CockpitPhase { Stored { name: String },
+                        PipelineStep { kind: CockpitPipelineStep, state: CockpitPipelineStepState } }
 pub enum CockpitPipelineStep { Prepare, Implement, Test, Review, Confirm, Fix, Release }
+pub enum CockpitPipelineStepState {   // the CHECK set of `pipeline_steps.state` (pipeline.sql:103–104)
+    Planned, Launching, Running, Exited, Committed, Adopted,
+    Rejected, Limited, Interrupted, Unknown, Held, Abandoned,
+}
 pub enum CockpitLocationSource { TaskRecord, PipelineRun }
 
 pub struct CockpitState { status: CockpitStatus, reason: CockpitStateReason }
@@ -204,24 +210,38 @@ filesystem or process handle is reachable from `src/state/runtime/cockpit.rs`).
    ingress epoch, and for `CockpitTasks` `cursor.goal_version` MUST equal the
    Goal's current version; otherwise `Unavailable{ReadScopeChanged}`. The
    cursor's `after` key MUST exist in the scope (Removed rows included, since
-   removal is soft); otherwise `Unavailable{ReadCursorInvalid}`.
-4. **Scan.** Read at most `maximum + 1` rows by keyset seek on the stored key
-   text, selecting only the key, `length(CAST(key AS BLOB))`, `typeof(version)`,
-   `version`, the index columns and `length(CAST(body AS BLOB))`. No body column
-   is selected in the scan. A key longer than `COCKPIT_KEY_BYTES` ends the
-   request with `Unavailable{ReadKeyUnrepresentable}` (the scope shows
-   `refused`; rows of other scopes are unaffected).
-5. **Key check.** A row whose key does not parse as the typed id and re-format to
-   the same text, or whose `version` is not an integer ≥ 1, is an **invalid
-   row**: it is counted in `invalid_rows`, it is not decoded, and it is
-   consumed (the cursor may move past it, step 8).
-6. **Decode plan.** Walk the first `maximum` valid scanned rows in order. A row
-   whose body length exceeds its per-kind cap is `Withheld(TooLarge)` and is not
-   fetched. Otherwise it is admitted while the page's fetched bytes stay within
-   `COCKPIT_PAGE_DECODE_BYTES`. Every per-kind cap is ≤ the budget, so the first
-   row of a page is always admitted. The first row that does not fit ends this
-   page; it is not consumed.
-7. **Fetch and decode** admitted bodies by primary key with the existing
+   removal is soft; the empty key included); otherwise
+   `Unavailable{ReadCursorInvalid}`.
+4. **Scan.** Read at most `maximum + 1` **raw** rows (valid or not) in stored
+   key order by keyset seek. The lower bound differs by page: the first page
+   (`after: None`) has **no** key condition (`ORDER BY id` from the start of the
+   scope), so a row with the empty key `''` is scanned; a continuation page
+   uses `id > ?after`. Sizes are read only with `octet_length(c)` and stored
+   text only with `CASE WHEN octet_length(c) <= ?cap THEN c END` (§5.4–§5.6);
+   no form that converts or copies a value (`length(CAST(c AS BLOB))`,
+   `substr`, `hex`, a bare `c` for a size) is used on a key, `root` or body. No
+   body column is selected in the scan. A key longer than `COCKPIT_KEY_BYTES`
+   (its `octet_length`; its text is not selected) ends the request with
+   `Unavailable{ReadKeyUnrepresentable}` (the scope shows `refused`; rows of
+   other scopes are unaffected).
+5. **Raw positions.** Scanned rows 1..=`maximum` are the **candidates**; raw row
+   `maximum + 1`, valid or not, is the **lookahead**. The lookahead is never
+   consumed, counted or decoded on this page.
+6. **Key check.** A candidate whose key does not parse as the typed id and
+   re-format to the same text (the empty key never parses), or whose `version`
+   is not an integer ≥ 1, is an **invalid row**: it is counted in
+   `invalid_rows` exactly once (on the page that consumes it), it is not
+   decoded, and it is consumed (the cursor may move past it, step 9) unless the
+   page ended before it (steps 7 and 9); an unconsumed invalid row is neither
+   counted nor passed and is met again by the next page.
+7. **Decode plan.** Walk the candidates in raw order, skipping invalid rows. A
+   row whose body size (with `root` for a Project) exceeds its per-kind cap is
+   `Withheld(TooLarge)` and is not fetched. Otherwise it is admitted while the
+   page's fetched bytes stay within `COCKPIT_PAGE_DECODE_BYTES`. Every per-kind
+   cap is ≤ the budget, so the first valid candidate of a page is always
+   admitted. The first valid candidate that does not fit ends this page; it and
+   every later candidate are not consumed.
+8. **Fetch and decode** admitted bodies by primary key with the existing
    `decode` (`src/state/mod.rs:2221`, serde into the stored type). The stored
    types are `deny_unknown_fields` (`src/domain.rs:152`, `:250`, `:300`).
    Decode failure, a duplicate key, a type mismatch, or a body identity field
@@ -229,16 +249,16 @@ filesystem or process handle is reachable from `src/state/runtime/cockpit.rs`).
    Goal `project_id`; Task `project_id`, `goal_id`, `issue`) →
    `Withheld(Invalid)` for the whole body. Fields are then checked against their
    caps (§5.4–§5.6); one failing field is withheld alone.
-8. **Pack and finalise in one walk.** For each consumed row in order: an invalid
-   row or a filtered row (a decoded `Removed` Project) is final and the cursor
-   moves to its key; a returned row (including a `Withheld` row) is added only if
-   the serialised page still fits `READ_PAGE_BYTES` (`read.rs:22`), and then the
-   cursor moves to its key. The first row that does not fit ends the page
-   unconsumed.
-9. `next = Some(cursor)` when the page ended early (decode budget or byte fit),
-   or when the lookahead row exists; otherwise `None`. The lookahead row is never
-   consumed. A page can contain zero rows with `next` present (a run of invalid
-   or `Removed` rows). If `next` would be required but no row was finalised, the
+9. **Pack and finalise in one walk.** For each candidate in raw order up to the
+   decode-plan stop: an invalid row or a filtered row (a decoded `Removed`
+   Project) is final and the cursor moves to its key; a returned row (including
+   a `Withheld` row) is added only if the serialised page still fits
+   `READ_PAGE_BYTES` (`read.rs:22`), and then the cursor moves to its key. The
+   first row that does not fit ends the page unconsumed.
+10. `next = Some(cursor)` when the page ended before its last candidate (decode
+   budget or byte fit), or when the lookahead row exists; otherwise `None`. The
+   cursor key may be the empty key. A page can contain zero rows with `next`
+   present (a run of invalid or `Removed` rows). If `next` would be required but no row was finalised, the
    reader MUST return `Unavailable{ReadProjectionTooLarge}` instead of a page
    without progress. Field caps are chosen so that one row with every field at
    its cap, every character at its worst-case JSON escape, fits
@@ -249,12 +269,24 @@ readers only, because `pack` returns a prefix and gives no "last final row".
 
 ### 5.4 `CockpitProjects`
 
-- Scan: `SELECT id, length(CAST(id AS BLOB)), typeof(version), version, root, length(CAST(body AS BLOB)) FROM projects WHERE id > ?1 ORDER BY id LIMIT ?2`
-  (`?1` = cursor key or `''`). Primary-key seek, no join. The `root` column is
-  read for the body comparison in §5.3 step 7 only when the row is decoded.
+- Scan: `SELECT CASE WHEN octet_length(id) <= ?K THEN id END, octet_length(id), typeof(version), version, octet_length(root), octet_length(body) FROM projects [WHERE id > ?1] ORDER BY id LIMIT ?2`
+  (`?K = COCKPIT_KEY_BYTES`; the `WHERE` clause only on a continuation page,
+  §5.3 step 4). Primary-key seek, no join. Neither `root` nor `body` text is
+  selected in the scan. `octet_length(root) + octet_length(body)` is the row's
+  size for the decode plan; `octet_length(root) > COCKPIT_PATH_BYTES` →
+  `Withheld(TooLarge)`, nothing fetched.
+- Fetch (admitted rows only, by primary key): `SELECT root, body FROM projects WHERE id = ?1 AND octet_length(root) <= ?P AND octet_length(body) <= ?B`
+  (`?P = COCKPIT_PATH_BYTES`, `?B = COCKPIT_PROJECT_BODY_BYTES`); `root` is used
+  for the body comparison of §5.3 step 8.
+- SQLite version: `octet_length` exists from SQLite 3.43.0. The Store uses
+  rusqlite 0.37 with the `bundled` feature (`Cargo.toml:17`), which compiles
+  the SQLite shipped in `libsqlite3-sys` 0.35.0 (`Cargo.lock:434–435`). The
+  bundled version is not asserted here; T-A-WORK asserts `sqlite_version()` ≥
+  3.43.0 at test time, so a dependency change that drops `octet_length` fails
+  a test instead of changing behaviour.
 - Per-kind cap `COCKPIT_PROJECT_BODY_BYTES`. The Project writer has no body
   bound (`src/state/mod.rs:500–513`), so oversized rows exist in principle.
-- A decoded `Removed` Project is filtered (§5.3 step 8). A `Withheld` Project
+- A decoded `Removed` Project is filtered (§5.3 step 9). A `Withheld` Project
   is returned with its `id`/`version` only; its state is unknown, so the sweep
   MUST NOT read its Goals (§6.3) and the UI lists it as an unreadable Project.
 - `blocked_reason` goes through `public_reason`. `config_ref`, `rule_refs`,
@@ -270,8 +302,11 @@ readers only, because `pack` returns a prefix and gives no "last final row".
 
 - Scope check: the Project exists (existing untyped refusal otherwise, like
   `ProjectGoals`).
-- Scan: `SELECT id, length(CAST(id AS BLOB)), typeof(version), version, length(CAST(body AS BLOB)) FROM goals WHERE project_id = ?1 AND id > ?2 ORDER BY id LIMIT ?3`
-  over `goals_by_project (project_id, id)` (`src/state/read_indexes.sql:4`).
+- Scan: `SELECT CASE WHEN octet_length(id) <= ?K THEN id END, octet_length(id), typeof(version), version, octet_length(body) FROM goals WHERE project_id = ?1 [AND id > ?2] ORDER BY id LIMIT ?3`
+  over `goals_by_project (project_id, id)` (`src/state/read_indexes.sql:4`);
+  `AND id > ?2` only on a continuation page (§5.3 step 4). The body is fetched
+  by primary key for admitted rows only, with
+  `AND octet_length(body) <= COCKPIT_GOAL_BODY_BYTES` in the fetch.
 - Per-kind cap `COCKPIT_GOAL_BODY_BYTES`. Body decoded as `Goal`; `title`
   ≤ `GOAL_TITLE_BYTES`.
 - Per returned row, the Goal status probes of §5.7: `goal_authority` (primary
@@ -283,27 +318,31 @@ readers only, because `pack` returns a prefix and gives no "last final row".
 
 Steps, in this order, all inside the read transaction:
 
-1. **Scope.** `SELECT version, length(CAST(body AS BLOB)) FROM goals WHERE id=?1 AND project_id=?2`;
+1. **Scope.** `SELECT version, octet_length(body) FROM goals WHERE id=?1 AND project_id=?2`;
    missing → the existing untyped refusal. Cursor checks (§5.3 step 3).
 2. **Inventory bound, before anything else is read:**
-   `SELECT count(*) FROM (SELECT 1 FROM tasks WHERE goal_id=?1 AND project_id=?2 LIMIT ?3)`
-   with `?3 = COCKPIT_GOAL_TASKS + 1`. A result above `COCKPIT_GOAL_TASKS` →
-   `Unavailable{ReadProjectionTooLarge}`. The limit is inside the aggregate, so
-   at most `COCKPIT_GOAL_TASKS + 1` index entries are visited. `tasks.goal_id`
-   determines `project_id` through the foreign key to `goals(id, project_id)`
-   (`src/state/schema.sql:14–25`).
+   `SELECT count(*), max(octet_length(id)) FROM (SELECT id FROM tasks WHERE goal_id=?1 AND project_id=?2 LIMIT ?3)`
+   with `?3 = COCKPIT_GOAL_TASKS + 1`. A count above `COCKPIT_GOAL_TASKS` →
+   `Unavailable{ReadProjectionTooLarge}`; a maximum key size above
+   `COCKPIT_KEY_BYTES` → `Unavailable{ReadKeyUnrepresentable}`. Both are decided
+   before any key text is sorted or selected. The limit is inside the
+   aggregate, so at most `COCKPIT_GOAL_TASKS + 1` index entries are visited.
+   `tasks.goal_id` determines `project_id` through the foreign key to
+   `goals(id, project_id)` (`src/state/schema.sql:14–25`).
 3. **Goal header** (every page). If the Goal body is within
    `COCKPIT_GOAL_BODY_BYTES` and decodes with matching identity: `accepted`,
    `pipeline` and `status` by the probes and rules of §5.7. Otherwise
    `Unreadable`. The client compares headers across the pages of one chain
    (§6.3).
-4. **Keys.** `SELECT id FROM tasks WHERE goal_id=?1 AND project_id=?2 AND id>?3 ORDER BY id LIMIT ?4`
-   (`?4 = maximum + 1`). `tasks_by_goal` is not ordered by id
-   (`schema.sql:25`), so this sorts keys only, at most `COCKPIT_GOAL_TASKS`
-   entries after step 2. No index is added.
-5. **Rows.** For those keys only, by primary key: `length(CAST(id AS BLOB))`,
-   `typeof(version)`, `version`, `issue`, `length(CAST(body AS BLOB))`; then
-   §5.3 steps 5–8 with per-kind cap `COCKPIT_TASK_BODY_BYTES`. The decoded
+4. **Keys.** `SELECT id FROM tasks WHERE goal_id=?1 AND project_id=?2 [AND id>?3] ORDER BY id LIMIT ?4`
+   (`?4 = maximum + 1`; `AND id>?3` only on a continuation page, §5.3 step 4).
+   `tasks_by_goal` is not ordered by id (`schema.sql:25`), so this sorts keys
+   only, at most `COCKPIT_GOAL_TASKS` entries of at most `COCKPIT_KEY_BYTES`
+   each after step 2. No index is added. These keys are the raw rows of §5.3
+   step 5 (the last one is the lookahead).
+5. **Rows.** For the candidate keys only, by primary key:
+   `typeof(version)`, `version`, `issue`, `octet_length(body)`; then
+   §5.3 steps 6–9 with per-kind cap `COCKPIT_TASK_BODY_BYTES`. The decoded
    `Task` (`src/domain.rs:301–324`) MUST match `id`, `project_id`, `goal_id`,
    `version` and the `issue` column. Field caps: `title` ≤ `COCKPIT_TITLE_BYTES`,
    stored phase ≤ `COCKPIT_PHASE_BYTES`, paths ≤ `COCKPIT_PATH_BYTES`, branch
@@ -311,15 +350,16 @@ Steps, in this order, all inside the read transaction:
    non-empty (`src/state/mod.rs:1874–1877`), so a long title within the body
    cap exists in principle and is withheld alone.
 6. **Pipeline probes** per decoded row, only for a pipeline Goal:
-   - Run: `SELECT id, goal_id, project_id, state, CASE WHEN length(CAST(worktree AS BLOB))<=?2 THEN worktree END, length(CAST(worktree AS BLOB)), CASE WHEN length(CAST(branch AS BLOB))<=?3 THEN branch END, length(CAST(branch AS BLOB)) FROM pipeline_runs WHERE task_id=?1 AND kind='task'`
+   - Run: `SELECT id, goal_id, project_id, state, CASE WHEN octet_length(worktree)<=?2 THEN worktree END, octet_length(worktree), CASE WHEN octet_length(branch)<=?3 THEN branch END, octet_length(branch) FROM pipeline_runs WHERE task_id=?1 AND kind='task'`
      over the partial unique index `pipeline_run_per_task`
      (`src/state/execution/pipeline.sql:49`): at most one index entry for the
      key. No body column. Scope equality is compared in Rust (§5.7).
-   - Step (only for a scope-equal `running` run): `SELECT kind FROM pipeline_steps WHERE run_id=?1 ORDER BY seq DESC, attempt DESC LIMIT 1`
+   - Step (for **every** scope-equal run, whatever its state): `SELECT kind, state FROM pipeline_steps WHERE run_id=?1 ORDER BY seq DESC, attempt DESC LIMIT 1`
      over the primary key `(run_id, seq, attempt)` (`pipeline.sql:115`), the
      same ordering as the existing status reader
-     (`src/state/execution/pipeline/status.rs:120–122`). `kind` is a
-     CHECK-constrained column; no body.
+     (`src/state/execution/pipeline/status.rs:115–122`). `kind` and `state` are
+     CHECK-constrained columns (`pipeline.sql:96`, `:103–104`); no body. A
+     value outside the CHECK set → phase `Withheld(Invalid)`.
 7. **Status** per decoded row (§5.7).
 
 Accepted and proposed Goals are both readable. Terminal Goals are readable; their
@@ -357,25 +397,38 @@ Task key is never read.
 | --- | --- | --- | --- |
 | 1 | Header `Unreadable` | `unknown` | `goal_unreadable` |
 | 2 | A Task run exists and (its `goal_id`/`project_id` differ from the row, or `pipeline` is false) | `unknown` | `pipeline_run_mismatch` |
-| 3 | Scope-equal Task run `held` / `running` / `completed` / `abandoned` | `waiting_for_human` / `active` / `stopped` / `stopped` | `pipeline_held` / `pipeline_running` / `pipeline_completed` / `pipeline_abandoned` |
-| 4 | Task state `WaitingHuman` / `WaitingApproval` | `waiting_for_human` | `task_waiting_human` / `task_waiting_approval` |
-| 5 | Task state `Failed` | `failed` | `task_failed` |
-| 6 | Task state `Completed` / `Merged` / `Cancelled` | `stopped` | `task_completed` / `task_merged` / `task_cancelled` |
-| 7 | Not accepted | `unknown` | `goal_not_accepted` |
-| 8 | Goal state not `Analyzing` / `Running` | `unknown` | `goal_not_running` |
-| 9 | Task state `Consulting` / `Planning` / `Implementing` / `Testing` / `Reviewing` / `Fixing` | `active` | `task_working` |
-| 10 | Task state `Created` / `WaitingReview` / `WaitingQuota` / `WaitingCapacity` / `WaitingResource` / `ReadyForPr` / `PrCreated` | `unknown` | `task_state_not_classified` |
+| 3 | Scope-equal Task run `held` | `waiting_for_human` | `pipeline_held` |
+| 4 | Scope-equal Task run `completed` / `abandoned` | `stopped` | `pipeline_completed` / `pipeline_abandoned` |
+| 5 | Scope-equal Task run `running`, and the Goal is not accepted | `unknown` | `goal_not_accepted` |
+| 6 | Scope-equal Task run `running`, and the Goal state is not `Analyzing` / `Running` (e.g. `Paused`, which the existing lifecycle allows, `src/state/runtime/goals.rs:503–506`, and under which the scheduler selects no further step, `src/state/execution/pipeline/schedule.rs:187`) | `unknown` | `goal_not_running` |
+| 7 | Scope-equal Task run `running` | `active` | `pipeline_running` |
+| 8 | Task state `WaitingHuman` / `WaitingApproval` | `waiting_for_human` | `task_waiting_human` / `task_waiting_approval` |
+| 9 | Task state `Failed` | `failed` | `task_failed` |
+| 10 | Task state `Completed` / `Merged` / `Cancelled` | `stopped` | `task_completed` / `task_merged` / `task_cancelled` |
+| 11 | Not accepted | `unknown` | `goal_not_accepted` |
+| 12 | Goal state not `Analyzing` / `Running` | `unknown` | `goal_not_running` |
+| 13 | Task state `Consulting` / `Planning` / `Implementing` / `Testing` / `Reviewing` / `Fixing` | `active` | `task_working` |
+| 14 | Task state `Created` / `WaitingReview` / `WaitingQuota` / `WaitingCapacity` / `WaitingResource` / `ReadyForPr` / `PrCreated` | `unknown` | `task_state_not_classified` |
 
-Rows 9–10 are one exhaustive `match` over `TaskState` with no wildcard arm, so a
-new state does not compile until classified. For a scope-equal run, the phase is
-the run's latest step kind (`CockpitPhase::PipelineStep`, `Absent` if none) and
-the worktree and branch come from the run columns
-(`location_source = pipeline_run`, `pipeline.sql:41`); otherwise phase,
-worktree and branch come from the Task record. The pipeline run-state mapping
-repeats the existing one (`src/state/execution/pipeline/status.rs:211–214`),
-except that `running` is shown as `active` with the step kind instead of a
-stored Task state the pipeline does not update
-(`src/state/execution/pipeline/tests/b9.rs:175–192`).
+A Task with a scope-equal run never falls through to rows 8–14: the stored Task
+state of a pipeline Task is not updated by the pipeline
+(`src/state/execution/pipeline/tests/b9.rs:175–192`), so only rows 3–7 apply to
+it. Rows 13–14 are one exhaustive `match` over `TaskState` with no wildcard
+arm, so a new state does not compile until classified.
+
+**Phase.** For a scope-equal run in any run state, the phase is the latest step
+by `(seq DESC, attempt DESC)`: `CockpitPhase::PipelineStep { kind, state }`
+(`Absent` if the run has no step). `kind` names the stage; whether the step is
+executing is shown only from `state` (`running` / `launching` executing,
+`planned` waiting to start — including a retry attempt not yet launched —,
+`held` / `unknown` / `rejected` needing recovery, the others ended); the UI
+never infers it from `kind` or from the run state. The worktree and branch of a
+scope-equal run come from the run columns (`location_source = pipeline_run`,
+`pipeline.sql:41`); otherwise phase, worktree and branch come from the Task
+record. The pipeline run-state mapping repeats the existing one
+(`src/state/execution/pipeline/status.rs:211–214`), except that `running` is
+shown as `active` (only under an accepted Analyzing/Running Goal) with the step
+instead of a stored Task state the pipeline does not update.
 
 `active` means: rrxd records a working state under a running, accepted Goal, or
 a running pipeline run. It does not claim that an agent is producing output and
@@ -410,11 +463,31 @@ reads a row outside the requested scope except the run probes, which visit at
 most one index entry each. T-A-WORK measures three counters separately: SQLite
 VM steps (progress handler), bodies and body bytes fetched (decode wrapper), and
 database pages read (a file-backed test Store with page-cache misses counted).
-Whether `length(CAST(body AS BLOB))` reads overflow pages is measured by the
-third counter; if it does, the scan's page reads are bounded by `maximum + 1`
-times the largest stored body, which is recorded as a residual (§17). Because
-each request is bounded, the synchronous Store work that can continue after a
-client timeout is bounded by the same table.
+
+**Sizes without content.** Every size the readers decide on (key, `root`,
+body, worktree, branch) is `octet_length(c)` on the column itself, and stored
+text is selected only as `CASE WHEN octet_length(c) <= ?cap THEN c END`. This
+form lets SQLite answer the size from the record header without loading an
+overflowing value, while `length(CAST(c AS BLOB))` loads it first (the round 5
+reviewer's SQLite opcode observation: `Column` with P5 = 0 then `Cast`, versus
+P5 = 192 for `octet_length(c)`; cited, not re-run here). The contract is the
+page counter, not the opcode: with every scanned body, `root` and worktree at
+64 × its cap, the page reads of one page equal those with small values, and only
+admitted bodies (≤ `COCKPIT_PAGE_DECODE_BYTES`) add pages (T-A-WORK).
+
+**Keys.** Keys longer than `COCKPIT_KEY_BYTES` are refused by size without
+selecting their text (§5.3 step 4, §5.6 step 2), and the Tasks key sort runs
+only after every key in the Goal is known to be ≤ `COCKPIT_KEY_BYTES`. The
+B-tree seek of a continuation page still compares the cursor key with stored
+keys on its search path, and SQLite loads a compared key in full when it
+overflows the page. Product writers store keys only from typed ids
+(`id.to_string()`, e.g. `src/state/mod.rs:509–510`, `:1963–1965`,
+`src/state/runtime/goals.rs:211–212`), so a long key exists only through a
+same-UID process writing the Store directly; the seek cost with such keys is
+the residual of §17, measured by T-A-WORK and bounded by the comparisons of one
+seek, never by the number of scanned rows. Because each request is bounded, the
+synchronous Store work that can continue after a client timeout is bounded by
+the same table.
 
 ---
 
@@ -428,8 +501,8 @@ cockpit holds at most one open connection (`src/cli/service.rs:27`,
 
 | Stage | Source | Result label |
 | --- | --- | --- |
-| `endpoint::discover` (descriptor, connect, `Hello`) under `COCKPIT_DISCOVER_TIMEOUT` → `Absent` (`src/cli/endpoint.rs:292`, `:301`) | No descriptor | banner `rrxd_absent` |
-| `discover` → `Invalid` (malformed, mismatched, refused, timed out or another protocol, `endpoint.rs:293–294`), or `COCKPIT_DISCOVER_TIMEOUT` fires | Not distinguished | banner `rrxd_unavailable` ("start or restart `rrx serve` with this binary") |
+| `endpoint::discover` (descriptor, connect, `Hello`) under `COCKPIT_DISCOVER_TIMEOUT` → `Absent` (`src/cli/endpoint.rs:292`, `:301`) | No descriptor | banner `rrxd_absent`; every held scope is invalidated (§6.4) |
+| `discover` → `Invalid` (malformed, mismatched, refused, timed out or another protocol, `endpoint.rs:293–294`), or `COCKPIT_DISCOVER_TIMEOUT` fires | Not distinguished | banner `rrxd_unavailable` ("start or restart `rrx serve` with this binary"); every held scope is invalidated (§6.4) |
 | `Hello` identity (instance, epoch) differs from the previous request | `discover` → `Valid(identity, ..)` | drop the whole cache, restart from the Projects scope |
 | Send and receive on the `Valid` connection under `COCKPIT_REQUEST_TIMEOUT`: timeout or transport error | — | banner `rrxd_unreachable`; every scope is invalidated (§6.4); no rrxd connection for `COCKPIT_TIMEOUT_BACKOFF` |
 | `request_id` | A fresh `Uuid::new_v4()` per request, as `src/cli/client.rs:9`; `Hello` carries none (`service.rs:204–207`) | — |
@@ -494,14 +567,32 @@ one more stale permit per backoff is possible (§17).
 
 - Every published scope carries `observed_at`, the time of its first page. Each
   status is shown with its age.
-- A published scope is **invalidated** when any of these is seen after its
-  `observed_at`: its Goal row is published with a version different from the
-  `goal_version` of the Tasks chain; a later read of the scope ends with
-  `ReadScopeChanged`, `ReadCursorInvalid`, `refused`, `too_large`, `unstable`
-  or `truncated`; or any rrxd timeout or transport error (all scopes). An
-  invalidated scope shows every status as `unknown` (`changed_since_observed`
-  or `read_failed`) until it is published again. An identity change drops all
-  scopes.
+- A published scope is **invalidated** at the moment any of these is
+  **received** after its `observed_at`, whether or not the page that carries it
+  is ever published:
+  - a Goals page (any page of a Goals chain, published or partial) carries the
+    scope's Goal with a version different from the Tasks scope's
+    `goal_version`, or as `Withheld`; a Projects page carries the scope's
+    Project as `Removed` or `Withheld` (this invalidates its Goals and Tasks
+    scopes);
+  - a partial page of the scope's own new chain carries one of its published
+    rows with another version or as `Withheld` (that row is invalidated);
+  - a later read of the scope itself ends with `ReadScopeChanged`,
+    `ReadCursorInvalid`, `refused`, `too_large`, `unstable` or `truncated`, or
+    returns a first page whose `goal_version` or header differs;
+  - any rrxd request timeout or transport error, and any `discover` result
+    other than `Valid` after an earlier `Valid` (`Absent`, `Invalid`, a
+    malformed `Hello`, or `COCKPIT_DISCOVER_TIMEOUT`) (all scopes).
+
+  An invalidated scope shows every status as `unknown`
+  (`changed_since_observed` or `read_failed`). The invalidation is recorded
+  with its time `invalidated_at` and is cleared **only** by publishing a chain
+  of that scope whose first page was read after `invalidated_at` (and, for a
+  Tasks scope, whose `goal_version` equals the latest Goal version received).
+  A parent chain that stops before `next = None` (restart, truncation, refusal,
+  sweep budget, rrxd failure) leaves the invalidation in place; adopting a Goal
+  row or a Tasks header from an older chain never clears it. An identity change
+  drops all scopes.
 - A Task never read, or only in an unpublished scope, is `unknown`.
 - Goal status comes from the Goal page row and from the latest published Tasks
   header of that Goal; if they differ, the newer observation is shown with its
@@ -564,9 +655,26 @@ occupancy union, stop or settlement.
    request's `target_key` **and** its `project_id` equals the request's
    Project. A cleared-then-recreated binding has a new id, so a recycled
    version can never match.
-7. `rrx cockpit unbind <binding-id> --expected <version>` → `TerminalBindingClear
-   { id, expected_version, expected_target_key }` (soft delete, version bump,
-   CAS on id, version and target_key).
+7. `rrx cockpit unbind <binding-id> --expected <version>` follows the same
+   confirmation as steps 3–4. The cockpit reads the binding through
+   `TerminalBindingList`, the Project and the binding's Goal (if any) through
+   `CockpitProjects` / `CockpitGoals`, and re-observes the target (live
+   identity or `gone`) and the WorktreeKey (or `unknown`). The CLI prints the
+   binding `{id, version, target_key}`, the Project id and **version**, the
+   Goal id and **version**, the observed target and WorktreeKey, and the digest
+   of that text, then requires `y`. After `y`, immediately before commit, the
+   cockpit repeats the reads; a different digest → `changed_while_confirming`,
+   nothing sent. A stale binding whose target is `gone` both times can still be
+   cleared, because `gone` is part of the confirmed text.
+8. `TerminalBindingClear { request_id, instance, epoch, id, expected_version,
+   expected_target_key, project, expected_project_version,
+   goal: Option<{id, expected_version}> }` — the versions are those printed in
+   step 7. rrxd refuses with the preimage unchanged (the record stays Live at
+   its version) unless the row is Live at `expected_version` with
+   `expected_target_key` and `project_id` = `project`; the Project is at
+   `expected_project_version`; and the binding's Goal (if any) equals `goal.id`
+   at `goal.expected_version` (`goal` is `None` exactly when the binding has no
+   Goal). Then soft delete with a version bump.
 
 No HTTP route mutates bindings. Both writes are object-scoped writes in issue-81
 R2.6 terms and pass `HumanIngress::check` (`src/runtime/control.rs:626–635`),
@@ -740,9 +848,10 @@ before the visible screen is never matched.
 All browser authority state lives in one `Authority` value behind one mutex:
 sessions (label, digest, revoked), launch codes, connections (`connection_id`,
 session, target identity, view epoch, current grant, in-flight delivery, last
-delivery id, outbound frame slot), grants, pending invalidations and the
-delivery ring. The mutex is held only for in-memory checks and state
-transitions; it is never held across `.await`, subprocess spawn or I/O.
+delivery id, outbound frame slot, frame write in progress), grants, pending
+invalidations, the delivery ring and the tmux admissions (§10.2). The mutex is
+held only for in-memory checks and state transitions; it is never held across
+`.await`, subprocess spawn or I/O.
 
 - A WS connection is bound to one `target_token` at open and gets a random
   `connection_id`.
@@ -766,34 +875,54 @@ lock Authority
   frame(seen_frame_id) on this connection; frame.identity == grant.identity; age ≤ max
   no in-flight delivery on this connection (else `busy`, not queued)
   msg.delivery_id > connection.last_delivery_id (else `replayed`)
-  ── commit point: record R = {delivery_id, grant_id, state: started};
+  admission of the pane's server live (§10.2)
+  ── commit point: record R = {connection_id, delivery_id, grant_id, state: started}
+     (R is an object; it is never looked up again by delivery_id);
      connection.in_flight = R; connection.last_delivery_id = delivery_id
 unlock
 run guarded send-keys (§10.6), killed at TMUX_COMMAND_TIMEOUT  ── outside the lock
 lock Authority
+  if R.outcome is already set: ignore (a duplicate or late completion changes nothing)
   R.outcome = accepted_by_tmux | refused(target_stale) | unknown
-  if R.outcome ≠ accepted_by_tmux ∧ connection.grant.id == R.grant_id: grant dead
-  connection.in_flight = none
+  if R.outcome ≠ accepted_by_tmux ∧ R's connection is still open
+     ∧ that connection's grant.id == R.grant_id: grant dead
+  if R's connection.in_flight is R: in_flight = none
   for each pending invalidation waiting on R: remove R from its wait set
-unlock; reply {delivery_id, outcome}
+unlock; reply {delivery_id, outcome} on R's connection only (if still open)
 
 invalidate(targets):   // {type:"revoke"}, session revoke, revoke --all, logout,
                        // connection close, expiry, identity change, grant replacement
 lock Authority
   mark the affected sessions / grants / connections dead (no later commit passes)
   W = in-flight records whose grant is affected
+  F = frame writes in progress on connections whose view is affected (frame forwarding)
+  signal each write in F to abort
 unlock
 wait until every record in W has an outcome (each bounded by TMUX_COMMAND_TIMEOUT)
-report completion with [{delivery_id, outcome} for R in W]
+  and every write in F has ended (aborting does not wait for the peer)
+report completion with [{connection_id, delivery_id, outcome} for R in W]
 ```
 
 - **Contract.** A delivery is either committed before the invalidation's locked
   step (then it is in `W`, the invalidation reports completion only after its
   outcome, and the outcome is listed), or after it (then it is refused and
-  nothing is spawned). After completion is reported, no tmux command carrying
-  input of an affected grant is running or can start. `accepted_by_tmux` and
-  `unknown` outcomes in `W` are listed separately; an `unknown` one may have
-  reached the pane.
+  nothing is spawned). Completion guarantees exactly two things: (1) **no new
+  send** of an affected grant starts after the invalidation's locked step —
+  every tmux client process that carried one has exited or been killed; and
+  (2) every send that had started has a reported outcome, `accepted_by_tmux`,
+  `refused` or `unknown`. It does **not** guarantee that tmux has finished with
+  an `unknown` send: `unknown` means the client timed out, was killed or lost
+  its pipe after the command may have been handed to the server, and tmux
+  queues commands from a client (tmux manual, command queue) independently of
+  the client's process. An `unknown` delivery may therefore still be executed
+  by tmux after completion is reported — at most once, because it is never
+  re-sent. The completion list and the UI show `unknown` deliveries separately
+  as "may still arrive"; `accepted_by_tmux` ones as "arrived".
+- Each completion entry carries the `connection_id`, so equal `delivery_id`s on
+  two connections are attributed to their own connection. A late or duplicate
+  completion of a record changes only that record (first outcome wins) and
+  never a newer grant, a newer record with the same `delivery_id`, or another
+  connection.
 - The CLI `revoke` and the WS `revoked` reply are sent at completion. The
   browser disables input locally at the click, before completion.
 - A delivery's completion changes only its own grant: the check
@@ -812,19 +941,41 @@ report completion with [{delivery_id, outcome} for R in W]
   per grant. Only `isTrusted` keyboard, paste and IME `compositionend` events are
   forwarded. Paste containing a newline needs an extra confirmation (bracketed
   paste is not reproduced, §17).
-- If P-T7 fails for a version, input to that version is restricted to printable
-  ASCII plus C0 controls and other bytes are refused with
-  `input_bytes_unsupported` (§19.1).
+- If P-T7 fails for a proven entry and its restricted-set condition passes
+  (§18.3 P-T7), input to that entry is restricted to the byte set
+  `TMUX_RESTRICTED_INPUT_BYTES` (0x00–0x7E: C0 controls and printable ASCII,
+  defined once in `src/cockpit/limits.rs`), checked in the cockpit before
+  commit; a frame with any other byte is refused whole with
+  `input_bytes_unsupported` and nothing is spawned (§19.1).
 
 **Frame forwarding.** A snapshot is captured outside the lock and tagged with
 the connection's view epoch. Under the lock it is put into the connection's
 single outbound slot (replacing an unsent older frame) only if the connection is
 open, the session is live, the view epoch is unchanged and the frame identity
-equals the connection's identity. The writer takes the slot under the lock,
-re-checks the same predicate, and only then writes. Session revoke, logout and
-close clear the slot and close the WS under the lock; at most one frame write
-that had already started can complete, and the browser clears the view on
-`revoked` or close and renders nothing after it.
+equals the connection's identity.
+
+The **frame boundary** is one point: the writer's locked step that re-checks
+the same predicate, takes the slot and marks `frame write in progress` on the
+connection. A frame whose locked step precedes an invalidation's locked step is
+a pre-invalidation frame; any other frame is never written.
+
+- After the locked step the writer writes the whole frame as one WS message
+  outside the lock, racing an abort signal. An invalidation that finds the mark
+  set (set `F` above) signals the abort; the writer then stops at once,
+  whether it has not yet written a byte or is in the middle of a partial write,
+  and the connection is closed without a close handshake. A WS message that is
+  not complete is never delivered to the page (WebSocket messages are delivered
+  whole), so a cut frame is never rendered.
+- The writer clears the mark when the write completes or is aborted; the
+  invalidation's completion (CLI `revoke`, WS `revoked`) waits for that (set
+  `F`), so after completion no frame write of the revoked view is in progress
+  and none can start.
+- At most one pre-invalidation frame per connection can still arrive whole. The
+  browser renders a frame only from a complete message received before
+  `revoked` or the close; it clears the view on `revoked` or close and renders
+  nothing after it.
+- An identity change is the same: the view epoch is bumped under the lock and
+  an in-progress write of the old identity is aborted.
 
 ---
 
@@ -849,45 +1000,93 @@ that had already started can complete, and the browser clears the view on
 ### 10.2 Listing and admission (Q7)
 
 - **Filesystem-only listing** (no tmux I/O): the directory `tmux-<uid>` under
-  the realpath of `/tmp` (owned by the UID, mode 0700, not a symlink). An entry
+  the realpath of `/tmp`. The **directory check** is: the realpath of `/tmp` is
+  a directory owned by root with the sticky bit set (so no other non-root user
+  can rename or remove `tmux-<uid>`), and `tmux-<uid>` is, by `lstat`, a
+  directory (not a symlink) owned by the UID with mode exactly 0700 (so no
+  other non-root user can create, rename or replace an entry in it). An entry
   is taken only if `lstat` shows a socket owned by the UID with link count 1 and
   a name matching `[A-Za-z0-9_.-]{1,64}`. Each such socket is listed by name with
   state `not_admitted` unless it has a current admission. Custom `TMUX_TMPDIR`
   and other directories are not supported.
+- **Who can swap a socket.** Under the directory check, only a process of the
+  same UID, or root, can replace a socket in `tmux-<uid>` between the cockpit's
+  last `lstat` and the `connect` of the tmux client. The cockpit cannot close
+  that window (the tmux client connects by path). This is the same-UID residual
+  of Q8 and §17; it is not defended further.
 - **Admission** (`rrx cockpit admit <socket-name>`, same-UID CLI over the
   cockpit socket):
-  1. The name is a current listing entry; the cockpit records its `(dev, ino)`.
+  1. The name is a current listing entry; the cockpit records its `(dev, ino)`
+     and the `(dev, ino)` of `tmux-<uid>`.
   2. The fixed tmux client's own version (`tmux -V`, no server contact) MUST be
-     in `TMUX_PROVEN_VERSIONS`; otherwise `client_unsupported` and nothing is
-     sent.
+     the client version of at least one `TMUX_PROVEN_VERSIONS` entry whose
+     limits digest equals this build's (§10.3); otherwise
+     `client_unsupported` and nothing is sent.
   3. The CLI prints a fixed warning — admitting lets the cockpit send tmux
-     commands to this server; hooks and command aliases set on this server can
-     run when it does; the cockpit does not inspect or block them; the B1 record
-     for this version is in `doc/verification/issue-118.md` — and requires an
-     interactive `y`.
-  4. After `y`: `lstat` again (same `(dev, ino)`, owner, link count 1), then
-     first contact `display-message -p <GENFMT>` reads `socket_path`, `pid`,
-     `start_time`, `version`. The server MUST report exactly the canonical path
-     of the entry (P-T4) and a `version` in `TMUX_PROVEN_VERSIONS`; otherwise
+     commands to this server, including one unguarded first query; hooks and
+     command aliases set on this server can run when it does and can also
+     change what the cockpit's guards, operations and replies mean (an alias or
+     hook can make a guard pass or refuse, run another command, or print a
+     reply that looks like the cockpit's); the cockpit does not inspect or
+     block them; a same-UID process can replace the socket between the
+     cockpit's check and the connection; the B1 record for this version is in
+     `doc/verification/issue-118.md` — and requires an interactive `y`.
+  4. After `y`: the directory check and `lstat` again (same `(dev, ino)` of the
+     directory and the socket, owner, link count 1), then first contact
+     `display-message -p <GENFMT>` reads `socket_path`, `pid`, `start_time`,
+     `version`. The server MUST report exactly the canonical path of the entry
+     (P-T4), and (client version, reported `version`, this build's limits
+     digest) MUST be a `TMUX_PROVEN_VERSIONS` entry; otherwise
      `excluded_foreign` or `unsupported_version`, no admission is recorded, and
      nothing more is sent. This excludes unit-private sockets of rrx execution
      roots (`src/execution/resources.rs:280`, `src/execution/tools.rs:240–249`),
      which are not in the default directory anyway.
-  5. The cockpit records `Admission { name, dev, ino, generation }` in memory
-     (at most `COCKPIT_ADMISSIONS`) and the CLI prints the generation.
-- **Before every later command** to that server: `lstat` MUST show the same
-  `(dev, ino)`, owner and link count 1, and the command's guard contains the
-  admitted generation (§10.6). A mismatch, or a guard reply `refused` for the
-  generation, ends the admission (`not_admitted (expired)`); nothing more is
-  sent until a new `admit`. `rrx cockpit unadmit <socket-name>` ends it at once.
-  A cockpit restart ends every admission.
+  5. The cockpit records `Admission { admission_id (random), name, dir_dev,
+     dir_ino, dev, ino, generation, live }` in the Authority (at most
+     `COCKPIT_ADMISSIONS`) and the CLI prints the generation.
+- **Before every later command** to that server: the directory check and
+  `lstat` MUST show the same directory and socket `(dev, ino)`, owner and link
+  count 1 (filesystem reads, outside the lock). Then, **under the Authority
+  lock, immediately before spawn**, the command commits: its admission is
+  `live` and unchanged, and the command is recorded as in flight on that
+  `admission_id`; otherwise nothing is spawned. The command's guard contains
+  the admitted generation (§10.6). A mismatch, or a guard reply `refused` for
+  the generation, ends the admission (`not_admitted (expired)`); nothing more
+  is sent until a new `admit`. A cockpit restart ends every admission.
+- **`rrx cockpit unadmit <socket-name>`** marks the admission dead under the
+  lock (no later commit passes), then waits until every command in flight on
+  that `admission_id` has ended (each bounded by `TMUX_COMMAND_TIMEOUT`; input
+  deliveries report their outcomes as in §9.5), and only then reports
+  completion. After completion no command prepared under the old admission
+  starts, including one whose argv was built and whose `lstat` passed before
+  `unadmit`.
+- **First contact and the swap window.** Step 4's first query is the only
+  unguarded command. If a same-UID process swaps the socket between step 4's
+  `lstat` and the client's `connect`, that query reaches the substitute server,
+  whose reply may then be recorded as the admitted generation; later commands
+  are guarded against that generation. A swap between a later command's
+  `lstat` and `connect` delivers a guarded command to the substitute server,
+  whose own hooks or aliases decide what the guard does. Both are the
+  same-UID residual of §17 (Q8); the directory check excludes every other
+  non-root user.
 - The cockpit does not read or judge hooks or aliases on an admitted server.
   B1 (§18.3) measures and records whether the product argv can trigger them.
 
 ### 10.3 Version pin
 
-`TMUX_PROVEN_VERSIONS` starts empty. Every guard includes
-`#{==:#{version},<V>}`. A version is added only by the rule in §18.3 B4.
+`TMUX_PROVEN_VERSIONS` starts empty. An entry is
+`{ client: <tmux -V string>, server: <#{version} string>, restricted_input: bool, limits_digest }`:
+the exact client and server version pair that was qualified, whether input is
+restricted to `TMUX_RESTRICTED_INPUT_BYTES` (§9.5), and the SHA-256
+of the canonical text of the qualification-relevant constants of this build
+(`COCKPIT_INPUT_FRAME_BYTES`, `COCKPIT_INPUT_FRAMES_PER_SECOND`,
+`COCKPIT_FRAME_BYTES`, `COCKPIT_LIST_BYTES`, `COCKPIT_TAIL_BYTES`,
+`TMUX_COMMAND_TIMEOUT`, `TMUX_RESTRICTED_INPUT_BYTES`, and the entry's
+restriction flag), computed by one function in `src/cockpit/limits.rs`. An entry
+whose digest differs from the build's is never matched, so lowering a constant
+disables the entry until it is re-qualified. Every guard includes
+`#{==:#{version},<V>}` with the server version of the matched entry. An entry
+is added only by the rule in §18.3 B4.
 
 ### 10.4 Identity and browser view
 
@@ -1040,9 +1239,16 @@ JavaScript-for-Automation file run as
   reported `stale`. For `Focus`, the expected generation is the one in the
   identity; a different current generation → `stale` before any script runs.
 - What the post-check cannot undo: a focus already performed on the same pid.
-  Because the event is addressed by pid and the pid's start time is checked on
-  both sides, a focus can only reach a process with that pid; pid reuse by a
-  non-Ghostty process inside one script run is a residual (§17).
+  The post-check only reports; it is not what keeps a wrong focus from
+  happening. What must keep it from happening is proven by P-G6, on the
+  product script path: when the pid has exited, the event fails and nothing is
+  started; when the pid belongs to a non-Ghostty process, the script finds no
+  terminal and does nothing; when it belongs to a new Ghostty generation,
+  `focus.js` counts zero terminals with the old `terminal_id` (ids are not
+  reused across a relaunch, P-G1–P-G4) and does nothing. If P-G6 does not show all
+  three together with its positive control, the Ghostty focus path stops
+  (§19.1 B3). A process that takes over the pid inside one script run and also
+  has a terminal with the same id is not excluded beyond this (§17).
 - The first Apple Event is sent only after the operator presses "Discover
   Ghostty terminals". Denied or not-determined consent → typed message pointing
   to System Settings → Privacy & Security → Automation. No `tccutil`, no retry
@@ -1094,7 +1300,8 @@ and C1 characters escaped.
 | `LAUNCH_CODE_TTL` / `SESSION_ABSOLUTE` / `SESSION_IDLE` / `WS_AUTH_TIMEOUT` | 30 s / 12 h / 30 min / 5 s | same |
 | `GRANT_IDLE` / `GRANT_ABSOLUTE` / `CANDIDATE_CODE_TTL` / `GHOSTTY_FOCUS_MIN_INTERVAL` | 30 min / 2 h / 10 min / 1 s | same |
 | `COCKPIT_API_BODY_BYTES` / `DELIVERY_RING` | 16 KiB / 1024 | same |
-| `TMUX_PROVEN_VERSIONS` / `GHOSTTY_PROVEN_VERSIONS` | empty | same |
+| `TMUX_PROVEN_VERSIONS` (entries `{client, server, restricted_input, limits_digest}`, §10.3) / `GHOSTTY_PROVEN_VERSIONS` | empty | same |
+| `TMUX_RESTRICTED_INPUT_BYTES` | 0x00–0x7E | same; used only by entries with `restricted_input` (§9.5) |
 
 Values change only after P-T10 has been recorded, except the Q6 exception
 (lowering a limit to meet P-T9, then re-running the conditions that use it).
@@ -1155,11 +1362,27 @@ only through the pure readers.
   same-UID malware (Q8).
 - Accepted (Q7): hooks and command aliases that the operator set on an admitted
   tmux server can run when the cockpit sends commands, including first contact,
-  and can change at any time. The cockpit does not inspect or block them; B1
-  records what the product argv can trigger, and `admit` shows the warning.
+  and can change at any time. They can also change what a guard, an operation
+  or a reply means (make a guard pass or refuse, run another command, print a
+  line that looks like a begin, end or refused line). The cockpit does not
+  inspect or block them; B1 records what the product argv can trigger, and
+  `admit` shows the warning.
+- Accepted (Q8): the socket swap window. `tmux-<uid>` is a 0700 directory owned
+  by the UID under the root-owned sticky `/tmp`, checked before every command
+  (§10.2), so only a same-UID process or root can replace a socket in it. Such a
+  process can swap the socket between the cockpit's last `lstat` and the tmux
+  client's `connect`: at admission, the unguarded first query then reaches the
+  substitute server and its reply can be recorded as the admitted generation;
+  later, a guarded command reaches the substitute server, whose hooks and
+  aliases decide what the guard does. Nothing in the cockpit closes this
+  window; it is within the same-UID trust above.
 - A new server whose socket gets the same `(dev, ino)` as the admitted one (inode
   reuse) receives one guarded command before its generation guard refuses and
   the admission ends.
+- An `unknown` delivery may be executed by tmux after a revocation reports
+  completion (§9.5): the command may already be queued in the server when the
+  client is killed. It is executed at most once (never re-sent) and is listed as
+  "may still arrive".
 - Other OS users (Q8): they can reach the TCP port and occupy up to
   `COCKPIT_PREAUTH_CONNECTIONS` unauthenticated slots (the operator's
   authenticated session keeps working, but a new tab cannot connect while the
@@ -1167,13 +1390,17 @@ only through the pure readers.
   `LAUNCH_CODE_TTL` through argv, LaunchServices or Chrome history, and would
   have to exchange it first. No stronger defence is built.
 - PID reuse with an equal `start_time`, or `pane_pid` reuse inside the same pane
-  id, is not excluded beyond the combined COND terms. For Ghostty, pid reuse by
-  another process during one script run is not excluded beyond the before and
-  after generation reads.
-- `length(CAST(body AS BLOB))` is evaluated for at most `maximum + 1` rows per
-  request; if T-A-WORK shows it reads overflow pages, the page reads per request
-  are bounded by `maximum + 1` times the largest stored body, which rrxd writers
-  (same UID) control.
+  id, is not excluded beyond the combined COND terms. For Ghostty, a process
+  that takes over the pid inside one script run and also has a terminal with
+  the focused `terminal_id` is not excluded beyond P-G6 and the before and after
+  generation reads (§12.3).
+- Long keys on a seek path: a continuation page's B-tree seek compares the
+  cursor key with stored keys on its search path, and SQLite loads a compared
+  key in full when it overflows. Product writers store only typed ids, so such
+  keys come only from a same-UID process writing the Store directly; the cost is
+  bounded by one seek's comparisons and recorded by T-A-WORK (§5.9). Bodies,
+  `root`, worktree and branch sizes never add page reads before the decode
+  budget admits a row.
 - A sweep is not a snapshot across scopes; a row created behind a cursor appears
   one rotation later. Statuses are shown with their observed age, not refreshed
   on a promised period.
@@ -1186,6 +1413,14 @@ only through the pure readers.
 - Model, PR, the agent and activity of Ghostty terminals show `unavailable`.
 - Bracketed paste is not reproduced.
 - Browser memory and swap clearing is best effort.
+- To a follow-up Issue (round 5 Medium 8): retention near `COCKPIT_SNAPSHOT_BYTES`
+  (old published and new partial rows together) and a progress guarantee for
+  the selected Project and for later overview pages while other scopes update.
+- To a follow-up Issue (round 5 Low 1): finer `unknown` reasons that name known
+  stored stages (e.g. `ReadyForPr`, `PrCreated`) apart from unreadable values.
+- To a follow-up Issue (round 5 Low 3): a bound on the frame ids kept to check
+  `seen_frame_id`, and on the number, time and output size of Discover JXA child
+  processes.
 
 ---
 
@@ -1199,15 +1434,15 @@ fail. Results go to the PR as a table. Fixtures are sized from §15 names.
 | ID | Property | Negative control / mutation |
 | --- | --- | --- |
 | T-A-PURE | 100 calls of each cockpit reader, on success and on every refusal, leave a fingerprint of every table in `sqlite_schema`, `total_changes()`, the audit count and the owner epoch unchanged | Control: `ProjectList` on a deleted-root Project changes the fingerprint. Mutation: call `reconcile_one` from `CockpitProjects` |
-| T-A-PURE-SRC | `src/state/runtime/cockpit.rs` and the three `handle_read` arms reference no process, Git, filesystem or canonicalisation API (fixed forbidden-token list: `std::process`, `tokio::process`, `Command`, `crate::git`, `std::fs`, `canonicalize`, `Runtime`); the reader functions take only `&Transaction` and request values | Mutation: add a `crate::git` call or a `canonicalize` in a reader |
+| T-A-PURE-SRC | Allowlist, not a forbidden-token list. A lexical scan of `src/state/runtime/cockpit.rs` collects every `use` tree (with `as` aliases resolved to their source path), every `::`-qualified path and every called name that is not defined in the file; each MUST be in an approved allowlist of pure items (`rusqlite` transaction, row and parameter items; `crate::state::decode`; `super::read::finish`; `super::goals::owner_current`; the wire types of `src/runtime/control/cockpit.rs`; domain types; `serde`/`serde_json` value items; `std` collections, string, integer and error items). Widening the allowlist fails the test; narrowing does not. `macro_rules!`, `include!`, `extern crate`, `#[path]` and `unsafe` in the file fail it. The three `handle_read` arms MUST contain only a call to a function of that file with `&tx` and the request values. The reader functions take only `&Transaction` and request values | Mutations: `use super::project_control::reconcile_one as settle;` and a call through `settle` in a local helper; a helper in another module that calls `crate::git` imported under an alias; a `canonicalize` call; an extra statement in a `handle_read` arm |
 | T-A-NORECONCILE | A deleted-root Project reads as stored `Registered` with its stored identity | Mutation: recompute `repository_identity` |
-| T-A-PAGE | Projects (incl. runs of `Removed`), Goals and Tasks, `maximum` ∈ {1, 7, `COCKPIT_PAGE_MAXIMUM`}, with page byte cuts forced by near-limit rows, decode-budget cuts, and interleaved invalid rows (non-UUID key, upper-case UUID, key at `COCKPIT_KEY_BYTES`, text or real `version`): every valid row exactly once, ascending, invalid rows counted once, termination; a key over `COCKPIT_KEY_BYTES` → `ReadKeyUnrepresentable` for that scope only | Mutations: cursor = last scanned row; `>` → `>=`; consume the lookahead; stop the page at an invalid row |
-| T-A-WORK | Three counters (§5.9). Adding 20,000 rows to other Projects/Goals, 20,000 audit rows, a 2 × cap Workflow record, open and closed managed operations, quota and readiness rows, 20,000 pipeline runs in other Goals, and runs whose `task_id` names a missing or foreign Task does not change the work of one page. A Goal with `2 × COCKPIT_GOAL_TASKS` Tasks is refused with `ReadProjectionTooLarge` at no more work than one with `COCKPIT_GOAL_TASKS + 1`. Fetched bodies and bytes stay within §5.9; page reads are recorded for a row with a 2 × cap body | Mutations: call `task_facts` or `workflow_wait` from the reader; move the inventory `LIMIT` outside the aggregate; add `NOT INDEXED` to a seek; select the body in the scan |
+| T-A-PAGE | Projects (incl. runs of `Removed`), Goals and Tasks, `maximum` ∈ {1, 7, `COCKPIT_PAGE_MAXIMUM`}, with page byte cuts forced by near-limit rows, decode-budget cuts, and interleaved invalid rows (the empty key `''`, non-UUID key, upper-case UUID, key at `COCKPIT_KEY_BYTES`, text or real `version`): every valid row exactly once, ascending, every invalid row counted in `invalid_rows` exactly once over the whole chain, termination; a key over `COCKPIT_KEY_BYTES` → `ReadKeyUnrepresentable` for that scope only. Fixed case per kind with `maximum = 1` and rows in key order `''` (empty key), a valid key with `version = 'x'`, a valid row, a valid row: page 1 consumes `''` (invalid 1, rows 0, `next` = `''`), page 2 consumes the bad version (invalid 1, rows 0), pages 3–4 return the valid rows once each in order, the last with `next = None`; the lookahead is the raw next row whether valid or invalid | Mutations: cursor = last scanned row; `>` → `>=`; first page with `id > ''`; consume the lookahead; pick the lookahead as the first row after `maximum` valid rows instead of the raw `maximum + 1`th; stop the page at an invalid row |
+| T-A-WORK | Three counters (§5.9). Adding 20,000 rows to other Projects/Goals, 20,000 audit rows, a 2 × cap Workflow record, open and closed managed operations, quota and readiness rows, 20,000 pipeline runs in other Goals, and runs whose `task_id` names a missing or foreign Task does not change the work of one page. A Goal with `2 × COCKPIT_GOAL_TASKS` Tasks is refused with `ReadProjectionTooLarge` at no more work than one with `COCKPIT_GOAL_TASKS + 1`. Fetched bodies and bytes stay within §5.9. **Content-free sizes:** on a file-backed Store, every scanned row of a page given a body of 64 × its per-kind cap, a Project `root` of 64 × `COCKPIT_PATH_BYTES` and a run worktree and branch of 64 × their caps leaves the page-read counter of the lookahead and `Withheld(TooLarge)` decisions equal to the same page with small values (a constant, independent of the stored sizes); only admitted bodies add pages. A Goal holding one Task key of 64 × `COCKPIT_KEY_BYTES` is refused with `ReadKeyUnrepresentable` before the key sort, and its page reads are recorded. Keys of 64 × `COCKPIT_KEY_BYTES` in the Projects scan are refused without selecting their text; the page reads of continuation seeks with such keys are recorded as the §17 residual and MUST NOT grow with the number of scanned rows. `sqlite_version()` ≥ 3.43.0 is asserted | Mutations: call `task_facts` or `workflow_wait` from the reader; move the inventory `LIMIT` outside the aggregate; add `NOT INDEXED` to a seek; select the body in the scan; replace one `octet_length(c)` by `length(CAST(c AS BLOB))`; select `root` in the Projects scan; sort Task keys before the key-size check |
 | T-A-SCOPE | Stale epoch or Goal version → `ReadScopeChanged`; unknown or foreign cursor key → `ReadCursorInvalid`; each writes nothing | Mutation: drop the version check |
 | T-A-BOUND | A row with every field at its cap and every character at its worst-case JSON escape fits a page alone (serialised bytes measured); over-cap body → that row `Withheld(TooLarge)` and paging continues; one bad field withheld alone; a Task title of half `COCKPIT_TASK_BODY_BYTES` → title `Withheld(TooLarge)` and the page ≤ `READ_PAGE_BYTES`; Project body `root` ≠ `root` column → `Withheld(Invalid)`; identity JSON invalid, unsorted, too long or non-hex → `repository` withheld; body/index mismatch → `Withheld(Invalid)` | Mutations: remove a field cap; remove the per-kind cap; skip the `root` comparison |
 | T-A-TYPES | A Task body with `"version": true`, a body with a duplicate `id` key, and an oversized `Removed` Project: the first two → `Withheld(Invalid)`; the Project is returned as `Withheld` and its Goals are never requested by the sweep | Mutation: read identity fields with `json_extract` + `typeof` |
 | T-A-STATE | Golden table over every `GoalState` × accepted × pipeline × Goal run state (none, each state, mismatched) and every `TaskState` × Task run state (none, each state, mismatched project, mismatched goal, run for a non-pipeline Goal): status and reason equal §5.7. Changing quota, capacity, readiness, scheduler, managed-operation, audit or Workflow rows leaves every response byte-identical. A run whose `task_id` names no Task appears in no response | Mutations: map `Created` to `active`; accept a run without the scope comparison; read a quota row; let a Goal run `held` override Goal `WaitingHuman` order |
-| T-A-PIPE | Pipeline `held` (the `b9.rs` fixture) → Task `waiting_for_human/pipeline_held`; a running run → `active` with phase = latest step kind and worktree/branch from the run columns (`location_source = pipeline_run`); a Goal-kind `held` run → header `pipeline_held`; an unresolved Task under a cancelled Goal is read and shows its status | Mutation: skip Tasks of terminal Goals; use the stored state for pipeline Tasks; take the first step instead of the latest |
+| T-A-PIPE | Driven through the existing lifecycle and pipeline functions, not by inserting rows: (a) pipeline `held` (the `b9.rs` fixture) → Task `waiting_for_human/pipeline_held` with phase `{kind, state}` of the held latest step (`held`, `unknown` or `rejected`); (b) a running run under a Running accepted Goal → `active/pipeline_running` with phase = latest step `{kind, state}` and worktree/branch from the run columns (`location_source = pipeline_run`); (c) the same Goal then paused through the existing Goal lifecycle (`GoalControl::Pause`, `src/state/runtime/goals.rs:503–506`) with the run left `running` → Task `unknown/goal_not_running`, Goal `stopped/goal_paused`, never `active`; (d) a step retried through the pipeline (a second `attempt` of the same `seq`, still `planned`) → phase = that attempt's `{kind, planned}`, not the earlier attempt's state; (e) a Goal-kind `held` run → header `pipeline_held`; (f) an unresolved Task under a cancelled Goal is read and shows its status | Mutations: skip Tasks of terminal Goals; use the stored state for pipeline Tasks; take the first step instead of the latest; order by `seq` only; evaluate `running` before the Goal state (Paused shows `active`); probe steps only for `running` runs; drop `state` from the phase |
 | T-A-WIRE | One fully populated value of each new type serialises to a fixed JSON (new enums `snake_case`, embedded stored enums `SCREAMING_SNAKE_CASE`); `deny_unknown_fields` rejects an extra key | Mutation: add `rename_all = "snake_case"` to a stored enum |
 | T-A-PRIVATE | Markers in every §5.8 item, and a Project with `max_tasks` set to a unique marker number, never appear in any response of a full sweep or any browser message; the JSON key paths of fully populated rows ⊆ an approved allowlist (widening fails, narrowing does not) | Mutations: serialise the raw `Project`; include `max_tasks` |
 | T-A-ROUTE | Each new action is answered by `handle_read`, not by the `_` fallthrough | Mutation: remove one arm |
@@ -1215,7 +1450,7 @@ fail. Results go to the PR as a table. Fixtures are sized from §15 names.
 | T-A-PROTO | `PROTOCOL_VERSION` is the new value; `REPLACEABLE_PROTOCOLS` contains every lower one; a live old descriptor is refused by `discover` without changing its bytes; a leftover old descriptor is replaced; a second publisher is refused | — |
 | T-A-SCHEMA | #119–#121: `SCHEMA_VERSION` unchanged, no migration in the diff | — |
 | T-SWEEP | Fake transport: at most one open request at any time; one page per turn, round-robin; the focus Project's scopes are read while another Project has a Goal at `COCKPIT_GOAL_TASKS` Tasks and a scope that changes on every read; pages per rotation ≤ the §6.2 formula from constant names; held serialised bytes ≤ `COCKPIT_SNAPSHOT_BYTES` and overview pages ≤ `COCKPIT_OVERVIEW_PAGE_BYTES` at the caps; caps mark `truncated`; partial rows never published; a differing header ends the chain; publishing a Projects/Goals scope drops children of absent parents; identity change drops the cache; each §6.1 stage yields its label (discover timeout → `rrxd_unavailable`, request timeout → `rrxd_unreachable`); no connection during `COCKPIT_TIMEOUT_BACKOFF` | Mutations: publish partial rows; issue the next request before the reply; serve a scope to completion before others; keep children of a removed parent; label a discover timeout `rrxd_unreachable` |
-| T-FRESH | A published Tasks scope whose Goal is later published with another version, or whose next read is refused, too large, unstable or truncated, or any transport error, shows `unknown` for its statuses until republished; observed ages are shown; a Goal's header from page 1 is used for the chain | Mutations: keep showing the old status after invalidation; take the header of the last page without comparing |
+| T-FRESH | A published Tasks scope whose Goal is later published with another version, or whose next read is refused, too large, unstable or truncated, or any transport error, shows `unknown` for its statuses until republished; observed ages are shown; a Goal's header from page 1 is used for the chain. **Gap cases:** (a) a Goals chain's page 1 (partial) carries the Goal with a new version, then the chain stops before `next = None` (restart, truncation, sweep budget, transport error): the Tasks scope is `unknown` from the moment page 1 is received and stays `unknown` through the stop and later turns; (b) after a successful read, `discover` returns `Absent`, then `Invalid` (a malformed `Hello`), then times out at `COCKPIT_DISCOVER_TIMEOUT`, each in a fresh run: every scope is `unknown` until republished; (c) after (a), adopting the old Goal row or an older chain's Tasks header does not clear the invalidation; only a chain started after it clears it | Mutations: keep showing the old status after invalidation; take the header of the last page without comparing; invalidate only when the Goals scope is published; clear the invalidation on adopting a Goal row; leave scopes valid on `Absent` or `Invalid` |
 | T-HOST | Only `Host: 127.0.0.1:<port>`; `localhost:<port>`, missing, `127.0.0.1.evil`, other port, IPv6 → 421 with the fixed body | Mutation: accept `localhost` |
 | T-ORIGIN | `/api/*` needs POST, exact Origin, JSON, `X-Rrx-Build`; missing/`null`/other origin, GET, form type, `Sec-Fetch-Site: cross-site` refused; WS wrong Origin or subprotocol refused | Mutation: skip the Origin check |
 | T-AUTH | Launch codes single-use and expiring; 32 concurrent exchanges of one code → exactly one success, and its session has the code's input eligibility; token from a previous process refused; WS without auth in time closed; token in the query ignored | Mutation: mark the code used after creating the session in a second lock section |
@@ -1225,9 +1460,9 @@ fail. Results go to the PR as a table. Fixtures are sized from §15 names.
 | T-RENDER | The embedded assets contain no `innerHTML`, `outerHTML`, `insertAdjacentHTML`, `document.write` or `eval`; titles, paths and names with HTML, ANSI and C0/C1 characters are printed by the CLI escaped | Mutation: render a title with `innerHTML` |
 | T-SEP | View-only session: `grant_request` and input refused; eligible session without grant: input refused; no HTTP route reaches a binding write or an admission | — |
 | T-NOAUTO | Discovery, view, reconnect, admission, bind and unbind never create a grant | — |
-| T-COMMIT | Revoke before commit → refused, spawner count 0; with the fake spawner paused after commit and before spawn, `revoke` and `revoke --all` on two targets do not report completion until each paused delivery has an outcome, and the completion lists each `{delivery_id, outcome}` (including `unknown`); after completion, no spawn of an affected grant starts; expiry at the boundary uses the monotonic clock; non-increasing `delivery_id` refused; second frame in flight → `busy` | Mutations: report completion before waiting; move the commit record after the spawn |
-| T-GRANT-RACE | Same connection: grant A, input with A, `grant_request` while A's delivery is in flight → `busy`; regrant B after A's outcome: every A frame after B is refused, B frames deliver; a forced `unknown` on an A delivery leaves B alive (guard on `grant_id`). Two connections on different targets: `revoke --all` concurrent with input on both: every delivery is refused with zero spawns or listed in the completion. 10,000 randomized interleavings with a fake spawner | Mutations: check `grant_id` outside the lock; per-target locks; kill the connection's current grant instead of the record's grant; allow `grant_request` during a delivery |
-| T-FRAME-REVOKE | A snapshot captured before a session revoke and offered after it is never written; a frame captured before an identity change is never written | Mutation: skip the writer's re-check |
+| T-COMMIT | Revoke before commit → refused, spawner count 0; with the fake spawner paused after commit and before spawn, `revoke` and `revoke --all` on two targets do not report completion until each paused delivery has an outcome, and the completion lists each `{connection_id, delivery_id, outcome}` (including `unknown`); after completion, no spawn of an affected grant starts; expiry at the boundary uses the monotonic clock; non-increasing `delivery_id` refused; second frame in flight → `busy`. **Handed-then-lost:** the fake tmux child reads the whole command (recorded as handed to the server) and then its pipe closes or it is killed at `TMUX_COMMAND_TIMEOUT`, on two targets during `revoke --all`: each such delivery is reported `unknown` in the completion and in the WS reply, the spawner count for it stays 1 (no re-send, before or after completion), and after completion every input frame of the revoked grants is refused with zero spawns | Mutations: report completion before waiting; move the commit record after the spawn; re-send an `unknown` delivery; report a handed-then-lost delivery as `accepted_by_tmux` |
+| T-GRANT-RACE | Same connection: grant A, input with A, `grant_request` while A's delivery is in flight → `busy`; regrant B after A's outcome: every A frame after B is refused, B frames deliver; a forced `unknown` on an A delivery leaves B alive (guard on `grant_id`). Two connections on different targets: `revoke --all` concurrent with input on both: every delivery is refused with zero spawns or listed in the completion. **Attribution:** two connections each with an in-flight `delivery_id = 1` under `revoke --all` → two completion entries with distinct `connection_id`s, each with its own outcome. **Late completion:** connection X closes with its delivery `5` held in the fake spawner; connection Y (new grant B) then commits its own delivery `5`; X's delivery completes late with `unknown`, then again (duplicate): B stays live, Y's record `5` keeps its own state and outcome, the delivery ring has one entry per record, and nothing is sent on Y for X's outcome. 10,000 randomized interleavings with a fake spawner | Mutations: check `grant_id` outside the lock; per-target locks; kill the connection's current grant instead of the record's grant; allow `grant_request` during a delivery; look a completing record up by `delivery_id`; omit `connection_id` from completion entries; let a second completion overwrite the outcome |
+| T-FRAME-REVOKE | Fake WS sink that can pause and accept part of a message. For each of a session revoke and a target identity change, at each of three points — (1) just after the writer's locked re-check, (2) just before the first write, (3) in the middle of a partial write — the invalidation aborts the write: the peer (a real WS client in `cockpit-serve`) receives no complete frame message after the boundary, the connection is closed, and the CLI completion is reported only after the writer cleared its mark. A frame whose locked re-check preceded the invalidation may arrive whole (at most one per connection) and is the only frame received. A snapshot captured before a session revoke and offered after it is never written; a frame captured before an identity change is never written | Mutations: skip the writer's re-check; do the re-check without setting the in-progress mark; report completion without waiting for the write to end; finish the partial write after the abort |
 | T-UNKNOWN | Killing the tmux child after spawn → `unknown`, grant dead, spawner count stays 1 | — |
 | T-TMUX-RESULT | Fake tmux outputs: begin+end+exit 0 → proven; begin only, begin+end with exit ≠ 0, a second begin line, refused with extra lines, timeout → `unknown`; exactly the refused line → `refused` | Mutation: accept on the begin line alone |
 | T-STALE | Token for another pane, generation or key does not resolve; a frame from a changed identity is never sent | — |
@@ -1235,13 +1470,14 @@ fail. Results go to the PR as a table. Fixtures are sized from §15 names.
 | T-TMUX-GUARD | Every input argv contains all identity and input terms; data with `$`, `;`, `#`, quotes or spaces is refused before argv | Mutation: remove any one term |
 | T-TMUX-ENV / T-GIT-ENV | Child environments contain only the fixed variables | — |
 | T-SOCK | Symlinked dir, wrong mode or owner, symlink entry, hard-linked entry, invalid name → not listed; fake server reporting another `socket_path` at admission → `excluded_foreign`, no further command | — |
-| T-ADMIT | Fake spawner: no command to any listed socket before `admit` + `y`; `admit` without `y` sends nothing; unproven client version → nothing sent; unproven server version → exactly one command (first contact), no admission; after admission, a changed `(dev, ino)`, owner or link count → admission expired and zero commands; a generation guard `refused` → expired and no further command; `unadmit` and restart → zero commands; the warning text is printed before `y` | Mutations: send first contact before `y`; skip the `lstat` re-check before a command |
+| T-ADMIT | Fake spawner: no command to any listed socket before `admit` + `y`; `admit` without `y` sends nothing; unproven client version → nothing sent; unproven (client, server, digest) entry → exactly one command (first contact), no admission; after admission, a changed socket or directory `(dev, ino)`, owner, link count, directory mode or `/tmp` sticky bit → admission expired and zero commands; a generation guard `refused` → expired and no further command; restart → zero commands; the warning text, including the hook/alias meaning sentence and the swap sentence, is printed before `y`. **`unadmit` completion:** a command whose argv is built and whose `lstat` passed, paused before its locked commit, then `unadmit` → zero spawns after `unadmit` returns; a command paused after commit and before spawn → `unadmit` does not report completion until it has ended; after completion, zero spawns on that `admission_id` | Mutations: send first contact before `y`; skip the `lstat` re-check before a command; skip the directory check; check the admission outside the lock or before `lstat`; report `unadmit` completion before in-flight commands end |
+| T-PROVEN | Entry matching uses the exact (client, server) pair and the build's limits digest: a client of entry 1 with a server of entry 2 matches neither; changing any constant named in §10.3 changes the digest and no entry matches; an entry with `restricted_input` refuses a frame with a byte outside `TMUX_RESTRICTED_INPUT_BYTES` before commit with zero spawns and accepts a frame of only set bytes; every entry in the shipped list has a record in `doc/verification/` naming the same pair and digest (the test reads the record index) | Mutations: match client and server versions independently; leave a constant out of the digest |
 | T-SANITIZE | OSC 8/52/0/2, DA/DSR/CPR, mouse and paste-mode switches, C0 removed; SGR kept; a URL is not a link | — |
 | T-RETAIN | After a session with marker output, no file under cockpit state, rrxd state or logs contains the marker; error bodies contain no marker | — |
 | T-INFER | Inferred waits come only from the latest visible-screen observation; a matched prompt that scrolled off or was answered clears on the next observation; inference is always labelled `inferred` | Mutation: keep the last match until TTL |
 | T-ATTR | Two Projects and several worktrees: a pane in a worktree with one Task gets that Task's Goal/Phase/Issue at worktree level as `runtime`, never on the pane without a binding; a worktree with two Tasks → `ambiguous` listing both; a pipeline Task's run worktree is used; a cwd change reclassifies; same path with different root commits → `unregistered`; two matching Projects → `ambiguous`; moved worktree → binding `stale` | Mutation: take the first Task of several |
-| T-BIND-CAS | Stale Project/Goal version, foreign Goal, mismatched identity, `Absent` with a Live binding, `Record{id, version}` whose row has another `target_key` or Project, `Record` against a cleared-and-recreated binding with an equal version, `Clear` with another `expected_target_key` → typed refusal, preimage unchanged; `TerminalBindingList` work for one Project does not grow with 20,000 bindings of other Projects | Mutations: compare version without id; skip the `target_key` comparison; list without the Project index |
-| T-BIND-CONFIRM | A target, worktree, Project version or Goal version change between the printed confirmation and commit → `changed_while_confirming`, nothing sent | Mutation: skip the post-`y` re-check; leave versions out of the digest |
+| T-BIND-CAS | Stale Project/Goal version, foreign Goal, mismatched identity, `Absent` with a Live binding, `Record{id, version}` whose row has another `target_key` or Project, `Record` against a cleared-and-recreated binding with an equal version → typed refusal, preimage unchanged. `Clear` with another `expected_target_key`, another Project, a Project version or Goal version other than the current one, a `goal` that is `None` for a binding with a Goal (or the reverse) → typed refusal, the record stays Live at its version; `TerminalBindingList` work for one Project does not grow with 20,000 bindings of other Projects | Mutations: compare version without id; skip the `target_key` comparison; list without the Project index; skip the Project or Goal version check on `Clear` |
+| T-BIND-CONFIRM | For both `bind` and `unbind`: a target, worktree, Project version or Goal version change between the printed confirmation and commit → `changed_while_confirming`, nothing sent, the old record kept. `unbind` of a binding whose target is `gone` at both reads commits | Mutations: skip the post-`y` re-check; leave versions out of the digest; leave the observed target out of the `unbind` digest |
 | T-RRXD | Bindings do not change admission, occupancy or Task scheduling | — |
 | T-SCHEMA18 | A new Store, 17 → 18 and every older supported version → 18 give the same catalog as `validate_current_layout`'s reference; existing rows preserved; a 17 binary refuses an 18 Store; layout and writer-guard tests pass | Mutation: omit `terminal_bindings_by_project` from the reference install |
 | T-GHOSTTY-CLOSED | Two enum variants; embedded scripts contain no forbidden verb or token and no application name, bundle id or path; the application object is built only from the pid argument; invalid id never reaches argv; the focus script checks the exact id count itself | Mutation: add a verb, a variant, or `Application("Ghostty")` |
@@ -1290,8 +1526,8 @@ The entry MUST:
 | `rrxd-endpoint` | Endpoint and protocol tests that bind Unix sockets (T-A-PROTO) | #119 |
 | `cockpit-tmux-qualify` | B1, B2, P-T1, P-T2, P-T5, P-T6, P-T13 on an isolated tmux server (`-S <temp>/s -f /dev/null`) | #118 |
 | `cockpit-ghostty-qualify` | B3, P-G1–P-G7; needs the operator's GUI session and the operator's own Automation consent action | #118 |
-| `cockpit-tmux-adapter` | P-T4, P-T7, P-T8, P-T9, P-T14 through the product adapter on an isolated server | #120 |
-| `cockpit-serve` | Listener tests that bind `127.0.0.1` (T-HOST, T-ORIGIN, T-AUTH, T-LIMITS over a real socket, T-BIND-NET) | #121 |
+| `cockpit-tmux-adapter` | P-T4, P-T7 (and its restricted-set condition), P-T8, P-T9, P-T14 through the product adapter on an isolated server. Each record names the limits digest of the build it ran (§10.3); after a Q6 lowering, B2 and P-T9 are re-run at the commit with the lowered constant (`cockpit-tmux-qualify` for B2) and recorded with that digest | #120 |
+| `cockpit-serve` | Listener tests that bind `127.0.0.1` (T-HOST, T-ORIGIN, T-AUTH, T-LIMITS over a real socket, T-FRAME-REVOKE with a real WS client, T-BIND-NET) | #121 |
 | `cockpit-accept` | Product-path fixtures for #123: one tmux server `-L rrx-accept-<random> -f /dev/null` in the default per-UID directory, two temp repos registered as Projects in a temp rrxd state, cockpit serve; the operator admits the fixture server with `rrx cockpit admit`; other sockets in the directory are listed `not_admitted` and receive no command (I10, T-ADMIT); prints the canonical URL and stays up until interrupted or a fixed timeout | #123 |
 
 Fixture panes record received bytes byte-exactly (raw terminal mode, a
@@ -1308,24 +1544,24 @@ binary SHA-256, rrx source commit, harness hash and synthetic fixtures only.
 | B1 (measurement) | What can first contact or a guarded template trigger through hooks or `command-alias` on a server that has them? Isolated server with `command-alias` shadowing each template's command names to a marker-writing command, and `set-hook -g` and session/window/pane-scope hooks on every `after-*`, `command-error` and client hook. **Positive control first:** a non-product command known to trigger each trap writes its marker. Then run every product argv from `src/cockpit/tmux/template.rs` once, and repeat with a concurrent mutator toggling aliases and hooks during a loop of guarded commands | The run is valid when every positive control writes its marker. The per-argv marker counts are recorded either way | A missing positive marker → run invalid (fix the harness, rerun; never recorded as a result). Markers from product argv are recorded and cited by the `admit` warning; they do not stop any path (Q7) |
 | B2 | Two fixture panes; cohorts with a concurrent mutator each: `respawn-pane`, `kill-pane`, `kill-server` + new server at the same path, `synchronize-panes` toggle (window, pane), copy-mode enter, `select-pane -d`. Each cohort mixes deliveries whose identity matches and deliveries that must not match (10,000 deliveries per cohort, P-T5). Snapshot and tail isolation run separately: no frame or tail from a new generation or another pane under the old identity | In every cohort ≥ 1 matching delivery arrives byte-exactly at the target **and** zero bytes reach any non-matching pane or new generation; snapshot/tail isolation holds. A run that refuses everything fails | §19.1 branch B2 |
 | B3 | Ghostty via the product scripts and generation checks: quit Ghostty and run list and focus (no process started); quit and relaunch at the boundary between the generation read and the script, by an injected pause in the test build; restart with the same version; a second copy of the bundle at another path (→ `ambiguous_instances`); two windows/tabs with synthetic titles: focus each by id and confirm the frontmost id (list output + screenshot); stale id; relaunch and check id reuse; consent prompt appears only after Discover | No Ghostty process started by any script; after a restart at the boundary the result is `stale` and no terminal of the new process is focused; exact terminal frontmost every time otherwise; stale → `stale` with no focus change; ids not reused | §19.1 branch B3 |
-| B4 | Qualification route: the #118 and #120 harnesses are `#[cfg(test)]` `#[ignore]` tests that inject the measured version; they record tool binary hash, version string, rrx commit and harness hash. A version is added to `TMUX_PROVEN_VERSIONS` only in the change that records a valid B1 and passing B2, P-T1, P-T2, P-T4–P-T9, P-T13 (P-T14 decides only whether last activity is shown); to `GHOSTTY_PROVEN_VERSIONS` only with passing B3, P-G1–P-G7. A version with a P-T7 failure is added with the ASCII input restriction compiled in for it. Then #123 runs the product path of a build containing the version | Fixture route passes; product path passes (§18.4 and P-T10–P-T12, P-C1–P-C2, Ghostty no-launch and exact focus, two-Project delivery, reconnect, unauthorized/stale refusal); a release build contains no override (a unique marker string of the test-only override is absent from the release binary) | The version is not added, or is removed by the change that records the #123 failure; nothing is enabled by the fixture route alone |
+| B4 | Qualification route: the #118 and #120 harnesses are `#[cfg(test)]` `#[ignore]` tests that inject the measured version; they record tool binary hash, the client (`tmux -V`) and server (`#{version}`) version strings actually used, the limits digest of the build (§10.3), rrx commit and harness hash. An entry `{client, server, restricted_input, limits_digest}` is added to `TMUX_PROVEN_VERSIONS` only in the change that records, **for that exact client/server pair and that digest**, a valid B1 and passing B2, P-T1, P-T2, P-T4–P-T9, P-T13 (P-T14 decides only whether last activity is shown). If P-T9 lowered a constant, the digest is that of the final constants, and B2 and P-T9 records with the old digest do not count. To `GHOSTTY_PROVEN_VERSIONS` only with passing B3, P-G1–P-G7. An entry with a P-T7 failure is added with `restricted_input = true` only if the P-T7 restricted-set condition passed. Then #123 runs the product path of a build containing the entry | Fixture route passes; product path passes (§18.4 and P-T10–P-T12, P-C1–P-C2, Ghostty no-launch and exact focus, two-Project delivery, reconnect, unauthorized/stale refusal); a release build contains no override (a unique marker string of the test-only override is absent from the release binary) | The version is not added, or is removed by the change that records the #123 failure; nothing is enabled by the fixture route alone |
 | P-T1 | `tmux -N` with each template against an absent socket starts no server and fails typed | — | §19.1 P-T1 |
 | P-T2 | `synchronize-panes` on at window level / pane level / both / via `pane_synchronized`: the guard refuses and no sibling receives a byte; off: only the target receives | — | Input disabled (§19.1 B2) |
 | P-T3 | Withdrawn: the hook-eligibility gate was removed (Q7); B1 records hook and alias effects | — | — |
 | P-T4 | `#{socket_path}` reports the bind path, including via hard link or symlink; a new server started at the same path changes the socket's `(dev, ino)` | — | Listing limited to link count 1; if `(dev, ino)` can stay equal, the generation guard is the only detection and the §17 inode-reuse residual applies to every restart: §19.1 P-T4 |
 | P-T5 | = B2 stress | — | Input disabled |
 | P-T6 | Pane ids not reused within a server lifetime (create/kill 10,000 panes) | — | §19.1 P-T6 |
-| P-T7 | `send-keys -H` delivers bytes 0x00–0xFF exactly | — | ASCII-only input for that version (§9.5); P-T11 and §18.4 step 3 run with the restriction |
+| P-T7 | `send-keys -H` delivers bytes 0x00–0xFF exactly | — | Restricted-set condition, through the product input path on the fixture server (in #120 the adapter input entry `src/cockpit/tmux/input.rs` that the Authority calls, including the byte-set check; in #123 the browser input message → commit → guarded `send-keys`): every byte of `TMUX_RESTRICTED_INPUT_BYTES` delivered exactly (recorder), and every byte outside it refused with `input_bytes_unsupported` and zero spawns. If it passes: `restricted_input = true` for that entry (§9.5); P-T11 and §18.4 steps 4, 6 and 7 run with the restriction. If it fails: input disabled for that entry (§19.1) |
 | P-T8 | Snapshot frames (`-M`, `display-message -t`) reproduce what a Ghostty client of the same server shows: normal, alternate screen, copy mode, and after resizing a non-active pane; the size belongs to the captured pane; pane text cannot forge the begin, end or refused line | — | View `approximate` (RC4 not met while approximate) |
-| P-T9 | A `COCKPIT_INPUT_FRAME_BYTES` frame fits the client message limit | — | Lower the constant (Q6 exception), re-run P-T9 and B2 |
+| P-T9 | A `COCKPIT_INPUT_FRAME_BYTES` frame fits the client message limit | — | Lower the constant (Q6 exception); the limits digest changes; re-run P-T9 and B2 at that commit and record them with the new digest; only those records count for the entry (B4) |
 | P-T10 | Observation at the §15 intervals does not change `session_attached`, client lists, window size, or trigger `destroy-unattached`; a Ghostty tmux client keeps working with unchanged size | — | Not accepted |
 | P-T11 | Two Projects (two temp repos, one pane each on one admitted server): input granted to A reaches only A byte-exactly; B stays empty; grouping correct | — | Not accepted |
 | P-T12 | Close tab, kill Chrome, kill cockpit, reconnect: panes keep `pane_pid`; no byte replayed; a new grant (and after a cockpit restart, a new admission) is required | — | Not accepted |
-| P-T13 | Partial failure inside TRUE: the target pane is killed, or the client is killed, between the begin line and the operation (by a concurrent mutator, 1,000 runs each), and a deliberately failing later command: the result is never `proven`; input is `unknown`; no byte is re-sent | — | Input disabled (§19.1 B2) |
+| P-T13 | Partial failure inside TRUE: the target pane is killed, or the client is killed, between the begin line and the operation (by a concurrent mutator, 1,000 runs each), and a deliberately failing later command: the result is never `proven`; input is `unknown`; no byte is re-sent. **Handed-then-lost with revocation**, two fixture panes, 1,000 runs: the client is killed or its pipe closed after the server has received the `send-keys` command, while `revoke --all` runs on grants for both panes; the recorder timestamps each byte's arrival and the harness records the completion time. Pass: each such delivery is reported `unknown` (never `accepted_by_tmux` without the end line); no delivery is re-sent; every byte that arrives after completion belongs to a delivery listed `unknown` in that completion and arrives at most once; no byte of a delivery committed after the revocation's locked step arrives | — | Input disabled (§19.1 B2) |
 | P-T14 | `#{pane_last_output_time}` is a decimal time that advances when the pane prints | — | Last activity `unavailable` for that version |
 | P-G1–P-G4 | Pinned Ghostty exposes list and an exact focus verb by stable id through a pid-addressed application object; ids not reused after relaunch; denied/not-determined consent detectable without prompting outside Discover; focus brings exactly the chosen terminal forward | — | §19.1 B3 |
 | P-G5 | Measure the quit/relaunch window between the generation read and the script within B3 | — | Any observed launch or focus of a new process fails B3 |
-| P-G6 | A pid-addressed script against an exited Ghostty process fails `process_gone` and starts no process (process list before and after, 1,000 runs) | — | §19.1 B3 |
+| P-G6 | Through the product `focus.js` and argv (`/usr/bin/osascript -l JavaScript <script-file> <pid> <id>`), each case with the frontmost application, its frontmost terminal id (list output) and a screenshot recorded before and after, and the process list before and after: (1) **positive control first** — a live qualified Ghostty with two synthetic terminals: focusing each by id makes exactly that terminal frontmost (1,000 alternating runs); a run where this fails makes the whole condition invalid; (2) exited pid → `process_gone`, no process started, frontmost unchanged (1,000 runs); (3) the pid taken over by a non-Ghostty fixture process (the harness cycles pids until the old pid is reused; the product script is run on it through the test-only pause between the generation read and the script) → no application activated, no focus change, result `stale`; (4) the pid taken over by a new Ghostty generation (relaunch placed at the old pid by the same pid cycling) with terminals whose ids differ from the old one → no focus change in the new process, result `stale`. A post-run `stale` alone does not pass any case; the before/after observations must show no focus or activation | All four cases produced and observed as stated | Any case not produced by the harness (recorded as "not produced"), or observed otherwise → P-G6 not passed: §19.1 B3 |
 | P-G7 | The working directory that `list.js` reports follows a `cd` in the terminal's shell, and the cockpit reclassifies the terminal on the next Discover | — | Ghostty grouping only through bindings; RC1 (Ghostty grouping) not met: §19.1 B3 |
 | P-C1 | Chrome sends `Origin` on same-origin POST and WS to `127.0.0.1`; the fragment never appears in requests or logs; `sessionStorage` is port-scoped; a synthetic code opened through `/usr/bin/open` is exchanged once and a second exchange fails | — | Not accepted |
 | P-C2 | A page on another local port cannot `fetch`/WS the cockpit | — | Not accepted |
@@ -1345,13 +1581,18 @@ Synthetic markers and the `cockpit-accept` fixtures only, screenshots for each:
 3. View pane A: frames update; typing does nothing; input control disabled.
 4. `rrx cockpit open --allow-input`, grant, type a marker: it appears in A (and
    in a Ghostty `tmux attach` client of that fixture server), not in B.
-5. Revoke: input disabled immediately; after the revoke reports completion the
-   next key does not arrive.
+5. Revoke: input disabled immediately; the completion lists the deliveries
+   that were in flight, `accepted_by_tmux` as "arrived" and `unknown` as "may
+   still arrive"; no key typed after the revoke click arrives; a delivery
+   listed `unknown` arrives at most once or not at all, and nothing else
+   arrives. The view of a revoked session is cleared and shows no frame after
+   `revoked`.
 6. Regrant on the same tab, then send a frame carrying the old grant id (DevTools):
    refused; the new grant's input arrives.
 7. Two tabs on A and B with grants; `rrx cockpit revoke --all` while typing in
-   both: the completion lists the deliveries in flight; no key arrives after
-   completion in either pane.
+   both: the completion lists the deliveries in flight with their connection;
+   in either pane, after completion, only bytes of deliveries listed `unknown`
+   may arrive (at most once); no key typed after the click arrives.
 8. Toggle `synchronize-panes` on from Ghostty: the next input is refused with
    `target_stale`; B receives nothing.
 9. Kill and respawn pane A: the view shows `target_stale` and clears; no byte
@@ -1396,7 +1637,9 @@ Branches when a condition is not met (no condition has been run yet):
 | P-T1: `-N` started a server | All tmux I/O for that version | Whether another tmux version should be qualified |
 | P-T4: a new server at the same path can keep `(dev, ino)` | Nothing stops; the inode-reuse residual (§17) is recorded as applying to every restart and shown in the `admit` warning | Whether that residual is acceptable for release |
 | P-T6: pane id reused | Input path | Whether to redesign pane identity |
-| B3 / P-G1–P-G7: launch observed, focus of a new process, wrong focus, id reuse, no exact verb, no pid-addressed object, cwd not followed, or prompt outside Discover | Ghostty part of #120 and #121 for that version. RC1 (Ghostty) and RC4 (Ghostty focus) not met | Whether another Ghostty version or a different focus mechanism should be designed |
+| B3 / P-G1–P-G7: launch observed, focus of a new process, wrong focus, id reuse, no exact verb, no pid-addressed object, cwd not followed, prompt outside Discover, a P-G6 positive control that did not focus the chosen terminal, or a P-G6 case not produced or showing a focus or activation | Ghostty part of #120 and #121 for that version. RC1 (Ghostty) and RC4 (Ghostty focus) not met | Whether another Ghostty version or a different focus mechanism should be designed |
+| P-T7 failed and its restricted-set condition failed | Input path for that entry | Whether to qualify another tmux version |
+| A required record (B2, P-T9, …) carries a limits digest other than the entry's | The entry is not added | — (re-run at the final constants) |
 
 The operator's answer is recorded in the Issue before any stopped work resumes.
 A stopped path stays compiled-out of eligibility (empty proven list), never
@@ -1418,7 +1661,7 @@ through #121–#123 for the view part only; the release is not accepted (RC4, RC
 | --- | --- |
 | Prerequisites | #118 merged with its recorded results. Only passing parts are made eligible; failing parts follow §19.1 |
 | Files | `src/cockpit/tmux/{spawn,listing,admission,identity,guard,observe,snapshot,input}.rs`, `src/cockpit/sanitize.rs`, `src/cockpit/ghostty/{adapter,plist}.rs`, `src/cockpit/limits.rs` (proven versions), `scripts/test-outside.sh` (`cockpit-tmux-adapter`), `doc/verification/issue-120.md` |
-| Tests | T-TMUX-ENV, T-SOCK, T-ADMIT, T-UNKNOWN, T-STALE, T-SANITIZE, T-INFER, T-GHOSTTY-CLOSED and T-GHOSTTY-GEN (adapter level), each with a fake spawner and its mutation |
+| Tests | T-TMUX-ENV, T-SOCK, T-ADMIT, T-PROVEN, T-UNKNOWN, T-STALE, T-SANITIZE, T-INFER, T-GHOSTTY-CLOSED and T-GHOSTTY-GEN (adapter level), each with a fake spawner and its mutation |
 | Real-machine | P-T4, P-T7, P-T8, P-T9, P-T14 via `cockpit-tmux-adapter`; then the B4 change adding the qualified versions. That change enables the versions for #123 on the product path; the release is not accepted until #123 passes, and a #123 failure removes the version |
 
 ### 19.4 #121 Loopback server and UI
@@ -1452,7 +1695,33 @@ through #121–#123 for the view part only; the release is not accepted (RC4, RC
 
 ## 20. Finding dispositions
 
-### 20.1 Round 4 (Sol/high) and the operator decisions of 2026-11-27
+### 20.1 Round 5 (Sol/high)
+
+"Exists?" was checked against the design and code at
+`40dfaea74a93f37be07159bcf3078f0bd7c8d033` by reading only; no SQLite, tmux,
+Ghostty or Chrome was run for this round. The reviewer's SQLite opcode
+observation (Medium 4) and tmux manual reading (High 2) are cited as the
+reviewer's. Round 5 is the last review round; the design is frozen after these
+closures, and the items marked "follow-up Issue" are not closed here.
+
+| # | Finding | Exists? (evidence) | Closure | Test |
+| --- | --- | --- | --- | --- |
+| 1 High | `admit`'s checked socket and the connected server can differ; `unadmit` does not stop prepared sends | Yes (design): `lstat` and `tmux -S` connect are separate operations; the first query is unguarded; the previous §17 named only inode reuse; the previous §10.2 had no commit point for admissions | The directory check (root-owned sticky `/tmp`, UID-owned 0700 `tmux-<uid>`, recorded `(dev, ino)`) before first contact and every command, so only same-UID or root can swap; the swap window at first contact and later commands is a stated Q8 residual (§10.2, §17); the `admit` warning states that hooks and aliases can change the meaning of guards, operations and replies; admissions live in the Authority, each command commits under the lock just before spawn, and `unadmit` completes only after in-flight commands end (§10.2) | T-ADMIT (directory changes, `unadmit` with prepared and committed commands, warning text) |
+| 2 High | Revocation completion cannot prove tmux finished an `unknown` send | Yes (design): the previous contract said no command carrying the input "is running or can start" after completion; a killed client does not withdraw a command tmux already queued | Completion guarantees only "no new send starts" and "every started send has an outcome"; `unknown` may still be executed by tmux, at most once; same wording in AC10, §9.5, §17, §18.4 steps 5 and 7 and the UI ("may still arrive") | T-COMMIT (handed-then-lost on two targets during `revoke --all`), P-T13 (handed-then-lost with arrival times vs completion) |
+| 3 Medium | Ghostty focus generation is not fixed by the pid; post-run `stale` cannot undo a focus | Yes (design): `focus.js` receives only the pid; the previous P-G6 covered only exited pids | P-G6 rewritten: positive control with the product script, exited pid, pid taken over by a non-Ghostty process, pid taken over by a new Ghostty generation; observation of focus/activation before and after; a post-run `stale` alone passes nothing; not produced or not observed → §19.1 B3 (§12.3, §18.3) | P-G6, B3 |
+| 4 Medium | SQLite reads the body (and `root`) before the budget decision | Yes (design): the previous §5.4–§5.6 used `length(CAST(c AS BLOB))` and selected `root` in the Projects scan; rusqlite 0.37 `bundled` (`Cargo.toml:17`), `libsqlite3-sys` 0.35.0 (`Cargo.lock:434–435`) | Sizes only by `octet_length(c)`, text only by `CASE WHEN octet_length(c) <= cap THEN c END`; `root` fetched with the body for admitted rows only; Task key sizes checked before the key sort; long keys on a seek path stated as a same-UID residual; `sqlite_version()` ≥ 3.43.0 asserted (§5.3–§5.6, §5.9, §17). T-A-PURE-SRC becomes an allowlist of reachable items with alias resolution | T-A-WORK (64 × cap body, `root`, worktree, branch, keys; mutations `length(CAST …)`, `root` in scan, sort before size check), T-A-PURE-SRC (mutation `reconcile_one as settle` via a helper) |
+| 5 Medium | Empty key skipped on the first page; lookahead rule contradicts the decode plan | Yes: primary keys are plain `TEXT` (`src/state/schema.sql:2`, `:8`, `:15`), so `''` can be stored, and the previous first-page bound `id > ''` excluded it; the previous steps 6 and 9 conflicted | First page has no key condition, continuation pages `id > after`; candidates are raw rows 1..=`maximum`, the lookahead is raw row `maximum + 1` whether valid or not; invalid rows (incl. `''`) counted once on the consuming page (§5.2–§5.6) | T-A-PAGE (`maximum = 1` with `''`, bad version, valid rows; mutations `id > ''` and lookahead after valid rows) |
+| 6 Medium | `Paused` Goal with a `running` run shown `active`; Phase from `kind` only and only for `running` | Yes: the lifecycle allows `Pause` on a non-terminal Goal (`src/state/runtime/goals.rs:503–506`); the scheduler selects steps only for `RUNNING` Goals (`src/state/execution/pipeline/schedule.rs:187`); the existing status reader returns step kind and state (`src/state/execution/pipeline/status.rs:115–122`) | `running` is `active` only under an accepted Analyzing/Running Goal, else `unknown`; the step probe runs for every scope-equal run and returns `{kind, state}`; the UI shows "executing" only from `state` (§5.2, §5.6, §5.7) | T-A-PIPE (Pause through the lifecycle, held step, retried attempt), T-A-STATE |
+| 7 Medium | An observed parent change leaves old waits valid until publication; discover failures not invalidating | Yes (design): the previous §6.4 invalidated on a *published* Goal row; `Absent` / `Invalid` had no invalidation | Invalidation at reception on any page, published or partial; discover `Absent`, `Invalid`, malformed `Hello` and timeout invalidate all scopes; only a chain started after the invalidation clears it (§6.1, §6.4) | T-FRESH (gap cases a–c) |
+| 8 Medium | Retention near the snapshot cap; selected Project progress | Yes (design) | **Follow-up Issue** (§17) | — |
+| 9 Medium | Frame re-check and write start can be separated | Yes (design): the previous text re-checked and wrote without a mark and allowed "one write already started" without defining the boundary | One frame boundary: the writer's locked re-check that sets a write-in-progress mark; invalidations abort marked writes, incomplete WS messages are never delivered, completion waits for the mark to clear; AC11 and the completion rule use this boundary (§9.5) | T-FRAME-REVOKE (three points × revoke and identity change, real WS client in `cockpit-serve`), §18.4 step 5 |
+| 10 Medium | Qualification records not tied to final constants and version pairs; fallback not tested; step number | Yes (design): entries were version strings; B4 did not tie the re-run B2 to the lowered constant; P-T7 fallback had no condition; P-T7 named §18.4 step 3, which is view-only | Entries are `{client, server, restricted_input, limits_digest}`; records name the pair and digest; P-T9 lowering re-runs B2 and P-T9 at the new digest; the restricted-set condition checks every allowed byte and refuses every other through the product input path; P-T7 names steps 4, 6 and 7 (§9.5, §10.3, §15, §18.2–§18.3, §19.1) | T-PROVEN, P-T7, P-T9, B4 |
+| 11 Medium | `Clear` does not fix the confirmed Project/Goal versions, target and worktree | Yes (design): the previous `TerminalBindingClear` carried only `id`, version and `expected_target_key` | `unbind` uses the same confirmation and post-`y` re-read as `bind`; `TerminalBindingClear` carries the Project and Goal versions; refusal keeps the record Live (§7.2 steps 7–8; AC14) | T-BIND-CAS, T-BIND-CONFIRM |
+| L1 Low | `unknown` reasons too coarse | Yes | **Follow-up Issue** (§17) | — |
+| L2 Low | Completion entries not attributable across connections; late completion | Yes (design): entries were `{delivery_id, outcome}`; `delivery_id` is per connection | Entries carry `connection_id`; a completing record is the record object, first outcome wins; late or duplicate completions affect nothing else (§9.5) | T-GRANT-RACE (attribution, late and duplicate completion) |
+| L3 Low | Bounds on retained frame ids and Discover JXA children | Yes (design) | **Follow-up Issue** (§17) | — |
+
+### 20.2 Round 4 (Sol/high) and the operator decisions of 2026-11-27
 
 "Exists?" was checked against the code at `063e38dee59e506d54fb925e304217e786b0b20f`
 and the local tmux 3.8 manual by reading only; no SQLite, tmux, Ghostty or Chrome
@@ -1486,11 +1755,11 @@ Superseded round-3 closures: the freshness TTL (A3, A5) is replaced by §6.4; th
 system-wait class and the `task_facts` reuse (A3, A7) are removed by Q9; the
 hook-eligibility check (B Medium) is replaced by admission (Q7).
 
-### 20.2 Round 3 (Sol/high)
+### 20.3 Round 3 (Sol/high)
 
 | # | Finding | Exists in code? | Closure | Test |
 | --- | --- | --- | --- | --- |
-| A1 Medium | Cursor advanced past a `pack` cut skips Projects | Yes: `pack` returns a prefix (`src/state/runtime/read.rs:46–65`); the previous draft advanced to the last scanned id | Cursor = last final row; lookahead never consumed; zero-row pages advance only past final rows (§5.3 steps 8–9) | T-A-PAGE |
+| A1 Medium | Cursor advanced past a `pack` cut skips Projects | Yes: `pack` returns a prefix (`src/state/runtime/read.rs:46–65`); the previous draft advanced to the last scanned id | Cursor = last final row; lookahead never consumed; zero-row pages advance only past final rows (now §5.3 steps 9–10) | T-A-PAGE |
 | A2 Medium | Per-poll SQL work unbounded | Yes: unbounded `count(*)` per Goal (`read.rs:596–600`); first Goal exempt from the Task budget (`read.rs:601`); correlated count in `PROJECT_GOALS_PAGE_SQL` (`read.rs:692`); `scoped_tasks` counts and sums before refusing (`goals.rs:318–323`); reads are synchronous under the Store lock (`src/runtime/control.rs:755–765`) | The cockpit no longer calls `AttentionQueue`, `ProjectGoals`, `GoalTasks`; own readers with the inventory `LIMIT` inside the aggregate and per-request bounds (§5.6, §5.9) | T-A-WORK |
 | A3 Medium | Item cursor or stale observation can show "no wait" | Yes: `Item` is a position inside a Goal (`read.rs:579–623`); waits depend on Goal state and readiness/quota rows (`waiting.rs:10–16`, `:35–60`) | Status per Task row in the same transaction; no queue cursor (§5.7); freshness now §6.4 | T-A-STATE, T-FRESH |
 | A4 Medium | Pipeline `held` and Tasks under terminal Goals lost | Yes: `held` → `WaitingHuman` with stored state unchanged (`src/state/execution/pipeline/tests/b9.rs:150–192`, `status.rs:211–214`); queue keeps terminal-Goal Tasks (`read.rs:851–853`) | Per-Task run state; Goal run; every Goal's Tasks read (§5.6–§5.7, §6.2) | T-A-PIPE |
@@ -1502,7 +1771,7 @@ hook-eligibility check (B Medium) is replaced by admission (Q7).
 | B Medium | First contact and qualification must be tied to the test path | Yes (design gap) | Positive controls in B1; product template module in the harness; B4 two stages; first contact now behind admission (§10.2) | B1, B4, T-ADMIT |
 | B Low | Referenced design files absent from review material | Yes | This tracked design is the single source | — |
 
-### 20.3 Rounds 1–2 (still closed)
+### 20.4 Rounds 1–2 (still closed)
 
 | Topic | Section |
 | --- | --- |
