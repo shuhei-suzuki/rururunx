@@ -45,7 +45,7 @@ pub struct CockpitTaskCursor {
 #[serde(tag = "is", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Shown<T> {
     Value { value: T },
-    Absent,
+    Absent {}, // Serde ignores extra fields on internally tagged unit variants.
     Withheld { reason: Withheld },
 }
 

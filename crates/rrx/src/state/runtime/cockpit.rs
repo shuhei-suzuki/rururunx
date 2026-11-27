@@ -296,7 +296,7 @@ fn branch(branch: String) -> Shown<String> {
 }
 
 fn optional<T, U>(stored: Option<T>, project: impl FnOnce(T) -> Shown<U>) -> Shown<U> {
-    stored.map_or(Shown::Absent, project)
+    stored.map_or(Shown::Absent {}, project)
 }
 
 fn repository(stored: &str) -> Shown<CockpitRepositoryIdentity> {
@@ -323,7 +323,7 @@ fn repository(stored: &str) -> Shown<CockpitRepositoryIdentity> {
             base_root_commits,
         }),
         Shown::Withheld { reason } => withheld(reason),
-        Shown::Absent => withheld(Withheld::Invalid),
+        Shown::Absent {} => withheld(Withheld::Invalid),
     }
 }
 
@@ -857,7 +857,7 @@ fn bounded_column<T>(
     project: impl FnOnce(String) -> Shown<T>,
 ) -> rusqlite::Result<Shown<T>> {
     Ok(match row.get::<_, Option<usize>>(column + 1)? {
-        None => Shown::Absent,
+        None => Shown::Absent {},
         Some(size) if size > cap => withheld(Withheld::TooLarge),
         Some(_) => text(row, column).map_or_else(|| withheld(Withheld::Invalid), project),
     })
@@ -930,7 +930,7 @@ fn pipeline_phase(tx: &Transaction<'_>, run: &str) -> Result<Shown<CockpitPhase>
         )
         .optional()?;
     let Some((kind, state)) = step else {
-        return Ok(Shown::Absent);
+        return Ok(Shown::Absent {});
     };
     let phase = kind.zip(state).and_then(|(kind, state)| {
         Some(CockpitPhase::PipelineStep {
@@ -1901,7 +1901,7 @@ mod tests {
         }
     }
 
-    fn model_pipeline(db: &Connection, goal: &Goal) {
+    fn model_pipeline(db: &Connection, goal: &Goal, epoch: u64) {
         let digest = format!("{:064x}", goal.project_id.0.as_u128());
         db.execute(
             "INSERT OR IGNORE INTO verification_profiles VALUES(?1,?2,'{}')",
@@ -1914,13 +1914,13 @@ mod tests {
                 goal.id.to_string(),
                 goal.project_id.to_string(),
                 digest,
-                EPOCH
+                epoch
             ],
         )
         .unwrap();
     }
 
-    fn model_run(db: &Connection, g: &Goal, task: &str, worktree: &str, branch: &str) {
+    fn model_run(db: &Connection, g: &Goal, epoch: u64, task: &str, worktree: &str, branch: &str) {
         let run = format!("fixture-run-{task}");
         db.execute(
             "INSERT INTO pipeline_runs VALUES(?1,'task',?2,?3,?4,?5,1,'running',0,?6,?6,?7,?8,
@@ -1930,7 +1930,7 @@ mod tests {
                 task,
                 g.id.to_string(),
                 g.project_id.to_string(),
-                EPOCH,
+                epoch,
                 "a".repeat(40),
                 worktree,
                 branch,
@@ -1945,6 +1945,22 @@ mod tests {
         steps: usize,
         bodies: usize,
         bytes: usize,
+    }
+
+    /// VM steps may differ by a small constant when distinct keys sit at
+    /// different B-tree positions; content reads must not differ at all.
+    const STEP_SLACK: usize = 8;
+
+    fn assert_same_work(actual: &Work, baseline: &Work) {
+        assert_eq!(
+            (actual.bodies, actual.bytes),
+            (baseline.bodies, baseline.bytes),
+            "content reads changed with value size"
+        );
+        assert!(
+            actual.steps.abs_diff(baseline.steps) <= STEP_SLACK,
+            "VM steps grew with value size: {actual:?} vs {baseline:?}"
+        );
     }
 
     fn measure(db: &Connection, read: impl FnOnce() -> ReadAnswer) -> (ReadAnswer, Work) {
@@ -1981,7 +1997,8 @@ mod tests {
     fn t_a_work_scoped_index_progress_and_decode_counts() {
         use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 
-        let store = Store::memory().unwrap();
+        let mut store = Store::memory().unwrap();
+        let (_, epoch) = store.begin_execution_epoch().unwrap();
         let db = &store.connection;
         let g = seed(db);
         let other = project(20);
@@ -1990,7 +2007,7 @@ mod tests {
         insert_goal(db, &foreign);
         let foreign_task = task(&foreign, 20);
         insert_task(db, &foreign_task);
-        model_pipeline(db, &g);
+        model_pipeline(db, &g, epoch);
         let scope = Scope::Tasks(g.project_id, g.id);
         let goals_scope = Scope::Goals(g.project_id);
         let task_key = ordered_key(10);
@@ -1998,6 +2015,7 @@ mod tests {
         model_run(
             db,
             &g,
+            epoch,
             "missing-task",
             "/fixture-missing",
             "fixture-missing",
@@ -2005,6 +2023,7 @@ mod tests {
         model_run(
             db,
             &g,
+            epoch,
             &foreign_task.id.to_string(),
             "/fixture-foreign",
             "fixture-foreign",
@@ -2047,7 +2066,7 @@ mod tests {
                     printf('/foreign-worktree-%08d',x),printf('foreign-branch-%08d',x),
                     json_object('id',printf('run-%08d',x),'version',1,'state','running','epoch',?4)
              FROM n",
-            params![other.id.to_string(), foreign.id.to_string(), NOISE_ROWS, EPOCH, "a".repeat(40)],
+            params![other.id.to_string(), foreign.id.to_string(), NOISE_ROWS, epoch, "a".repeat(40)],
         ).unwrap();
         tx.execute(
             "INSERT INTO records VALUES('workflow-fixture','workflow',?1,?2,?3,1,?4),
@@ -2151,7 +2170,8 @@ mod tests {
             (true, true, true),
             (true, false, false),
         ] {
-            let store = Store::memory().unwrap();
+            let mut store = Store::memory().unwrap();
+            let (_, epoch) = store.begin_execution_epoch().unwrap();
             let db = &store.connection;
             let g = seed(db);
             let other_project = if foreign_project {
@@ -2166,11 +2186,12 @@ mod tests {
                 insert_goal(db, &other);
             }
             if pipeline {
-                model_pipeline(db, &g);
+                model_pipeline(db, &g, epoch);
             }
             model_run(
                 db,
                 if foreign_goal { &other } else { &g },
+                epoch,
                 &ordered_key(10),
                 "/run/path",
                 "run/path",
@@ -2190,7 +2211,7 @@ mod tests {
                     CockpitStateReason::PipelineRunMismatch
                 );
                 assert_eq!(fields.location_source, CockpitLocationSource::TaskRecord);
-                assert_eq!(fields.worktree, Shown::Absent);
+                assert_eq!(fields.worktree, Shown::Absent {});
             }
         }
     }
@@ -2331,7 +2352,8 @@ mod tests {
     #[test]
     fn t_a_work_root_run_paths_and_long_index_keys() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(&dir.path().join("path-test.db")).unwrap();
+        let mut store = Store::open(&dir.path().join("path-test.db")).unwrap();
+        let (_, epoch) = store.begin_execution_epoch().unwrap();
         let db = &store.connection;
         let g = seed(db);
         let root = |bytes| format!("/{}", "r".repeat(bytes));
@@ -2353,20 +2375,20 @@ mod tests {
             }
             baseline_root = Some(work);
         }
-        model_pipeline(db, &g);
+        model_pipeline(db, &g, epoch);
         let other = goal(g.project_id, 20);
         insert_goal(db, &other);
         insert_task(db, &task(&other, 20));
-        model_pipeline(db, &other);
+        model_pipeline(db, &other, epoch);
         // Measure paths independently, with the other location column small.
         let another = goal(g.project_id, 30);
         insert_goal(db, &another);
         insert_task(db, &task(&another, 30));
-        model_pipeline(db, &another);
+        model_pipeline(db, &another, epoch);
         let fourth = goal(g.project_id, 40);
         insert_goal(db, &fourth);
         insert_task(db, &task(&fourth, 40));
-        model_pipeline(db, &fourth);
+        model_pipeline(db, &fourth, epoch);
         for (small, large, path_is_large) in [(&g, &other, true), (&another, &fourth, false)] {
             let mut baseline_run = None;
             for (goal, factor) in [(small, 1), (large, LARGE_FACTOR)] {
@@ -2381,7 +2403,7 @@ mod tests {
                 } else {
                     format!("{key}{}", "b".repeat(factor * COCKPIT_BRANCH_BYTES))
                 };
-                model_run(db, goal, &key, &worktree, &branch);
+                model_run(db, goal, epoch, &key, &worktree, &branch);
                 let scope = Scope::Tasks(goal.project_id, goal.id);
                 let (answer, work) = measure(db, || read(db, scope, None, 1));
                 let Shown::Value { value: fields } = task_bodies(answer.unwrap()).remove(0) else {
@@ -2396,7 +2418,7 @@ mod tests {
                     assert_eq!(fields.branch, withheld(Withheld::TooLarge));
                 }
                 if let Some(expected) = &baseline_run {
-                    assert_eq!(&work, expected);
+                    assert_same_work(&work, expected);
                 }
                 baseline_run = Some(work);
             }
