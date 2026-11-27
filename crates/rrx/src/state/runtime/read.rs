@@ -131,7 +131,7 @@ fn stored_state<T: serde::de::DeserializeOwned>(value: Option<String>) -> Result
         .map_err(|_| anyhow::anyhow!("stored state invalid"))
 }
 /// Ends a read transaction that wrote nothing, then returns `answer`.
-fn finish(tx: Transaction<'_>, answer: ReadAnswer) -> Result<ReadAnswer> {
+pub(super) fn finish(tx: Transaction<'_>, answer: ReadAnswer) -> Result<ReadAnswer> {
     tx.commit()?;
     Ok(answer)
 }

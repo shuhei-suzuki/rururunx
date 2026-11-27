@@ -1,0 +1,13 @@
+pub const COCKPIT_PAGE_MAXIMUM: usize = 32;
+pub const COCKPIT_KEY_BYTES: usize = 64;
+pub(crate) const COCKPIT_PAGE_DECODE_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const COCKPIT_PROJECT_BODY_BYTES: usize = 64 * 1024;
+pub(crate) const COCKPIT_GOAL_BODY_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const COCKPIT_TASK_BODY_BYTES: usize = 1024 * 1024;
+pub(crate) const COCKPIT_GOAL_TASKS: usize = 4096;
+pub(crate) const COCKPIT_PATH_BYTES: usize = 4096;
+pub(crate) const COCKPIT_NAME_BYTES: usize = 256;
+pub(crate) const COCKPIT_BRANCH_BYTES: usize = 255;
+pub(crate) const COCKPIT_PHASE_BYTES: usize = 128;
+pub(crate) const COCKPIT_TITLE_BYTES: usize = crate::runtime::control::GOAL_TITLE_BYTES;
+pub(crate) const COCKPIT_ROOT_COMMITS: usize = 16;
