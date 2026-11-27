@@ -92,6 +92,23 @@ Responsibilities:
 
 The TUI must not become a proprietary replacement chat interface.
 
+### Cockpit read projection
+
+rrxd serves the control protocol over a same-UID Unix socket and binds no TCP
+listener. Protocol 15 exposes the pure, bounded, paged readers
+`CockpitProjects`, `CockpitGoals` and `CockpitTasks` to the cockpit. rrxd derives
+Goal and Task status from stored state and scope-matched pipeline runs within
+the reader's transaction.
+
+The cockpit client sweeps these scopes over one connection at a time. It reads
+one page per turn in round-robin order and alternates turns with the selected
+Project's scopes when those scopes have work. Complete cursor chains enter a
+bounded in-memory snapshot with observation times. A newer parent observation
+or a read failure can invalidate statuses before a chain completes. A parent
+refusal also clears stale child statuses and human-wait counts until a later
+successful read restores them. A change of rrxd instance or epoch clears the
+snapshot and starts the sweep at Projects.
+
 ### Project Manager
 
 Owns registered repository/workspace identity and project-scoped configuration.

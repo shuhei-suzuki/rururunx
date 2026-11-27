@@ -114,7 +114,22 @@ pub async fn receive<T: DeserializeOwned>(
     stream: &mut (impl AsyncBufRead + Unpin),
     maximum: usize,
 ) -> Result<T> {
-    let profile = limits(maximum)?;
+    receive_sized(stream, maximum, maximum)
+        .await
+        .map(|(value, _)| value)
+}
+
+/// Like receive, also reporting the frame bytes before the line delimiter.
+pub(crate) async fn receive_sized<T: DeserializeOwned>(
+    stream: &mut (impl AsyncBufRead + Unpin),
+    profile_bytes: usize,
+    maximum: usize,
+) -> Result<(T, usize)> {
+    let profile = limits(profile_bytes)?;
+    ensure!(
+        maximum <= profile.frame_bytes,
+        "control frame budget exceeds profile"
+    );
     let bytes = tokio::time::timeout(IO_TIMEOUT, async {
         let mut bytes = Vec::new();
         loop {
@@ -139,7 +154,9 @@ pub async fn receive<T: DeserializeOwned>(
     .await
     .context("control read deadline")??;
     let value = strict_json::decode(&bytes, profile)?;
-    serde_json::from_value(value).map_err(|_| anyhow::anyhow!("invalid control message shape"))
+    let message = serde_json::from_value(value)
+        .map_err(|_| anyhow::anyhow!("invalid control message shape"))?;
+    Ok((message, bytes.len()))
 }
 
 #[cfg(test)]
@@ -296,6 +313,26 @@ mod tests {
             remaining.is_empty(),
             "overflow emitted a partial control frame"
         );
+    }
+
+    // T-SWEEP mutation: ignore the response byte bound or undercount a frame.
+    #[tokio::test]
+    async fn sized_receive_enforces_and_counts_frame_bytes() {
+        let (mut writer, reader) = tokio::io::duplex(1024);
+        let raw = b"{ \"value\": \"A\" }";
+        writer.write_all(raw).await.unwrap();
+        writer.write_all(b"\n").await.unwrap();
+        let mut reader = BufReader::new(reader);
+        assert!(
+            receive_sized::<Request>(&mut reader, RESPONSE_BYTES, raw.len() - 1)
+                .await
+                .is_err()
+        );
+        let (request, bytes) = receive_sized::<Request>(&mut reader, RESPONSE_BYTES, raw.len())
+            .await
+            .unwrap();
+        assert_eq!(request.value, "A");
+        assert_eq!(bytes, raw.len());
     }
 
     #[test]
