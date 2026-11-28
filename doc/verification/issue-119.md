@@ -85,20 +85,40 @@ implementation does not close, with the reason.
   injection mixed the overflow chains of different b-trees (`dbstat.path` is
   relative to each b-tree) and let a value read first pass within its slack
   (Sol r2 Medium 2). Instead, `t_a_work_bytecode_reads_sizes_before_values`
-  runs `EXPLAIN` on every SQL text the readers prepare, taken from the same
-  constants and functions (`*_SQL`, `Scope::scan_sql`, `goal_run_sql`,
-  `task_run_sql`). For each size-checked column (bodies, the Project `root`,
-  run `worktree` and `branch`, keys outside the scope, scan keys, and every
-  column a guard must read first) each `Column` that loads the value must
-  follow a size-only `Column` (`OPFLAG_BYTELENARG` from `octet_length`, or
-  `OPFLAG_TYPEOFARG`) of each guarding column whose result feeds a conditional
-  jump over the value read; size-only columns must never load their value; and
-  only the Tasks scan, after the inventory, may sort. Negative controls in the
-  test apply `length(CAST(...))`, an unguarded SELECT, a dropped root guard and
-  a sorted inventory, and each is reported. The register tracking follows
-  functions and copies of the size forward and does not track a register
-  reused in between. The VM-step and decoded-body counters at 64 × the caps,
-  with the lookahead row, are kept.
+  runs `EXPLAIN` on every SQL text the readers run, taken from the same
+  constants and functions (every `*_SQL` constant, including
+  `PROJECT_EXISTS_SQL` and `GOAL_FLAGS_SQL`, `Scope::scan_sql`, `goal_run_sql`,
+  `task_run_sql`); the test fails if a `*_SQL` constant of the reader source is
+  not among its probes. For each column with a size cap (bodies, the Project
+  `root`, run keys, `worktree` and `branch`, keys outside the scope, scan keys,
+  and every column stored before a guarded one) it walks the bytecode's control
+  flow with that column larger than every cap: a comparison or test of its
+  `octet_length` (`OPFLAG_BYTELENARG`, followed through functions and copies)
+  takes only its over-cap branch, a test of a register known to be NULL (the
+  value of a `CASE` whose guard failed) takes SQLite's NULL branch, and every
+  other test takes both. No `Column` that loads content (no
+  `OPFLAG_BYTELENARG` or `OPFLAG_TYPEOFARG`) of the column, or of a column it
+  guards, may be reachable on that walk, so a guard that skips the read only
+  when the size is within the cap (an added `OR typeof(...)`) is reported. A
+  capped column's size must also come from a length-only read: no function may
+  receive its loaded value on any path. The over-cap walk alone does not report
+  `length(CAST(root AS BLOB))` in Project fields, whose WHERE clause already
+  skips an over-cap row. Columns read only for their size must never load
+  their value, the existence checks load no value of the non-key text columns
+  listed for them (`root` and `body` among them), and only the
+  Tasks scan, after the inventory, may sort (`OpenEphemeral`, `SorterOpen` or
+  `Sort`). Negative controls, each one replacement in a production text, are
+  named in the test: `length(CAST(...))` for the Project fields root, the Task
+  run branch and the Projects page id; `OR typeof(...)='text'` for the branch
+  and the Projects page id; `AND body<>''` in the Project and Goal profile
+  existence checks; an unguarded Goal body; a dropped root guard; and the Task
+  inventory sorted by the key and by `key_bytes`, the latter reported by the
+  sort itself. Each must produce its named violation. The walk merges paths at
+  each address (a size or NULL fact holds only if it holds on every incoming
+  path), follows `Gosub`, `Return` and co-routines over-approximately, and
+  knows the registers written by a listed set of opcodes; a register an
+  unlisted opcode overwrites keeps its fact. The VM-step and decoded-body
+  counters at 64 × the caps, with the lookahead row, are kept.
 - **Long keys.** The seek and comparison reads of a long index key stay the §17
   residual and are not measured. The bytecode check confirms that each scan
   SELECT loads a key's text only behind `octet_length(id)<=:key_cap`

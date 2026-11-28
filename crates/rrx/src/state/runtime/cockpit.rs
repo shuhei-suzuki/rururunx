@@ -2683,10 +2683,102 @@ mod tests {
     const OPFLAG_LENGTHARG: i64 = 0x40;
     const OPFLAG_TYPEOFARG: i64 = 0x80;
     const OPFLAG_BYTELENARG: i64 = OPFLAG_LENGTHARG | OPFLAG_TYPEOFARG;
-    /// Conditional jumps to P2 that compare the registers P1 and P3.
+    /// Comparison flags (sqliteInt.h): jump when an operand is NULL, and
+    /// compare NULL as a value (`IS`).
+    const SQLITE_JUMPIFNULL: i64 = 0x10;
+    const SQLITE_NULLEQ: i64 = 0x80;
+    /// Conditional jumps to P2 that compare the registers P1 and P3: each
+    /// jumps when `r[P3] <op> r[P1]`.
     const COMPARE_JUMPS: [&str; 6] = ["Lt", "Le", "Gt", "Ge", "Eq", "Ne"];
     /// Conditional jumps to P2 that test the register P1.
     const TEST_JUMPS: [&str; 4] = ["If", "IfNot", "IsNull", "NotNull"];
+    /// Other opcodes that either jump to P2 or fall through.
+    const OTHER_JUMPS: &[&str] = &[
+        "DecrJumpZero",
+        "ElseEq",
+        "Filter",
+        "Found",
+        "Gosub",
+        "IdxGE",
+        "IdxGT",
+        "IdxLE",
+        "IdxLT",
+        "IfEmpty",
+        "IfNoHope",
+        "IfNotOpen",
+        "IfNotZero",
+        "IfNullRow",
+        "IfPos",
+        "IfSizeBetween",
+        "IsType",
+        "Last",
+        "MustBeInt",
+        "Next",
+        "NoConflict",
+        "NotExists",
+        "NotFound",
+        "Once",
+        "Prev",
+        "Rewind",
+        "RowSetRead",
+        "RowSetTest",
+        "SeekGE",
+        "SeekGT",
+        "SeekLE",
+        "SeekLT",
+        "SeekRowid",
+        "SeekScan",
+        "Sort",
+        "SorterNext",
+        "SorterSort",
+    ];
+    /// Opcodes that put rows in order: a sorter, or a b-tree built to sort.
+    const SORTS: [&str; 3] = ["OpenEphemeral", "SorterOpen", "Sort"];
+    /// Opcodes that write the register P1, P2 or P3, as far as the probes
+    /// need: an opcode left out keeps what the walk knows of its output.
+    const WRITES_P1: &[&str] = &["Gosub", "InitCoroutine", "SoftNull", "Yield"];
+    const WRITES_P2: &[&str] = &[
+        "BeginSubrtn",
+        "BitNot",
+        "Blob",
+        "Copy",
+        "Count",
+        "IdxRowid",
+        "Int64",
+        "IntCopy",
+        "Integer",
+        "Not",
+        "Real",
+        "RowData",
+        "Rowid",
+        "SCopy",
+        "Sequence",
+        "SorterData",
+        "String",
+        "String8",
+        "Variable",
+        "ZeroOrNull",
+    ];
+    const WRITES_P3: &[&str] = &[
+        "Add",
+        "AggValue",
+        "And",
+        "BitAnd",
+        "BitOr",
+        "Column",
+        "Concat",
+        "Divide",
+        "Function",
+        "MakeRecord",
+        "Multiply",
+        "Offset",
+        "Or",
+        "PureFunc",
+        "Remainder",
+        "ShiftLeft",
+        "ShiftRight",
+        "Subtract",
+    ];
     /// The `pipeline_runs` keys stored before `state`, sized by `RUN_HEAD`.
     const RUN_KEYS: &[&str] = &["id", "task_id", "goal_id", "project_id"];
     const RUN_STATE: &[&str] = &["id", "task_id", "goal_id", "project_id", "state"];
@@ -2727,7 +2819,10 @@ mod tests {
         at: usize,
         table: String,
         column: String,
+        /// Loads none of the content: `octet_length()` or `typeof()`.
         sized: bool,
+        /// Yields the size in bytes: `octet_length()`.
+        bytes: bool,
         register: i64,
     }
 
@@ -2828,6 +2923,7 @@ mod tests {
                 table: table.clone(),
                 column: column.clone(),
                 sized: flags == OPFLAG_BYTELENARG || flags == OPFLAG_TYPEOFARG,
+                bytes: flags == OPFLAG_BYTELENARG,
                 register: op.p3,
             });
         }
@@ -2841,50 +2937,209 @@ mod tests {
             .collect()
     }
 
-    /// Whether the size read `size` feeds a conditional jump, placed between
-    /// it and the instruction at `at`, that jumps over `at`. Registers
-    /// derived from the size (a function of it, or a copy) are followed
-    /// forward. A failed CASE guard jumps to the `Null` that gives the CASE
-    /// its value, so that value is followed too: a WHERE term
-    /// `CASE WHEN <size test> THEN ... END` skips the row by testing it. A
-    /// register reused for another value in between is not tracked, so an
-    /// unusual reuse could pass a read as guarded.
-    fn jumps_over(ops: &[Op], size: &ColumnRead, at: usize) -> bool {
-        let mut derived = std::collections::BTreeSet::from([size.register]);
-        for op in &ops[size.at + 1..at] {
-            let opcode = op.opcode.as_str();
-            if matches!(opcode, "Function" | "PureFunc") && derived.contains(&op.p2) {
-                derived.insert(op.p3);
-                continue;
-            }
-            if matches!(opcode, "Copy" | "SCopy") && derived.contains(&op.p1) {
-                derived.insert(op.p2);
-                continue;
-            }
-            let compared = COMPARE_JUMPS.contains(&opcode)
-                && (derived.contains(&op.p1) || derived.contains(&op.p3));
-            let tested = TEST_JUMPS.contains(&opcode) && derived.contains(&op.p1);
-            if !compared && !tested {
-                continue;
-            }
-            let Ok(target) = usize::try_from(op.p2) else {
-                continue;
-            };
-            if target > at {
-                return true;
-            }
-            if let Some(null) = ops.get(target).filter(|op| op.opcode == "Null") {
-                derived.insert(null.p2);
-            }
-        }
-        false
+    type Registers = std::collections::BTreeSet<i64>;
+
+    /// What some registers hold, on every path into one address, for one
+    /// capped column: its size in bytes, or NULL; and, on some path, its
+    /// loaded value.
+    #[derive(Clone, Default, PartialEq, Eq)]
+    struct Holds {
+        size: Registers,
+        null: Registers,
+        value: Registers,
     }
 
-    /// Whether a size read among `sizes` guards the value read at `at`.
-    fn guarded_by(ops: &[Op], sizes: &[&ColumnRead], at: usize) -> bool {
-        sizes
+    impl Holds {
+        /// What holds on both of two paths that meet.
+        fn join(&self, other: &Self) -> Self {
+            Self {
+                size: self.size.intersection(&other.size).copied().collect(),
+                null: self.null.intersection(&other.null).copied().collect(),
+                value: self.value.union(&other.value).copied().collect(),
+            }
+        }
+    }
+
+    /// The registers an opcode writes, as far as the probes need to know.
+    fn written(op: &Op) -> Vec<i64> {
+        let opcode = op.opcode.as_str();
+        if opcode == "Null" {
+            return (op.p2..=op.p3.max(op.p2)).collect();
+        }
+        let mut registers = Vec::new();
+        if WRITES_P1.contains(&opcode) {
+            registers.push(op.p1);
+        }
+        if WRITES_P2.contains(&opcode) {
+            registers.push(op.p2);
+        }
+        if WRITES_P3.contains(&opcode) {
+            registers.push(op.p3);
+        }
+        registers
+    }
+
+    /// What holds after `op`, which reads `read` of the table (if any), for
+    /// the capped column `capped`. A function of its size is a size (the
+    /// `ifnull` around `octet_length` is coded inline), a copy keeps what
+    /// its source held, and a `Column` of it yields its size (length flag)
+    /// or its value (no flag; a `typeof()` read yields neither).
+    fn step(op: &Op, read: Option<&ColumnRead>, capped: &str, before: &Holds) -> Holds {
+        let opcode = op.opcode.as_str();
+        let mut after = before.clone();
+        for register in written(op) {
+            after.size.remove(&register);
+            after.null.remove(&register);
+            after.value.remove(&register);
+        }
+        match opcode {
+            "Function" | "PureFunc" if before.size.contains(&op.p2) => {
+                after.size.insert(op.p3);
+            }
+            "Copy" | "SCopy" => {
+                for (from, to) in [
+                    (&before.size, &mut after.size),
+                    (&before.null, &mut after.null),
+                    (&before.value, &mut after.value),
+                ] {
+                    if from.contains(&op.p1) {
+                        to.insert(op.p2);
+                    }
+                }
+            }
+            "Null" => after.null.extend(written(op)),
+            _ => {}
+        }
+        if let Some(read) = read.filter(|read| read.column == capped) {
+            if read.bytes {
+                after.size.insert(read.register);
+            } else if !read.sized {
+                after.value.insert(read.register);
+            }
+        }
+        after
+    }
+
+    /// Whether a conditional jump jumps (`Some(true)`), falls through
+    /// (`Some(false)`) or may do either. NULL operands decide as SQLite
+    /// does. With `over`, a size of the capped column is larger than every
+    /// value it is compared with, so a size test takes its over-cap branch.
+    fn decide(op: &Op, before: &Holds, over: bool) -> Option<bool> {
+        let opcode = op.opcode.as_str();
+        let null = |register: i64| before.null.contains(&register);
+        let large = |register: i64| over && before.size.contains(&register);
+        if COMPARE_JUMPS.contains(&opcode) {
+            if op.p5 & SQLITE_NULLEQ == 0 && (null(op.p1) || null(op.p3)) {
+                return Some(op.p5 & SQLITE_JUMPIFNULL != 0);
+            }
+            return match (large(op.p3), large(op.p1)) {
+                (true, false) => Some(matches!(opcode, "Gt" | "Ge" | "Ne")),
+                (false, true) => Some(matches!(opcode, "Lt" | "Le" | "Ne")),
+                _ => None,
+            };
+        }
+        if TEST_JUMPS.contains(&opcode) {
+            let (if_null, if_large) = match opcode {
+                "If" => (op.p3 != 0, true),
+                "IfNot" => (op.p3 != 0, false),
+                "IsNull" => (true, false),
+                _ => (false, true),
+            };
+            if null(op.p1) {
+                return Some(if_null);
+            }
+            if large(op.p1) {
+                return Some(if_large);
+            }
+        }
+        None
+    }
+
+    /// The addresses the instruction at `at` may continue at. A subroutine
+    /// entered in line falls through its `Return`; a called one returns
+    /// after its `Gosub`, which is followed both ways. A co-routine is
+    /// entered or resumed at any `Yield`, and ends at a `Yield`'s P2.
+    fn successors(ops: &[Op], at: usize, decided: Option<bool>) -> Vec<usize> {
+        let op = &ops[at];
+        let opcode = op.opcode.as_str();
+        let address = |p: i64| usize::try_from(p).ok().filter(|address| *address > 0);
+        let jump = address(op.p2);
+        let mut next: Vec<usize> = match opcode {
+            "Halt" => Vec::new(),
+            "Goto" | "Init" => jump.into_iter().collect(),
+            "Jump" => [op.p1, op.p2, op.p3]
+                .into_iter()
+                .filter_map(address)
+                .collect(),
+            "Return" if op.p3 == 0 => Vec::new(),
+            "InitCoroutine" => vec![jump.unwrap_or(at + 1)],
+            "Yield" => ops
+                .iter()
+                .enumerate()
+                .filter_map(|(index, other)| match other.opcode.as_str() {
+                    "Yield" => Some(index + 1),
+                    "InitCoroutine" => address(other.p3),
+                    _ => None,
+                })
+                .collect(),
+            "EndCoroutine" => ops
+                .iter()
+                .filter(|other| other.opcode == "Yield")
+                .filter_map(|other| address(other.p2))
+                .collect(),
+            _ if COMPARE_JUMPS.contains(&opcode)
+                || TEST_JUMPS.contains(&opcode)
+                || OTHER_JUMPS.contains(&opcode) =>
+            {
+                match decided {
+                    Some(true) => jump.into_iter().collect(),
+                    Some(false) => vec![at + 1],
+                    None => std::iter::once(at + 1).chain(jump).collect(),
+                }
+            }
+            _ => vec![at + 1],
+        };
+        next.retain(|address| *address < ops.len());
+        next
+    }
+
+    /// Every address the program reaches from its start, with what holds
+    /// there for the capped column `capped` of `table`. With `over`, its
+    /// size is above every cap: each size test of it takes only its
+    /// over-cap branch, and every other test both branches.
+    fn walk(
+        ops: &[Op],
+        reads: &[ColumnRead],
+        table: &str,
+        capped: &str,
+        over: bool,
+    ) -> std::collections::BTreeMap<usize, Holds> {
+        let read_at: std::collections::BTreeMap<usize, &ColumnRead> = reads
             .iter()
-            .any(|size| size.sized && size.at < at && jumps_over(ops, size, at))
+            .filter(|read| read.table == table)
+            .map(|read| (read.at, read))
+            .collect();
+        let mut reached = std::collections::BTreeMap::<usize, Holds>::new();
+        let mut pending = vec![(0, Holds::default())];
+        while let Some((at, incoming)) = pending.pop() {
+            let before = match reached.get(&at) {
+                Some(known) => {
+                    let joined = known.join(&incoming);
+                    if &joined == known {
+                        continue;
+                    }
+                    joined
+                }
+                None => incoming,
+            };
+            reached.insert(at, before.clone());
+            let op = &ops[at];
+            let after = step(op, read_at.get(&at).copied(), capped, &before);
+            for next in successors(ops, at, decide(op, &before, over)) {
+                pending.push((next, after.clone()));
+            }
+        }
+        reached
     }
 
     /// What the bytecode of a probe reads that it must not.
@@ -2892,7 +3147,7 @@ mod tests {
         let ops = explain(db, &probe.sql);
         let reads = column_reads(db, &ops);
         let mut found = Vec::new();
-        if !probe.sorts && ops.iter().any(|op| op.opcode == "SorterOpen") {
+        if !probe.sorts && ops.iter().any(|op| SORTS.contains(&op.opcode.as_str())) {
             found.push(String::from("sorts"));
         }
         for column in probe.sized_only.iter().chain(probe.no_values) {
@@ -2906,18 +3161,53 @@ mod tests {
                 found.push(format!("never reads the size of {column}"));
             }
         }
-        for (column, guards) in probe.guarded {
-            let mut values = reads_of(&reads, probe.table, column);
-            values.retain(|read| !read.sized);
-            if values.is_empty() {
+        for (column, _) in probe.guarded {
+            let of_column = reads_of(&reads, probe.table, column);
+            if !of_column.iter().any(|read| !read.sized) {
                 found.push(format!("never reads {column}"));
             }
-            for value in values {
-                let at = value.at;
-                for guard in *guards {
-                    if !guarded_by(&ops, &reads_of(&reads, probe.table, guard), at) {
-                        found.push(format!("reads {column} at {at} before the size of {guard}"));
-                    }
+        }
+        let mut capped: Vec<&str> = probe
+            .guarded
+            .iter()
+            .flat_map(|(_, guards)| guards.iter().copied())
+            .collect();
+        capped.sort_unstable();
+        capped.dedup();
+        for cap in capped {
+            if !reads_of(&reads, probe.table, cap)
+                .iter()
+                .any(|read| read.bytes)
+            {
+                found.push(format!("never reads the size of {cap}"));
+            }
+            // The over-cap path reaches no load of the column, nor of a
+            // column it guards.
+            let reached = walk(&ops, &reads, probe.table, cap, true);
+            for read in &reads {
+                let guarded = probe
+                    .guarded
+                    .iter()
+                    .any(|(column, guards)| *column == read.column && guards.contains(&cap));
+                if read.table == probe.table
+                    && !read.sized
+                    && guarded
+                    && reached.contains_key(&read.at)
+                {
+                    found.push(format!(
+                        "reads {} past the cap of {cap} at {}",
+                        read.column, read.at
+                    ));
+                }
+            }
+            // Its size comes from a length-only read: no function, on any
+            // path, receives its loaded value.
+            for (at, holds) in walk(&ops, &reads, probe.table, cap, false) {
+                let op = &ops[at];
+                if matches!(op.opcode.as_str(), "Function" | "PureFunc")
+                    && holds.value.contains(&op.p2)
+                {
+                    found.push(format!("passes the value of {cap} to a function at {at}"));
                 }
             }
         }
@@ -2925,17 +3215,35 @@ mod tests {
     }
 
     // T-A-WORK read amount (Sol r2 Medium 2, 3). Every SQL text the readers
-    // prepare is explained. Each value read of a size-checked column (bodies,
-    // the Project root, run worktree and branch, keys outside the scope, the
-    // keys of a scan, and every column a guard reads before) must follow a
-    // size-only read of each guarding column whose result feeds a
-    // conditional jump over the value read. Mutations that must fail:
-    // replace an octet_length(...) guard by length(CAST(... AS BLOB)); select
-    // a guarded column without its CASE, or a body or root in a scan; drop
-    // `octet_length(root)<=:root_cap` from the Projects scan's version CASE;
-    // read a run's keys, state, worktree or branch outside its guard; sort
-    // the Task inventory, or a Projects or Goals scan, before the key sizes.
-    // The negative controls at the end apply four of these to the texts.
+    // run is explained: each `*_SQL` constant, the scans and the run probes.
+    // For each column with a size cap (each guard of `guarded`: bodies, the
+    // Project root, run keys, worktree and branch, keys outside the scope,
+    // scan keys, and every column stored before a guarded one), the bytecode
+    // is walked with that column larger than every cap: each size test of it
+    // takes only its over-cap branch, every other test both. No `Column`
+    // without a length-only flag, of the column or of a column it guards, may
+    // be reachable on that walk. A capped column's size also comes only from
+    // a length-only read: no function receives its value on any path. The
+    // over-cap walk alone passes `root-length-cast`, since the WHERE clause of
+    // Project fields already skips an over-cap row. Only the Tasks page may
+    // sort (`OpenEphemeral`, `SorterOpen` or `Sort`), after the inventory has
+    // sized the keys. Negative controls, each one replacement in a production
+    // text, with the violation it must produce:
+    // - `root-length-cast`: Project fields decides root by
+    //   `length(CAST(root AS BLOB))`.
+    // - `branch-length-cast`: the Task run decides branch the same way.
+    // - `branch-or-typeof`: `OR typeof(branch)='text'` added to the branch
+    //   size test of the Task run.
+    // - `project-id-length-cast` and `project-id-or-typeof`: the same two
+    //   mutations of the id CASE of the Projects page.
+    // - `project-exists-body` and `goal-flags-body`: `AND body<>''` added to
+    //   the existence checks of a Project and of a Goal execution profile.
+    // - `goal-body-unguarded`: Goal body selects `body` without its CASE.
+    // - `projects-root-guard-dropped`: the Projects page decides version
+    //   without `octet_length(root)<=:root_cap`.
+    // - `inventory-order-by-id`: the Task inventory sorts by the key value.
+    // - `inventory-order-by-size`: the Task inventory sorts by `key_bytes`,
+    //   its sizes only, and fails by the sort itself.
     #[test]
     fn t_a_work_bytecode_reads_sizes_before_values() {
         let goals = Scope::Goals(ProjectId(Uuid::nil()));
@@ -2961,6 +3269,10 @@ mod tests {
             });
         }
         probes.extend([
+            Probe {
+                no_values: &["root", "body"],
+                ..Probe::new("Project exists", PROJECT_EXISTS_SQL, "projects")
+            },
             Probe {
                 guarded: &[("project_id", &["project_id"])],
                 no_values: &["body"],
@@ -3007,6 +3319,18 @@ mod tests {
                 ..Probe::new("Task body", TASK_BODY_SQL, "tasks")
             },
             Probe {
+                no_values: &["project_id", "definition_sha256", "policy_sha256"],
+                ..Probe::new("Goal authority flag", GOAL_FLAGS_SQL, "goal_authority")
+            },
+            Probe {
+                no_values: &["project_id", "body"],
+                ..Probe::new(
+                    "Goal profile flag",
+                    GOAL_FLAGS_SQL,
+                    "goal_execution_profiles",
+                )
+            },
+            Probe {
                 guarded: &[("project_id", RUN_KEYS), ("state", RUN_STATE)],
                 no_values: &["worktree", "branch", "body"],
                 ..Probe::new("Goal run", goal_run_sql(), "pipeline_runs")
@@ -3033,6 +3357,42 @@ mod tests {
             },
         ]);
 
+        // Every SQL constant of the readers is among the probes.
+        let constants = [
+            ("PROJECT_EXISTS_SQL", PROJECT_EXISTS_SQL),
+            ("GOAL_CURSOR_SQL", GOAL_CURSOR_SQL),
+            ("TASK_CURSOR_SQL", TASK_CURSOR_SQL),
+            ("PROJECT_FIELDS_SQL", PROJECT_FIELDS_SQL),
+            ("GOAL_BODY_SQL", GOAL_BODY_SQL),
+            ("TASK_GOAL_SQL", TASK_GOAL_SQL),
+            ("TASK_INVENTORY_SQL", TASK_INVENTORY_SQL),
+            ("TASK_SIZES_SQL", TASK_SIZES_SQL),
+            ("TASK_BODY_SQL", TASK_BODY_SQL),
+            ("GOAL_FLAGS_SQL", GOAL_FLAGS_SQL),
+            ("PIPELINE_STEP_SQL", PIPELINE_STEP_SQL),
+        ];
+        let source = include_str!("cockpit.rs")
+            .split("#[cfg(test)]\nmod tests")
+            .next()
+            .unwrap();
+        for line in source.lines() {
+            let Some((name, _)) = line
+                .strip_prefix("const ")
+                .and_then(|line| line.split_once(": &str"))
+            else {
+                continue;
+            };
+            if name.ends_with("_SQL") {
+                assert!(
+                    constants.iter().any(|(constant, _)| *constant == name),
+                    "{name} is not explained"
+                );
+            }
+        }
+        for (name, sql) in constants {
+            assert!(probes.iter().any(|probe| probe.sql == sql), "{name}");
+        }
+
         let store = Store::memory().unwrap();
         let db = &store.connection;
         for probe in &probes {
@@ -3040,29 +3400,106 @@ mod tests {
             assert!(found.is_empty(), "{}: {found:?}", probe.what);
         }
 
-        // Negative controls: the check reports each of these mutations.
-        let mutated = |what: &str, from: &str, to: &str| {
+        // Negative controls: one replacement in the production text of a
+        // probe, and the violation the check must report for it.
+        let mutated = |name: &str, what: &str, (from, to): (&str, &str), expected: &str| {
             let mut mutant = probes
                 .iter()
                 .find(|probe| probe.what == what)
                 .unwrap()
                 .clone();
-            assert!(mutant.sql.contains(from), "{what}: {from}");
+            assert_eq!(mutant.sql.matches(from).count(), 1, "{name}: {from}");
             mutant.sql = mutant.sql.replace(from, to);
-            assert!(!violations(db, &mutant).is_empty(), "{what}: {to}");
+            let found = violations(db, &mutant);
+            assert!(
+                found.iter().any(|found| found.starts_with(expected)),
+                "{name}: {found:?}"
+            );
         };
         mutated(
-            "Task run",
-            "octet_length(branch)<=:branch_cap",
-            "length(CAST(branch AS BLOB))<=:branch_cap",
+            "root-length-cast",
+            "Project fields",
+            (
+                "CASE WHEN octet_length(root)<=?2 THEN root END",
+                "CASE WHEN length(CAST(root AS BLOB))<=?2 THEN root END",
+            ),
+            "passes the value of root to a function",
         );
         mutated(
-            "Goal body",
-            "CASE WHEN octet_length(body)<=?3 THEN body END",
-            "body",
+            "branch-length-cast",
+            "Task run",
+            (
+                "octet_length(branch)<=:branch_cap",
+                "length(CAST(branch AS BLOB))<=:branch_cap",
+            ),
+            "reads branch past the cap of branch",
         );
-        mutated("Projects page", "AND octet_length(root)<=:root_cap", "");
-        mutated("Task inventory", "LIMIT ?2", "ORDER BY id LIMIT ?2");
+        mutated(
+            "branch-or-typeof",
+            "Task run",
+            (
+                "octet_length(branch)<=:branch_cap",
+                "octet_length(branch)<=:branch_cap OR typeof(branch)='text'",
+            ),
+            "reads branch past the cap of branch",
+        );
+        mutated(
+            "project-id-length-cast",
+            "Projects page",
+            (
+                "CASE WHEN octet_length(id)<=:key_cap THEN id END",
+                "CASE WHEN length(CAST(id AS BLOB))<=:key_cap THEN id END",
+            ),
+            "reads id past the cap of id",
+        );
+        mutated(
+            "project-id-or-typeof",
+            "Projects page",
+            (
+                "CASE WHEN octet_length(id)<=:key_cap THEN id END",
+                "CASE WHEN octet_length(id)<=:key_cap OR typeof(id)='text' THEN id END",
+            ),
+            "reads id past the cap of id",
+        );
+        mutated(
+            "project-exists-body",
+            "Project exists",
+            ("id=?1", "id=?1 AND body<>''"),
+            "reads the value of body",
+        );
+        mutated(
+            "goal-flags-body",
+            "Goal profile flag",
+            (
+                "FROM goal_execution_profiles WHERE goal_id=?1",
+                "FROM goal_execution_profiles WHERE goal_id=?1 AND body<>''",
+            ),
+            "reads the value of body",
+        );
+        mutated(
+            "goal-body-unguarded",
+            "Goal body",
+            ("CASE WHEN octet_length(body)<=?3 THEN body END", "body"),
+            "reads body past the cap of body",
+        );
+        mutated(
+            "projects-root-guard-dropped",
+            "Projects page",
+            ("AND octet_length(root)<=:root_cap", ""),
+            "reads version past the cap of root",
+        );
+        mutated(
+            "inventory-order-by-id",
+            "Task inventory",
+            ("LIMIT ?2", "ORDER BY id LIMIT ?2"),
+            "reads the value of id",
+        );
+        mutated(
+            "inventory-order-by-size",
+            "Task inventory",
+            ("LIMIT ?2", "ORDER BY key_bytes LIMIT ?2"),
+            "sorts",
+        );
     }
 
     fn insert_run(
