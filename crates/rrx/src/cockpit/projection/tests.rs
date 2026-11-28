@@ -1127,6 +1127,136 @@ async fn t_sweep_full_scope_gaining_a_leading_row_keeps_common_children() {
     )));
 }
 
+/// Rows of every Goals scope in the published and the in-progress
+/// generation, counted directly.
+fn goal_rows(sweep: &Sweep) -> [usize; COCKPIT_GENERATIONS] {
+    let mut sum = [0; COCKPIT_GENERATIONS];
+    for read in sweep.snapshot.goals.values() {
+        for (total, (rows, _)) in sum.iter_mut().zip(generations(&read.scope)) {
+            *total += rows;
+        }
+    }
+    sum
+}
+
+// T-SWEEP mutation (Sol r3 Medium 1): publish a chain that a global cap, not
+// the scope's own cap, cuts below the published list, so the rows other
+// Goals scopes hold in progress replace a full list with fewer rows (here
+// none) and drop the Tasks scopes of the rows it no longer holds.
+#[tokio::test(start_paused = true)]
+async fn t_sweep_global_cap_shortage_keeps_the_published_list() {
+    // Projects whose in-progress Goals pages fill the global cap.
+    const OTHERS: usize = COCKPIT_CACHE_GOALS / COCKPIT_PAGE_MAXIMUM;
+    let mut sweep = Sweep::default();
+    turn(&mut sweep, Scope::Projects, |call| {
+        call.projects(
+            (1..=1 + OTHERS)
+                .map(|id| project_row(id, ProjectState::Registered))
+                .collect(),
+            None,
+        )
+    })
+    .await;
+    // Goals 2..=cap+1 of Project 1 are published, with the Tasks of Goal 2.
+    read_chain(
+        &mut sweep,
+        p1_goals(),
+        |call| goal_pages(call, 2, COCKPIT_GOALS_PER_PROJECT),
+        assert_caps,
+    )
+    .await;
+    let common = Scope::Tasks(project(1), goal(2));
+    turn(&mut sweep, common, |call| {
+        call.tasks(VERSION, WAIT, vec![task_row(7)], None)
+    })
+    .await;
+    let old = published_ids(&sweep.snapshot.goals[&project(1)].scope);
+    // Every other Project holds one page of a longer Goals chain, and no
+    // published Goals.
+    for id in 2..=1 + OTHERS {
+        turn(&mut sweep, Scope::Goals(project(id)), |call| {
+            goal_pages(call, id * 1000, COCKPIT_GOALS_PER_PROJECT)
+        })
+        .await;
+        assert_caps(&sweep);
+    }
+    assert_eq!(
+        goal_rows(&sweep),
+        [COCKPIT_GOALS_PER_PROJECT, COCKPIT_CACHE_GOALS]
+    );
+
+    // A leading Goal is added to Project 1; the global cap leaves its new
+    // chain no room.
+    turn(&mut sweep, p1_goals(), |call| {
+        goal_pages(call, 1, COCKPIT_GOALS_PER_PROJECT + 1)
+    })
+    .await;
+    assert_caps(&sweep);
+    assert_eq!(
+        goal_rows(&sweep),
+        [COCKPIT_GOALS_PER_PROJECT, COCKPIT_CACHE_GOALS]
+    );
+    let goals = &sweep.snapshot.goals[&project(1)].scope;
+    assert_eq!(published_ids(goals), old);
+    assert!(goals.partial.is_none());
+    assert_eq!(
+        scope_status(&sweep, p1_goals()),
+        (Some(ScopeIssue::Truncated), None)
+    );
+    assert_eq!(
+        published_ids(&sweep.snapshot.tasks[&(project(1), goal(2))].scope),
+        vec![TaskId(uuid(7))]
+    );
+    assert_eq!(scope_status(&sweep, common), (None, None));
+    assert_eq!(
+        task_display(&sweep, 7).status,
+        CockpitStatus::WaitingForHuman
+    );
+
+    // The other chains restart, which leaves room under the global cap.
+    for id in 2..=1 + OTHERS {
+        turn(&mut sweep, Scope::Goals(project(id)), |call| {
+            call.unavailable(UnavailableReason::ReadScopeChanged)
+        })
+        .await;
+    }
+    assert_eq!(goal_rows(&sweep), [COCKPIT_GOALS_PER_PROJECT, 0]);
+    let pages = read_chain(
+        &mut sweep,
+        p1_goals(),
+        |call| goal_pages(call, 1, COCKPIT_GOALS_PER_PROJECT + 1),
+        |sweep| {
+            assert_caps(sweep);
+            let goals = &sweep.snapshot.goals[&project(1)].scope;
+            if goals.partial.is_some() {
+                assert_eq!(published_ids(goals), old);
+            }
+        },
+    )
+    .await;
+    // The scope's own cap cuts this chain, so the rows within it publish.
+    assert_eq!(pages, COCKPIT_GOALS_PER_PROJECT / COCKPIT_PAGE_MAXIMUM + 1);
+    assert_eq!(
+        published_ids(&sweep.snapshot.goals[&project(1)].scope),
+        (1..=COCKPIT_GOALS_PER_PROJECT)
+            .map(goal)
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        scope_status(&sweep, p1_goals()),
+        (Some(ScopeIssue::Truncated), None)
+    );
+    assert_eq!(
+        published_ids(&sweep.snapshot.tasks[&(project(1), goal(2))].scope),
+        vec![TaskId(uuid(7))]
+    );
+    assert_eq!(scope_status(&sweep, common), (None, None));
+    assert!(!sweep.snapshot.scope_exists(Scope::Tasks(
+        project(1),
+        goal(COCKPIT_GOALS_PER_PROJECT + 1)
+    )));
+}
+
 // T-SWEEP rotation bound (Sol r2 Low): a chain reads every raw page up to the
 // one holding its (cap + 1)-th returned row, including raw pages whose rows
 // rrxd all filters (empty) or partly filters (mixed). Mutations: end a chain

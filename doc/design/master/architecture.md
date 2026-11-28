@@ -112,12 +112,20 @@ published chain and the chain being read. Each generation keeps the count caps
 (Projects, Goals per Project and in total, Tasks in total), so the snapshot
 holds at most twice the capped rows, and both generations together stay within
 the snapshot byte cap. A chain is published when its last page has no cursor.
-A page that takes a chain past its count cap ends it: the rows within the cap
-are published and stay current, and the scope is marked `truncated`. A page
-that would take the snapshot past its byte cap discards the chain being read
-and marks the scope `truncated` with unknown statuses; the published chain
-stays as the last observation. Publishing a chain keeps the child scopes of
-the rows it still lists and drops the others.
+A page that takes a chain past its scope's own count cap ends it: the rows
+within the cap are published and the scope is marked `truncated`. The cut
+itself makes no status unknown. A status that is already unknown (a parent
+that does not match, or a change seen after the chain's first page) stays
+unknown after that publication, until a later chain whose first page is newer
+than the change completes with a matching parent. When rows that other scopes
+hold leave a global count cap (Goals or Tasks in total) too little room, so
+that the chain would hold fewer rows than the published chain, the chain being
+read is discarded instead: the published chain stays as the last observation,
+the scope is marked `truncated`, and a later chain replaces it once the cap has
+room. A page that would take the snapshot past its byte cap discards the chain
+being read and marks the scope `truncated` with unknown statuses; the published
+chain stays as the last observation. Publishing a chain keeps the child scopes
+of the rows it still lists and drops the others.
 
 A published chain carries the observation time of its first page. A newer page
 that shows a row changed or unreadable, a newer parent observation, or a read

@@ -353,6 +353,9 @@ struct Page<R> {
 enum PageOutcome {
     Continued,
     Published,
+    /// The chain was dropped and the published list kept as the last
+    /// observation.
+    Kept,
     Failed,
 }
 
@@ -380,7 +383,7 @@ impl<R: ProjectionRow> ReadScope<R> {
         &mut self,
         mut page: Page<R>,
         at: Observation,
-        row_limit: usize,
+        limit: RowLimit,
         free_bytes: usize,
         parent_matches: bool,
     ) -> PageOutcome {
@@ -424,14 +427,15 @@ impl<R: ProjectionRow> ReadScope<R> {
             self.invalidate(at, UnknownReason::ChangedSinceObserved);
         }
 
-        // The chain is one generation and holds at most `row_limit` rows,
+        // The chain is one generation and holds at most `limit.room` rows,
         // whatever the published generation holds. A chain over the limit
         // (rows of other scopes took the room of a global cap since its last
         // page) is cut to it. Rows beyond the limit are not held: the chain
-        // is published here with the rows within it, marked truncated.
+        // ends here with the rows within it, marked truncated.
+        let room = limit.room;
         let mut count_cut = false;
-        if chain.rows.len() > row_limit {
-            let dropped = chain.rows.split_off(row_limit);
+        if chain.rows.len() > room {
+            let dropped = chain.rows.split_off(room);
             let Ok(bytes) = dropped
                 .iter()
                 .try_fold(0, |sum, row| encoded_len(&row.value).map(|len| sum + len))
@@ -442,8 +446,20 @@ impl<R: ProjectionRow> ReadScope<R> {
             chain.bytes = chain.bytes.saturating_sub(bytes);
             count_cut = true;
         }
-        let kept = page.rows.len().min(row_limit - chain.rows.len());
+        let kept = page.rows.len().min(room - chain.rows.len());
         count_cut |= kept < page.rows.len();
+        // A cut by a global cap, not by the scope's own cap, that leaves the
+        // chain with fewer rows than the published list would replace the
+        // list with fewer rows (and drop the child scopes of the others) only
+        // because rows of other scopes are held. The chain is dropped
+        // instead: the published list stays the last observation, marked
+        // truncated, and a later chain replaces it once the cap has room.
+        let published_rows = self.published.as_ref().map_or(0, |old| old.rows.len());
+        if count_cut && room < limit.cap && chain.rows.len() + kept < published_rows {
+            self.restarts = 0;
+            self.issue = Some(ScopeIssue::Truncated);
+            return PageOutcome::Kept;
+        }
         page.rows.truncate(kept);
         let bytes = page
             .rows
@@ -472,8 +488,9 @@ impl<R: ProjectionRow> ReadScope<R> {
         self.recover(chain.observed, parent_matches);
         self.published = Some(chain);
         if count_cut {
-            // The held rows were read in this chain and stay current; only
-            // the rows beyond the cap are missing.
+            // The cut itself invalidates nothing: the held rows were read in
+            // this chain, and only the rows beyond the cap are missing. An
+            // invalidation `recover` did not clear stays.
             self.issue = Some(ScopeIssue::Truncated);
         }
         PageOutcome::Published
@@ -495,10 +512,29 @@ fn add_rows(sum: (usize, usize), rows: (usize, usize)) -> (usize, usize) {
     (sum.0 + rows.0, sum.1 + rows.1)
 }
 
-/// The rows a chain may hold: its scope's own cap, and the room a global cap
-/// leaves in both generations after the rows of the other scopes.
-fn room(cap: usize, global: usize, others: (usize, usize)) -> usize {
-    cap.min(global.saturating_sub(others.0.max(others.1)))
+/// The rows a chain may hold.
+#[derive(Clone, Copy)]
+struct RowLimit {
+    /// The scope's own cap.
+    cap: usize,
+    /// At most `cap`, less where a global cap leaves less room.
+    room: usize,
+}
+
+impl RowLimit {
+    /// A scope that only its own cap limits.
+    fn own(cap: usize) -> Self {
+        Self { cap, room: cap }
+    }
+}
+
+/// The scope's own cap, and the room a global cap leaves in both generations
+/// after the rows of the other scopes.
+fn row_limit(cap: usize, global: usize, others: (usize, usize)) -> RowLimit {
+    RowLimit {
+        cap,
+        room: cap.min(global.saturating_sub(others.0.max(others.1))),
+    }
 }
 
 struct GoalRead {
@@ -1065,10 +1101,9 @@ impl Sweep {
         let outcome = match (scope, reply) {
             (Scope::Projects, Reply::Projects(page)) => {
                 self.snapshot.observe_projects(&page.rows, at);
-                let outcome =
-                    self.snapshot
-                        .projects
-                        .receive(page, at, COCKPIT_PROJECTS, free_bytes, true);
+                let projects = &mut self.snapshot.projects;
+                let limit = RowLimit::own(COCKPIT_PROJECTS);
+                let outcome = projects.receive(page, at, limit, free_bytes, true);
                 if matches!(outcome, PageOutcome::Published) {
                     self.snapshot.publish_projects(&mut self.pending);
                 }
@@ -1084,7 +1119,7 @@ impl Sweep {
                     .map(|(_, read)| read.scope.generation_rows())
                     .fold((0, 0), add_rows);
                 let read = self.snapshot.goals.get_mut(&project).expect("Goals scope");
-                let allowed = room(COCKPIT_GOALS_PER_PROJECT, COCKPIT_CACHE_GOALS, others);
+                let allowed = row_limit(COCKPIT_GOALS_PER_PROJECT, COCKPIT_CACHE_GOALS, others);
                 let parent_matches =
                     read.project_readable && !self.snapshot.projects.blocks_children;
                 let outcome = read
@@ -1117,7 +1152,7 @@ impl Sweep {
                 read.scope.receive(
                     page,
                     at,
-                    room(COCKPIT_CACHE_TASKS, COCKPIT_CACHE_TASKS, others),
+                    row_limit(COCKPIT_CACHE_TASKS, COCKPIT_CACHE_TASKS, others),
                     free_bytes,
                     parent_matches,
                 )

@@ -22,7 +22,7 @@ implementation does not close, with the reason.
   published chain and the chain being read, and each generation keeps every
   count cap on its own: a chain holds at most its scope cap, and for a global
   cap at most what the cap leaves after the other scopes' rows of the same
-  generation (`room` in `projection.rs`). The snapshot therefore holds at most
+  generation (`row_limit` in `projection.rs`). The snapshot therefore holds at most
   `COCKPIT_HELD_PROJECTS`, `COCKPIT_HELD_GOALS` and `COCKPIT_HELD_TASKS` rows
   (`COCKPIT_GENERATIONS` = 2 times each cap), and `COCKPIT_SNAPSHOT_BYTES`
   bounds the bytes of both generations together. A page that takes a chain
@@ -34,6 +34,13 @@ implementation does not close, with the reason.
   that is kept for byte truncation, where the partial rows are dropped. This
   replaces counting distinct ids over both generations, which published an
   empty chain when a full list gained one leading row (Sol r2 High 1).
+- **Global cap shortage keeps the published list.** When other scopes' rows
+  leave a global cap (`COCKPIT_CACHE_GOALS`, `COCKPIT_CACHE_TASKS`) too little
+  room and the cut chain would hold fewer rows than the scope's published list,
+  the chain is discarded, the published list and its child scopes stay as the
+  last observation, and the scope is marked `truncated` until a later chain has
+  room (Sol r3 Medium 1); a cut by the scope's own cap still publishes the rows
+  within it.
 - **Sweep deadline.** `COCKPIT_SWEEP_DEADLINE` only decides whether a new turn
   starts. A started turn, the first included, runs to its end within
   `COCKPIT_DISCOVER_TIMEOUT` and `COCKPIT_REQUEST_TIMEOUT`; no turn is cut by
