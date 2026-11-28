@@ -17,9 +17,9 @@ pub(crate) use runtime::driver::{
 };
 #[cfg(test)]
 pub(crate) use runtime::driver::{CapacityScope, DriverCapacityUnavailable};
-pub(crate) use runtime::read::ResumeInputs;
 #[cfg(test)]
-pub(crate) use runtime::read::{READ_PAGE_BYTES, observation as read_observation};
+pub(crate) use runtime::read::observation as read_observation;
+pub(crate) use runtime::read::{READ_PAGE_BYTES, ResumeInputs};
 use std::{path::Path, time::Duration};
 
 use anyhow::{Context, Result, bail, ensure};

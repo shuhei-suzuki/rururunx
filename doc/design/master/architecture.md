@@ -92,6 +92,48 @@ Responsibilities:
 
 The TUI must not become a proprietary replacement chat interface.
 
+### Cockpit read projection
+
+rrxd serves the control protocol over a same-UID Unix socket and binds no TCP
+listener. Protocol 15 exposes the pure, bounded, paged readers
+`CockpitProjects`, `CockpitGoals` and `CockpitTasks` to the cockpit. rrxd derives
+Goal and Task status from stored state and scope-matched pipeline runs within
+the reader's transaction.
+
+The cockpit client sweeps these scopes over one connection at a time. It reads
+one page per turn in round-robin order and alternates turns with the selected
+Project's scopes when those scopes have work. A sweep starts a new turn only
+before its deadline; a started turn runs to the end of its discovery and
+request timeouts, so a slow rrxd still advances and a sweep can outlast its
+deadline by one turn.
+
+Each scope holds two generations in a bounded in-memory snapshot: the
+published chain and the chain being read. Each generation keeps the count caps
+(Projects, Goals per Project and in total, Tasks in total), so the snapshot
+holds at most twice the capped rows, and both generations together stay within
+the snapshot byte cap. A chain is published when its last page has no cursor.
+A page that takes a chain past its scope's own count cap ends it: the rows
+within the cap are published and the scope is marked `truncated`. The cut
+itself makes no status unknown. A status that is already unknown (a parent
+that does not match, or a change seen after the chain's first page) stays
+unknown after that publication, until a later chain whose first page is newer
+than the change completes with a matching parent. When rows that other scopes
+hold leave a global count cap (Goals or Tasks in total) too little room, so
+that the chain would hold fewer rows than the published chain, the chain being
+read is discarded instead: the published chain stays as the last observation,
+the scope is marked `truncated`, and a later chain replaces it once the cap has
+room. A page that would take the snapshot past its byte cap discards the chain
+being read and marks the scope `truncated` with unknown statuses; the published
+chain stays as the last observation. Publishing a chain keeps the child scopes
+of the rows it still lists and drops the others.
+
+A published chain carries the observation time of its first page. A newer page
+that shows a row changed or unreadable, a newer parent observation, or a read
+failure makes statuses unknown before a chain completes. A parent refusal also
+clears stale child statuses and human-wait counts until a later successful
+read restores them. A change of rrxd instance or epoch clears the snapshot and
+starts the sweep at Projects.
+
 ### Project Manager
 
 Owns registered repository/workspace identity and project-scoped configuration.

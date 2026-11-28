@@ -5,11 +5,11 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{io::Write, path::PathBuf, time::Duration};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 
-// v8 adds the authenticated, read-only pipeline PR planning action.
-pub const PROTOCOL_VERSION: u32 = 14;
+// v15 adds the paged cockpit read projection.
+pub const PROTOCOL_VERSION: u32 = 15;
 /// Protocols whose leftover descriptor (same canonical state, same strict
 /// shape) an exclusive owner may replace. Never a live-discovery range.
-pub const REPLACEABLE_PROTOCOLS: [u32; 14] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14];
+pub const REPLACEABLE_PROTOCOLS: [u32; 15] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
 pub const REQUEST_BYTES: usize = 1024 * 1024;
 pub const RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
@@ -114,7 +114,22 @@ pub async fn receive<T: DeserializeOwned>(
     stream: &mut (impl AsyncBufRead + Unpin),
     maximum: usize,
 ) -> Result<T> {
-    let profile = limits(maximum)?;
+    receive_sized(stream, maximum, maximum)
+        .await
+        .map(|(value, _)| value)
+}
+
+/// Like receive, also reporting the frame bytes before the line delimiter.
+pub(crate) async fn receive_sized<T: DeserializeOwned>(
+    stream: &mut (impl AsyncBufRead + Unpin),
+    profile_bytes: usize,
+    maximum: usize,
+) -> Result<(T, usize)> {
+    let profile = limits(profile_bytes)?;
+    ensure!(
+        maximum <= profile.frame_bytes,
+        "control frame budget exceeds profile"
+    );
     let bytes = tokio::time::timeout(IO_TIMEOUT, async {
         let mut bytes = Vec::new();
         loop {
@@ -139,13 +154,57 @@ pub async fn receive<T: DeserializeOwned>(
     .await
     .context("control read deadline")??;
     let value = strict_json::decode(&bytes, profile)?;
-    serde_json::from_value(value).map_err(|_| anyhow::anyhow!("invalid control message shape"))
+    let message = serde_json::from_value(value)
+        .map_err(|_| anyhow::anyhow!("invalid control message shape"))?;
+    Ok((message, bytes.len()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
+
+    // T-A-PROTO mutations: keep the old version, remove a replaceable
+    // protocol, accept the old live descriptor, or skip the publisher lock.
+    #[tokio::test]
+    async fn t_a_proto_exact_discovery_and_replaceable_leftovers() {
+        use crate::cli::endpoint::{ControlEndpoint, Discovery, discover, execution_root};
+        use crate::execution::RuntimeOwner;
+        use serde_json::Value;
+
+        const COCKPIT_PROTOCOL: u32 = 15;
+        assert_eq!(PROTOCOL_VERSION, COCKPIT_PROTOCOL);
+        assert!((1..=PROTOCOL_VERSION).all(|protocol| REPLACEABLE_PROTOCOLS.contains(&protocol)));
+        let dir = tempfile::tempdir().unwrap();
+        let owner = RuntimeOwner::open(&dir.path().join("state.db")).unwrap();
+        let state = owner.state_path();
+        let path = execution_root(state).unwrap().join("control/endpoint.json");
+        let endpoint = ControlEndpoint::bind(owner.clone()).unwrap();
+        let current = std::fs::read(&path).unwrap();
+        assert!(ControlEndpoint::bind(owner.clone()).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), current);
+
+        let mut old: Value = serde_json::from_slice(&current).unwrap();
+        old["protocol"] = (COCKPIT_PROTOCOL - 1).into();
+        let old = serde_json::to_vec(&old).unwrap();
+        std::fs::write(&path, &old).unwrap();
+        let Discovery::Invalid(error) = discover(state).await else {
+            panic!("older live descriptor accepted");
+        };
+        assert!(format!("{error:#}").contains("control descriptor protocol unsupported"));
+        assert_eq!(std::fs::read(&path).unwrap(), old);
+        drop(endpoint);
+        assert_eq!(std::fs::read(&path).unwrap(), old);
+
+        let replacement = ControlEndpoint::bind(owner.clone()).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap()["protocol"],
+            COCKPIT_PROTOCOL
+        );
+        assert!(ControlEndpoint::bind(owner.clone()).is_err());
+        drop(replacement);
+    }
 
     /// Control framing rejects duplicate scope keys before typed maps can collapse them.
     #[tokio::test]
@@ -254,6 +313,26 @@ mod tests {
             remaining.is_empty(),
             "overflow emitted a partial control frame"
         );
+    }
+
+    // T-SWEEP mutation: ignore the response byte bound or undercount a frame.
+    #[tokio::test]
+    async fn sized_receive_enforces_and_counts_frame_bytes() {
+        let (mut writer, reader) = tokio::io::duplex(1024);
+        let raw = b"{ \"value\": \"A\" }";
+        writer.write_all(raw).await.unwrap();
+        writer.write_all(b"\n").await.unwrap();
+        let mut reader = BufReader::new(reader);
+        assert!(
+            receive_sized::<Request>(&mut reader, RESPONSE_BYTES, raw.len() - 1)
+                .await
+                .is_err()
+        );
+        let (request, bytes) = receive_sized::<Request>(&mut reader, RESPONSE_BYTES, raw.len())
+            .await
+            .unwrap();
+        assert_eq!(request.value, "A");
+        assert_eq!(bytes, raw.len());
     }
 
     #[test]

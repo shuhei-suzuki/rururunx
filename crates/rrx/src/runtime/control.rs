@@ -7,10 +7,12 @@ use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, path::PathBuf, time::Duration};
 use tokio::net::UnixStream;
 use uuid::Uuid;
+mod cockpit;
 mod issue;
 mod publication;
 mod read;
 mod recorded;
+pub use cockpit::*;
 pub use issue::*;
 pub use publication::*;
 pub use read::*;
@@ -48,6 +50,21 @@ pub enum PipelineRecoveryRefusal {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ControlAction {
+    CockpitProjects {
+        after: Option<CockpitCursor>,
+        maximum: usize,
+    },
+    CockpitGoals {
+        project: ProjectId,
+        after: Option<CockpitCursor>,
+        maximum: usize,
+    },
+    CockpitTasks {
+        project: ProjectId,
+        goal: GoalId,
+        after: Option<CockpitTaskCursor>,
+        maximum: usize,
+    },
     PipelineIssueCreate {
         request: Box<PipelineIssueRequest>,
         reconcile_number: Option<u64>,
@@ -271,6 +288,29 @@ pub struct ControlRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "outcome", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ControlResponse {
+    CockpitProjectPage {
+        epoch: u64,
+        rows: Vec<CockpitProjectRow>,
+        invalid_rows: u32,
+        next: Option<CockpitCursor>,
+    },
+    CockpitGoalPage {
+        project: ProjectId,
+        epoch: u64,
+        rows: Vec<CockpitGoalRow>,
+        invalid_rows: u32,
+        next: Option<CockpitCursor>,
+    },
+    CockpitTaskPage {
+        project: ProjectId,
+        goal: GoalId,
+        epoch: u64,
+        goal_version: u64,
+        header: CockpitGoalHeader,
+        rows: Vec<CockpitTaskRow>,
+        invalid_rows: u32,
+        next: Option<CockpitTaskCursor>,
+    },
     PipelineIssueCreated {
         receipt: PipelineIssueReceipt,
     },
@@ -563,6 +603,8 @@ pub enum UnavailableReason {
     ProjectPathNotAbsolute,
     /// S4 D2–D7: a cursor not present in the exact selected scope/view.
     ReadCursorInvalid,
+    ReadScopeChanged,
+    ReadKeyUnrepresentable,
     /// S4 D3: a non-elidable projected item cannot fit one response.
     ReadProjectionTooLarge,
     /// S4 D4: stored Review/Approval rows are not a qualified decision.
@@ -764,6 +806,26 @@ impl Runtime {
                 .map_err(|_| anyhow::anyhow!("state poisoned"))
         };
         let answer = match &request.action {
+            ControlAction::CockpitProjects { after, maximum } => {
+                store()?.runtime_cockpit_projects(ingress, after.as_ref(), *maximum)?
+            }
+            ControlAction::CockpitGoals {
+                project,
+                after,
+                maximum,
+            } => store()?.runtime_cockpit_goals(ingress, *project, after.as_ref(), *maximum)?,
+            ControlAction::CockpitTasks {
+                project,
+                goal,
+                after,
+                maximum,
+            } => store()?.runtime_cockpit_tasks(
+                ingress,
+                *project,
+                *goal,
+                after.as_ref(),
+                *maximum,
+            )?,
             ControlAction::ProjectGoals {
                 project,
                 after,

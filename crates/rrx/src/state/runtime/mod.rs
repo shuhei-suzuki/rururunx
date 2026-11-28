@@ -1,4 +1,5 @@
 //! Runtime integration; routing observations carry no executable authority.
+mod cockpit;
 pub(crate) mod driver;
 pub(in crate::state) mod goals;
 mod issue;
@@ -9,6 +10,67 @@ mod recorded;
 mod routing;
 mod service;
 mod waiting;
+
+use super::Store;
+use crate::domain::{GoalId, ProjectId};
+use crate::runtime::control::{
+    COCKPIT_PAGE_MAXIMUM, CockpitCursor, CockpitTaskCursor, HumanIngress,
+};
+use read::ReadAnswer;
+
+impl Store {
+    pub(crate) fn runtime_cockpit_projects(
+        &self,
+        ingress: &HumanIngress,
+        after: Option<&CockpitCursor>,
+        maximum: usize,
+    ) -> anyhow::Result<ReadAnswer> {
+        self.cockpit_read(ingress, maximum, |tx, epoch| {
+            cockpit::projects(tx, epoch, after, maximum)
+        })
+    }
+
+    pub(crate) fn runtime_cockpit_goals(
+        &self,
+        ingress: &HumanIngress,
+        project: ProjectId,
+        after: Option<&CockpitCursor>,
+        maximum: usize,
+    ) -> anyhow::Result<ReadAnswer> {
+        self.cockpit_read(ingress, maximum, |tx, epoch| {
+            cockpit::goals(tx, epoch, project, after, maximum)
+        })
+    }
+
+    pub(crate) fn runtime_cockpit_tasks(
+        &self,
+        ingress: &HumanIngress,
+        project: ProjectId,
+        goal: GoalId,
+        after: Option<&CockpitTaskCursor>,
+        maximum: usize,
+    ) -> anyhow::Result<ReadAnswer> {
+        self.cockpit_read(ingress, maximum, |tx, epoch| {
+            cockpit::tasks(tx, epoch, project, goal, after, maximum)
+        })
+    }
+
+    fn cockpit_read(
+        &self,
+        ingress: &HumanIngress,
+        maximum: usize,
+        read: impl FnOnce(&rusqlite::Transaction<'_>, u64) -> anyhow::Result<ReadAnswer>,
+    ) -> anyhow::Result<ReadAnswer> {
+        anyhow::ensure!(
+            (1..=COCKPIT_PAGE_MAXIMUM).contains(&maximum),
+            "cockpit page maximum outside supported range"
+        );
+        let tx = self.connection.unchecked_transaction()?;
+        goals::owner_current(&tx, ingress)?;
+        let answer = read(&tx, ingress.identity().1)?;
+        read::finish(tx, answer)
+    }
+}
 
 pub(super) const TABLES: &[&str] = &[
     "goal_authority",
