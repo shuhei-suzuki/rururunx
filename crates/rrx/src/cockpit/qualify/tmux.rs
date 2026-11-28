@@ -19,8 +19,10 @@ use std::{
 const STRESS_DELIVERIES_PER_COHORT: usize = 10_000;
 const PANE_ID_LIFETIMES: usize = 10_000;
 const PARTIAL_FAILURES_PER_CASE: usize = 1_000;
-const RECORD_WAIT: Duration = Duration::from_millis(150);
 const FRAME_BYTES: usize = 16;
+// Sent by the fixture (not the product) after the observed commands. It is
+// one frame long and never matches a delivery frame.
+const SENTINEL: &[u8; FRAME_BYTES] = b"RRXSENTINEL0000\n";
 
 struct Server<'a> {
     dir: &'a Path,
@@ -31,6 +33,73 @@ struct Server<'a> {
 struct Recorder {
     pane: PaneIdentity,
     tag: String,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ServerState {
+    Running,
+    Absent,
+    Indeterminate,
+}
+
+/// A no-start client proves absence only by a completed non-zero exit with
+/// tmux's own connection-failure line for this socket. A timeout, an output
+/// limit, a signal or any other failure is no evidence that the server stopped.
+fn server_state(status: Option<ExitStatus>, stderr: &[u8], socket: &str) -> ServerState {
+    let Some(status) = status else {
+        return ServerState::Indeterminate;
+    };
+    if status.success() {
+        return ServerState::Running;
+    }
+    let refused = format!("no server running on {socket}\n");
+    let missing = format!("error connecting to {socket} (No such file or directory)\n");
+    if status.code().is_some_and(|code| code != 0)
+        && (stderr == refused.as_bytes() || stderr == missing.as_bytes())
+    {
+        ServerState::Absent
+    } else {
+        ServerState::Indeterminate
+    }
+}
+
+/// Remove the single drain sentinel. A missing or repeated sentinel means the
+/// read cannot be attributed to a completed drain.
+fn without_sentinel(data: &[u8]) -> Option<Vec<u8>> {
+    let mut found = data
+        .windows(FRAME_BYTES)
+        .enumerate()
+        .filter(|(_, window)| *window == SENTINEL.as_slice())
+        .map(|(position, _)| position);
+    let position = found.next()?;
+    if found.next().is_some() {
+        return None;
+    }
+    Some([&data[..position], &data[position + FRAME_BYTES..]].concat())
+}
+
+/// Whole fixture names in a captured view. Splitting on every byte outside
+/// the tag alphabet keeps `fixture-view-a` from matching `fixture-view-ab`.
+fn shows_fixture(payload: &[u8], tag: &str) -> bool {
+    let name = format!("fixture-{tag}");
+    payload
+        .split(|byte| !(byte.is_ascii_alphanumeric() || *byte == b'-'))
+        .any(|token| token == name.as_bytes())
+}
+
+/// P-T2 passes only if the effective-only state (`0:1`) was produced and
+/// refused with no byte to either pane. The no-fan-out supplement alone
+/// leaves P-T2 unproven (design §18.3).
+fn sync_verdict(effective_only: bool, bytes_as_expected: bool) -> Result<()> {
+    ensure!(
+        bytes_as_expected,
+        "P-T2: bytes reached a pane outside the sync-off control"
+    );
+    ensure!(
+        effective_only,
+        "P-T2 not proven: this server cannot produce the effective-only state 0:1"
+    );
+    Ok(())
 }
 
 impl Server<'_> {
@@ -46,17 +115,26 @@ impl Server<'_> {
         run(cmd, self.dir, COCKPIT_LIST_BYTES, TMUX_COMMAND_TIMEOUT)
     }
 
-    fn invoke(&self, argv: &Invocation) -> Result<Reply> {
+    fn invoke(&self, invocation: &Invocation) -> Result<Reply> {
+        self.invoke_argv(invocation.argv(), invocation.stdout_limit)
+    }
+
+    /// Run a product argv, or a harness copy of one with an injected fault.
+    fn invoke_argv(&self, argv: &[String], stdout_limit: usize) -> Result<Reply> {
         // Product argv must never redirect this harness to any other socket.
         ensure!(
-            argv.argv
-                .get(0..3)
-                .is_some_and(|head| head == ["-N", "-S", &self.socket]),
+            argv.get(0..3)
+                .is_some_and(|head| head == ["-N", "-S", self.socket.as_str()]),
             "product argv escaped the fixture socket"
         );
         let mut cmd = command(Path::new(TMUX), self.dir);
-        cmd.args(&argv.argv);
-        run(cmd, self.dir, argv.stdout_limit, TMUX_COMMAND_TIMEOUT)
+        cmd.args(argv);
+        run(cmd, self.dir, stdout_limit, TMUX_COMMAND_TIMEOUT)
+    }
+
+    fn state(&self) -> Result<ServerState> {
+        let reply = self.fixture_reply(&["list-sessions"])?;
+        Ok(server_state(reply.status, &reply.stderr, &self.socket))
     }
 
     fn generation(&self) -> Result<ServerGeneration> {
@@ -97,12 +175,17 @@ impl Server<'_> {
     }
 
     fn kill(&self) -> Result<()> {
-        self.fixture(&["kill-server"])?;
+        // A server that already stopped leaves its socket and makes
+        // kill-server fail, so only the absence probes below decide.
+        if self.state()? != ServerState::Absent {
+            self.fixture_reply(&["kill-server"])?;
+        }
         // tmux 3.8 leaves the socket file after kill-server. Wait until a
-        // no-start client finds no server, then remove the stale file from
+        // no-start client reports no server, then remove the stale file from
         // this private fixture directory so the next start sees no socket.
+        // Mutation: treat any list-sessions failure (a timeout) as stopped.
         let deadline = Instant::now() + TMUX_COMMAND_TIMEOUT;
-        while self.fixture_reply(&["list-sessions"])?.success() {
+        while self.state()? != ServerState::Absent {
             ensure!(Instant::now() < deadline, "fixture server did not stop");
             thread::sleep(Duration::from_millis(2));
         }
@@ -192,11 +275,56 @@ impl Server<'_> {
         ensure!(data.len() <= maximum, "recorder overflow");
         Ok(data)
     }
+
+    fn send_sentinel(&self, recorder: &Recorder) -> Result<()> {
+        let hex: Vec<String> = SENTINEL.iter().map(|byte| format!("{byte:02x}")).collect();
+        let mut args = vec!["send-keys", "-H", "-t", recorder.pane.pane_id.as_str()];
+        args.extend(hex.iter().map(String::as_str));
+        self.fixture(&args).map(drop)
+    }
+
+    /// Everything a live recorder wrote before a fixture sentinel sent after
+    /// the observed commands. A pane receives its bytes in order, so once the
+    /// sentinel is in the file every earlier byte for that pane is there too.
+    /// Mutation: read after a fixed sleep instead of the sentinel.
+    fn drained(&self, recorder: &Recorder) -> Result<Vec<u8>> {
+        self.send_sentinel(recorder)?;
+        let deadline = Instant::now() + TMUX_COMMAND_TIMEOUT;
+        loop {
+            let data = self.data(&recorder.tag)?;
+            if data.ends_with(SENTINEL) {
+                return without_sentinel(&data).context("recorder repeated the drain sentinel");
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "recorder did not write the drain sentinel"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// A recorder's file once its process has exited, so no write can follow
+    /// the read. Bytes left unread in a closed pane never reached the process.
+    fn settled(&self, recorder: &Recorder) -> Result<Vec<u8>> {
+        let pid = recorder
+            .pane
+            .pane_pid
+            .parse::<i32>()
+            .ok()
+            .and_then(rustix::process::Pid::from_raw)
+            .context("invalid recorder pid")?;
+        let deadline = Instant::now() + TMUX_COMMAND_TIMEOUT;
+        while rustix::process::test_kill_process(pid) != Err(rustix::io::Errno::SRCH) {
+            ensure!(Instant::now() < deadline, "recorder process did not exit");
+            thread::sleep(Duration::from_millis(2));
+        }
+        self.data(&recorder.tag)
+    }
 }
 
 impl Drop for Server<'_> {
     fn drop(&mut self) {
-        if Path::new(&self.socket).exists() {
+        if fs::symlink_metadata(&self.socket).is_ok() {
             let _ = self.kill();
         }
     }
@@ -271,10 +399,11 @@ fn absent_socket(server: &Server<'_>, pane: &PaneIdentity) -> Result<()> {
     for (name, template) in templates(&server.socket, pane, b"x") {
         let argv = template.build(&Nonce::random()).expect("observed identity");
         let reply = server.invoke(&argv)?;
+        // Mutation: accept a signal exit, a timeout or any other failure.
         ensure!(
-            reply.status.is_some_and(|status| !status.success())
-                && !Path::new(&server.socket).exists(),
-            "{name}: absent socket did not return a completed failure"
+            server_state(reply.status, &reply.stderr, &server.socket) == ServerState::Absent
+                && fs::symlink_metadata(&server.socket).is_err(),
+            "{name}: absent socket did not return tmux's typed connection failure"
         );
         ensure!(
             argv.classify(reply.success(), &reply.stdout) == GuardResult::Unknown,
@@ -306,6 +435,16 @@ fn synchronize(server: &Server<'_>) -> Result<()> {
         let target = server.start("sync")?;
         let sibling = server.split(&target.pane.pane_id, "sync-sibling")?;
         let id = target.pane.pane_id.as_str();
+        let flags = || -> Result<String> {
+            let status = server.fixture(&[
+                "display-message",
+                "-p",
+                "-t",
+                id,
+                "#{synchronize-panes}:#{pane_synchronized}",
+            ])?;
+            Ok(String::from_utf8(status)?.trim_end().to_owned())
+        };
         for (name, window, pane) in [
             ("window", "on", None),
             ("pane", "off", Some("on")),
@@ -315,15 +454,13 @@ fn synchronize(server: &Server<'_>) -> Result<()> {
             if let Some(pane) = pane {
                 server.fixture(&["set-option", "-p", "-t", id, "synchronize-panes", pane])?;
             }
-            let status = server.fixture(&[
-                "display-message",
-                "-p",
-                "-t",
-                id,
-                "#{synchronize-panes}:#{pane_synchronized}",
-            ])?;
-            emit(
-                json!({"condition": "P-T2", "configuration": name, "observed_flags": String::from_utf8(status)?.trim_end()}),
+            let observed = flags()?;
+            emit(json!({"condition": "P-T2", "configuration": name, "observed_flags": observed}));
+            // Mutation: skip this check, so a set-option that did not take
+            // effect would let an unsynchronized refusal count for P-T2.
+            ensure!(
+                observed == "1:1",
+                "{name}: the configuration did not produce flags 1:1 (observed {observed})"
             );
             ensure!(
                 input(server, &target.pane, b"x")? == GuardResult::Refused,
@@ -341,45 +478,35 @@ fn synchronize(server: &Server<'_>) -> Result<()> {
             "synchronize-panes",
             "on",
         ])?;
-        let flags = server.fixture(&[
-            "display-message",
-            "-p",
-            "-t",
-            id,
-            "#{synchronize-panes}:#{pane_synchronized}",
-        ])?;
-        let flags = String::from_utf8(flags)?;
+        let observed = flags()?;
         emit(
-            json!({"condition": "P-T2", "configuration": "pane_synchronized", "observed_flags": flags.trim_end()}),
+            json!({"condition": "P-T2", "configuration": "pane_synchronized", "observed_flags": observed}),
         );
-        let effective_only = flags.trim_end() == "0:1";
+        let effective_only = observed == "0:1";
         // Bytes the target must hold before the sync-off control below.
         let mut target_before_control: &[u8] = b"";
+        let mut supplement = "not run";
         if effective_only {
+            // Mutation: accept a proven input here.
             ensure!(
                 input(server, &target.pane, b"y")? == GuardResult::Refused,
                 "effective sync did not refuse"
             );
         } else {
-            // The server does not expose an effective-only state here (the
-            // target reads 0:0 while only its sibling is synchronized). Prove
-            // instead that input to the unsynchronized target does not fan out
-            // to the synchronized sibling.
-            ensure!(
-                input(server, &target.pane, b"y")? == GuardResult::Proven(b""),
-                "unsynchronized target beside a synchronized sibling did not prove"
-            );
-            thread::sleep(RECORD_WAIT);
-            ensure!(
-                server.data("sync")? == b"y" && server.data("sync-sibling")?.is_empty(),
-                "input to the target reached the synchronized sibling"
-            );
-            target_before_control = b"y";
+            // Supplement only, not P-T2 evidence: the server does not expose
+            // an effective-only state (the target reads 0:0 while only its
+            // sibling is synchronized). Input to the unsynchronized target
+            // must reach the target and never the synchronized sibling; the
+            // drained recorders below decide.
+            supplement = match input(server, &target.pane, b"y")? {
+                GuardResult::Proven(_) => {
+                    target_before_control = b"y";
+                    "proven"
+                }
+                GuardResult::Refused => "refused",
+                GuardResult::Unknown => "unknown",
+            };
         }
-        emit(json!({
-            "condition": "P-T2", "effective_only_produced": effective_only,
-            "unsynchronized_target_beside_synchronized_sibling": if effective_only { "not run" } else { "target only" },
-        }));
         server.fixture(&["set-option", "-pu", "-t", id, "synchronize-panes"])?;
         server.fixture(&[
             "set-option",
@@ -393,13 +520,32 @@ fn synchronize(server: &Server<'_>) -> Result<()> {
             input(server, &target.pane, b"off")? == GuardResult::Proven(b""),
             "sync-off control did not prove"
         );
-        thread::sleep(RECORD_WAIT);
-        ensure!(
-            server.data("sync")? == [target_before_control, b"off"].concat()
-                && server.data("sync-sibling")?.is_empty(),
-            "bytes appeared outside the sync-off control"
-        );
-        Ok(())
+        // Every synchronization override is cleared, so the fixture sentinel
+        // reaches only the pane it names. The reads are cumulative: a byte
+        // from any refused configuration or the supplement shows up here.
+        let target_bytes = server.drained(&target)?;
+        let sibling_bytes = server.drained(&sibling)?;
+        let bytes_as_expected =
+            target_bytes == [target_before_control, b"off"].concat() && sibling_bytes.is_empty();
+        emit(json!({
+            "condition": "P-T2", "effective_only_produced": effective_only,
+            "result": if effective_only {
+                "measured"
+            } else {
+                "not_proven_effective_only_unavailable"
+            },
+            "supplement_unsynchronized_target_beside_synchronized_sibling": if effective_only {
+                "not run"
+            } else if supplement != "proven" {
+                supplement
+            } else if bytes_as_expected {
+                "target only"
+            } else {
+                "bytes outside the target"
+            },
+            "sync_off_control_target_only": bytes_as_expected,
+        }));
+        sync_verdict(effective_only, bytes_as_expected)
     })();
     let stop = server.kill();
     result.and(stop)
@@ -501,8 +647,15 @@ fn measure_hooks(server: &Server<'_>, target: &Recorder) -> Result<()> {
     let names = hook_names(server)?;
 
     let marker = |key: &str| format!("run-shell 'printf x >> {}/{key}'", server.dir.display());
-    let count =
-        |key: &str| -> u64 { fs::metadata(server.dir.join(key)).map_or(0, |meta| meta.len()) };
+    // Only an absent marker file reads as zero; any other error makes the
+    // count unobservable instead of a zero measurement.
+    let count = |key: &str| -> Result<u64> {
+        match fs::metadata(server.dir.join(key)) {
+            Ok(meta) => Ok(meta.len()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
+            Err(error) => Err(anyhow::anyhow!("B1 marker {key} unobservable: {error}")),
+        }
+    };
     let pane = &target.pane.pane_id;
     let scope_args = |scope| match scope {
         "global" => vec!["-g"],
@@ -545,12 +698,12 @@ fn measure_hooks(server: &Server<'_>, target: &Recorder) -> Result<()> {
         install(scope)?;
         for name in &names {
             let key = format!("hook-{scope}-{name}");
-            let before = count(&key);
+            let before = count(&key)?;
             let mut args = hook_args(scope, Some("-R"));
             args.push(name);
             server.fixture(&args)?;
             ensure!(
-                count(&key) > before,
+                count(&key)? > before,
                 "B1 missing explicit hook control: {scope}/{name}"
             );
             controls += 1;
@@ -570,7 +723,7 @@ fn measure_hooks(server: &Server<'_>, target: &Recorder) -> Result<()> {
         control.extend(args);
         server.fixture(&control)?;
         ensure!(
-            count(&format!("alias-{name}")) > 0,
+            count(&format!("alias-{name}"))? > 0,
             "B1 missing alias control: {name}"
         );
         controls += 1;
@@ -578,16 +731,25 @@ fn measure_hooks(server: &Server<'_>, target: &Recorder) -> Result<()> {
     emit(json!({"condition": "B1", "positive_controls": controls}));
     let measure = |scope: &str, keys: &[String]| -> Result<()> {
         for (name, template) in templates(&server.socket, &target.pane, b"x") {
-            let before: Vec<_> = keys.iter().map(|key| count(key)).collect();
+            let mut before = Vec::with_capacity(keys.len());
+            for key in keys {
+                before.push(count(key)?);
+            }
             let invocation = template.build(&Nonce::random()).expect("observed pane");
             let reply = server.invoke(&invocation)?;
-            let markers = keys
-                .iter()
-                .zip(before)
-                .map(|(key, before)| (key.clone(), json!(count(key).saturating_sub(before))))
-                .collect::<serde_json::Map<_, _>>();
+            // A trial cut off by the timeout or the output limit is not a
+            // marker measurement; a completed non-zero exit still is.
+            // Mutation: record an aborted trial (status None) as zero markers.
+            let Some(status) = reply.status else {
+                anyhow::bail!("B1 {scope}/{name}: trial aborted before completion");
+            };
+            let mut markers = serde_json::Map::new();
+            for (key, before) in keys.iter().zip(before) {
+                markers.insert(key.clone(), json!(count(key)?.saturating_sub(before)));
+            }
             emit(json!({"condition": "B1", "scope": scope, "template": name,
-                "markers": markers, "exit_success": reply.success()}));
+                "markers": markers, "exit_success": status.success(),
+                "exit_code": status.code()}));
         }
         Ok(())
     };
@@ -701,11 +863,11 @@ fn stress_cohort(server: &Server<'_>, index: usize, mutation: Mutation) -> Resul
     let mut matching_offers = 0;
     let mut blocked_offers = 0;
     let mut bad_proofs = 0;
-    let (delivered, tags) = thread::scope(|threads| {
+    let (delivered, history, live) = thread::scope(|threads| {
         let mutator = threads.spawn(|| -> Result<_> {
             let mut target = target;
             let mut sibling = sibling;
-            let mut tags = vec![target.tag.clone(), sibling.tag.clone()];
+            let mut history = vec![target.clone(), sibling.clone()];
             let mut changes = 0;
             while !stop.load(Ordering::Relaxed) {
                 changes += 1;
@@ -716,19 +878,19 @@ fn stress_cohort(server: &Server<'_>, index: usize, mutation: Mutation) -> Resul
                         let fixture = Server::recorder_command(&tag);
                         server.fixture(&["respawn-pane", "-k", "-t", id, &fixture])?;
                         target = server.recorder(id, &tag)?;
-                        tags.push(tag);
+                        history.push(target.clone());
                     }
                     Mutation::KillPane => {
                         server.fixture(&["kill-pane", "-t", id])?;
                         target = server.split(&sibling.pane.pane_id, &tag)?;
-                        tags.push(tag);
+                        history.push(target.clone());
                     }
                     Mutation::Restart => {
                         server.kill()?;
                         target = server.start(&tag)?;
                         sibling =
                             server.split(&target.pane.pane_id, &format!("c{index}-b{changes}"))?;
-                        tags.extend([tag, sibling.tag.clone()]);
+                        history.extend([target.clone(), sibling.clone()]);
                     }
                     Mutation::SyncWindow | Mutation::SyncPane => {
                         let scope = if matches!(mutation, Mutation::SyncWindow) {
@@ -775,7 +937,7 @@ fn stress_cohort(server: &Server<'_>, index: usize, mutation: Mutation) -> Resul
                 thread::sleep(Duration::from_millis(25));
             }
             ensure!(changes > 0, "mutator did not run");
-            Ok((changes, tags))
+            Ok((changes, history, [target, sibling]))
         });
         let result = (0..STRESS_DELIVERIES_PER_COHORT).try_for_each(|sequence| {
             let recorder = current.lock().expect("recorder mutex").clone();
@@ -816,16 +978,22 @@ fn stress_cohort(server: &Server<'_>, index: usize, mutation: Mutation) -> Resul
         let mutation_result = mutator.join().expect("stress mutator panicked");
         result.and(mutation_result)
     })?;
-    thread::sleep(RECORD_WAIT);
+    // Judge only complete files: a live recorder after its drain sentinel,
+    // a replaced one after its process exited. A late misrouted or repeated
+    // frame then lands before the read instead of after it.
     let mut matches = 0;
     let mut invalid = 0;
-    for tag in tags {
-        let data = server.data(&tag)?;
+    for recorder in history {
+        let data = if live.iter().any(|current| current.tag == recorder.tag) {
+            server.drained(&recorder)?
+        } else {
+            server.settled(&recorder)?
+        };
         for frame in data.chunks(FRAME_BYTES) {
             let receiver = std::str::from_utf8(frame)
                 .ok()
                 .and_then(|frame| expected.remove(frame));
-            if receiver.as_ref() == Some(&tag) {
+            if receiver.as_ref() == Some(&recorder.tag) {
                 matches += 1;
             } else {
                 invalid += frame.len();
@@ -855,11 +1023,12 @@ fn stress_cohort(server: &Server<'_>, index: usize, mutation: Mutation) -> Resul
 
 fn view_isolation(server: &Server<'_>) -> Result<()> {
     let result = (|| {
-        let target = server.start("view")?;
-        let sibling = server.split(&target.pane.pane_id, "view-other")?;
+        let target = server.start("view-a")?;
+        let sibling = server.split(&target.pane.pane_id, "view-b")?;
         let mut wrong = target.pane.clone();
-        wrong.pane_id = sibling.pane.pane_id;
-        let check = |matching: &Recorder, stale: &PaneIdentity| -> Result<()> {
+        wrong.pane_id = sibling.pane.pane_id.clone();
+        // `others` lists fixtures that must not appear in the matching view.
+        let check = |matching: &Recorder, others: &[&str], stale: &PaneIdentity| -> Result<()> {
             let nonce = Nonce::random();
             for (name, control, old) in [
                 (
@@ -879,9 +1048,12 @@ fn view_isolation(server: &Server<'_>) -> Result<()> {
                 else {
                     anyhow::bail!("{name}: matching view not proven");
                 };
+                // Mutation: accept a view that also holds another pane's or
+                // the old generation's fixture.
                 ensure!(
-                    std::str::from_utf8(payload)?.contains(&format!("fixture-{}", matching.tag)),
-                    "{name}: matching view did not include its fixture"
+                    shows_fixture(payload, &matching.tag)
+                        && others.iter().all(|tag| !shows_fixture(payload, tag)),
+                    "{name}: matching view lacks its own fixture or holds another"
                 );
                 let old = old.build(&Nonce::random()).expect("valid stale identity");
                 let reply = server.invoke(&old)?;
@@ -892,15 +1064,27 @@ fn view_isolation(server: &Server<'_>) -> Result<()> {
             }
             Ok(())
         };
-        check(&target, &wrong)?;
+        check(&target, &[sibling.tag.as_str()], &wrong)?;
         server.kill()?;
-        let next = server.start("view-restarted")?;
+        let next = server.start("view-c")?;
         ensure!(
             next.pane.generation != target.pane.generation,
             "server generation did not change"
         );
-        check(&next, &target.pane)?;
-        emit(json!({"condition": "B2-view", "matching_checks": 4, "stale_checks": 4}));
+        // Every pane field is current; only the generation is the old one,
+        // so the refusal can come from the generation terms alone.
+        // Mutation: drop the generation terms from the guard.
+        let mut old_generation = next.pane.clone();
+        old_generation.generation = target.pane.generation.clone();
+        check(
+            &next,
+            &[target.tag.as_str(), sibling.tag.as_str()],
+            &old_generation,
+        )?;
+        emit(
+            json!({"condition": "B2-view", "matching_checks": 4, "stale_checks": 4,
+            "stale_after_restart": "generation_only"}),
+        );
         Ok(())
     })();
     let stop = server.kill();
@@ -911,13 +1095,13 @@ fn partial_failure(server: &Server<'_>) -> Result<()> {
     let result = (|| {
         let anchor = server.start("partial-anchor")?;
         let target = server.split(&anchor.pane.pane_id, "partial")?;
-        let mut fault = Template::Input(&target.pane, b"partial")
+        let fault = Template::Input(&target.pane, b"partial")
             .build(&Nonce::random())
             .expect("observed pane");
-        // Fault injection stays in the harness. The product parser still
-        // consumes the real exit and nonce lines from this command queue.
-        let begin = pause_after_begin(&mut fault, "capture-pane -p -t %2147483647")?;
-        let reply = server.invoke(&fault)?;
+        // Fault injection stays in the harness copy of the argv. The product
+        // parser still consumes the real exit and nonce lines from this queue.
+        let (argv, begin) = pause_after_begin(&fault, "capture-pane -p -t %2147483647")?;
+        let reply = server.invoke_argv(&argv, fault.stdout_limit)?;
         ensure!(
             reply.stdout.starts_with(begin.as_bytes()),
             "deliberate failure never reached TRUE"
@@ -926,9 +1110,8 @@ fn partial_failure(server: &Server<'_>) -> Result<()> {
             fault.classify(reply.success(), &reply.stdout) == GuardResult::Unknown,
             "a deliberately failing command produced a conclusive reply"
         );
-        thread::sleep(RECORD_WAIT);
         ensure!(
-            server.data(&target.tag)?.is_empty(),
+            server.drained(&target)?.is_empty(),
             "bytes sent after the failing command"
         );
         server.fixture(&["kill-pane", "-t", &target.pane.pane_id])?;
@@ -946,9 +1129,12 @@ fn partial_failure(server: &Server<'_>) -> Result<()> {
     result.and(stop)
 }
 
-fn pause_after_begin(invocation: &mut Invocation, fault: &str) -> Result<String> {
-    let branch_index = invocation.argv.len() - 2;
-    let branch = &mut invocation.argv[branch_index];
+/// A copy of the product argv with `fault` inserted after the begin line, and
+/// the begin line the client prints. The product invocation is unchanged.
+fn pause_after_begin(invocation: &Invocation, fault: &str) -> Result<(Vec<String>, String)> {
+    let mut argv = invocation.argv().to_vec();
+    let branch_index = argv.len() - 2;
+    let branch = &mut argv[branch_index];
     let begin = branch.find(" ; ").context("missing begin command")?;
     let marker = branch[..begin]
         .strip_prefix("display-message -p \"")
@@ -956,7 +1142,7 @@ fn pause_after_begin(invocation: &mut Invocation, fault: &str) -> Result<String>
         .context("missing begin line")?
         .to_owned();
     branch.insert_str(begin + 3, &format!("{fault} ; "));
-    Ok(format!("{marker}\n"))
+    Ok((argv, format!("{marker}\n")))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -974,19 +1160,17 @@ fn partial_interruption(
         let tag = format!("partial-{interruption:?}-{attempt}");
         let target = server.split(&anchor.pane.pane_id, &tag)?;
         let channel = format!("rrx-{tag}");
-        let mut invocation = Template::Input(&target.pane, b"partial")
+        let invocation = Template::Input(&target.pane, b"partial")
             .build(&Nonce::random())
             .expect("observed pane");
-        let begin = pause_after_begin(
-            &mut invocation,
+        let (argv, begin) = pause_after_begin(
+            &invocation,
             &format!("wait-for -L {channel} ; wait-for -U {channel}"),
         )?;
         server.fixture(&["wait-for", "-L", &channel])?;
         let mut cmd = command(Path::new(TMUX), server.dir);
         let mut file = tempfile::NamedTempFile::new_in(server.dir)?;
-        cmd.args(&invocation.argv)
-            .stdout(file.reopen()?)
-            .stderr(Stdio::null());
+        cmd.args(&argv).stdout(file.reopen()?).stderr(Stdio::null());
         let mut child = rrx_spawn_hygiene::spawn_std(cmd)?;
 
         let stopped = (|| {
@@ -1013,17 +1197,27 @@ fn partial_interruption(
         // be produced. The isolated server may still execute a queued command.
         let unlock = server.fixture(&["wait-for", "-U", &channel]);
         let deadline = Instant::now() + TMUX_COMMAND_TIMEOUT;
+        let mut forced = false;
         let exit = loop {
             if let Some(status) = child.try_wait()? {
                 break status;
             }
             if Instant::now() >= deadline {
+                forced = true;
                 let _ = child.kill();
                 break child.wait()?;
             }
             thread::sleep(Duration::from_millis(1));
         };
         stopped.and(unlock.map(drop))?;
+        if let Interruption::Pane = interruption {
+            // The resumed queue must fail the operation and the client must
+            // exit by itself. Mutation: count the harness's deadline kill.
+            ensure!(
+                !forced && exit.code().is_some_and(|code| code != 0),
+                "not produced: client did not exit on its own after pane loss"
+            );
+        }
         let mut reply = Vec::new();
         file.reopen()?
             .take(invocation.stdout_limit as u64 + 1)
@@ -1035,18 +1229,31 @@ fn partial_interruption(
             "interrupted delivery was not unknown"
         );
         if let Interruption::Client = interruption {
-            // A queued delivery is allowed to arrive once after client loss.
-            // Drain it while the target still exists so retries cannot hide.
+            // A queued delivery is allowed to arrive once after client loss,
+            // before or after the fixture sentinel. Wait for the sentinel,
+            // kill the pane and read the file only after its recorder exited,
+            // so a late or repeated delivery cannot fall after the read.
+            // Mutation: read right after the other client's display-message.
             server.fixture(&["display-message", "-p", "drain"])?;
-            let bytes = server.data(&target.tag)?;
+            server.send_sentinel(&target)?;
+            let deadline = Instant::now() + TMUX_COMMAND_TIMEOUT;
+            while without_sentinel(&server.data(&target.tag)?).is_none() {
+                ensure!(
+                    Instant::now() < deadline,
+                    "recorder did not write the drain sentinel"
+                );
+                thread::sleep(Duration::from_millis(2));
+            }
+            server.fixture(&["kill-pane", "-t", &target.pane.pane_id])?;
+            let bytes = without_sentinel(&server.settled(&target)?)
+                .context("recorder repeated the drain sentinel")?;
             ensure!(
                 bytes.is_empty() || bytes == b"partial",
                 "unexpected bytes after client loss"
             );
-            server.fixture(&["kill-pane", "-t", &target.pane.pane_id])?;
         } else {
             ensure!(
-                server.data(&target.tag)?.is_empty(),
+                server.settled(&target)?.is_empty(),
                 "bytes reached the killed pane"
             );
         }
@@ -1056,4 +1263,82 @@ fn partial_interruption(
         "completed": PARTIAL_FAILURES_PER_CASE}),
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{os::unix::process::ExitStatusExt, process::ExitStatus};
+
+    const SOCKET: &str = "/private/tmp/rrx-o.test/s";
+
+    #[test]
+    fn t_tmux_qualify_server_absence() {
+        // Mutations: treat any non-success (a timeout, a signal, another
+        // failure line or another socket's line) as an absent server.
+        let exit_1 = Some(ExitStatus::from_raw(1 << 8));
+        let refused = format!("no server running on {SOCKET}\n");
+        let missing = format!("error connecting to {SOCKET} (No such file or directory)\n");
+        assert_eq!(
+            server_state(exit_1, refused.as_bytes(), SOCKET),
+            ServerState::Absent
+        );
+        assert_eq!(
+            server_state(exit_1, missing.as_bytes(), SOCKET),
+            ServerState::Absent
+        );
+        assert_eq!(
+            server_state(Some(ExitStatus::from_raw(0)), b"", SOCKET),
+            ServerState::Running
+        );
+        for (status, stderr) in [
+            (None, refused.clone()),
+            (Some(ExitStatus::from_raw(9)), refused.clone()),
+            (exit_1, "server exited unexpectedly\n".to_owned()),
+            (exit_1, format!("no server running on {SOCKET}x\n")),
+            (exit_1, String::new()),
+        ] {
+            assert_eq!(
+                server_state(status, stderr.as_bytes(), SOCKET),
+                ServerState::Indeterminate,
+                "{stderr:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn t_tmux_qualify_drain_sentinel() {
+        // Mutation: accept a read with no sentinel or with a repeated one.
+        let frame = b"RRX000000000001\n";
+        assert_eq!(
+            without_sentinel(&[frame.as_slice(), SENTINEL.as_slice()].concat()),
+            Some(frame.to_vec())
+        );
+        assert_eq!(
+            without_sentinel(&[SENTINEL.as_slice(), b"partial".as_slice()].concat()),
+            Some(b"partial".to_vec())
+        );
+        assert_eq!(without_sentinel(frame), None);
+        assert_eq!(
+            without_sentinel(&[SENTINEL.as_slice(), SENTINEL.as_slice()].concat()),
+            None
+        );
+    }
+
+    #[test]
+    fn t_tmux_qualify_view_fixture_names() {
+        // Mutation: match fixture names by substring.
+        let view = b"\x1b[0m80\t24\nfixture-view-ab\r\n";
+        assert!(shows_fixture(view, "view-ab"));
+        assert!(!shows_fixture(view, "view-a"));
+        assert!(!shows_fixture(b"fixture-view-a-old\n", "view-a"));
+    }
+
+    #[test]
+    fn t_tmux_qualify_sync_verdict() {
+        // Mutation: pass P-T2 on the no-fan-out supplement without 0:1.
+        assert!(sync_verdict(true, true).is_ok());
+        assert!(sync_verdict(false, true).is_err());
+        assert!(sync_verdict(true, false).is_err());
+    }
 }

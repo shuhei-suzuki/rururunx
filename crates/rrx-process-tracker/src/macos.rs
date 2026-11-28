@@ -1,4 +1,7 @@
 //! Public SDK proc_info.h/libproc.h and KERN_PROCARGS2; no private entitlement.
+//! `metadata` also links the public CoreFoundation property list API
+//! (`CFPropertyListCreateWithData` and the CFData, CFString and CFDictionary
+//! accessors) to read the bundle identifier and version from `Info.plist`.
 //! Safety: all pointer destinations below have their exact writable allocation;
 //! initialized lengths and struct return sizes are checked before interpretation.
 use super::*;

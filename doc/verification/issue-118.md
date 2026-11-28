@@ -10,12 +10,26 @@ Run the entry in the foreground with Bash 3.2 or later, an absolute `TMPDIR` and
 - `/bin/bash <worktree>/scripts/test-outside.sh cockpit-ghostty-qualify`. Requires a dedicated macOS GUI session, a controlling terminal, Ghostty with two separate visible synthetic windows named `rrx-118-a` and `rrx-118-b`, Apple Swift compiler tools, Accessibility permission for the observer, Screen Recording permission for window capture, and the operator's Automation consent action. Start with consent unset so Discover can prompt, then deny and explicitly enable it. Follow the fixture prompts for the two directory changes, relaunch and the second bundle copy. The same-PID cases use bounded cycling of owned children. A missing fixture, permission, PID reuse, or independent observation fails B3. Run from a terminal separate from the two Ghostty fixture windows.
 - `/bin/bash <worktree>/scripts/test-outside.sh rrxd-endpoint`. Runs the #119 endpoint selection after its endpoint tests are integrated. Requires local Unix sockets.
 
-The entry prints each log path under `.rrx/test-outside/<name>/`. Copy the `RRX_QUALIFY` fields and counts into this record. The Ghostty observer records workspace launch and activation events and Accessibility focus events from before the script child starts through its exit and the notification drain. Keep raw script status, generation-checked status, and observations distinct. Screenshots capture only the named synthetic windows or the observer's neutral window. Keep these local and record a relative evidence path. Remove the fixture bundle copy and close operator-created fixture windows when the run ends.
+The entry prints each log path under `.rrx/test-outside/<name>/`. Copy the `RRX_QUALIFY` fields and counts into this record. The Ghostty observer records workspace launch and activation events. It also records Accessibility focus events (focused window, main window, focused element) from before the script child starts through its exit and the notification drain. Every focus event counts, so a change that reverts before the call ends still shows. The harness names every Ghostty generation that libproc shows. Before each script starts, the observer must confirm a watch on each of them and on the frontmost application. Otherwise the case is unobservable and B3 stops (R5-M3). The observer binary's SHA-256 is emitted with the provenance. Keep raw script status, generation-checked status, and observations distinct. Screenshots capture only the named synthetic windows or the observer's neutral window. Keep these local and record a relative evidence path. Remove the fixture bundle copy and close operator-created fixture windows when the run ends.
 
 | Group | Command | UTC / OS | rrx SHA / clean | Harness SHA-256 | Tool and version | Binary SHA-256 | Limits SHA-256 / restriction flag | Evidence |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | tmux | `scripts/test-outside.sh cockpit-tmux-qualify` | 2026-11-28T11:24:20Z / Darwin 27.2.0 | `de5eaa3283f74cceeb6d924044a21c9eabba7000` / clean | `20cfd87412f7c5325e606070c2065575482b3fe0f727b3f1bc267647fe2a18f9` | tmux 3.8 client and server 3.8 (`/opt/homebrew/bin/tmux`) | `dfbb8c547d6df2aafdf3d106bff3480b7e9a751753f9e77da0257897c629998b` | unrestricted `af2370e5a4facaa81fa556e3723abc0c20eb09596924752ede9419aadd98c12c`, restricted `15f1464486ec556b98a10044f5564cdfc3bb0f1e37cb31178fbe66d67c16eb6a` | `.rrx/test-outside/cockpit-tmux-qualify/` (local, ignored) |
 | Ghostty | | | | | Ghostty and macOS osascript build | | | |
+
+### Harness environment and limits
+
+- Child environment: the harness gives each fixture child `PATH=/usr/bin:/bin` and `LANG=en_US.UTF-8`, as the product does (§10.1). It also sets `HOME`, `TMPDIR` and `SHELL=/bin/sh`, which point at the private entry directory and are not in the product environment. The `-S`/`-N` tmux clients and `osascript` are not expected to read them.
+- Source state: the entry runs `git status` with system configuration ignored, an empty `HOME` and `core.fsmonitor=false`. The repository's own `.git/config` and attributes still apply, so a clean or process filter configured there can run while the tree is checked. This is the same UID, and no command option turns it off without naming the filter. Treat the `clean` field as evidence for a repository with no configured filters.
+- macOS metadata: Ghostty discovery reads the bundle identifier and version through the public CoreFoundation property list API (`CFPropertyListCreateWithData`), as well as libproc. The process tracker's module comment records this. Design §14 is frozen and unchanged.
+
+### macOS permissions for the Ghostty run
+
+The observer and `osascript` run as children of the terminal app that starts the entry, so macOS attaches Accessibility, Screen Recording and Automation (Ghostty) to that terminal app, not to rrx. While granted, every process started from that terminal can read and drive other apps' UI and record the screen. Use a separate macOS user for the run, or remove the grants afterwards. To remove them, open System Settings → Privacy & Security. Turn the terminal app off (or remove it with −) under Accessibility and under Screen & System Audio Recording. Under Automation, turn off its Ghostty entry.
+
+| Host terminal app granted | Separate macOS user | Accessibility removed | Screen Recording removed | Automation (Ghostty) removed | Checked by / UTC |
+| --- | --- | --- | --- | --- | --- |
+| | | | | | |
 
 ## tmux conditions
 
@@ -26,7 +40,7 @@ B1 marker counts are measurements. A valid B1 requires its positive controls, an
 | B1 controls | Alias and supported hook traps produce markers before product measurement | 205 positive controls fired | pass |
 | B1 first contact and guarded templates | Marker count by template, alias, hook and scope, with concurrent alias/hook toggling recorded | 126 measurement records. Aliases of the operated commands fire for the product templates (for example the `display-message` alias once on first contact). Measured, not a gate: the owner accepted that hooks and aliases set on an admitted server run | recorded |
 | P-T1 | Each template fails on an absent socket and starts no server | 6 templates | pass |
-| P-T2 | Window-level, pane-level, both, and effective sync cases refuse. With sync off, only the target receives the control bytes | Window, pane and both read `1:1` and refused. An effective-only state is not produced by tmux 3.8: with only the sibling synchronized the target reads `0:0`; input to that target reached the target only and never the synchronized sibling. Sync-off control proved to the target only | pass |
+| P-T2 | Window-level, pane-level, both, and effective sync cases refuse. With sync off, only the target receives the control bytes | Window, pane and both read `1:1` and refused. An effective-only state is not produced by tmux 3.8: with only the sibling synchronized the target reads `0:0`, so the `0:1` refusal is unproven. Supplement (not P-T2 evidence): input to that target reached the target only and never the synchronized sibling. Sync-off control proved to the target only | not proven (`0:1` not produced) |
 | B2 / P-T5 respawn | Matching bytes arrive. Stale or misrouted bytes total zero | 10,000 deliveries, 1,611 mutations, 2,451 proven, 2,449 matching arrivals, 7,549 refused, 0 unknown, 0 wrong proofs, 0 invalid bytes. Two proven deliveries did not reach the respawned process: `accepted_by_tmux` is an observation that tmux ran the command, not a receipt | pass |
 | B2 / P-T5 kill pane | Matching bytes arrive. Stale or misrouted bytes total zero | 10,000 deliveries, 1,279 mutations, 2,388 proven and arrived, 7,612 refused, 0 unknown, 0 wrong proofs, 0 invalid bytes | pass |
 | B2 / P-T5 same-path server restart | Matching bytes arrive. No old-generation bytes reach the replacement | 10,000 deliveries, 767 mutations, 1,464 proven and arrived, 6,432 refused, 2,104 unknown, 0 wrong proofs, 0 invalid bytes | pass |
@@ -41,7 +55,16 @@ B1 marker counts are measurements. A valid B1 requires its positive controls, an
 
 Observed on this host: tmux 3.8 leaves the socket file in place after `kill-server`. Discovery on the product path must treat such a file as an unconnectable socket (#120).
 
-Two earlier runs (6c48ac12, 1773dd59) stopped on harness defects, not on tmux behaviour: a hard-coded `/usr/bin/stty` (it is `/bin/stty` on macOS) and waiting for the socket file to disappear after `kill-server`. A run at fad89baf passed every condition except P-T2, whose effective-only case could not be produced; de5eaa32 replaced that case with the fan-out check above.
+Two earlier runs (6c48ac12, 1773dd59) stopped on harness defects, not on tmux behaviour: a hard-coded `/usr/bin/stty` (it is `/bin/stty` on macOS) and waiting for the socket file to disappear after `kill-server`. A run at fad89baf passed every condition except P-T2, whose effective-only case could not be produced; de5eaa32 added the fan-out check above. Per design §18.3 that check is a supplement only: P-T2, and with it B2, stay unproven for tmux 3.8, and the harness now reports P-T2 as failed when `0:1` cannot be produced.
+
+The rows above were recorded with the de5eaa32 harness. The first implementation review changed the harness and the next host run replaces them:
+
+- P-T2 checks that window, pane and both read `1:1` before the refusal counts, and reads both recorders after a drain sentinel.
+- B2 / P-T5 judges each recorder only once its bytes are complete. A live recorder is read after a fixture drain sentinel. A replaced recorder is read after its process exited.
+- The B2 view negative control after a restart differs from the current pane only in the generation. The positive views must show their own fixture name and no other pane's or the old generation's.
+- P-T13 pane loss counts only a client that exits by itself with a non-zero code. A deadline kill by the harness is "not produced".
+- P-T1 and the fixture shutdown accept only tmux's own no-server line for the socket (a completed non-zero exit). They do not accept a timeout, a signal or another failure.
+- B1 stops on a trial cut off by the timeout or output limit, or on an unreadable marker file, instead of recording zero markers.
 
 ## Ghostty conditions
 
@@ -49,7 +72,7 @@ Two earlier runs (6c48ac12, 1773dd59) stopped on harness defects, not on tmux be
 | --- | --- | --- | --- | --- | --- |
 | P-G1 | PID-addressed list returns the two synthetic terminals | | | | |
 | P-G2 | Dedicated verb focuses the exact terminal. A missing ID refuses and preserves focus | | | | |
-| P-G3 | Denied consent is detected. Only Discover can prompt | | | | |
+| P-G3 | Denied consent is detected. Only Discover can prompt. Measured here: no script before a stale precheck, Discover prompts and reports denial, and a non-Discover focus on the valid target with denied consent reports `consent_required` with no prompt. The unset state outside Discover depends on the product's Discover gate (#120) | | | | |
 | P-G4 | IDs differ after same-version relaunch. A second qualified bundle copy is ambiguous | | | | |
 | P-G5 | Relaunch during the pause after the before-read makes the call stale. Replacement does not focus or activate | | | | |
 | P-G6 positive control | 1,000 alternating calls focus the chosen live terminal, with independently observed focus transitions | | | | |
@@ -60,3 +83,11 @@ Two earlier runs (6c48ac12, 1773dd59) stopped on harness defects, not on tmux be
 | B3 | All required cases produced and independently observed for this version | | | | |
 
 Proven version entries require the later qualification and acceptance evidence in B4.
+
+Residual risk (P-G6): the foreign PID occupant is the non-GUI `/bin/sleep`. A GUI app that takes over the old PID would receive the Apple Event itself. macOS could then show an Automation prompt for that other app outside Discover. The harness does not measure this case. It stays a residual of the §17 window.
+
+## Carried to #120
+
+- Review L3: `Script::argv` checks only that the script path is absolute. Restrict the product location to a private directory with the owner UID and mode 0700 checked, or pass the script on standard input. Carried to #120.
+- Review L4: `PANEFMT` free-text fields can contain tabs and newlines. The #120 parser requires exactly 13 fields, checks fixed-grammar values and drops lines that do not fit. Carried to #120.
+- Review L8: one unreadable Ghostty candidate makes the whole discovery `Unobservable`. Decide in #120 whether to skip that candidate or report a typed reason. Carried to #120.

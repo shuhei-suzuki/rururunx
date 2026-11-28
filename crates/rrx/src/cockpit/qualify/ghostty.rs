@@ -80,6 +80,8 @@ impl Observer {
                     .replace(&dir.to_string_lossy().to_string(), "<fixture>")
             );
         }
+        // The source is in the harness hash; record the binary that ran too.
+        emit(json!({"group": "ghostty", "observer_binary_sha256": digest(&binary)?}));
         let mut cmd = command(&binary, dir);
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -164,6 +166,32 @@ fn process_list_digest(mut pids: Vec<u32>) -> String {
         hash.update(pid.to_be_bytes());
     }
     format!("{:x}", hash.finalize())
+}
+
+fn begin_request(required: &[u32]) -> String {
+    let mut line = String::from("begin");
+    for pid in required {
+        line.push(' ');
+        line.push_str(&pid.to_string());
+    }
+    line
+}
+
+/// The observer confirmed, before the script starts, a watch on every
+/// required pid and on the frontmost application (unless that is the
+/// observer itself, whose window does not take focus).
+fn registered(reply: &Value, required: &[u32], observer_pid: u32) -> bool {
+    let Some(watched) = reply["watched"].as_array() else {
+        return false;
+    };
+    let watched: Vec<u64> = watched.iter().filter_map(Value::as_u64).collect();
+    let frontmost = reply["frontmost"].as_u64().unwrap_or(0);
+    reply["ready"] == true
+        && required
+            .iter()
+            .all(|pid| watched.contains(&u64::from(*pid)))
+        && frontmost != 0
+        && (frontmost == u64::from(observer_pid) || watched.contains(&frontmost))
 }
 
 fn frontmost_fixture(list: Option<&ScriptReply>) -> Option<&str> {
@@ -289,9 +317,16 @@ impl Harness {
         let processes_before = process_ids()?;
         let candidates_before =
             candidates().map_err(|_| anyhow::anyhow!("unobservable process list"))?;
+        // Every Ghostty generation libproc shows, including the recipient
+        // when it is one, and the frontmost application must be watched
+        // before the script starts (R5-M3). A non-GUI foreign occupant has no
+        // focus to watch; launches and activations are workspace-wide.
+        // Mutation: skip this check (B3 could pass with no watch on the target).
+        let required: Vec<u32> = candidates_before.iter().map(|g| g.pid).collect();
+        let registration = self.observer.request(&begin_request(&required))?;
         ensure!(
-            self.observer.request("begin")?["ready"] == true,
-            "continuous AX observation unavailable"
+            registered(&registration, &required, self.observer.child.id()),
+            "unobservable: {case} watches were not registered before the script; B3 stops"
         );
         let mut script_result = None;
         let stable_call = visible
@@ -347,12 +382,15 @@ impl Harness {
             "recipient_pid_present_after": processes_after.contains(&pid),
             "process_list_before_sha256": process_list_digest(processes_before),
             "process_list_after_sha256": process_list_digest(processes_after),
+            "watched_pids": registration["watched"], "required_pids": required,
             "complete": events["complete"], "screenshots": self.screenshots}));
         ensure!(
-            events["complete"] == true
-                && launch_count == 0
-                && candidates_before == candidates_after,
-            "call caused a launch or observation was incomplete"
+            events["complete"] == true,
+            "unobservable: {case} observation was incomplete; B3 stops"
+        );
+        ensure!(
+            launch_count == 0 && candidates_before == candidates_after,
+            "call caused a launch or changed the Ghostty generations"
         );
         if positive {
             let Script::Focus(id) = script else {
@@ -502,8 +540,30 @@ fn consent(harness: &Harness, original: &Generation) -> Result<()> {
         "Discover did not expose the denied consent state"
     );
     operator(
-        "Confirm the Automation prompt appeared during Discover and that you denied it. Enable the caller's Ghostty permission in System Settings → Privacy & Security → Automation. Return with consent granted and the same fixture instance.",
+        "Confirm the Automation prompt appeared during Discover and that you denied it. Do not change the setting yet. The next step is a focus call outside Discover.",
     )?;
+    // A non-Discover call on the valid, generation-matching target while
+    // consent is denied must report the typed state without a prompt.
+    // Mutation: drop this call, or accept another status.
+    let focus = checked_call(
+        original,
+        || harness.current(),
+        || harness.script(Script::Focus("rrx-118-no-terminal"), original.pid),
+    )
+    .map_err(|_| anyhow::anyhow!("fixture changed during the non-Discover call"))??;
+    ensure!(
+        status(&focus) == "consent_required",
+        "non-Discover focus with denied consent did not report consent_required"
+    );
+    operator(
+        "Confirm that no Automation prompt appeared for the focus call. Then enable the caller's Ghostty permission in System Settings → Privacy & Security → Automation. Return with consent granted and the same fixture instance.",
+    )?;
+    // With consent unset, any Apple Event can prompt; only the product's
+    // Discover gate keeps non-Discover paths from sending one. #118 measures
+    // the denied state; the unset state on the product path is #120's.
+    emit(json!({"condition": "P-G3", "stale_precheck_spawned": false,
+        "discover_denied": "consent_required", "non_discover_denied": "consent_required",
+        "non_discover_unset": "product_path_120"}));
     Ok(())
 }
 
@@ -844,4 +904,27 @@ fn ghostty_reuse(harness: &mut Harness) -> Result<()> {
     );
     emit(json!({"condition": "P-G6-ghostty-reuse", "product_result": "stale"}));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn t_ghostty_qualify_registration() {
+        // Mutations: trust `ready` alone, skip a required pid, or skip the
+        // frontmost application's watch.
+        assert_eq!(begin_request(&[]), "begin");
+        assert_eq!(begin_request(&[42, 7]), "begin 42 7");
+        let reply = |ready: bool, watched: &[u32], frontmost: u32| json!({"ready": ready, "watched": watched, "frontmost": frontmost});
+        assert!(registered(&reply(true, &[42, 9], 9), &[42], 100));
+        assert!(registered(&reply(true, &[42], 100), &[42], 100));
+        assert!(registered(&reply(true, &[9], 9), &[], 100));
+        assert!(!registered(&reply(false, &[42, 9], 9), &[42], 100));
+        assert!(!registered(&reply(true, &[9], 9), &[42], 100));
+        assert!(!registered(&reply(true, &[42], 9), &[42], 100));
+        assert!(!registered(&reply(true, &[42], 0), &[42], 100));
+        assert!(!registered(&json!({"ready": true}), &[], 100));
+    }
 }

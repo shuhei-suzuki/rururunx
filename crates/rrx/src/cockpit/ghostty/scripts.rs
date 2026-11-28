@@ -146,11 +146,24 @@ mod tests {
                 }
             }
         }
+        // The only focus call follows two returning branches: zero matches
+        // and more than one match return before it, so it runs exactly once
+        // and only on the single terminal whose id equals argv[1].
+        // Mutations: drop the `return` in the zero or duplicate branch, widen
+        // either count test, or focus a terminal other than matches[0].
         let focus = Script::Focus("TERM-1").source();
-        assert!(focus.contains(".filter(terminal => terminal.id() === argv[1])"));
-        assert!(
-            focus.find("matches.length !== 1").unwrap() < focus.find("matches[0].focus()").unwrap()
+        let tokens = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let guarded = tokens(
+            "const matches = app.terminals().filter(terminal => terminal.id() === argv[1]);
+             if (matches.length === 0) { return JSON.stringify({status: \"stale\"}); }
+             if (matches.length !== 1) { return JSON.stringify({status: \"ambiguous\"}); }
+             matches[0].focus();
+             return JSON.stringify({status: \"ok\"});",
         );
+        assert!(tokens(focus).contains(&guarded));
+        assert_eq!(focus.matches(".focus(").count(), 1);
+        assert_eq!(focus.matches("matches[").count(), 1);
+        assert!(!Script::List.source().contains(".focus("));
         let file = Path::new("/private/tmp/scripts/focus.js");
         for bad in [
             "",

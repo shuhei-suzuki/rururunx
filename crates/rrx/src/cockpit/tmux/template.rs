@@ -146,8 +146,10 @@ pub(crate) enum Template<'a> {
     Input(&'a PaneIdentity, &'a [u8]),
 }
 
+/// Only `Template::build` constructs or changes the argv. Callers read it and
+/// pass a copy to the child, so the closed command set holds by type.
 pub(crate) struct Invocation {
-    pub argv: Vec<String>,
+    argv: Vec<String>,
     pub stdout_limit: usize,
     markers: Option<Markers>,
 }
@@ -166,6 +168,10 @@ pub(crate) enum GuardResult<'a> {
 }
 
 impl Invocation {
+    pub(crate) fn argv(&self) -> &[String] {
+        &self.argv
+    }
+
     /// Pass success only if the child exited 0 and stdout reached EOF within bounds.
     pub(crate) fn classify<'a>(&self, success: bool, stdout: &'a [u8]) -> GuardResult<'a> {
         let Some(markers) = &self.markers else {
@@ -346,27 +352,45 @@ mod tests {
         "#{==:#{pane_input_off},0}",
     ];
 
+    // The required output fields, spelled out independently of GENFMT,
+    // PANEFMT and SIZEFMT so that dropping a field from a constant fails.
+    const GENERATION_FIELDS: &str = "#{socket_path}\t#{pid}\t#{start_time}\t#{version}";
+    const PANE_FIELDS: &str = "#{session_id}\t#{window_id}\t#{pane_id}\t#{pane_pid}\t\
+        #{pane_dead}\t#{pane_dead_status}\t#{pane_last_output_time}\t#{session_created}\t\
+        #{session_name}\t#{window_name}\t#{pane_title}\t#{pane_current_command}\t\
+        #{pane_current_path}";
+    const SIZE_FIELDS: &str =
+        "#{pane_width}\t#{pane_height}\t#{cursor_x}\t#{cursor_y}\t#{alternate_on}\t#{pane_in_mode}";
+
     #[test]
     fn t_tmux_cmdset() {
-        // Mutations: drop -F, a guard term or the end marker, or add an argument.
+        // Mutations: drop -F, a guard term or the end marker, add an argument,
+        // or drop a required field from GENFMT, PANEFMT or SIZEFMT.
         let pane = pane();
         let first = Template::FirstContact(SOCKET).build(&NONCE).unwrap();
         assert_eq!(
-            first.argv,
-            ["-N", "-S", SOCKET, "display-message", "-p", GENFMT]
+            first.argv(),
+            [
+                "-N",
+                "-S",
+                SOCKET,
+                "display-message",
+                "-p",
+                GENERATION_FIELDS
+            ]
         );
         assert_eq!(first.stdout_limit, COCKPIT_LIST_BYTES);
 
         let cases = [
             (
                 Template::List(&pane.generation),
-                format!("list-panes -a -F '{PANEFMT}'"),
+                format!("list-panes -a -F '{PANE_FIELDS}'"),
                 COCKPIT_LIST_BYTES,
             ),
             (Template::Identity(&pane), String::new(), COCKPIT_LIST_BYTES),
             (
                 Template::Snapshot(&pane),
-                format!("display-message -t %9 -p '{SIZEFMT}' ; capture-pane -p -e -M -t %9"),
+                format!("display-message -t %9 -p '{SIZE_FIELDS}' ; capture-pane -p -e -M -t %9"),
                 COCKPIT_FRAME_BYTES,
             ),
             (
@@ -410,7 +434,7 @@ mod tests {
             commands.push(&end);
             let commands = commands.join(" ; ");
             expected.extend([condition.as_str(), commands.as_str(), refuse.as_str()]);
-            assert_eq!(argv.argv, expected);
+            assert_eq!(argv.argv(), expected);
             assert_eq!(argv.stdout_limit, limit);
         }
     }
@@ -420,7 +444,7 @@ mod tests {
         // Mutation: remove any conjunct, or permit metacharacters or path aliases.
         let pane = pane();
         let built = Template::Input(&pane, b"input").build(&NONCE).unwrap();
-        let condition = &built.argv[7];
+        let condition = &built.argv()[7];
         for term in GENERATION.iter().chain(PANE).chain(INPUT) {
             assert_eq!(condition.matches(term).count(), 1, "{term}");
         }

@@ -58,8 +58,11 @@ final class Observer {
         })
     }
 
-    func watch(_ pid: pid_t) {
-        if watches[pid] != nil { return }
+    // Every focus notification counts, so a change that reverts before the
+    // call ends is still seen. Any watch that fails makes the case unobservable.
+    @discardableResult
+    func watch(_ pid: pid_t) -> Bool {
+        if watches[pid] != nil { return true }
         var value: AXObserver?
         let callback: AXObserverCallback = { _, _, _, context in
             guard let context else { return }
@@ -69,18 +72,20 @@ final class Observer {
         guard AXObserverCreate(pid, callback, &value) == .success,
               let observer = value else {
             unobservable = true
-            return
+            return false
         }
         let application = AXUIElementCreateApplication(pid)
         let context = Unmanaged.passUnretained(self).toOpaque()
-        for notification in [kAXFocusedWindowChangedNotification, kAXFocusedUIElementChangedNotification] {
+        for notification in [kAXFocusedWindowChangedNotification, kAXMainWindowChangedNotification,
+                             kAXFocusedUIElementChangedNotification] {
             if AXObserverAddNotification(observer, application, notification as CFString, context) != .success {
                 unobservable = true
-                return
+                return false
             }
         }
         watches[pid] = observer
         CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
+        return true
     }
 
     func removeWatch(_ pid: pid_t) {
@@ -108,11 +113,27 @@ final class Observer {
             launches = 0
             activations = 0
             focusEvents = 0
-            for ghostty in NSRunningApplication.runningApplications(withBundleIdentifier: identifier) {
-                watch(ghostty.processIdentifier)
+            // The caller names every Ghostty generation it found through
+            // libproc, so one missing from the workspace list is still watched.
+            var required: [pid_t] = []
+            for arg in args.dropFirst() {
+                guard let pid = Int32(arg), pid > 0 else { exit(2) }
+                required.append(pid)
             }
+            required += NSRunningApplication.runningApplications(withBundleIdentifier: identifier)
+                .map { $0.processIdentifier }
+            // A focus change inside the frontmost application that reverts
+            // before the call ends raises no activation, so watch it as well.
+            let own = ProcessInfo.processInfo.processIdentifier
+            let frontmost = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+            if frontmost > 0 && frontmost != own {
+                required.append(frontmost)
+            }
+            let missing = required.filter { !watch($0) }
             active = true
-            reply(["ready": !unobservable])
+            reply(["ready": !unobservable && missing.isEmpty,
+                   "watched": watches.keys.map { Int($0) }.sorted(),
+                   "frontmost": Int(frontmost)])
         case "end":
             // Drain notifications already queued by the observed call.
             DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(150)) {

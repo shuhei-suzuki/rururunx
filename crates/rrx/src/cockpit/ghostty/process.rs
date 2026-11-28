@@ -47,7 +47,8 @@ pub(crate) fn candidates() -> Result<Vec<Generation>, DiscoveryError> {
     use rrx_process_tracker::macos_metadata::{executable, live_identity, process_ids};
     use std::{fs, io::Read};
 
-    let uid = rustix::process::getuid().as_raw();
+    // The effective UID, as in the process tracker's own discovery.
+    let uid = rustix::process::geteuid().as_raw();
     let mut result = Vec::new();
     for pid in process_ids().map_err(|_| DiscoveryError::Unobservable)? {
         let Ok(before) = live_identity(pid) else {

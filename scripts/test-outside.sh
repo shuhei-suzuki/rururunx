@@ -68,9 +68,22 @@ main() {
         temp=$(mktemp -d "$physical_temp/rrx-o.XXXXXX") || return 2
         socket="$temp/s"
         cleanup_qualification() {
+            local probe
             if [[ -n $tool && -f "$temp/tmux-owned" && -S $socket ]]; then
-                /usr/bin/env -i PATH=/usr/bin:/bin HOME="$temp" LANG=en_US.UTF-8 \
-                    "$tool" -N -S "$socket" kill-server >/dev/null 2>&1 || return 1
+                if ! /usr/bin/env -i PATH=/usr/bin:/bin HOME="$temp" LANG=en_US.UTF-8 \
+                    "$tool" -N -S "$socket" kill-server >/dev/null 2>&1; then
+                    # A stopped server leaves its socket and kill-server fails.
+                    # Remove the directory only when a no-start client reports
+                    # no server for this socket; any other failure keeps it.
+                    if probe=$(/usr/bin/env -i PATH=/usr/bin:/bin HOME="$temp" \
+                        LANG=en_US.UTF-8 "$tool" -N -S "$socket" list-sessions 2>&1 >/dev/null); then
+                        return 1
+                    fi
+                    case "$probe" in
+                        "no server running on $socket") ;;
+                        *) return 1 ;;
+                    esac
+                fi
             fi
             rm -rf -- "$temp"
         }
