@@ -112,7 +112,9 @@ impl Server<'_> {
         assert!(tag.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'));
         // The paths are relative to the private fixture working directory.
         format!(
-            "/usr/bin/stty raw -echo || exit 1; \
+            // `stty` is /bin/stty on macOS and /usr/bin/stty on Linux; the
+            // fixture PATH is fixed to /usr/bin:/bin, so the name resolves.
+            "stty raw -echo || exit 1; \
              printf 'fixture-{tag}\\r\\n'; \
              printf '%s' \"$$\" > {tag}.ready; exec /bin/cat >> {tag}.bytes",
         )
