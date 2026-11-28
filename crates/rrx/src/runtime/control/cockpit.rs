@@ -495,6 +495,22 @@ mod tests {
             ],
         )
         .unwrap();
+        // Two raw Project keys sort after every UUID key: a representable
+        // one, and one over its size. The first Projects page holds the
+        // stored Project with the representable key as its lookahead, and a
+        // page after that key reaches the long key.
+        let before_long = "y";
+        let long_project = "z".repeat(crate::cockpit::limits::COCKPIT_KEY_BYTES + 1);
+        for (key, root) in [
+            (before_long, "/cockpit-pure-representable"),
+            (long_project.as_str(), "/cockpit-pure-long"),
+        ] {
+            db.execute(
+                "INSERT INTO projects VALUES(?1,?2,1,'{}')",
+                rusqlite::params![key, root],
+            )
+            .unwrap();
+        }
         let epoch = f.owner.epoch();
         let baseline = f.store().lock().unwrap().cockpit_test_fingerprint();
         let ingress = HumanIngress::from_connection(&f.runtime, &f.socket).unwrap();
@@ -527,6 +543,16 @@ mod tests {
             },
         ];
         let refusals = refusals.map(|action| (action, None)).into_iter().chain([
+            (
+                ControlAction::CockpitProjects {
+                    after: Some(CockpitCursor {
+                        epoch,
+                        after: CockpitKey::try_from(String::from(before_long)).unwrap(),
+                    }),
+                    maximum: 1,
+                },
+                Some(UnavailableReason::ReadKeyUnrepresentable),
+            ),
             (
                 ControlAction::CockpitTasks {
                     project,
@@ -641,6 +667,13 @@ mod tests {
             f.store().lock().unwrap().cockpit_test_fingerprint(),
             baseline
         );
+        // ProjectList decodes every stored Project, so the two raw rows are
+        // removed first; the list must then still write (its reconcile).
+        for key in [before_long, long_project.as_str()] {
+            db.execute("DELETE FROM projects WHERE id=?1", [key])
+                .unwrap();
+        }
+        let baseline = f.store().lock().unwrap().cockpit_test_fingerprint();
         let response = f
             .runtime
             .handle_control(

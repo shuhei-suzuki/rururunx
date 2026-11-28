@@ -25,9 +25,17 @@ main() {
         return 2
     fi
 
-    # Every in-process test that binds the rrxd Unix endpoint. The tests are
-    # not ignored, so the host `cargo test` runs them too; this entry runs
-    # them by exact name and fails unless each one ran and passed.
+    # Every in-process test that binds the rrxd Unix endpoint and needs no
+    # built `rrx` binary. The tests are not ignored: the host `cargo test`
+    # (scripts/local-ci.sh) runs them with the rest. This entry is how a
+    # Claude session runs them outside its sandbox, by exact name, and it
+    # fails unless each one ran and passed.
+    #
+    # Left out: cli::daemon::tests::c_s1d_stop_without_response_is_unconfirmed_and_refusal_is_failed
+    # calls ControlEndpoint::bind, and c_s1d_serve_exits_unsuccessfully_after_a_pending_stop
+    # binds through serve_with_environment, but both hold a `Root` whose drop
+    # runs `rrx daemon stop` with the built binary (and fails without it);
+    # the other daemon tests start that binary. They stay in the host run.
     local -a endpoint_tests=(
         cli::endpoint::tests::actual_endpoint_connects_without_epoch_effect_and_refuses_second_publisher
         cli::endpoint::tests::discovery_refuses_changed_descriptor_and_actual_hello_without_deleting_it

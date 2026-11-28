@@ -22,6 +22,48 @@ use rusqlite::{OptionalExtension, Row, Statement, ToSql, Transaction, named_para
 use serde::{Serialize, de::DeserializeOwned};
 use std::{fmt::Display, path::PathBuf, str::FromStr};
 
+// The SQL texts the readers prepare, with `Scope::scan_sql`, `goal_run_sql`
+// and `task_run_sql`. T-A-WORK explains these same texts.
+const PROJECT_EXISTS_SQL: &str = "SELECT EXISTS(SELECT 1 FROM projects WHERE id=?1)";
+const GOAL_CURSOR_SQL: &str = "SELECT EXISTS(SELECT 1 FROM goals WHERE id=?2
+     AND CASE WHEN octet_length(project_id)<=?3 THEN project_id=?1 END)";
+const TASK_CURSOR_SQL: &str = "SELECT EXISTS(SELECT 1 FROM tasks WHERE id=?1
+     AND CASE WHEN octet_length(goal_id)<=?4 AND octet_length(project_id)<=?4
+              THEN goal_id=?2 AND project_id=?3 END)";
+const PROJECT_FIELDS_SQL: &str = "SELECT CASE WHEN octet_length(root)<=?2 THEN root END,
+        CASE WHEN octet_length(body)<=?3 THEN body END
+ FROM projects WHERE id=?1
+   AND octet_length(root)<=?2 AND octet_length(body)<=?3";
+const GOAL_BODY_SQL: &str = "SELECT CASE WHEN octet_length(body)<=?3 THEN body END
+ FROM goals WHERE id=?1
+   AND CASE WHEN octet_length(project_id)<=?4 THEN project_id=?2 END";
+const TASK_GOAL_SQL: &str = "SELECT CASE WHEN typeof(version)='integer' THEN version END,
+        octet_length(body)
+ FROM goals WHERE id=?1
+   AND CASE WHEN octet_length(project_id)<=?3 THEN project_id=?2 END";
+/// Sizes the Task keys of a Goal before any of them is sorted or compared.
+const TASK_INVENTORY_SQL: &str = "SELECT count(*), max(key_bytes) FROM (
+     SELECT octet_length(id) AS key_bytes FROM tasks INDEXED BY tasks_by_goal
+     WHERE goal_id=?1 LIMIT ?2
+ )";
+const TASK_SIZES_SQL: &str = "SELECT CASE WHEN typeof(version)='integer' THEN version END,
+        octet_length(body), typeof(issue) IN ('null','integer'),
+        CASE WHEN typeof(issue)='integer' THEN issue END
+ FROM tasks WHERE id=?1";
+const TASK_BODY_SQL: &str = "SELECT CASE WHEN octet_length(body)<=?2 THEN body END
+ FROM tasks WHERE id=?1";
+const GOAL_FLAGS_SQL: &str = "SELECT EXISTS(SELECT 1 FROM goal_authority WHERE goal_id=?1),
+        EXISTS(SELECT 1 FROM goal_execution_profiles WHERE goal_id=?1)";
+/// kind and state are read only behind the sizes of the columns before
+/// them, so a corrupt step row cannot make the probe read its overflow.
+const PIPELINE_STEP_SQL: &str = "SELECT CASE WHEN typeof(seq)='integer'
+             AND typeof(attempt)='integer' AND octet_length(kind)<=?2 THEN kind END,
+        CASE WHEN typeof(seq)='integer' AND typeof(attempt)='integer'
+             AND octet_length(kind)<=?2 AND ifnull(octet_length(provider),0)<=?2
+             AND typeof(owner_epoch)='integer' AND typeof(round)='integer'
+             AND octet_length(state)<=?2 THEN state END
+ FROM pipeline_steps WHERE run_id=?1 ORDER BY seq DESC, attempt DESC LIMIT 1";
+
 #[derive(Clone, Copy)]
 enum Scope {
     Projects,
@@ -45,21 +87,14 @@ impl Scope {
     fn cursor_exists(self, tx: &Transaction<'_>, key: &CockpitKey) -> Result<bool> {
         let key = key.as_str();
         let present = match self {
-            Self::Projects => tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM projects WHERE id=?1)",
-                [key],
-                |row| row.get(0),
-            )?,
+            Self::Projects => tx.query_row(PROJECT_EXISTS_SQL, [key], |row| row.get(0))?,
             Self::Goals(project) => tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM goals WHERE id=?2
-                     AND CASE WHEN octet_length(project_id)<=?3 THEN project_id=?1 END)",
+                GOAL_CURSOR_SQL,
                 params![project.to_string(), key, COCKPIT_KEY_BYTES as i64],
                 |row| row.get(0),
             )?,
             Self::Tasks(project, goal) => tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM tasks WHERE id=?1
-                     AND CASE WHEN octet_length(goal_id)<=?4 AND octet_length(project_id)<=?4
-                              THEN goal_id=?2 AND project_id=?3 END)",
+                TASK_CURSOR_SQL,
                 params![
                     key,
                     goal.to_string(),
@@ -72,12 +107,8 @@ impl Scope {
         Ok(present)
     }
 
-    fn scan(
-        self,
-        tx: &Transaction<'_>,
-        after: Option<&CockpitKey>,
-        maximum: usize,
-    ) -> Result<Vec<Scanned>> {
+    /// The scan of one page and its lookahead row, after a cursor or not.
+    fn scan_sql(self, after: bool) -> String {
         let columns = match self {
             Self::Projects => {
                 ", CASE WHEN octet_length(id)<=:key_cap AND octet_length(root)<=:root_cap
@@ -91,18 +122,27 @@ impl Scope {
             Self::Tasks(_, _) => "",
         };
         let seek = match (self, after) {
-            (_, None) => "",
-            (Self::Projects, Some(_)) => " WHERE id>:after",
-            (_, Some(_)) => " AND id>:after",
+            (_, false) => "",
+            (Self::Projects, true) => " WHERE id>:after",
+            (_, true) => " AND id>:after",
         };
         // SQLite may materialise a long index key while positioning at the
         // first row, seeking a continuation, or comparing keys in the scan.
         // Writers only produce typed IDs. This same-UID corruption residual
         // does not apply to bodies or to root and run location columns.
-        let mut statement = tx.prepare(&format!(
+        format!(
             "SELECT CASE WHEN octet_length(id)<=:key_cap THEN id END{columns} {}{seek} ORDER BY id LIMIT :count",
             self.select(),
-        ))?;
+        )
+    }
+
+    fn scan(
+        self,
+        tx: &Transaction<'_>,
+        after: Option<&CockpitKey>,
+        maximum: usize,
+    ) -> Result<Vec<Scanned>> {
+        let mut statement = tx.prepare(&self.scan_sql(after.is_some()))?;
         bind(&mut statement, ":key_cap", COCKPIT_KEY_BYTES as i64)?;
         bind(&mut statement, ":count", maximum as i64 + 1)?;
         if let Some(after) = after {
@@ -400,10 +440,7 @@ fn project_row(
         Admission::Withhold => withheld(Withheld::TooLarge),
         Admission::Fetch => {
             let (root, body) = tx.query_row(
-                "SELECT CASE WHEN octet_length(root)<=?2 THEN root END,
-                        CASE WHEN octet_length(body)<=?3 THEN body END
-                 FROM projects WHERE id=?1
-                   AND octet_length(root)<=?2 AND octet_length(body)<=?3",
+                PROJECT_FIELDS_SQL,
                 params![
                     key.as_str(),
                     COCKPIT_PATH_BYTES as i64,
@@ -450,11 +487,7 @@ pub(super) fn goals(
     if after.is_some_and(|cursor| cursor.epoch != epoch) {
         return Ok(Err(UnavailableReason::ReadScopeChanged));
     }
-    let exists: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM projects WHERE id=?1)",
-        [project.to_string()],
-        |row| row.get(0),
-    )?;
+    let exists: bool = tx.query_row(PROJECT_EXISTS_SQL, [project.to_string()], |row| row.get(0))?;
     ensure!(exists, "unknown Project");
     if let Some(after) = after
         && !scope.cursor_exists(tx, &after.after)?
@@ -491,9 +524,7 @@ fn goal_body(
     version: u64,
 ) -> Result<Option<Goal>> {
     let body = tx.query_row(
-        "SELECT CASE WHEN octet_length(body)<=?3 THEN body END
-         FROM goals WHERE id=?1
-           AND CASE WHEN octet_length(project_id)<=?4 THEN project_id=?2 END",
+        GOAL_BODY_SQL,
         params![
             id.to_string(),
             project.to_string(),
@@ -547,9 +578,7 @@ pub(super) fn tasks(
 ) -> Result<ReadAnswer> {
     let (version, goal_bytes) = tx
         .query_row(
-            "SELECT CASE WHEN typeof(version)='integer' THEN version END, octet_length(body)
-             FROM goals WHERE id=?1
-               AND CASE WHEN octet_length(project_id)<=?3 THEN project_id=?2 END",
+            TASK_GOAL_SQL,
             params![
                 goal.to_string(),
                 project.to_string(),
@@ -573,10 +602,7 @@ pub(super) fn tasks(
     // project_id here would seek past a corrupt, long Task key in the record
     // before its length had been checked.
     let (count, max_key): (usize, Option<usize>) = tx.query_row(
-        "SELECT count(*), max(key_bytes) FROM (
-             SELECT octet_length(id) AS key_bytes FROM tasks INDEXED BY tasks_by_goal
-             WHERE goal_id=?1 LIMIT ?2
-         )",
+        TASK_INVENTORY_SQL,
         params![goal.to_string(), COCKPIT_GOAL_TASKS as i64 + 1],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
@@ -646,24 +672,17 @@ fn task_row(
     let Some(id) = canonical_id::<TaskId>(key) else {
         return Ok(Candidate::Invalid);
     };
-    let (size, issue_ok, issue) = tx.query_row(
-        "SELECT CASE WHEN typeof(version)='integer' THEN version END,
-                octet_length(body), typeof(issue) IN ('null','integer'),
-                CASE WHEN typeof(issue)='integer' THEN issue END
-         FROM tasks WHERE id=?1",
-        [key.as_str()],
-        |row| {
-            Ok((
-                Metadata {
-                    version: positive_version(row, 0)?,
-                    body_bytes: row.get(1)?,
-                    root_bytes: 0,
-                },
-                row.get::<_, bool>(2)?,
-                row.get::<_, Option<i64>>(3)?,
-            ))
-        },
-    )?;
+    let (size, issue_ok, issue) = tx.query_row(TASK_SIZES_SQL, [key.as_str()], |row| {
+        Ok((
+            Metadata {
+                version: positive_version(row, 0)?,
+                body_bytes: row.get(1)?,
+                root_bytes: 0,
+            },
+            row.get::<_, bool>(2)?,
+            row.get::<_, Option<i64>>(3)?,
+        ))
+    })?;
     let Some(version) = size.version else {
         return Ok(Candidate::Invalid);
     };
@@ -682,7 +701,7 @@ fn task_row(
                 }
             };
             let body = tx.query_row(
-                "SELECT CASE WHEN octet_length(body)<=?2 THEN body END FROM tasks WHERE id=?1",
+                TASK_BODY_SQL,
                 params![key.as_str(), COCKPIT_TASK_BODY_BYTES as i64],
                 |row| Ok(text(row, 0)),
             )?;
@@ -752,21 +771,12 @@ fn classified(reason: CockpitStateReason) -> CockpitState {
 
 fn goal_status(tx: &Transaction<'_>, goal: &Goal) -> Result<(bool, bool, CockpitState)> {
     let goal_id = goal.id.to_string();
-    let (accepted, pipeline) = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM goal_authority WHERE goal_id=?1),
-                EXISTS(SELECT 1 FROM goal_execution_profiles WHERE goal_id=?1)",
-        [&goal_id],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
-    // Scope equality is decided in SQL behind the size guard, so a foreign
-    // key of any length is never materialised to report a mismatch.
+    let (accepted, pipeline) = tx.query_row(GOAL_FLAGS_SQL, [&goal_id], |row| {
+        Ok((row.get(0)?, row.get(1)?))
+    })?;
     let run = tx
         .query_row(
-            &format!(
-                "SELECT CASE WHEN {RUN_HEAD} THEN project_id=:project END,
-                        CASE WHEN {RUN_HEAD} AND octet_length(state)<=:word_cap THEN state END
-                 FROM pipeline_runs WHERE goal_id=:goal AND kind='goal'"
-            ),
+            &goal_run_sql(),
             named_params! {
                 ":goal": &goal_id, ":project": goal.project_id.to_string(),
                 ":key_cap": COCKPIT_KEY_BYTES as i64, ":word_cap": COCKPIT_PHASE_BYTES as i64,
@@ -895,26 +905,41 @@ const RUN_HEAD: &str = "octet_length(id)<=:key_cap AND ifnull(octet_length(task_
 const RUN_LOCATION: &str = "octet_length(state)<=:word_cap AND typeof(round)='integer'
      AND octet_length(base_commit)<=:key_cap AND octet_length(head_commit)<=:key_cap";
 
+/// The Goal run probe. Scope equality is decided in SQL behind the size
+/// guard, so a foreign key of any length is never materialised to report a
+/// mismatch.
+fn goal_run_sql() -> String {
+    format!(
+        "SELECT CASE WHEN {RUN_HEAD} THEN project_id=:project END,
+                CASE WHEN {RUN_HEAD} AND octet_length(state)<=:word_cap THEN state END
+         FROM pipeline_runs WHERE goal_id=:goal AND kind='goal'"
+    )
+}
+
+/// The Task run probe. Even a non-pipeline Goal can have a stray run: the
+/// probe goes by the partial unique index for mismatch, and gates all
+/// location text on scope equality, which SQL decides behind the size guard.
+fn task_run_sql() -> String {
+    format!(
+        "SELECT CASE WHEN {RUN_HEAD} THEN id END,
+                CASE WHEN {RUN_HEAD} THEN project_id=:project AND goal_id=:goal END,
+                CASE WHEN {RUN_HEAD} AND octet_length(state)<=:word_cap THEN state END,
+                CASE WHEN :pipeline AND {RUN_HEAD} AND project_id=:project AND goal_id=:goal
+                     AND {RUN_LOCATION} AND octet_length(worktree)<=:path_cap
+                     THEN worktree END,
+                octet_length(worktree),
+                CASE WHEN :pipeline AND {RUN_HEAD} AND project_id=:project AND goal_id=:goal
+                     AND {RUN_LOCATION} AND octet_length(worktree)<=:path_cap
+                     AND octet_length(branch)<=:branch_cap THEN branch END,
+                octet_length(branch)
+         FROM pipeline_runs WHERE task_id=:task AND kind='task'"
+    )
+}
+
 fn task_run(tx: &Transaction<'_>, task: &Task, pipeline: bool) -> Result<TaskRun> {
-    // Even a non-pipeline Goal can have a stray run. Probe by the partial
-    // unique index for mismatch, and gate all location text on scope
-    // equality, which SQL decides behind the size guard.
     let run = tx
         .query_row(
-            &format!(
-                "SELECT CASE WHEN {RUN_HEAD} THEN id END,
-                        CASE WHEN {RUN_HEAD} THEN project_id=:project AND goal_id=:goal END,
-                        CASE WHEN {RUN_HEAD} AND octet_length(state)<=:word_cap THEN state END,
-                        CASE WHEN :pipeline AND {RUN_HEAD} AND project_id=:project AND goal_id=:goal
-                             AND {RUN_LOCATION} AND octet_length(worktree)<=:path_cap
-                             THEN worktree END,
-                        octet_length(worktree),
-                        CASE WHEN :pipeline AND {RUN_HEAD} AND project_id=:project AND goal_id=:goal
-                             AND {RUN_LOCATION} AND octet_length(worktree)<=:path_cap
-                             AND octet_length(branch)<=:branch_cap THEN branch END,
-                        octet_length(branch)
-                 FROM pipeline_runs WHERE task_id=:task AND kind='task'"
-            ),
+            &task_run_sql(),
             named_params! {
                 ":task": task.id.to_string(), ":project": task.project_id.to_string(),
                 ":goal": task.goal_id.to_string(), ":pipeline": pipeline,
@@ -957,17 +982,9 @@ fn task_run(tx: &Transaction<'_>, task: &Task, pipeline: bool) -> Result<TaskRun
 }
 
 fn pipeline_phase(tx: &Transaction<'_>, run: &str) -> Result<Shown<CockpitPhase>> {
-    // kind and state are read only behind the sizes of the columns before
-    // them, so a corrupt step row cannot make the probe read its overflow.
     let step = tx
         .query_row(
-            "SELECT CASE WHEN typeof(seq)='integer' AND typeof(attempt)='integer'
-                         AND octet_length(kind)<=?2 THEN kind END,
-                    CASE WHEN typeof(seq)='integer' AND typeof(attempt)='integer'
-                         AND octet_length(kind)<=?2 AND ifnull(octet_length(provider),0)<=?2
-                         AND typeof(owner_epoch)='integer' AND typeof(round)='integer'
-                         AND octet_length(state)<=?2 THEN state END
-             FROM pipeline_steps WHERE run_id=?1 ORDER BY seq DESC, attempt DESC LIMIT 1",
+            PIPELINE_STEP_SQL,
             params![run, COCKPIT_PHASE_BYTES as i64],
             |row| Ok((text(row, 0), text(row, 1))),
         )
@@ -2046,8 +2063,6 @@ mod tests {
     // limit outside the aggregate, or read Workflow, wait, or scheduler facts.
     #[test]
     fn t_a_work_scoped_index_progress_and_decode_counts() {
-        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
-
         let mut store = Store::memory().unwrap();
         let (_, epoch) = store.begin_execution_epoch().unwrap();
         let db = &store.connection;
@@ -2154,29 +2169,13 @@ mod tests {
         .unwrap();
         tx.commit().unwrap();
 
-        db.authorizer(Some(|context: AuthContext<'_>| match context.action {
-            AuthAction::Read { table_name, .. }
-                if ![
-                    "projects",
-                    "goals",
-                    "tasks",
-                    "goal_authority",
-                    "goal_execution_profiles",
-                    "pipeline_runs",
-                    "pipeline_steps",
-                ]
-                .contains(&table_name) =>
-            {
-                Authorization::Deny
-            }
-            _ => Authorization::Allow,
-        }));
+        deny_reads_outside_readers(db);
         let (after_task, after_task_work) = measure(db, || read(db, scope, None, 1));
         let (after_goal, after_goal_work) = measure(db, || read(db, goals_scope, None, 1));
         assert_eq!(encoded(after_task), before_task);
         assert_eq!(encoded(after_goal), encoded(before_goal));
         assert_eq!(encoded(read(db, Scope::Projects, None, 1)), before_project);
-        db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        allow_all_reads(db);
         assert_eq!(after_task_work, before_task_work);
         assert_eq!(after_goal_work, before_goal_work);
         assert_eq!(after_task_work.bodies, 2);
@@ -2453,7 +2452,7 @@ mod tests {
             .next()
             .unwrap();
         assert!(
-            tasks_reader.find("max(key_bytes)").unwrap()
+            tasks_reader.find("TASK_INVENTORY_SQL").unwrap()
                 < tasks_reader.find("scope.scan(").unwrap(),
             "Task key sizing must precede the sort",
         );
@@ -2648,15 +2647,6 @@ mod tests {
         }
     }
 
-    /// Pages a leaf split, or a different local part of an overflowing value,
-    /// can add between two sizes of one value. Every page counted below
-    /// scans fewer rows than this; an overflow chain read through a value
-    /// that grew adds far more.
-    const PAGE_SLACK: usize = 4;
-    /// Over-cap body sizes for the page counter: just over the cap, and
-    /// `PAGE_FACTOR` times the cap (the 64 × cap bodies are covered by the
-    /// VM-step and body counters of the test above).
-    const PAGE_FACTOR: usize = 4;
     /// Tables whose b-trees (with their indexes) the readers may visit.
     const READER_TABLES: [&str; 7] = [
         "projects",
@@ -2668,193 +2658,411 @@ mod tests {
         "pipeline_steps",
     ];
 
-    type Reader<'a> = &'a dyn Fn(&Connection) -> Result<ReadAnswer>;
+    /// Deny every read of a table outside `READER_TABLES` on this connection.
+    fn deny_reads_outside_readers(db: &Connection) {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        db.authorizer(Some(|context: AuthContext<'_>| match context.action {
+            AuthAction::Read { table_name, .. } if !READER_TABLES.contains(&table_name) => {
+                Authorization::Deny
+            }
+            _ => Authorization::Allow,
+        }));
+    }
 
-    /// Database pages one read visits, counted on a cold copy of the
-    /// file-backed Store by fault injection: a page counts when filling it
-    /// with 0xff changes the read's outcome (SQLite rejects the page, or its
-    /// value changes). Each b-tree page of `READER_TABLES` and their indexes
-    /// is tried alone. An overflow chain is tried through its first page,
-    /// which any read of the value or of a later column visits first, and
-    /// counts with all its pages. Every trial opens a new connection, so no
-    /// page is served from a cache.
-    fn pages_read(db: &Connection, store: &std::path::Path, read: Reader<'_>) -> usize {
-        use std::os::unix::fs::FileExt;
-        let busy: i64 = db
-            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(busy, 0, "the Store copy needs a complete checkpoint");
-        let copy = store.with_extension("pages");
-        std::fs::copy(store, &copy).unwrap();
-        let (page_size, sites) = {
-            let db = Connection::open(&copy).unwrap();
-            let mode: String = db
-                .query_row("PRAGMA journal_mode=DELETE", [], |row| row.get(0))
-                .unwrap();
-            assert_eq!(mode, "delete");
-            let page_size: u64 = db
-                .query_row("PRAGMA page_size", [], |row| row.get(0))
-                .unwrap();
-            let tables = READER_TABLES.map(|table| format!("'{table}'")).join(",");
-            let mut statement = db
-                .prepare(&format!(
-                    "SELECT pageno, pagetype, path FROM dbstat
-                     WHERE name IN (SELECT name FROM sqlite_schema WHERE tbl_name IN ({tables}))"
-                ))
-                .expect("the page counter needs dbstat (SQLITE_ENABLE_DBSTAT_VTAB)");
-            let pages = statement
-                .query_map([], |row| {
-                    Ok((
-                        row.get::<_, u64>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                    ))
-                })
-                .unwrap()
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .unwrap();
-            let mut sites = Vec::new();
-            let mut chains = std::collections::BTreeMap::<String, (Option<u64>, usize)>::new();
-            for (page, kind, path) in pages {
-                if kind == "overflow" {
-                    let (cell, index) = path.rsplit_once('+').expect("overflow page path");
-                    let chain = chains.entry(cell.to_owned()).or_default();
-                    chain.1 += 1;
-                    if index == "000000" {
-                        chain.0 = Some(page);
-                    }
+    fn allow_all_reads(db: &Connection) {
+        use rusqlite::hooks::{AuthContext, Authorization};
+        db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+    }
+
+    /// SQLite's `OP_Column` flags (sqliteInt.h) for a value read only for
+    /// `typeof()` or `octet_length()`. Such a read takes the type and size
+    /// from the record header and loads none of the content, so it needs no
+    /// overflow page of the value. `octet_length()` sets
+    /// `OPFLAG_BYTELENARG`, which is `OPFLAG_LENGTHARG | OPFLAG_TYPEOFARG`;
+    /// `length()` alone (`OPFLAG_LENGTHARG`) counts characters and loads text.
+    const OPFLAG_LENGTHARG: i64 = 0x40;
+    const OPFLAG_TYPEOFARG: i64 = 0x80;
+    const OPFLAG_BYTELENARG: i64 = OPFLAG_LENGTHARG | OPFLAG_TYPEOFARG;
+    /// Conditional jumps to P2 that compare the registers P1 and P3.
+    const COMPARE_JUMPS: [&str; 6] = ["Lt", "Le", "Gt", "Ge", "Eq", "Ne"];
+    /// Conditional jumps to P2 that test the register P1.
+    const TEST_JUMPS: [&str; 4] = ["If", "IfNot", "IsNull", "NotNull"];
+    /// The `pipeline_runs` keys stored before `state`, sized by `RUN_HEAD`.
+    const RUN_KEYS: &[&str] = &["id", "task_id", "goal_id", "project_id"];
+    const RUN_STATE: &[&str] = &["id", "task_id", "goal_id", "project_id", "state"];
+    /// Every unbounded `pipeline_runs` column stored up to `worktree`.
+    const RUN_WORKTREE: &[&str] = &[
+        "id",
+        "task_id",
+        "goal_id",
+        "project_id",
+        "state",
+        "base_commit",
+        "head_commit",
+        "worktree",
+    ];
+    const RUN_BRANCH: &[&str] = &[
+        "id",
+        "task_id",
+        "goal_id",
+        "project_id",
+        "state",
+        "base_commit",
+        "head_commit",
+        "worktree",
+        "branch",
+    ];
+
+    struct Op {
+        opcode: String,
+        p1: i64,
+        p2: i64,
+        p3: i64,
+        p5: i64,
+    }
+
+    /// One `OP_Column` on a b-tree of a table: its address, whether it reads
+    /// only the size (or type), and the register it writes.
+    struct ColumnRead {
+        at: usize,
+        table: String,
+        column: String,
+        sized: bool,
+        register: i64,
+    }
+
+    /// The table and the column names of each b-tree cursor a program opens.
+    type Cursors = std::collections::BTreeMap<i64, (String, Vec<Option<String>>)>;
+
+    /// A reader's SQL text and what its bytecode may read of `table`.
+    #[derive(Clone)]
+    struct Probe {
+        what: &'static str,
+        sql: String,
+        table: &'static str,
+        /// A column, and the columns whose sizes guard every read of its value.
+        guarded: &'static [(&'static str, &'static [&'static str])],
+        /// Columns read, and read only for their size.
+        sized_only: &'static [&'static str],
+        /// Columns whose value is never read.
+        no_values: &'static [&'static str],
+        /// Whether the program may sort.
+        sorts: bool,
+    }
+
+    impl Probe {
+        fn new(what: &'static str, sql: impl Into<String>, table: &'static str) -> Self {
+            Self {
+                what,
+                sql: sql.into(),
+                table,
+                guarded: &[],
+                sized_only: &[],
+                no_values: &[],
+                sorts: false,
+            }
+        }
+    }
+
+    fn explain(db: &Connection, sql: &str) -> Vec<Op> {
+        let mut statement = db.prepare(&format!("EXPLAIN {sql}")).unwrap();
+        // EXPLAIN only compiles the statement; its parameters stay unbound (NULL).
+        let unbound = vec![rusqlite::types::Null; statement.parameter_count()];
+        let ops = statement.query_map(rusqlite::params_from_iter(unbound), |row| {
+            Ok(Op {
+                opcode: row.get(1)?,
+                p1: row.get(2)?,
+                p2: row.get(3)?,
+                p3: row.get(4)?,
+                p5: row.get(6)?,
+            })
+        });
+        ops.unwrap().collect::<rusqlite::Result<_>>().unwrap()
+    }
+
+    fn names(db: &Connection, sql: &str, name: &str) -> Vec<Option<String>> {
+        let mut statement = db.prepare(sql).unwrap();
+        let rows = statement.query_map([name], |row| row.get(0)).unwrap();
+        rows.collect::<rusqlite::Result<_>>().unwrap()
+    }
+
+    fn cursors(db: &Connection, ops: &[Op]) -> Cursors {
+        ops.iter()
+            .filter(|op| matches!(op.opcode.as_str(), "OpenRead" | "ReopenIdx"))
+            .map(|op| {
+                let (kind, name, table): (String, String, String) = db
+                    .query_row(
+                        "SELECT type, name, tbl_name FROM sqlite_schema WHERE rootpage=?1",
+                        [op.p2],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )
+                    .unwrap();
+                let columns = if kind == "index" {
+                    "SELECT name FROM pragma_index_xinfo(?1) ORDER BY seqno"
                 } else {
-                    sites.push((page, 1));
+                    "SELECT name FROM pragma_table_info(?1) ORDER BY cid"
+                };
+                (op.p1, (table, names(db, columns, &name)))
+            })
+            .collect()
+    }
+
+    /// Every `OP_Column` of the program on a table or index cursor. Sorter
+    /// and pseudo cursors only read rows the program built from these.
+    fn column_reads(db: &Connection, ops: &[Op]) -> Vec<ColumnRead> {
+        let cursors = cursors(db, ops);
+        let mut reads = Vec::new();
+        for (at, op) in ops.iter().enumerate() {
+            if op.opcode != "Column" {
+                continue;
+            }
+            let Some((table, columns)) = cursors.get(&op.p1) else {
+                continue;
+            };
+            let Some(Some(column)) = columns.get(op.p2 as usize) else {
+                continue;
+            };
+            let flags = op.p5 & OPFLAG_BYTELENARG;
+            reads.push(ColumnRead {
+                at,
+                table: table.clone(),
+                column: column.clone(),
+                sized: flags == OPFLAG_BYTELENARG || flags == OPFLAG_TYPEOFARG,
+                register: op.p3,
+            });
+        }
+        reads
+    }
+
+    fn reads_of<'a>(reads: &'a [ColumnRead], table: &str, column: &str) -> Vec<&'a ColumnRead> {
+        reads
+            .iter()
+            .filter(|read| read.table == table && read.column == column)
+            .collect()
+    }
+
+    /// Whether the size read `size` feeds a conditional jump, placed between
+    /// it and the instruction at `at`, that jumps over `at`. Registers
+    /// derived from the size (a function of it, or a copy) are followed
+    /// forward. A failed CASE guard jumps to the `Null` that gives the CASE
+    /// its value, so that value is followed too: a WHERE term
+    /// `CASE WHEN <size test> THEN ... END` skips the row by testing it. A
+    /// register reused for another value in between is not tracked, so an
+    /// unusual reuse could pass a read as guarded.
+    fn jumps_over(ops: &[Op], size: &ColumnRead, at: usize) -> bool {
+        let mut derived = std::collections::BTreeSet::from([size.register]);
+        for op in &ops[size.at + 1..at] {
+            let opcode = op.opcode.as_str();
+            if matches!(opcode, "Function" | "PureFunc") && derived.contains(&op.p2) {
+                derived.insert(op.p3);
+                continue;
+            }
+            if matches!(opcode, "Copy" | "SCopy") && derived.contains(&op.p1) {
+                derived.insert(op.p2);
+                continue;
+            }
+            let compared = COMPARE_JUMPS.contains(&opcode)
+                && (derived.contains(&op.p1) || derived.contains(&op.p3));
+            let tested = TEST_JUMPS.contains(&opcode) && derived.contains(&op.p1);
+            if !compared && !tested {
+                continue;
+            }
+            let Ok(target) = usize::try_from(op.p2) else {
+                continue;
+            };
+            if target > at {
+                return true;
+            }
+            if let Some(null) = ops.get(target).filter(|op| op.opcode == "Null") {
+                derived.insert(null.p2);
+            }
+        }
+        false
+    }
+
+    /// Whether a size read among `sizes` guards the value read at `at`.
+    fn guarded_by(ops: &[Op], sizes: &[&ColumnRead], at: usize) -> bool {
+        sizes
+            .iter()
+            .any(|size| size.sized && size.at < at && jumps_over(ops, size, at))
+    }
+
+    /// What the bytecode of a probe reads that it must not.
+    fn violations(db: &Connection, probe: &Probe) -> Vec<String> {
+        let ops = explain(db, &probe.sql);
+        let reads = column_reads(db, &ops);
+        let mut found = Vec::new();
+        if !probe.sorts && ops.iter().any(|op| op.opcode == "SorterOpen") {
+            found.push(String::from("sorts"));
+        }
+        for column in probe.sized_only.iter().chain(probe.no_values) {
+            let of_column = reads_of(&reads, probe.table, column);
+            if of_column.iter().any(|read| !read.sized) {
+                found.push(format!("reads the value of {column}"));
+            }
+        }
+        for column in probe.sized_only {
+            if reads_of(&reads, probe.table, column).is_empty() {
+                found.push(format!("never reads the size of {column}"));
+            }
+        }
+        for (column, guards) in probe.guarded {
+            let mut values = reads_of(&reads, probe.table, column);
+            values.retain(|read| !read.sized);
+            if values.is_empty() {
+                found.push(format!("never reads {column}"));
+            }
+            for value in values {
+                let at = value.at;
+                for guard in *guards {
+                    if !guarded_by(&ops, &reads_of(&reads, probe.table, guard), at) {
+                        found.push(format!("reads {column} at {at} before the size of {guard}"));
+                    }
                 }
             }
-            for (first, pages) in chains.into_values() {
-                sites.push((first.expect("first page of an overflow chain"), pages));
-            }
-            (page_size, sites)
-        };
-        let outcome = || {
-            let db = Connection::open_with_flags(&copy, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-                .unwrap();
-            format!("{:?}", read(&db))
-        };
-        let clean = outcome();
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&copy)
-            .unwrap();
-        let mut original = vec![0; page_size as usize];
-        let fault = vec![0xff; page_size as usize];
-        let mut visited = 0;
-        for (page, weight) in sites {
-            let offset = (page - 1) * page_size;
-            file.read_exact_at(&mut original, offset).unwrap();
-            file.write_all_at(&fault, offset).unwrap();
-            if outcome() != clean {
-                visited += weight;
-            }
-            file.write_all_at(&original, offset).unwrap();
         }
-        assert_eq!(outcome(), clean, "the copy was restored");
-        visited
+        found
     }
 
-    /// Page reads of the same decision with a value at two sizes.
-    fn assert_no_growth(what: &str, small: usize, large: usize) {
-        eprintln!("T-A-WORK page reads, {what}: {small} -> {large}");
-        assert!(
-            large <= small + PAGE_SLACK,
-            "page reads grew with the size of {what}: {small} -> {large}"
-        );
-    }
-
-    fn fill_body(db: &Connection, scope: Scope, key: &str, bytes: usize) {
-        db.execute(
-            &format!(
-                "UPDATE {} SET body='\"' || printf('%0*d',?1,0) || '\"' WHERE id=?2",
-                table(scope)
-            ),
-            params![bytes as i64, key],
-        )
-        .unwrap();
-    }
-
-    fn row_body(answer: ReadAnswer, key: &str) -> Value {
-        let json = serde_json::to_value(answer.unwrap()).unwrap();
-        json["rows"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|row| row["id"] == key)
-            .map(|row| row["body"].clone())
-            .expect("row on the page")
-    }
-
-    // T-A-WORK page counter (R5-M4) for bodies and Project roots. Mutations
-    // that must fail: select a body in a scan; replace octet_length(body) or
-    // octet_length(root) by length(CAST(... AS BLOB)); drop
-    // `octet_length(root)<=:root_cap` from the Projects scan's version CASE
-    // (version is then read through the long root's overflow chain).
+    // T-A-WORK read amount (Sol r2 Medium 2, 3). Every SQL text the readers
+    // prepare is explained. Each value read of a size-checked column (bodies,
+    // the Project root, run worktree and branch, keys outside the scope, the
+    // keys of a scan, and every column a guard reads before) must follow a
+    // size-only read of each guarding column whose result feeds a
+    // conditional jump over the value read. Mutations that must fail:
+    // replace an octet_length(...) guard by length(CAST(... AS BLOB)); select
+    // a guarded column without its CASE, or a body or root in a scan; drop
+    // `octet_length(root)<=:root_cap` from the Projects scan's version CASE;
+    // read a run's keys, state, worktree or branch outside its guard; sort
+    // the Task inventory, or a Projects or Goals scan, before the key sizes.
+    // The negative controls at the end apply four of these to the texts.
     #[test]
-    fn t_a_work_page_reads_ignore_body_and_root_sizes() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("pages-body.db");
-        let store = Store::open(&path).unwrap();
-        let db = &store.connection;
-        let g = seed(db);
-        for number in [1, 20] {
-            insert_project(db, &project(number));
-            insert_goal(db, &goal(g.project_id, number));
-            insert_task(db, &task(&g, number));
+    fn t_a_work_bytecode_reads_sizes_before_values() {
+        let goals = Scope::Goals(ProjectId(Uuid::nil()));
+        let tasks = Scope::Tasks(ProjectId(Uuid::nil()), GoalId(Uuid::nil()));
+        let mut probes = Vec::new();
+        for after in [false, true] {
+            probes.push(Probe {
+                guarded: &[("id", &["id"]), ("version", &["id", "root"])],
+                sized_only: &["root", "body"],
+                ..Probe::new("Projects page", Scope::Projects.scan_sql(after), "projects")
+            });
+            probes.push(Probe {
+                guarded: &[("id", &["id"]), ("version", &["id"])],
+                sized_only: &["body"],
+                ..Probe::new("Goals page", goals.scan_sql(after), "goals")
+            });
+            // The inventory sizes the Task keys before this scan sorts them.
+            probes.push(Probe {
+                guarded: &[("project_id", &["project_id"])],
+                no_values: &["body"],
+                sorts: true,
+                ..Probe::new("Tasks page", tasks.scan_sql(after), "tasks")
+            });
         }
-        let key = ordered_key(10);
-        for (scope, cap) in [
-            (Scope::Projects, COCKPIT_PROJECT_BODY_BYTES),
-            (Scope::Goals(g.project_id), COCKPIT_GOAL_BODY_BYTES),
-            (Scope::Tasks(g.project_id, g.id), COCKPIT_TASK_BODY_BYTES),
-        ] {
-            let stored: String = db
-                .query_row(
-                    &format!("SELECT body FROM {} WHERE id=?1", table(scope)),
-                    [&key],
-                    |row| row.get(0),
-                )
-                .unwrap();
-            let read = move |db: &Connection| try_read(db, scope, None, COCKPIT_PAGE_MAXIMUM);
-            let mut counts = Vec::new();
-            for bytes in [cap + 1, PAGE_FACTOR * cap] {
-                fill_body(db, scope, &key, bytes);
-                assert_eq!(
-                    row_body(read(db).unwrap(), &key),
-                    json!({"is":"withheld","reason":"too_large"})
-                );
-                counts.push(pages_read(db, &path, &read));
-            }
-            assert_no_growth(&format!("a {} body", table(scope)), counts[0], counts[1]);
-            replace_body(db, scope, &key, &stored);
+        probes.extend([
+            Probe {
+                guarded: &[("project_id", &["project_id"])],
+                no_values: &["body"],
+                ..Probe::new("Goal cursor", GOAL_CURSOR_SQL, "goals")
+            },
+            Probe {
+                guarded: &[
+                    ("project_id", &["project_id"]),
+                    ("goal_id", &["project_id", "goal_id"]),
+                ],
+                no_values: &["body"],
+                ..Probe::new("Task cursor", TASK_CURSOR_SQL, "tasks")
+            },
+            Probe {
+                guarded: &[("root", &["root"]), ("body", &["root", "body"])],
+                ..Probe::new("Project fields", PROJECT_FIELDS_SQL, "projects")
+            },
+            Probe {
+                guarded: &[
+                    ("project_id", &["project_id"]),
+                    ("body", &["project_id", "body"]),
+                ],
+                ..Probe::new("Goal body", GOAL_BODY_SQL, "goals")
+            },
+            Probe {
+                guarded: &[
+                    ("project_id", &["project_id"]),
+                    ("version", &["project_id"]),
+                ],
+                sized_only: &["body"],
+                ..Probe::new("Task Goal header", TASK_GOAL_SQL, "goals")
+            },
+            Probe {
+                sized_only: &["id"],
+                no_values: &["body"],
+                ..Probe::new("Task inventory", TASK_INVENTORY_SQL, "tasks")
+            },
+            Probe {
+                sized_only: &["body"],
+                ..Probe::new("Task sizes", TASK_SIZES_SQL, "tasks")
+            },
+            Probe {
+                guarded: &[("body", &["body"])],
+                ..Probe::new("Task body", TASK_BODY_SQL, "tasks")
+            },
+            Probe {
+                guarded: &[("project_id", RUN_KEYS), ("state", RUN_STATE)],
+                no_values: &["worktree", "branch", "body"],
+                ..Probe::new("Goal run", goal_run_sql(), "pipeline_runs")
+            },
+            Probe {
+                guarded: &[
+                    ("id", RUN_KEYS),
+                    ("project_id", RUN_KEYS),
+                    ("goal_id", RUN_KEYS),
+                    ("state", RUN_STATE),
+                    ("worktree", RUN_WORKTREE),
+                    ("branch", RUN_BRANCH),
+                ],
+                no_values: &["body"],
+                ..Probe::new("Task run", task_run_sql(), "pipeline_runs")
+            },
+            Probe {
+                guarded: &[
+                    ("kind", &["kind"]),
+                    ("state", &["kind", "provider", "state"]),
+                ],
+                no_values: &["body"],
+                ..Probe::new("pipeline step", PIPELINE_STEP_SQL, "pipeline_steps")
+            },
+        ]);
+
+        let store = Store::memory().unwrap();
+        let db = &store.connection;
+        for probe in &probes {
+            let found = violations(db, probe);
+            assert!(found.is_empty(), "{}: {found:?}", probe.what);
         }
 
-        let read = |db: &Connection| try_read(db, Scope::Projects, None, COCKPIT_PAGE_MAXIMUM);
-        let mut counts = Vec::new();
-        for bytes in [COCKPIT_PATH_BYTES, LARGE_FACTOR * COCKPIT_PATH_BYTES] {
-            db.execute(
-                "UPDATE projects SET root=?1 WHERE id=?2",
-                params![format!("/{}", "r".repeat(bytes - 1)), key],
-            )
-            .unwrap();
-            let (ids, invalid, next) = page(read(db).unwrap().unwrap());
-            if bytes > COCKPIT_PATH_BYTES {
-                // Sol 2 / Opus M1: counted invalid and consumed, not refused.
-                assert_eq!(
-                    (ids, invalid, next),
-                    (vec![ordered_key(1), ordered_key(20)], 1, None)
-                );
-            } else {
-                assert_eq!(ids.len(), 3);
-            }
-            counts.push(pages_read(db, &path, &read));
-        }
-        assert_no_growth("a Project root", counts[0], counts[1]);
+        // Negative controls: the check reports each of these mutations.
+        let mutated = |what: &str, from: &str, to: &str| {
+            let mut mutant = probes
+                .iter()
+                .find(|probe| probe.what == what)
+                .unwrap()
+                .clone();
+            assert!(mutant.sql.contains(from), "{what}: {from}");
+            mutant.sql = mutant.sql.replace(from, to);
+            assert!(!violations(db, &mutant).is_empty(), "{what}: {to}");
+        };
+        mutated(
+            "Task run",
+            "octet_length(branch)<=:branch_cap",
+            "length(CAST(branch AS BLOB))<=:branch_cap",
+        );
+        mutated(
+            "Goal body",
+            "CASE WHEN octet_length(body)<=?3 THEN body END",
+            "body",
+        );
+        mutated("Projects page", "AND octet_length(root)<=:root_cap", "");
+        mutated("Task inventory", "LIMIT ?2", "ORDER BY id LIMIT ?2");
     }
 
     fn insert_run(
@@ -2881,199 +3089,6 @@ mod tests {
             ],
         )
         .unwrap();
-    }
-
-    // T-A-WORK page counter (R5-M4, Sol 4) for run locations and keys outside
-    // the scope. Mutations that must fail: replace octet_length(worktree) or
-    // octet_length(branch) by length(CAST(... AS BLOB)); drop the worktree
-    // or branch size from its CASE; select a Task run's project_id or
-    // goal_id, or a Goal run's project_id, outside the size guard (the
-    // previous `SELECT ..., project_id, goal_id`); read `state` before the
-    // key sizes.
-    #[test]
-    fn t_a_work_page_reads_ignore_run_locations_and_foreign_keys() {
-        let dir = tempfile::tempdir().unwrap();
-        let g = goal(project(10).id, 10);
-        // Pipeline history is never deleted or replaced (the
-        // `pipeline_runs` triggers), so each measured run is the only run
-        // of its own file-backed Store with the same seed.
-        let fresh = |name: &str| {
-            let path = dir.path().join(format!("pages-run-{name}.db"));
-            let mut store = Store::open(&path).unwrap();
-            let (_, epoch) = store.begin_execution_epoch().unwrap();
-            let db = &store.connection;
-            assert_eq!(seed(db).id, g.id);
-            model_pipeline(db, &g, epoch);
-            // Keys outside the scope exist only through direct writes.
-            db.pragma_update(None, "foreign_keys", false).unwrap();
-            (path, store, epoch)
-        };
-        let (project, goal_key, task_key) =
-            (g.project_id.to_string(), g.id.to_string(), ordered_key(10));
-        let tasks = |db: &Connection| try_read(db, Scope::Tasks(g.project_id, g.id), None, 1);
-        let goals = |db: &Connection| try_read(db, Scope::Goals(g.project_id), None, 1);
-        let task_fields = |db: &Connection| {
-            let Shown::Value { value } = task_bodies(tasks(db).unwrap().unwrap()).remove(0) else {
-                panic!("projected Task");
-            };
-            value
-        };
-        let long = |byte: &str| byte.repeat(LARGE_FACTOR * COCKPIT_PATH_BYTES);
-        let foreign = Uuid::from_u128(99).to_string();
-        let large_worktree = format!("/{}", long("w"));
-        let large_branch = "b".repeat(LARGE_FACTOR * COCKPIT_BRANCH_BYTES);
-        let large_key = long("k");
-        let (goal_key, project, foreign) = (goal_key.as_str(), project.as_str(), foreign.as_str());
-        type Run<'a> = ((&'a str, &'a str), (&'a str, &'a str));
-        let small: Run<'_> = ((goal_key, project), ("/small", "small"));
-        let cases: [(&str, Run<'_>, Run<'_>); 4] = [
-            (
-                "a run worktree",
-                small,
-                ((goal_key, project), (large_worktree.as_str(), "small")),
-            ),
-            (
-                "a run branch",
-                small,
-                ((goal_key, project), ("/small", large_branch.as_str())),
-            ),
-            (
-                "a foreign run goal_id",
-                ((foreign, project), ("/small", "small")),
-                ((large_key.as_str(), project), ("/small", "small")),
-            ),
-            (
-                "a foreign run project_id",
-                ((goal_key, foreign), ("/small", "small")),
-                ((goal_key, large_key.as_str()), ("/small", "small")),
-            ),
-        ];
-        for (case, (what, small, large)) in cases.into_iter().enumerate() {
-            let mut counts = Vec::new();
-            for (size, (scope, location)) in [small, large].into_iter().enumerate() {
-                let (path, store, epoch) = fresh(&format!("task-{case}-{size}"));
-                let db = &store.connection;
-                insert_run(
-                    db,
-                    "fixture-run",
-                    Some(task_key.as_str()),
-                    scope,
-                    epoch,
-                    Some(location),
-                );
-                let fields = task_fields(db);
-                match what {
-                    "a run worktree" | "a run branch" => {
-                        assert_eq!(fields.location_source, CockpitLocationSource::PipelineRun);
-                        let small_worktree = || value(PathBuf::from("/small"));
-                        let (worktree, branch) = match (what, size) {
-                            (_, 0) => (small_worktree(), value(String::from("small"))),
-                            // A branch after an oversized worktree is withheld.
-                            ("a run worktree", _) => {
-                                (withheld(Withheld::TooLarge), withheld(Withheld::TooLarge))
-                            }
-                            _ => (small_worktree(), withheld(Withheld::TooLarge)),
-                        };
-                        assert_eq!((fields.worktree, fields.branch), (worktree, branch));
-                    }
-                    _ => {
-                        assert_eq!(
-                            fields.status.reason,
-                            CockpitStateReason::PipelineRunMismatch
-                        );
-                        assert_eq!(fields.location_source, CockpitLocationSource::TaskRecord);
-                    }
-                }
-                counts.push(pages_read(db, &path, &tasks));
-            }
-            assert_no_growth(what, counts[0], counts[1]);
-        }
-
-        let mut counts = Vec::new();
-        for (size, project) in [foreign, large_key.as_str()].into_iter().enumerate() {
-            let (path, store, epoch) = fresh(&format!("goal-{size}"));
-            let db = &store.connection;
-            insert_run(
-                db,
-                "fixture-goal-run",
-                None,
-                (goal_key, project),
-                epoch,
-                None,
-            );
-            let json = serde_json::to_value(goals(db).unwrap().unwrap()).unwrap();
-            assert_eq!(
-                json["rows"][0]["body"]["value"]["status"]["reason"],
-                "pipeline_run_mismatch"
-            );
-            counts.push(pages_read(db, &path, &goals));
-        }
-        assert_no_growth("a foreign Goal run project_id", counts[0], counts[1]);
-    }
-
-    /// The page reads of one Projects request with a key just over
-    /// `COCKPIT_KEY_BYTES` and one `LARGE_FACTOR` times over it, after
-    /// `valid` valid rows: the §17 residual of comparing a long key.
-    fn long_key_pages(dir: &std::path::Path, valid: u128, after: bool) -> (usize, usize) {
-        let mut counts = Vec::new();
-        for key_bytes in [COCKPIT_KEY_BYTES + 1, LARGE_FACTOR * COCKPIT_KEY_BYTES] {
-            let path = dir.join(format!("keys-{valid}-{after}-{key_bytes}.db"));
-            let store = Store::open(&path).unwrap();
-            let db = &store.connection;
-            for number in 1..=valid {
-                insert_project(db, &project(number));
-            }
-            invalid(db, Scope::Projects, &"z".repeat(key_bytes), &1i64);
-            let cursor = after.then(|| ordered_key(valid));
-            let read = |db: &Connection| {
-                try_read(db, Scope::Projects, cursor.as_deref(), COCKPIT_PAGE_MAXIMUM)
-            };
-            assert!(matches!(
-                read(db).unwrap(),
-                Err(UnavailableReason::ReadKeyUnrepresentable)
-            ));
-            counts.push(pages_read(db, &path, &read));
-        }
-        (counts[0], counts[1])
-    }
-
-    // T-A-WORK / R5-§17: page reads with a long key on the first page, on a
-    // continuation seek and during the scan are recorded, and the extra
-    // reads of the long key do not grow with the number of scanned rows. A
-    // long Task key is refused by the inventory before any sort, with no
-    // extra reads. Mutations that must fail: sort or select Task keys before
-    // the inventory size check; select a Projects key's text in the scan.
-    #[test]
-    fn t_a_work_long_key_page_reads_are_bounded_and_recorded() {
-        let dir = tempfile::tempdir().unwrap();
-        for after in [false, true] {
-            let few = long_key_pages(dir.path(), 1, after);
-            let many = long_key_pages(dir.path(), COCKPIT_PAGE_MAXIMUM as u128 - 1, after);
-            let page = if after { "continuation" } else { "first page" };
-            eprintln!("T-A-WORK long key page reads, {page}: 1 row {few:?}, many rows {many:?}");
-            let extra = |(short, long): (usize, usize)| long.saturating_sub(short);
-            assert!(
-                extra(many) <= extra(few) + PAGE_SLACK,
-                "long key reads grew with scanned rows on the {page}: {few:?} vs {many:?}"
-            );
-        }
-
-        let mut counts = Vec::new();
-        for key_bytes in [COCKPIT_KEY_BYTES + 1, LARGE_FACTOR * COCKPIT_KEY_BYTES] {
-            let path = dir.path().join(format!("task-key-{key_bytes}.db"));
-            let store = Store::open(&path).unwrap();
-            let db = &store.connection;
-            let g = seed(db);
-            let scope = Scope::Tasks(g.project_id, g.id);
-            invalid(db, scope, &"z".repeat(key_bytes), &1i64);
-            let read = |db: &Connection| try_read(db, scope, None, COCKPIT_PAGE_MAXIMUM);
-            assert!(matches!(
-                read(db).unwrap(),
-                Err(UnavailableReason::ReadKeyUnrepresentable)
-            ));
-            counts.push(pages_read(db, &path, &read));
-        }
-        assert_no_growth("a Task key", counts[0], counts[1]);
     }
 
     fn rust_tokens(source: &str) -> Vec<String> {
@@ -3591,10 +3606,11 @@ mod tests {
     }
 
     // T-A-PRIVATE mutations: serialise a stored body or the raw Project, or
-    // include max_tasks, in any page of a chain or in the overview. Markers
-    // are also placed in the §5.8 sources the readers never read (records,
-    // usage, audit, scheduler attention, quota rows, the Goal execution
-    // profile, pipeline run and step bodies).
+    // include max_tasks, in any page of a chain or in the overview; read a
+    // table outside the readers on any page or sweep turn. Markers are also
+    // placed in the §5.8 sources the readers never read (records, usage,
+    // audit, scheduler attention, quota rows, the Goal execution profile,
+    // pipeline run and step bodies, a managed operation and its readiness).
     #[tokio::test(start_paused = true)]
     async fn t_a_private_every_page_and_the_overview() {
         let mut store = Store::memory().unwrap();
@@ -3674,8 +3690,52 @@ mod tests {
             [PRIVATE],
         )
         .unwrap();
+        // Managed-operation and readiness rows are written only under the
+        // private binding permit. This fixture grants every permit and drops
+        // the allocation trigger, which needs a composed Workflow contract.
+        db.create_scalar_function(
+            "rrx_binding_permit",
+            -1,
+            rusqlite::functions::FunctionFlags::SQLITE_UTF8
+                | rusqlite::functions::FunctionFlags::SQLITE_INNOCUOUS,
+            |_| Ok(true),
+        )
+        .unwrap();
+        db.execute_batch("DROP TRIGGER binding_operation_allocation")
+            .unwrap();
+        let operation = format!("operation-{PRIVATE}");
+        db.execute(
+            "INSERT INTO managed_phase_operations(operation_id,workflow_id,project_id,goal_id,
+                task_id,workflow_generation,attempt_index,owner_epoch,unit_id,execution_generation,
+                allocated_session_id,owner_id,pair_id,marker_project_version,marker_goal_version,
+                marker_task_version,marker_workflow_version,marker_project_sha256,
+                marker_goal_sha256,marker_task_sha256,marker_workflow_sha256,marker_digest,origin,
+                phase,actor,provider,alias,role,context_version,phase_open,version,body)
+             VALUES(?1,?2,?3,?4,?5,1,0,?6,?2,1,?2,?2,?2,1,1,1,1,?7,?7,?7,?7,?7,?8,?8,?8,?8,?8,?8,
+                1,1,1,json_object('private',?8))",
+            params![
+                operation,
+                format!("workflow-{PRIVATE}"),
+                project_key,
+                goal_key,
+                task_key,
+                epoch,
+                "a".repeat(64),
+                PRIVATE
+            ],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO managed_phase_readiness(operation_id,origin,owner_epoch,state,start_ended,
+                known_terminal,parking_version,version,body)
+             VALUES(?1,?2,?3,'parked',0,0,1,1,json_object('private',?2))",
+            params![operation, PRIVATE, epoch],
+        )
+        .unwrap();
 
-        // Every page of every chain, one row per page.
+        // Every page of every chain, one row per page, and the sweep below,
+        // all with reads of tables outside the readers denied.
+        deny_reads_outside_readers(db);
         let mut chains = vec![(Scope::Projects, PROJECT_KEYS)];
         for g in &goals_seen {
             chains.push((Scope::Goals(g.project_id), GOAL_KEYS));
@@ -3724,6 +3784,7 @@ mod tests {
             }
         }
         assert_eq!(tasks_listed, 8, "the sweep read every Task");
+        allow_all_reads(db);
     }
 
     // T-A-SCHEMA mutation: advance the Store version or change the installed layout.

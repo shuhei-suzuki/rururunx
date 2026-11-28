@@ -25,6 +25,14 @@ pub(crate) const COCKPIT_PROJECTS: usize = 64;
 pub(crate) const COCKPIT_GOALS_PER_PROJECT: usize = 64;
 pub(crate) const COCKPIT_CACHE_GOALS: usize = 256;
 pub(crate) const COCKPIT_CACHE_TASKS: usize = 8192;
+/// The generations of each scope the snapshot holds: the published chain
+/// and the chain being read. Each generation keeps the count caps above.
+pub(crate) const COCKPIT_GENERATIONS: usize = 2;
+/// Rows the snapshot holds at most, over both generations.
+pub(crate) const COCKPIT_HELD_PROJECTS: usize = COCKPIT_GENERATIONS * COCKPIT_PROJECTS;
+pub(crate) const COCKPIT_HELD_GOALS: usize = COCKPIT_GENERATIONS * COCKPIT_CACHE_GOALS;
+pub(crate) const COCKPIT_HELD_TASKS: usize = COCKPIT_GENERATIONS * COCKPIT_CACHE_TASKS;
+/// Serialised row bytes of both generations together.
 pub(crate) const COCKPIT_SNAPSHOT_BYTES: usize = 32 * 1024 * 1024;
 pub(crate) const COCKPIT_OVERVIEW_PAGE_BYTES: usize = 256 * 1024;
 pub(crate) const COCKPIT_SCOPE_RESTARTS_UNSTABLE: usize = 3;

@@ -102,12 +102,29 @@ the reader's transaction.
 
 The cockpit client sweeps these scopes over one connection at a time. It reads
 one page per turn in round-robin order and alternates turns with the selected
-Project's scopes when those scopes have work. Complete cursor chains enter a
-bounded in-memory snapshot with observation times. A newer parent observation
-or a read failure can invalidate statuses before a chain completes. A parent
-refusal also clears stale child statuses and human-wait counts until a later
-successful read restores them. A change of rrxd instance or epoch clears the
-snapshot and starts the sweep at Projects.
+Project's scopes when those scopes have work. A sweep starts a new turn only
+before its deadline; a started turn runs to the end of its discovery and
+request timeouts, so a slow rrxd still advances and a sweep can outlast its
+deadline by one turn.
+
+Each scope holds two generations in a bounded in-memory snapshot: the
+published chain and the chain being read. Each generation keeps the count caps
+(Projects, Goals per Project and in total, Tasks in total), so the snapshot
+holds at most twice the capped rows, and both generations together stay within
+the snapshot byte cap. A chain is published when its last page has no cursor.
+A page that takes a chain past its count cap ends it: the rows within the cap
+are published and stay current, and the scope is marked `truncated`. A page
+that would take the snapshot past its byte cap discards the chain being read
+and marks the scope `truncated` with unknown statuses; the published chain
+stays as the last observation. Publishing a chain keeps the child scopes of
+the rows it still lists and drops the others.
+
+A published chain carries the observation time of its first page. A newer page
+that shows a row changed or unreadable, a newer parent observation, or a read
+failure makes statuses unknown before a chain completes. A parent refusal also
+clears stale child statuses and human-wait counts until a later successful
+read restores them. A change of rrxd instance or epoch clears the snapshot and
+starts the sweep at Projects.
 
 ### Project Manager
 

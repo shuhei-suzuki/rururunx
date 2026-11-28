@@ -1,6 +1,6 @@
 use super::*;
 use crate::domain::{GoalState, TaskState};
-use std::{cell::Cell, collections::BTreeSet, rc::Rc};
+use std::{cell::Cell, collections::BTreeSet, rc::Rc, time::Duration};
 
 const EPOCH: u64 = 7;
 const VERSION: u64 = 1;
@@ -569,32 +569,73 @@ fn held<R: ProjectionRow>(read: &ReadScope<R>) -> (usize, usize) {
     (ids.len(), bytes)
 }
 
-/// Every count cap and the combined byte cap hold after a turn.
+/// Rows and serialised bytes of one chain, counted directly.
+fn generation<R: ProjectionRow>(chain: Option<&Chain<R>>) -> (usize, usize) {
+    let rows = chain.map_or(&[][..], |chain| &chain.rows[..]);
+    let bytes = rows.iter().map(|row| encoded_len(&row.value).unwrap());
+    (rows.len(), bytes.sum())
+}
+
+/// The published and the in-progress generation of a scope.
+fn generations<R: ProjectionRow>(read: &ReadScope<R>) -> [(usize, usize); COCKPIT_GENERATIONS] {
+    [
+        generation(read.published.as_ref()),
+        generation(read.partial.as_ref().map(|(chain, _)| chain)),
+    ]
+}
+
+/// Each generation keeps every count cap, the snapshot holds at most
+/// `COCKPIT_HELD_*` rows, and both generations together keep the byte cap.
 fn assert_caps(sweep: &Sweep) {
+    fn add<R: ProjectionRow>(
+        rows: &mut [usize; COCKPIT_GENERATIONS],
+        bytes: &mut usize,
+        read: &ReadScope<R>,
+        scope_cap: usize,
+    ) {
+        for (total, (count, size)) in rows.iter_mut().zip(generations(read)) {
+            assert!(count <= scope_cap, "{count} rows in one generation");
+            *total += count;
+            *bytes += size;
+        }
+    }
     let snapshot = &sweep.snapshot;
-    let (projects, mut bytes) = held(&snapshot.projects);
-    assert!(projects <= COCKPIT_PROJECTS, "{projects} Projects held");
-    let mut goals = 0;
+    let mut bytes = 0;
+    let mut projects = [0; COCKPIT_GENERATIONS];
+    add(
+        &mut projects,
+        &mut bytes,
+        &snapshot.projects,
+        COCKPIT_PROJECTS,
+    );
+    let mut goals = [0; COCKPIT_GENERATIONS];
     for read in snapshot.goals.values() {
-        let (rows, size) = held(&read.scope);
-        assert!(rows <= COCKPIT_GOALS_PER_PROJECT, "{rows} Goals held");
-        goals += rows;
-        bytes += size;
+        add(
+            &mut goals,
+            &mut bytes,
+            &read.scope,
+            COCKPIT_GOALS_PER_PROJECT,
+        );
     }
-    assert!(goals <= COCKPIT_CACHE_GOALS, "{goals} Goals held");
-    let mut tasks = 0;
+    let mut tasks = [0; COCKPIT_GENERATIONS];
     for read in snapshot.tasks.values() {
-        let (rows, size) = held(&read.scope);
-        tasks += rows;
-        bytes += size;
+        add(&mut tasks, &mut bytes, &read.scope, COCKPIT_CACHE_TASKS);
     }
-    assert!(tasks <= COCKPIT_CACHE_TASKS, "{tasks} Tasks held");
+    for (rows, cap, held) in [
+        (projects, COCKPIT_PROJECTS, COCKPIT_HELD_PROJECTS),
+        (goals, COCKPIT_CACHE_GOALS, COCKPIT_HELD_GOALS),
+        (tasks, COCKPIT_CACHE_TASKS, COCKPIT_HELD_TASKS),
+    ] {
+        assert!(rows.iter().all(|rows| *rows <= cap), "{rows:?} over {cap}");
+        assert!(rows.iter().sum::<usize>() <= held, "{rows:?} over {held}");
+    }
     assert!(bytes <= COCKPIT_SNAPSHOT_BYTES, "{bytes} bytes held");
 }
 
-// T-SWEEP mutations: publish partial rows, let retention exceed the scope or
-// overview byte bounds at design scale, or count only the larger generation.
-// The rotation bound includes the raw pages of rows rrxd filters as Removed.
+// T-SWEEP mutations: publish partial rows, let a generation exceed a count
+// cap, or retention exceed the scope or overview byte bounds at design scale.
+// Every scope here holds at most its cap, so no page past a cap is read; the
+// rotation bound adds the raw pages of rows rrxd filters as Removed.
 #[tokio::test(start_paused = true)]
 async fn t_sweep_rotation_bound_and_overview_at_caps() {
     // Raw Projects pages that carry only Removed (filtered) rows.
@@ -896,53 +937,243 @@ async fn t_sweep_count_cap_publishes_the_rows_within_the_cap() {
     );
 }
 
-// T-SWEEP mutation: count each scope by its larger generation, so a new
-// chain of other ids is held beside the published rows past the caps.
+/// A Projects page of the raw rows `first..first + raw`, keeping the rows
+/// `returned` accepts; rrxd consumes the others without returning them.
+fn project_pages(
+    call: &Call,
+    first: usize,
+    raw: usize,
+    returned: impl Fn(usize) -> bool,
+) -> ControlResponse {
+    let (mut rows, next) = rows(call, first, raw, |id| {
+        project_row(id, ProjectState::Registered)
+    });
+    rows.retain(|row| returned(row.id.0.as_u128() as usize));
+    call.projects(rows, next)
+}
+
+fn goal_pages(call: &Call, first: usize, count: usize) -> ControlResponse {
+    let (rows, next) = rows(call, first, count, |id| goal_row(id, VERSION));
+    call.goals(rows, next)
+}
+
+/// Read one chain of `scope` to its end, one page per turn, running `check`
+/// after every page; returns the pages read. Every chain here is shorter
+/// than `COCKPIT_PAGE_MAXIMUM` pages.
+async fn read_chain(
+    sweep: &mut Sweep,
+    scope: Scope,
+    reply: impl Fn(&Call) -> ControlResponse,
+    mut check: impl FnMut(&Sweep),
+) -> usize {
+    for pages in 1..=COCKPIT_PAGE_MAXIMUM {
+        turn(sweep, scope, &reply).await;
+        check(sweep);
+        if sweep.snapshot.cursor(scope).is_none() {
+            return pages;
+        }
+    }
+    panic!("the chain of {scope:?} did not end");
+}
+
+// T-SWEEP mutation: count both generations of a scope together against its
+// cap, so a chain of new ids is cut (to nothing) beside a full published list.
 #[tokio::test(start_paused = true)]
-async fn t_sweep_count_caps_hold_both_generations_together() {
+async fn t_sweep_count_caps_apply_to_each_generation() {
     let mut sweep = Sweep::default();
-    // A first generation at the cap, then a chain of entirely new ids.
-    for first in [1, COCKPIT_PROJECTS + 1] {
-        for _ in 0..=COCKPIT_PROJECTS / COCKPIT_PAGE_MAXIMUM {
-            turn(&mut sweep, Scope::Projects, |call| {
-                let (rows, next) = rows(call, first, COCKPIT_PROJECTS, |id| {
-                    project_row(id, ProjectState::Registered)
-                });
-                call.projects(rows, next)
-            })
-            .await;
-            assert_caps(&sweep);
-            if sweep.snapshot.projects.partial.is_none() {
-                break;
+    let first = (1..=COCKPIT_PROJECTS).map(project).collect::<Vec<_>>();
+    let pages = read_chain(
+        &mut sweep,
+        Scope::Projects,
+        |call| project_pages(call, 1, COCKPIT_PROJECTS, |_| true),
+        assert_caps,
+    )
+    .await;
+    assert_eq!(pages, COCKPIT_PROJECTS.div_ceil(COCKPIT_PAGE_MAXIMUM));
+    assert_eq!(published_ids(&sweep.snapshot.projects), first);
+
+    // A chain of entirely new ids is held beside the published rows.
+    read_chain(
+        &mut sweep,
+        Scope::Projects,
+        |call| project_pages(call, COCKPIT_PROJECTS + 1, COCKPIT_PROJECTS, |_| true),
+        |sweep| {
+            assert_caps(sweep);
+            if sweep.snapshot.projects.partial.is_some() {
+                assert_eq!(published_ids(&sweep.snapshot.projects), first);
             }
-        }
-    }
-    // The new chain was published at the cap with no room for its rows, so
-    // the next rotation reads the new ids from the start.
-    assert_eq!(
-        scope_status(&sweep, Scope::Projects).0,
-        Some(ScopeIssue::Truncated)
-    );
-    for _ in 0..=COCKPIT_PROJECTS / COCKPIT_PAGE_MAXIMUM {
-        turn(&mut sweep, Scope::Projects, |call| {
-            let (rows, next) = rows(call, COCKPIT_PROJECTS + 1, COCKPIT_PROJECTS, |id| {
-                project_row(id, ProjectState::Registered)
-            });
-            call.projects(rows, next)
-        })
-        .await;
-        assert_caps(&sweep);
-        if sweep.snapshot.projects.partial.is_none() {
-            break;
-        }
-    }
+        },
+    )
+    .await;
     assert_eq!(
         published_ids(&sweep.snapshot.projects),
-        (COCKPIT_PROJECTS + 1..=2 * COCKPIT_PROJECTS)
+        (COCKPIT_PROJECTS + 1..=COCKPIT_HELD_PROJECTS)
             .map(project)
             .collect::<Vec<_>>()
     );
     assert_eq!(scope_status(&sweep, Scope::Projects), (None, None));
+}
+
+// T-SWEEP mutations (Sol r2 High 1): count both generations together, so a
+// valid row ahead of a full published list publishes an empty truncated
+// chain and drops every child scope; or drop the children of the rows the
+// new list keeps when the list is replaced.
+#[tokio::test(start_paused = true)]
+async fn t_sweep_full_scope_gaining_a_leading_row_keeps_common_children() {
+    // Projects 2..=cap+1 are published, with the Goals of Project 2.
+    let mut sweep = Sweep::default();
+    read_chain(
+        &mut sweep,
+        Scope::Projects,
+        |call| project_pages(call, 2, COCKPIT_PROJECTS, |_| true),
+        assert_caps,
+    )
+    .await;
+    let common = Scope::Goals(project(2));
+    turn(&mut sweep, common, |call| {
+        call.goals(vec![goal_row(1, VERSION)], None)
+    })
+    .await;
+    let grandchild = Scope::Tasks(project(2), goal(1));
+    assert!(sweep.snapshot.scope_exists(grandchild));
+    let old = published_ids(&sweep.snapshot.projects);
+    let pages = read_chain(
+        &mut sweep,
+        Scope::Projects,
+        |call| project_pages(call, 1, COCKPIT_PROJECTS + 1, |_| true),
+        |sweep| {
+            assert_caps(sweep);
+            if sweep.snapshot.projects.partial.is_some() {
+                assert_eq!(published_ids(&sweep.snapshot.projects), old);
+            }
+        },
+    )
+    .await;
+    // The page holding the row past the cap is read and cut.
+    assert_eq!(pages, COCKPIT_PROJECTS / COCKPIT_PAGE_MAXIMUM + 1);
+    assert_eq!(
+        published_ids(&sweep.snapshot.projects),
+        (1..=COCKPIT_PROJECTS).map(project).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        scope_status(&sweep, Scope::Projects),
+        (Some(ScopeIssue::Truncated), None)
+    );
+    assert_eq!(
+        published_ids(&sweep.snapshot.goals[&project(2)].scope),
+        vec![goal(1)]
+    );
+    assert_eq!(scope_status(&sweep, common), (None, None));
+    assert!(sweep.snapshot.scope_exists(grandchild));
+    assert!(sweep.snapshot.scope_exists(Scope::Goals(project(1))));
+    assert!(
+        !sweep
+            .snapshot
+            .scope_exists(Scope::Goals(project(COCKPIT_PROJECTS + 1)))
+    );
+
+    // Goals 2..=cap+1 of Project 1 are published, with the Tasks of Goal 2.
+    let mut sweep = baseline().await;
+    read_chain(
+        &mut sweep,
+        p1_goals(),
+        |call| goal_pages(call, 2, COCKPIT_GOALS_PER_PROJECT),
+        assert_caps,
+    )
+    .await;
+    let common = Scope::Tasks(project(1), goal(2));
+    turn(&mut sweep, common, |call| {
+        call.tasks(VERSION, WAIT, vec![task_row(7)], None)
+    })
+    .await;
+    let old = published_ids(&sweep.snapshot.goals[&project(1)].scope);
+    let pages = read_chain(
+        &mut sweep,
+        p1_goals(),
+        |call| goal_pages(call, 1, COCKPIT_GOALS_PER_PROJECT + 1),
+        |sweep| {
+            assert_caps(sweep);
+            let goals = &sweep.snapshot.goals[&project(1)].scope;
+            if goals.partial.is_some() {
+                assert_eq!(published_ids(goals), old);
+            }
+        },
+    )
+    .await;
+    assert_eq!(pages, COCKPIT_GOALS_PER_PROJECT / COCKPIT_PAGE_MAXIMUM + 1);
+    assert_eq!(
+        published_ids(&sweep.snapshot.goals[&project(1)].scope),
+        (1..=COCKPIT_GOALS_PER_PROJECT)
+            .map(goal)
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        scope_status(&sweep, p1_goals()),
+        (Some(ScopeIssue::Truncated), None)
+    );
+    assert_eq!(
+        published_ids(&sweep.snapshot.tasks[&(project(1), goal(2))].scope),
+        vec![TaskId(uuid(7))]
+    );
+    assert_eq!(scope_status(&sweep, common), (None, None));
+    assert_eq!(
+        task_display(&sweep, 7).status,
+        CockpitStatus::WaitingForHuman
+    );
+    assert!(sweep.snapshot.scope_exists(p1_tasks()));
+    assert!(!sweep.snapshot.scope_exists(Scope::Tasks(
+        project(1),
+        goal(COCKPIT_GOALS_PER_PROJECT + 1)
+    )));
+}
+
+// T-SWEEP rotation bound (Sol r2 Low): a chain reads every raw page up to the
+// one holding its (cap + 1)-th returned row, including raw pages whose rows
+// rrxd all filters (empty) or partly filters (mixed). Mutations: end a chain
+// as truncated once it holds the cap while a cursor remains (the empty raw
+// pages then go unread and a scope exactly at its cap reads as truncated);
+// stop at an empty raw page; or publish a row past the cap.
+#[tokio::test(start_paused = true)]
+async fn t_sweep_count_cap_reads_the_page_past_the_cap() {
+    let cap = COCKPIT_PROJECTS;
+    let page = COCKPIT_PAGE_MAXIMUM;
+    // (raw rows, the rows rrxd returns, pages read, truncated)
+    type Case = (usize, fn(usize) -> bool, usize, bool);
+    let cases: [Case; 5] = [
+        // Exactly the cap: no page past it.
+        (cap, |_| true, cap.div_ceil(page), false),
+        // One row over the cap: the page holding it is read and cut.
+        (cap + 1, |_| true, cap / page + 1, true),
+        // The cap, then only filtered rows: the empty raw pages are read.
+        (2 * cap, |id| id <= COCKPIT_PROJECTS, 2 * cap / page, false),
+        // Mixed raw pages that return exactly the cap.
+        (2 * cap, |id| id % 2 == 1, 2 * cap / page, false),
+        // Mixed raw pages, then one returned row past the cap.
+        (2 * cap + 1, |id| id % 2 == 1, 2 * cap / page + 1, true),
+    ];
+    for (raw, returned, pages, truncated) in cases {
+        let mut sweep = Sweep::default();
+        let read = read_chain(
+            &mut sweep,
+            Scope::Projects,
+            |call| project_pages(call, 1, raw, returned),
+            assert_caps,
+        )
+        .await;
+        assert_eq!(read, pages, "pages read for {raw} raw rows");
+        assert_eq!(
+            published_ids(&sweep.snapshot.projects),
+            (1..=raw)
+                .filter(|id| returned(*id))
+                .take(cap)
+                .map(project)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            scope_status(&sweep, Scope::Projects).0,
+            truncated.then_some(ScopeIssue::Truncated)
+        );
+    }
 }
 
 // T-SWEEP mutations: ignore the combined published/partial byte cap or
@@ -1340,38 +1571,36 @@ fn assert_unlabelled(sweep: &Sweep) {
     assert!(sweep.backoff_until.is_none());
 }
 
-// T-SWEEP mutations: send a request after discovery ended past the sweep
-// deadline, let a later turn's discovery or exchange outlive the deadline,
-// label the deadline as rrxd_unavailable or rrxd_unreachable (or invalidate
-// and back off), or drop the cut turn instead of resuming it.
+// T-SWEEP mutations (Sol r2 Medium 4): end a started later turn at the sweep
+// deadline, during its discovery or its exchange (the turn then has no
+// reply); start a turn after the deadline; or label, invalidate or back off
+// a turn that ran past the deadline within its stage timeouts.
 #[tokio::test(start_paused = true)]
-async fn t_sweep_deadline_ends_later_turns_and_resumes_them() {
+async fn t_sweep_deadline_only_decides_whether_a_turn_starts() {
     let first_exchange = COCKPIT_SWEEP_DEADLINE / 2;
+    // The second turn starts before the deadline and ends after it.
+    let slow = COCKPIT_SWEEP_DEADLINE;
+    assert!(slow < COCKPIT_DISCOVER_TIMEOUT && slow < COCKPIT_REQUEST_TIMEOUT);
     for during_request in [false, true] {
         let mut sweep = baseline().await;
         queue_tasks_then_goals(&mut sweep);
         let mut fake = Fake::new(baseline_reply);
         if during_request {
-            fake.request_delays = vec![first_exchange, COCKPIT_REQUEST_TIMEOUT];
+            fake.request_delays = vec![first_exchange, slow];
         } else {
             fake.request_delays = vec![first_exchange];
-            fake.discover_delays = vec![Duration::ZERO, COCKPIT_DISCOVER_TIMEOUT];
+            fake.discover_delays = vec![Duration::ZERO, slow];
         }
         tick().await;
         let start = Instant::now();
         sweep.run(&mut fake).await;
-        assert_eq!(start.elapsed(), COCKPIT_SWEEP_DEADLINE);
-        assert_eq!(fake.discoveries, 2);
-        assert_eq!(fake.calls.len(), 1 + usize::from(during_request));
+        assert_eq!(start.elapsed(), first_exchange + slow);
+        assert_eq!(fake.discoveries, 2, "no turn starts after the deadline");
+        assert_eq!(fake.calls.len(), 2);
         assert_eq!(fake.calls[0].0.scope, p1_tasks());
+        assert_eq!(fake.calls[1].0.scope, p1_goals());
+        assert!(fake.calls[1].1, "the second exchange completed");
         assert!(!fake.open.get());
-        assert_unlabelled(&sweep);
-
-        let cut = fake.calls.len();
-        tick().await;
-        sweep.run(&mut fake).await;
-        assert_eq!(fake.calls[cut].0.scope, p1_goals());
-        assert_eq!(fake.calls[cut].0.after, None);
         assert_unlabelled(&sweep);
     }
 }
