@@ -159,11 +159,40 @@ implementation does not close, with the reason.
 
 ## Verification results
 
-To be filled in by the orchestrator at the final SHA.
+Recorded by the orchestrator at the final code SHA `77ca58b68bc392386d298c815e1fa0d31a6d5689`
+(macOS host, 2026-11-28).
 
 | Check | Command | SHA | Result |
 | --- | --- | --- | --- |
-| Host build and tests | | | |
-| Outside entry | | | |
-| Mutations | | | |
-| T-A-COMPAT diff | | | |
+| Host build and tests | `cargo fmt --all -- --check`; `cargo clippy --locked --workspace --all-targets -- -D warnings`; `cargo build --locked -p rrx --bins`; `cargo test --locked -p rrx --lib cockpit`; `cargo test --locked -p rrx --lib t_a_` | `77ca58b6` | fmt, clippy and build pass. 45 cockpit tests and 25 `t_a_` tests pass |
+| Outside entry | `/bin/bash scripts/test-outside.sh rrxd-endpoint` | `77ca58b6` | PASS: all 8 Unix-socket endpoint tests ran and passed |
+| Mutations | `.rrx`-local runner in a detached worktree; one mutation per run, file restored byte for byte, worktree clean afterwards | `77ca58b6` | 8 mutations: 7 detected, 1 equivalent (see below) |
+| T-A-COMPAT diff | `git diff --name-only a646170c 77ca58b6` | `77ca58b6` | No existing reader test file changed (`runtime/installation/tests/read_surface.rs`, `cli/endpoint.rs` and the `state/runtime` reader tests are absent from the list). `cli/transport.rs` gained new tests beside its existing ones, which are unchanged |
+
+Mutations (each run against the single named test; baseline passed first):
+
+| Mutation | Test | Result |
+| --- | --- | --- |
+| Drop the keep-published branch on a global cap shortage | `t_sweep_global_cap_shortage_keeps_the_published_list` | detected |
+| Never cut a chain at its own count cap | `t_sweep_count_cap_publishes_the_rows_within_the_cap` | detected |
+| Request Goals of a withheld Project | `t_sweep_withheld_project_goals_wait_for_a_readable_parent` | detected |
+| Accept rows outside the cursor range | `t_sweep_refuses_rows_outside_the_cursor_range` | detected |
+| Drop the Goal from the Task run scope match | `t_a_state_run_scope_checked_at_the_store` | detected |
+| Replace the Project `root` length guard by `length(CAST(root AS BLOB))` | `t_a_work_bytecode_reads_sizes_before_values` | detected at `77ca58b6` (survived at `f465f037`; the test was rewritten) |
+| Drop the sweep deadline from the turn-start check | `t_sweep_deadline_only_decides_whether_a_turn_starts` | detected |
+| Drop the invalidation term from the human-wait count | `t_fresh_parent_refusal_clears_waits_until_fresh_child_read` | survived, equivalent: a parent refusal also makes the status `unknown`, and the count is withheld for an `unknown` status |
+
+Known failures outside this change: `state::execution::pipeline::tests::real_cli`
+(`fake_cli_*`, `f_w6_fake_wire_passes`) and `rrx-process-tracker`
+`macos::host::he05_platform_escape` / `macos::tests::b4_host_zombie_then_vanished`
+fail on this host because process custody cannot confirm death with 650 to 750
+same-user processes present. Both groups also fail at the base `ba268e57`
+before any cockpit change (two runs each), so they are not regressions.
+
+Reviews: the requirements and design were reviewed by Sol (rounds 4, 5 and a
+fix confirmation; frozen at `fcb67b28`). The implementation had a first review
+by Sol and Opus (Opus: no vulnerability), then Sol rereviews in rounds 2 and 3
+and a confirmation of the round 3 fix. Sol's check of the rewritten bytecode
+test (`f465f037..77ca58b6`) was stopped three times by the provider's automated
+content classifier before any review text; the mutation result above is the
+evidence for that change. Items not fixed are tracked in #124 and #125.
