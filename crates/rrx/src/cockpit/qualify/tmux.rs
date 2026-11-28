@@ -8,6 +8,7 @@ use crate::cockpit::{
 };
 use std::{
     collections::{HashMap, HashSet},
+    os::unix::fs::FileTypeExt,
     sync::{
         Mutex,
         atomic::{AtomicBool, Ordering},
@@ -97,13 +98,19 @@ impl Server<'_> {
 
     fn kill(&self) -> Result<()> {
         self.fixture(&["kill-server"])?;
+        // tmux 3.8 leaves the socket file after kill-server. Wait until a
+        // no-start client finds no server, then remove the stale file from
+        // this private fixture directory so the next start sees no socket.
         let deadline = Instant::now() + TMUX_COMMAND_TIMEOUT;
-        while Path::new(&self.socket).exists() {
-            ensure!(
-                Instant::now() < deadline,
-                "fixture socket did not disappear"
-            );
+        while self.fixture_reply(&["list-sessions"])?.success() {
+            ensure!(Instant::now() < deadline, "fixture server did not stop");
             thread::sleep(Duration::from_millis(2));
+        }
+        match fs::symlink_metadata(&self.socket) {
+            Ok(meta) if meta.file_type().is_socket() => fs::remove_file(&self.socket)?,
+            Ok(_) => anyhow::bail!("fixture socket path is not a socket"),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
         }
         Ok(())
     }
