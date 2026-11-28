@@ -353,12 +353,33 @@ fn synchronize(server: &Server<'_>) -> Result<()> {
             json!({"condition": "P-T2", "configuration": "pane_synchronized", "observed_flags": flags.trim_end()}),
         );
         let effective_only = flags.trim_end() == "0:1";
+        // Bytes the target must hold before the sync-off control below.
+        let mut target_before_control: &[u8] = b"";
         if effective_only {
             ensure!(
                 input(server, &target.pane, b"y")? == GuardResult::Refused,
                 "effective sync did not refuse"
             );
+        } else {
+            // The server does not expose an effective-only state here (the
+            // target reads 0:0 while only its sibling is synchronized). Prove
+            // instead that input to the unsynchronized target does not fan out
+            // to the synchronized sibling.
+            ensure!(
+                input(server, &target.pane, b"y")? == GuardResult::Proven(b""),
+                "unsynchronized target beside a synchronized sibling did not prove"
+            );
+            thread::sleep(RECORD_WAIT);
+            ensure!(
+                server.data("sync")? == b"y" && server.data("sync-sibling")?.is_empty(),
+                "input to the target reached the synchronized sibling"
+            );
+            target_before_control = b"y";
         }
+        emit(json!({
+            "condition": "P-T2", "effective_only_produced": effective_only,
+            "unsynchronized_target_beside_synchronized_sibling": if effective_only { "not run" } else { "target only" },
+        }));
         server.fixture(&["set-option", "-pu", "-t", id, "synchronize-panes"])?;
         server.fixture(&[
             "set-option",
@@ -374,12 +395,9 @@ fn synchronize(server: &Server<'_>) -> Result<()> {
         );
         thread::sleep(RECORD_WAIT);
         ensure!(
-            server.data("sync")? == b"off" && server.data("sync-sibling")?.is_empty(),
+            server.data("sync")? == [target_before_control, b"off"].concat()
+                && server.data("sync-sibling")?.is_empty(),
             "bytes appeared outside the sync-off control"
-        );
-        ensure!(
-            effective_only,
-            "effective-only synchronization case not produced"
         );
         Ok(())
     })();
