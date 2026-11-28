@@ -14,7 +14,7 @@ The entry prints each log path under `.rrx/test-outside/<name>/`. Copy the `RRX_
 
 | Group | Command | UTC / OS | rrx SHA / clean | Harness SHA-256 | Tool and version | Binary SHA-256 | Limits SHA-256 / restriction flag | Evidence |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| tmux | | | | | client and server | | | |
+| tmux | `scripts/test-outside.sh cockpit-tmux-qualify` | 2026-11-28T11:24:20Z / Darwin 27.2.0 | `de5eaa3283f74cceeb6d924044a21c9eabba7000` / clean | `20cfd87412f7c5325e606070c2065575482b3fe0f727b3f1bc267647fe2a18f9` | tmux 3.8 client and server 3.8 (`/opt/homebrew/bin/tmux`) | `dfbb8c547d6df2aafdf3d106bff3480b7e9a751753f9e77da0257897c629998b` | unrestricted `af2370e5a4facaa81fa556e3723abc0c20eb09596924752ede9419aadd98c12c`, restricted `15f1464486ec556b98a10044f5564cdfc3bb0f1e37cb31178fbe66d67c16eb6a` | `.rrx/test-outside/cockpit-tmux-qualify/` (local, ignored) |
 | Ghostty | | | | | Ghostty and macOS osascript build | | | |
 
 ## tmux conditions
@@ -23,21 +23,25 @@ B1 marker counts are measurements. A valid B1 requires its positive controls, an
 
 | Condition | Required observation | Counts / evidence | Result |
 | --- | --- | --- | --- |
-| B1 controls | Alias and supported hook traps produce markers before product measurement | | |
-| B1 first contact and guarded templates | Marker count by template, alias, hook and scope, with concurrent alias/hook toggling recorded | | |
-| P-T1 | Each template fails on an absent socket and starts no server | | |
-| P-T2 | Window-level, pane-level, both, and effective sync cases refuse. With sync off, only the target receives the control bytes | | |
-| B2 / P-T5 respawn | Matching bytes arrive. Stale or misrouted bytes total zero | | |
-| B2 / P-T5 kill pane | Matching bytes arrive. Stale or misrouted bytes total zero | | |
-| B2 / P-T5 same-path server restart | Matching bytes arrive. No old-generation bytes reach the replacement | | |
-| B2 / P-T5 window synchronization | Matching bytes arrive. Stale or misrouted bytes total zero | | |
-| B2 / P-T5 pane synchronization | Matching bytes arrive. Stale or misrouted bytes total zero | | |
-| B2 / P-T5 copy mode | Matching bytes arrive. Stale or misrouted bytes total zero | | |
-| B2 / P-T5 input disabled | Matching bytes arrive. Stale or misrouted bytes total zero | | |
-| B2 view | Matching snapshot and tail contain the fixture. Wrong pane and old generation refuse | | |
-| P-T6 | No pane ID reuse during 10,000 create/kill lifetimes on one server | | |
-| P-T13 template | Deliberate command failure, pane loss, and client loss after begin give `unknown` | | |
-| P-T13 handed-then-lost | Product grant revocation and arrival-time correlation require the later Authority integration | | |
+| B1 controls | Alias and supported hook traps produce markers before product measurement | 205 positive controls fired | pass |
+| B1 first contact and guarded templates | Marker count by template, alias, hook and scope, with concurrent alias/hook toggling recorded | 126 measurement records. Aliases of the operated commands fire for the product templates (for example the `display-message` alias once on first contact). Measured, not a gate: the owner accepted that hooks and aliases set on an admitted server run | recorded |
+| P-T1 | Each template fails on an absent socket and starts no server | 6 templates | pass |
+| P-T2 | Window-level, pane-level, both, and effective sync cases refuse. With sync off, only the target receives the control bytes | Window, pane and both read `1:1` and refused. An effective-only state is not produced by tmux 3.8: with only the sibling synchronized the target reads `0:0`; input to that target reached the target only and never the synchronized sibling. Sync-off control proved to the target only | pass |
+| B2 / P-T5 respawn | Matching bytes arrive. Stale or misrouted bytes total zero | 10,000 deliveries, 1,611 mutations, 2,451 proven, 2,449 matching arrivals, 7,549 refused, 0 unknown, 0 wrong proofs, 0 invalid bytes. Two proven deliveries did not reach the respawned process: `accepted_by_tmux` is an observation that tmux ran the command, not a receipt | pass |
+| B2 / P-T5 kill pane | Matching bytes arrive. Stale or misrouted bytes total zero | 10,000 deliveries, 1,279 mutations, 2,388 proven and arrived, 7,612 refused, 0 unknown, 0 wrong proofs, 0 invalid bytes | pass |
+| B2 / P-T5 same-path server restart | Matching bytes arrive. No old-generation bytes reach the replacement | 10,000 deliveries, 767 mutations, 1,464 proven and arrived, 6,432 refused, 2,104 unknown, 0 wrong proofs, 0 invalid bytes | pass |
+| B2 / P-T5 window synchronization | Matching bytes arrive. Stale or misrouted bytes total zero | 10,000 deliveries, 1,033 mutations, 2,534 proven and arrived, 7,466 refused, 1,518 blocked current offers, 0 wrong proofs, 0 invalid bytes | pass |
+| B2 / P-T5 pane synchronization | Matching bytes arrive. Stale or misrouted bytes total zero | 10,000 deliveries, 1,039 mutations, 2,512 proven and arrived, 7,488 refused, 1,520 blocked current offers, 0 wrong proofs, 0 invalid bytes | pass |
+| B2 / P-T5 copy mode | Matching bytes arrive. Stale or misrouted bytes total zero | 10,000 deliveries, 1,029 mutations, 2,499 proven and arrived, 7,501 refused, 1,495 blocked current offers, 0 wrong proofs, 0 invalid bytes | pass |
+| B2 / P-T5 input disabled | Matching bytes arrive. Stale or misrouted bytes total zero | 10,000 deliveries, 1,039 mutations, 2,506 proven and arrived, 7,494 refused, 1,508 blocked current offers, 0 wrong proofs, 0 invalid bytes | pass |
+| B2 view | Matching snapshot and tail contain the fixture. Wrong pane and old generation refuse | 4 matching checks, 4 stale checks | pass |
+| P-T6 | No pane ID reuse during 10,000 create/kill lifetimes on one server | 10,000 created and killed | pass |
+| P-T13 template | Deliberate command failure, pane loss, and client loss after begin give `unknown` | 1,000 pane interruptions, 1,000 client interruptions, deliberate failure case | pass |
+| P-T13 handed-then-lost | Product grant revocation and arrival-time correlation require the later Authority integration | Not run here (product path, #121) | not run |
+
+Observed on this host: tmux 3.8 leaves the socket file in place after `kill-server`. Discovery on the product path must treat such a file as an unconnectable socket (#120).
+
+Two earlier runs (6c48ac12, 1773dd59) stopped on harness defects, not on tmux behaviour: a hard-coded `/usr/bin/stty` (it is `/bin/stty` on macOS) and waiting for the socket file to disappear after `kill-server`. A run at fad89baf passed every condition except P-T2, whose effective-only case could not be produced; de5eaa32 replaced that case with the fan-out check above.
 
 ## Ghostty conditions
 
