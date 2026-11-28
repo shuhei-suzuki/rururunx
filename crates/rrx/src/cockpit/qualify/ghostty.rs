@@ -1,0 +1,847 @@
+use super::*;
+use crate::cockpit::ghostty::{
+    process::{DiscoveryError, Generation, candidates, select},
+    scripts::{OSASCRIPT, Script, checked_call},
+};
+use rrx_process_tracker::macos_metadata::{executable, live_identity, process_ids};
+use std::{
+    io::{BufRead, BufReader, Write},
+    process::{Child, ChildStdin},
+    sync::mpsc::{self, Receiver},
+};
+
+const SCRIPT_TIMEOUT: Duration = Duration::from_secs(45);
+const OBSERVER_TIMEOUT: Duration = Duration::from_secs(10);
+const FOCUS_RUNS: usize = 1_000;
+const EXITED_RUNS: usize = 1_000;
+const PID_ATTEMPTS: usize = 130_000;
+const TITLE_A: &str = "rrx-118-a";
+const TITLE_B: &str = "rrx-118-b";
+
+struct Harness {
+    dir: PathBuf,
+    evidence: PathBuf,
+    list: PathBuf,
+    focus: PathBuf,
+    version: String,
+    observer: Observer,
+    screenshots: usize,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ScriptReply {
+    status: String,
+    #[serde(default)]
+    terminals: Vec<Terminal>,
+    frontmost_id: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct Terminal {
+    id: String,
+    title: String,
+    cwd: String,
+}
+
+struct Observer {
+    child: Child,
+    stdin: ChildStdin,
+    replies: Receiver<Value>,
+    reader: Option<thread::JoinHandle<()>>,
+}
+
+struct OwnedFixture(Child);
+
+impl Drop for OwnedFixture {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+impl Observer {
+    fn start(dir: &Path) -> Result<Self> {
+        let mut compiler = command(Path::new("/usr/bin/swiftc"), dir);
+        let source = dir.join("observer.swift");
+        fs::write(&source, include_bytes!("ghostty-observer.swift"))?;
+        let binary = dir.join("ghostty-observer");
+        compiler
+            .args(["-swift-version", "5", "-module-cache-path"])
+            .arg(dir.join("swift-cache"))
+            .arg("-o")
+            .arg(&binary)
+            .arg(&source);
+        let compile = run(compiler, dir, 64 * 1024, Duration::from_secs(120))?;
+        if !compile.success() {
+            anyhow::bail!(
+                "observer compile failed: {}",
+                String::from_utf8_lossy(&compile.stderr)
+                    .replace(&dir.to_string_lossy().to_string(), "<fixture>")
+            );
+        }
+        let mut cmd = command(&binary, dir);
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = rrx_spawn_hygiene::spawn_std(cmd)?;
+        let stdin = child.stdin.take().expect("piped");
+        let stdout = child.stdout.take().expect("piped");
+        let (send, replies) = mpsc::channel();
+        let reader = thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                let Ok(value) = serde_json::from_str(&line) else {
+                    break;
+                };
+                if send.send(value).is_err() {
+                    break;
+                }
+            }
+        });
+        let observer = Self {
+            child,
+            stdin,
+            replies,
+            reader: Some(reader),
+        };
+        ensure!(
+            observer.replies.recv_timeout(OBSERVER_TIMEOUT)?["started"] == true,
+            "observer did not start"
+        );
+        Ok(observer)
+    }
+
+    fn request(&mut self, request: &str) -> Result<Value> {
+        writeln!(self.stdin, "{request}")?;
+        Ok(self.replies.recv_timeout(OBSERVER_TIMEOUT)?)
+    }
+}
+
+impl Drop for Observer {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
+    }
+}
+
+fn operator(instruction: &str) -> Result<()> {
+    // Cargo logs stdout/stderr; use the controlling tty for explicit fixture
+    // coordination. Neither the tty response nor screen data enters the log.
+    let mut tty = File::options().read(true).write(true).open("/dev/tty")?;
+    writeln!(
+        tty,
+        "rrx #118 — {instruction}\nType ready to continue or anything else to stop B3."
+    )?;
+    let mut answer = String::new();
+    BufReader::new(tty).read_line(&mut answer)?;
+    ensure!(
+        answer.trim() == "ready",
+        "operator did not produce or observe the fixture case"
+    );
+    Ok(())
+}
+
+fn status(reply: &ScriptReply) -> &str {
+    match reply.status.as_str() {
+        "ok" => "ok",
+        "stale" => "stale",
+        "ambiguous" => "ambiguous",
+        "process_gone" => "process_gone",
+        "unavailable" => "unavailable",
+        "consent_required" => "consent_required",
+        "invalid" => "invalid",
+        _ => "script_error",
+    }
+}
+
+fn process_list_digest(mut pids: Vec<u32>) -> String {
+    pids.sort_unstable();
+    let mut hash = Sha256::new();
+    for pid in pids {
+        hash.update(pid.to_be_bytes());
+    }
+    format!("{:x}", hash.finalize())
+}
+
+fn frontmost_fixture(list: Option<&ScriptReply>) -> Option<&str> {
+    let list = list?;
+    let id = list.frontmost_id.as_ref()?;
+    list.terminals
+        .iter()
+        .find(|terminal| &terminal.id == id)
+        .map(|terminal| terminal.title.as_str())
+}
+
+impl Harness {
+    fn current(&self) -> Option<Generation> {
+        select(candidates().ok()?, &[&self.version]).ok()
+    }
+
+    fn script(&self, script: Script<'_>, pid: u32) -> Result<ScriptReply> {
+        let file = match script {
+            Script::List => &self.list,
+            Script::Focus(_) => &self.focus,
+        };
+        let args = script.argv(file, pid).context("invalid script arguments")?;
+        let mut cmd = command(Path::new(OSASCRIPT), &self.dir);
+        cmd.args(args);
+        let reply = run(cmd, &self.dir, 1024 * 1024, SCRIPT_TIMEOUT)?;
+        ensure!(
+            reply.success(),
+            "JXA child did not exit successfully within its limits"
+        );
+        let result: ScriptReply = serde_json::from_slice(&reply.stdout)
+            .map_err(|_| anyhow::anyhow!("invalid JXA fixture response"))?;
+        Ok(result)
+    }
+
+    fn list(&self, generation: &Generation) -> Result<ScriptReply> {
+        let reply = checked_call(
+            generation,
+            || self.current(),
+            || self.script(Script::List, generation.pid),
+        )
+        .map_err(|_| anyhow::anyhow!("list generation changed"))??;
+        ensure!(status(&reply) == "ok", "list did not succeed");
+        Ok(reply)
+    }
+
+    fn fixture_list(&self, generation: &Generation) -> Result<ScriptReply> {
+        let reply = self.list(generation)?;
+        ensure!(
+            reply.terminals.len() == 2
+                && reply
+                    .terminals
+                    .iter()
+                    .filter(|t| t.title == TITLE_A)
+                    .count()
+                    == 1
+                && reply
+                    .terminals
+                    .iter()
+                    .filter(|t| t.title == TITLE_B)
+                    .count()
+                    == 1,
+            "expected exactly two synthetic terminals with the prescribed titles"
+        );
+        ensure!(
+            reply.terminals[0].id != reply.terminals[1].id
+                && reply.terminals.iter().all(|t| Script::Focus(&t.id)
+                    .argv(&self.focus, generation.pid)
+                    .is_some()),
+            "fixture terminal IDs invalid or equal"
+        );
+        ensure!(
+            reply
+                .frontmost_id
+                .as_ref()
+                .is_some_and(|id| reply.terminals.iter().any(|t| &t.id == id)),
+            "frontmost terminal was not observable"
+        );
+        Ok(reply)
+    }
+
+    fn screenshot(&mut self, pid: u32) -> Result<(u64, u64)> {
+        let state = self.observer.request(&format!("state {pid}"))?;
+        let window = state["window"]
+            .as_u64()
+            .context("fixture window is not visible")?;
+        let frontmost = state["frontmost"]
+            .as_u64()
+            .context("frontmost app is unavailable")?;
+        self.screenshots += 1;
+        let path = self
+            .evidence
+            .join(format!("fixture-{:05}.png", self.screenshots));
+        let mut capture = command(Path::new("/usr/sbin/screencapture"), &self.dir);
+        capture
+            .args(["-x", "-o", "-l", &window.to_string()])
+            .arg(&path);
+        checked(capture, &self.dir, 4096, OBSERVER_TIMEOUT)?;
+        let mut signature = [0; 8];
+        File::open(path)?.read_exact(&mut signature)?;
+        ensure!(
+            &signature == b"\x89PNG\r\n\x1a\n",
+            "invalid fixture screenshot"
+        );
+        Ok((window, frontmost))
+    }
+
+    // This bracket encloses the entire JXA child lifetime. The before/after
+    // snapshots, acknowledgements, and event evidence are independent of the
+    // script result and of the product generation check.
+    fn observed(
+        &mut self,
+        case: &str,
+        visible: Option<&Generation>,
+        pid: u32,
+        script: Script<'_>,
+        positive: bool,
+    ) -> Result<ScriptReply> {
+        let before_list = visible
+            .map(|generation| self.fixture_list(generation))
+            .transpose()?;
+        let visible_pid = visible.map_or(0, |g| g.pid);
+        let before = self.screenshot(visible_pid)?;
+        let processes_before = process_ids()?;
+        let candidates_before =
+            candidates().map_err(|_| anyhow::anyhow!("unobservable process list"))?;
+        ensure!(
+            self.observer.request("begin")?["ready"] == true,
+            "continuous AX observation unavailable"
+        );
+        let mut script_result = None;
+        let stable_call = visible
+            .filter(|generation| generation.pid == pid)
+            .filter(|_| matches!(case, "P-G6-positive" | "P-G2-stale-id"));
+        let product_result = stable_call.map(|expected| {
+            checked_call(
+                expected,
+                || self.current(),
+                || {
+                    script_result = Some(self.script(script, pid));
+                },
+            )
+        });
+        if product_result.is_none() {
+            script_result = Some(self.script(script, pid));
+        }
+        let events = self.observer.request("end")?;
+        let processes_after = process_ids()?;
+        let candidates_after =
+            candidates().map_err(|_| anyhow::anyhow!("unobservable process list"))?;
+        let after = self.screenshot(visible_pid)?;
+        let after_list = visible
+            .map(|generation| self.fixture_list(generation))
+            .transpose()?;
+        let launch_count = events["launches"]
+            .as_u64()
+            .context("missing launch notifications")?;
+        let activation_count = events["activations"]
+            .as_u64()
+            .context("missing activation notifications")?;
+        let focus_count = events["focus"]
+            .as_u64()
+            .context("missing focus notifications")?;
+        let front_before = before_list
+            .as_ref()
+            .and_then(|list| list.frontmost_id.as_deref());
+        let front_after = after_list
+            .as_ref()
+            .and_then(|list| list.frontmost_id.as_deref());
+        emit(json!({"condition": case, "type": "whole_call",
+            "script_result": script_result.as_ref().map(|result| result.as_ref().map_or("child_failure", status)),
+            "product_result": product_result.map(|result| if result.is_ok() {"generation_confirmed"} else {"stale"}),
+            "launches": launch_count, "activations": activation_count, "focus_events": focus_count,
+            "front_app_changed": before.1 != after.1, "front_terminal_changed": front_before != front_after,
+            "fixture_frontmost_before": visible.is_some() && before.1 == u64::from(visible_pid),
+            "fixture_frontmost_after": visible.is_some() && after.1 == u64::from(visible_pid),
+            "front_terminal_before": frontmost_fixture(before_list.as_ref()),
+            "front_terminal_after": frontmost_fixture(after_list.as_ref()),
+            "pids_before": processes_before.len(), "pids_after": processes_after.len(),
+            "ghostty_before": candidates_before.len(), "ghostty_after": candidates_after.len(),
+            "recipient_pid_present_before": processes_before.contains(&pid),
+            "recipient_pid_present_after": processes_after.contains(&pid),
+            "process_list_before_sha256": process_list_digest(processes_before),
+            "process_list_after_sha256": process_list_digest(processes_after),
+            "complete": events["complete"], "screenshots": self.screenshots}));
+        ensure!(
+            events["complete"] == true
+                && launch_count == 0
+                && candidates_before == candidates_after,
+            "call caused a launch or observation was incomplete"
+        );
+        if positive {
+            let Script::Focus(id) = script else {
+                unreachable!()
+            };
+            ensure!(
+                focus_count > 0
+                    && before.0 != after.0
+                    && front_before != Some(id)
+                    && front_after == Some(id)
+                    && after.1 == u64::from(visible_pid),
+                "positive control did not produce observable exact focus"
+            );
+        } else {
+            ensure!(
+                activation_count == 0
+                    && focus_count == 0
+                    && before == after
+                    && front_before == front_after,
+                "negative case changed activation or focus"
+            );
+        }
+        ensure!(
+            product_result.is_none_or(|result| result.is_ok()),
+            "stable generation changed"
+        );
+        script_result.context("generation refused before script dispatch")?
+    }
+}
+
+#[test]
+#[ignore = "real macOS GUI and operator fixtures; run through scripts/test-outside.sh"]
+fn cockpit_ghostty_qualify() -> Result<()> {
+    condition("B3", qualify)
+}
+
+fn qualify() -> Result<()> {
+    let dir = directory()?;
+    operator(
+        "Use a dedicated GUI session with no real terminal data. Start one fixture instance with precisely two visible windows named rrx-118-a and rrx-118-b. Start with Automation consent unset. Enable Accessibility and window capture for the observer host.",
+    )?;
+    let mut found = candidates().map_err(|_| anyhow::anyhow!("cannot enumerate Ghostty"))?;
+    ensure!(found.len() == 1, "a single Ghostty fixture is required");
+    let original = found.remove(0);
+    provenance(
+        &dir,
+        "ghostty",
+        "ghostty",
+        &original.executable_path,
+        &original.version,
+    )?;
+    let mut macos = command(Path::new("/usr/bin/sw_vers"), &dir);
+    macos.arg("-buildVersion");
+    let os_build = checked(macos, &dir, 4096, OBSERVER_TIMEOUT)?;
+    emit(
+        json!({"group": "ghostty", "osascript_sha256": digest(Path::new(OSASCRIPT))?,
+        "osascript_macos_build": String::from_utf8(os_build)?.trim(),
+        "focus_iterations": FOCUS_RUNS, "exited_iterations": EXITED_RUNS}),
+    );
+    let log_dir = PathBuf::from(
+        std::env::var_os("RRX_QUALIFY_EVIDENCE").context("missing outside-entry evidence path")?,
+    );
+    ensure!(
+        log_dir.is_absolute() && log_dir.canonicalize()? == log_dir,
+        "invalid evidence path"
+    );
+    let evidence = tempfile::Builder::new()
+        .prefix("ghostty-fixtures.")
+        .tempdir_in(log_dir)?
+        .keep();
+    let list = dir.join("list.js");
+    let focus = dir.join("focus.js");
+    fs::write(&list, Script::List.source())?;
+    fs::write(&focus, Script::Focus("").source())?;
+    let mut harness = Harness {
+        observer: Observer::start(&dir)?,
+        dir,
+        evidence,
+        list,
+        focus,
+        version: original.version.clone(),
+        screenshots: 0,
+    };
+    println!(
+        "Ghostty synthetic screenshots: {}",
+        harness.evidence.display()
+    );
+
+    condition("P-G3", || consent(&harness, &original))?;
+    let initial = harness.fixture_list(&original);
+    condition("P-G1", || {
+        ensure!(
+            initial.is_ok(),
+            "pid-addressed list did not produce the fixture"
+        );
+        Ok(())
+    })?;
+    let initial = initial?;
+    condition("P-G6-positive", || {
+        positive(&mut harness, &original, &initial)
+    })?;
+    condition("P-G2", || {
+        let reply = harness.observed(
+            "P-G2-stale-id",
+            Some(&original),
+            original.pid,
+            Script::Focus("rrx-118-no-terminal"),
+            false,
+        )?;
+        ensure!(status(&reply) == "stale", "nonexistent ID did not refuse");
+        Ok(())
+    })?;
+    condition("P-G7", || cwd(&harness, &original))?;
+    let old_id = &initial.terminals[0].id;
+    condition("P-G5", || restart_boundary(&mut harness, &original, old_id))?;
+    let relaunched = harness.current().context("relaunch fixture missing")?;
+    condition("P-G4", || {
+        id_and_instance_tests(&harness, &initial, &relaunched)
+    })?;
+    condition("P-G6-exited", || exited(&mut harness, &relaunched))?;
+    condition("P-G6-foreign-reuse", || foreign_reuse(&mut harness))?;
+    condition("P-G6-ghostty-reuse", || ghostty_reuse(&mut harness))?;
+    emit(json!({"condition": "P-G6", "status": "pass", "cases": 4}));
+    Ok(())
+}
+
+fn consent(harness: &Harness, original: &Generation) -> Result<()> {
+    let mut stale = original.clone();
+    stale.start_time.1 ^= 1;
+    let attempted = std::cell::Cell::new(false);
+    let precheck = checked_call(&stale, || harness.current(), || attempted.set(true));
+    ensure!(
+        precheck.is_err() && !attempted.get(),
+        "stale precheck attempted a script before Discover"
+    );
+    operator(
+        "Confirm no Automation prompt has appeared. The next step is Discover. When its consent prompt appears, choose Don't Allow.",
+    )?;
+    let denied = checked_call(
+        original,
+        || harness.current(),
+        || harness.script(Script::List, original.pid),
+    )
+    .map_err(|_| anyhow::anyhow!("fixture changed during Discover"))??;
+    ensure!(
+        status(&denied) == "consent_required",
+        "Discover did not expose the denied consent state"
+    );
+    operator(
+        "Confirm the Automation prompt appeared during Discover and that you denied it. Enable the caller's Ghostty permission in System Settings → Privacy & Security → Automation. Return with consent granted and the same fixture instance.",
+    )?;
+    Ok(())
+}
+
+fn positive(harness: &mut Harness, generation: &Generation, initial: &ScriptReply) -> Result<()> {
+    let mut index = usize::from(initial.frontmost_id.as_ref() == Some(&initial.terminals[0].id));
+    for _ in 0..FOCUS_RUNS {
+        let id = &initial.terminals[index].id;
+        let reply = harness.observed(
+            "P-G6-positive",
+            Some(generation),
+            generation.pid,
+            Script::Focus(id),
+            true,
+        )?;
+        ensure!(
+            status(&reply) == "ok",
+            "positive focus script did not succeed"
+        );
+        index ^= 1;
+    }
+    emit(json!({"condition": "P-G6-positive", "iterations": FOCUS_RUNS, "product_result": "ok"}));
+    Ok(())
+}
+
+fn cwd(harness: &Harness, generation: &Generation) -> Result<()> {
+    let fixture = harness.dir.join("cwd-fixture");
+    let first = fixture.join("before");
+    let second = fixture.join("after");
+    fs::create_dir_all(&first)?;
+    fs::create_dir_all(&second)?;
+    operator(&format!(
+        "In {TITLE_A}, cd to {} and restore the synthetic title if needed.",
+        first.display()
+    ))?;
+    let before = harness.fixture_list(generation)?;
+    let before = before
+        .terminals
+        .iter()
+        .find(|terminal| terminal.title == TITLE_A)
+        .context("fixture missing")?;
+    operator(&format!(
+        "In the same terminal, cd to {} and keep its synthetic title.",
+        second.display()
+    ))?;
+    let after = harness.fixture_list(generation)?;
+    let after = after
+        .terminals
+        .iter()
+        .find(|terminal| terminal.id == before.id)
+        .context("terminal ID changed")?;
+    ensure!(
+        Path::new(&before.cwd).canonicalize()? == first
+            && Path::new(&after.cwd).canonicalize()? == second,
+        "Discover did not follow the terminal cwd change"
+    );
+    emit(
+        json!({"condition": "P-G7", "cwd_transition": true, "worktree_reclassification": "product_not_wired"}),
+    );
+    Ok(())
+}
+
+fn restart_boundary(harness: &mut Harness, original: &Generation, old_id: &str) -> Result<()> {
+    let version = harness.version.clone();
+    let lookup = || select(candidates().ok()?, &[&version]).ok();
+    let mut attempted = None;
+    let product = checked_call(original, lookup, || -> Result<()> {
+        operator(
+            "Quit the fixture completely and relaunch the same version. Restore the two synthetic windows before continuing. This is the injected pause after the before-read.",
+        )?;
+        let next = harness.current().context("relaunch case not produced")?;
+        ensure!(&next != original, "old generation is still running");
+        let reply = harness.observed(
+            "P-G5",
+            Some(&next),
+            original.pid,
+            Script::Focus(old_id),
+            false,
+        )?;
+        ensure!(
+            matches!(status(&reply), "process_gone" | "stale"),
+            "unexpected script result after relaunch"
+        );
+        attempted = Some(());
+        Ok(())
+    });
+    if let Ok(inner) = product {
+        inner?;
+        anyhow::bail!("relaunch did not invalidate the product result");
+    }
+    ensure!(
+        attempted.is_some(),
+        "relaunch case not produced or not observed"
+    );
+    emit(json!({"condition": "P-G5", "product_result": "stale"}));
+    Ok(())
+}
+
+fn id_and_instance_tests(
+    harness: &Harness,
+    initial: &ScriptReply,
+    generation: &Generation,
+) -> Result<()> {
+    let after = harness.fixture_list(generation)?;
+    ensure!(
+        initial
+            .terminals
+            .iter()
+            .all(|old| after.terminals.iter().all(|new| old.id != new.id)),
+        "a terminal ID was reused after relaunch"
+    );
+    operator(
+        "Launch a second copy of the same fixture bundle from a different path, keeping the first running. Do not replace the first copy.",
+    )?;
+    let copies = candidates().map_err(|_| anyhow::anyhow!("cannot enumerate copies"))?;
+    ensure!(
+        copies.len() == 2
+            && copies[0].executable_path != copies[1].executable_path
+            && select(copies, &[&harness.version]) == Err(DiscoveryError::AmbiguousInstances),
+        "ambiguous instance case was not produced"
+    );
+    operator(
+        "Quit just the second fixture copy. Leave both windows of the original fixture running.",
+    )?;
+    ensure!(
+        harness.current().as_ref() == Some(generation),
+        "sole fixture generation did not recover"
+    );
+    Ok(())
+}
+
+fn exited(harness: &mut Harness, original: &Generation) -> Result<()> {
+    let fixture = harness.fixture_list(original)?;
+    let id = &fixture.terminals[0].id;
+    let version = harness.version.clone();
+    let lookup = || select(candidates().ok()?, &[&version]).ok();
+    let mut detail = None;
+    let product = checked_call(original, lookup, || {
+        detail = Some((|| -> Result<()> {
+            operator(
+                "Quit all Ghostty fixture instances. Keep them closed during the exited-PID cohort.",
+            )?;
+            ensure!(
+                harness.current().is_none() && !process_ids()?.contains(&original.pid),
+                "exited-PID case was not produced"
+            );
+            let reply =
+                harness.observed("B3-exited-list", None, original.pid, Script::List, false)?;
+            ensure!(
+                status(&reply) == "process_gone",
+                "list did not report process_gone"
+            );
+            for _ in 0..EXITED_RUNS {
+                ensure!(
+                    !process_ids()?.contains(&original.pid),
+                    "exited PID was reused during the cohort"
+                );
+                let reply = harness.observed(
+                    "P-G6-exited",
+                    None,
+                    original.pid,
+                    Script::Focus(id),
+                    false,
+                )?;
+                ensure!(
+                    status(&reply) == "process_gone" && !process_ids()?.contains(&original.pid),
+                    "focus did not report the original pid gone"
+                );
+            }
+            Ok(())
+        })());
+    });
+    detail.context("before-read rejected the exited-PID fixture")??;
+    ensure!(product.is_err(), "exited generation was not stale");
+    emit(json!({"condition": "P-G6-exited", "iterations": EXITED_RUNS, "product_result": "stale"}));
+    Ok(())
+}
+
+fn cycle_pid(dir: &Path, pid: u32, ghostty: Option<&Path>) -> Result<OwnedFixture> {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let (program, snippet) = match ghostty {
+        Some(path) => (
+            path,
+            "if [ \"$$\" -eq \"$1\" ]; then exec \"$2\" --config-default-files=false; fi",
+        ),
+        None => (
+            Path::new("/bin/sleep"),
+            "if [ \"$$\" -eq \"$1\" ]; then exec \"$2\" 60; fi",
+        ),
+    };
+    for _ in 0..PID_ATTEMPTS {
+        if Instant::now() >= deadline {
+            break;
+        }
+        let mut cmd = command(Path::new("/bin/sh"), dir);
+        cmd.args(["-c", snippet, "rrx-118-pid-fixture", &pid.to_string()])
+            .arg(program)
+            .env("XDG_CONFIG_HOME", dir)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut child = rrx_spawn_hygiene::spawn_std(cmd)?;
+        if child.id() == pid {
+            let mut owned = OwnedFixture(child);
+            let executable_path = program.canonicalize()?;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !executable(pid)
+                .and_then(|path| path.canonicalize())
+                .is_ok_and(|path| path == executable_path)
+            {
+                ensure!(
+                    Instant::now() < deadline && owned.0.try_wait()?.is_none(),
+                    "not produced: owned PID fixture did not exec the expected program"
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+            return Ok(owned);
+        }
+        child.wait()?;
+    }
+    anyhow::bail!("not produced: requested PID was not reused by the owned fixture within bounds");
+}
+
+fn foreign_reuse(harness: &mut Harness) -> Result<()> {
+    operator(
+        "Start one Ghostty fixture with the two synthetic windows. The next step will pause after a successful generation read and ask you to quit it.",
+    )?;
+    let current = harness
+        .current()
+        .context("expected single Ghostty fixture")?;
+    let listing = harness.fixture_list(&current)?;
+    let id = &listing.terminals[0].id;
+    let version = harness.version.clone();
+    let lookup = || select(candidates().ok()?, &[&version]).ok();
+    let mut detail = None;
+    let product = checked_call(&current, lookup, || {
+        detail = Some((|| -> Result<()> {
+            operator(
+                "Quit the Ghostty fixture. The harness will try bounded PID cycling with an owned shell fixture.",
+            )?;
+            ensure!(
+                !process_ids()?.contains(&current.pid) && harness.current().is_none(),
+                "original pid not free"
+            );
+            let _foreign = cycle_pid(&harness.dir, current.pid, None)?;
+            (|| {
+                let before = live_identity(current.pid)?;
+                ensure!(
+                    before.birth != current.start_time
+                        && !executable(current.pid)?.ends_with("Contents/MacOS/ghostty"),
+                    "not produced: foreign pid occupant"
+                );
+                let reply = harness.observed(
+                    "P-G6-foreign-reuse",
+                    None,
+                    current.pid,
+                    Script::Focus(id),
+                    false,
+                )?;
+                ensure!(
+                    live_identity(current.pid)? == before,
+                    "foreign process changed during observation"
+                );
+                ensure!(
+                    matches!(status(&reply), "stale" | "unavailable" | "process_gone"),
+                    "non-Ghostty recipient did not refuse the focus"
+                );
+                Ok(())
+            })()
+        })());
+    });
+    detail.context("foreign reuse before-read failed")??;
+    ensure!(product.is_err(), "foreign reuse did not result in stale");
+    emit(json!({"condition": "P-G6-foreign-reuse", "product_result": "stale"}));
+    Ok(())
+}
+
+fn ghostty_reuse(harness: &mut Harness) -> Result<()> {
+    operator(
+        "Start one Ghostty fixture with the two synthetic windows. Prepare to reproduce actual PID reuse with a same-version relaunch in this dedicated GUI session.",
+    )?;
+    let current = harness
+        .current()
+        .context("expected single Ghostty fixture")?;
+    let old = harness.fixture_list(&current)?;
+    let id = &old.terminals[0].id;
+    let version = harness.version.clone();
+    let lookup = || select(candidates().ok()?, &[&version]).ok();
+    let mut detail = None;
+    let mut replacement = None;
+    let product = checked_call(&current, lookup, || {
+        detail = Some((|| -> Result<()> {
+            operator(
+                "Quit the original instance. The harness will cycle owned shell processes and exec the same Ghostty binary when one receives the old PID.",
+            )?;
+            ensure!(
+                !process_ids()?.contains(&current.pid) && harness.current().is_none(),
+                "original pid not free"
+            );
+            replacement = Some(cycle_pid(
+                &harness.dir,
+                current.pid,
+                Some(&current.executable_path),
+            )?);
+            operator(
+                "Set up two fresh synthetic windows in the harness-launched replacement. Continue only when both are visible.",
+            )?;
+            let next = harness
+                .current()
+                .context("not produced: replacement Ghostty generation missing")?;
+            ensure!(
+                next.pid == current.pid && next.start_time != current.start_time,
+                "not produced: a new Ghostty generation at the original PID"
+            );
+            let new = harness.fixture_list(&next)?;
+            ensure!(
+                old.terminals
+                    .iter()
+                    .all(|a| new.terminals.iter().all(|b| a.id != b.id)),
+                "terminal ID reused by replacement"
+            );
+            let reply = harness.observed(
+                "P-G6-ghostty-reuse",
+                Some(&next),
+                current.pid,
+                Script::Focus(id),
+                false,
+            )?;
+            ensure!(
+                status(&reply) == "stale",
+                "same-PID replacement did not refuse old terminal ID"
+            );
+            Ok(())
+        })());
+    });
+    detail.context("same-PID Ghostty reuse before-read failed")??;
+    ensure!(
+        replacement.is_some() && product.is_err(),
+        "new same-PID Ghostty generation was not stale"
+    );
+    emit(json!({"condition": "P-G6-ghostty-reuse", "product_result": "stale"}));
+    Ok(())
+}

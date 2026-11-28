@@ -19,6 +19,13 @@ use linux as platform;
 #[cfg(target_os = "macos")]
 use macos as platform;
 
+/// Read-only macOS process metadata. These functions never inspect argv or
+/// process environments and confer no authority to signal a PID.
+#[cfg(target_os = "macos")]
+pub mod macos_metadata {
+    pub use super::macos::{bundle_identity, executable, live_identity, process_ids};
+}
+
 const KEY: &[u8] = b"RRX_PROCESS_COOKIE=";
 
 /// Opaque matching input. Its Debug implementation deliberately omits the value.

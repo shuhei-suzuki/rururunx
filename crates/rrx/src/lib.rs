@@ -1,6 +1,7 @@
 //! Provider-independent local orchestration. CLI parsing never starts an agent.
 pub mod adapter;
 pub mod cli;
+pub(crate) mod cockpit;
 pub mod codex;
 pub mod config;
 pub mod context;

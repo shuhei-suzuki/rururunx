@@ -179,6 +179,11 @@ fn process_path(pid: u32) -> io::Result<std::path::PathBuf> {
         &bytes[..end],
     )))
 }
+
+#[path = "macos/metadata.rs"]
+mod metadata;
+pub use metadata::{bundle_identity, executable, live_identity, process_ids};
+
 fn platform_directory(path: &std::path::Path) -> bool {
     path.parent().is_some_and(|parent| {
         ["/bin", "/usr/bin", "/sbin", "/usr/sbin"]
