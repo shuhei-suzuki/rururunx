@@ -34,8 +34,10 @@ impl Scope {
         match self {
             Self::Projects => "FROM projects",
             Self::Goals(_) => "FROM goals INDEXED BY goals_by_project WHERE project_id=:project",
+            // The CASE keeps a corrupt, long project_id from being compared.
             Self::Tasks(_, _) => {
-                "FROM tasks INDEXED BY tasks_by_goal WHERE goal_id=:goal AND project_id=:project"
+                "FROM tasks INDEXED BY tasks_by_goal WHERE goal_id=:goal
+                 AND CASE WHEN octet_length(project_id)<=:key_cap THEN project_id=:project END"
             }
         }
     }
@@ -49,13 +51,21 @@ impl Scope {
                 |row| row.get(0),
             )?,
             Self::Goals(project) => tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM goals WHERE project_id=?1 AND id=?2)",
-                params![project.to_string(), key],
+                "SELECT EXISTS(SELECT 1 FROM goals WHERE id=?2
+                     AND CASE WHEN octet_length(project_id)<=?3 THEN project_id=?1 END)",
+                params![project.to_string(), key, COCKPIT_KEY_BYTES as i64],
                 |row| row.get(0),
             )?,
             Self::Tasks(project, goal) => tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM tasks WHERE id=?1 AND goal_id=?2 AND project_id=?3)",
-                params![key, goal.to_string(), project.to_string()],
+                "SELECT EXISTS(SELECT 1 FROM tasks WHERE id=?1
+                     AND CASE WHEN octet_length(goal_id)<=?4 AND octet_length(project_id)<=?4
+                              THEN goal_id=?2 AND project_id=?3 END)",
+                params![
+                    key,
+                    goal.to_string(),
+                    project.to_string(),
+                    COCKPIT_KEY_BYTES as i64
+                ],
                 |row| row.get(0),
             )?,
         };
@@ -185,7 +195,6 @@ enum Candidate<T> {
     Filtered,
     Row(T),
     DecodeLimit,
-    Refused(UnavailableReason),
 }
 
 fn pack_page<T: Serialize>(
@@ -209,7 +218,6 @@ fn pack_page<T: Serialize>(
             Candidate::Invalid => (None, 1),
             Candidate::Filtered => (None, 0),
             Candidate::DecodeLimit => break,
-            Candidate::Refused(reason) => return Ok(Err(reason)),
             Candidate::Row(row) => (Some(row), 0),
         };
         // The final candidate of a final page is tested with next = null.
@@ -378,12 +386,11 @@ fn project_row(
     let Some(id) = canonical_id::<ProjectId>(key) else {
         return Ok(Candidate::Invalid);
     };
-    // A non-inline version follows root in the SQLite record. Its exact
-    // value cannot be read through an oversized root's overflow chain.
+    // A non-inline version follows root in the SQLite record, so its exact
+    // value cannot be read without the oversized root's overflow chain. The
+    // row is counted as invalid and consumed; no part of it is returned.
     if size.root_bytes > COCKPIT_PATH_BYTES {
-        return Ok(Candidate::Refused(
-            UnavailableReason::ReadProjectionTooLarge,
-        ));
+        return Ok(Candidate::Invalid);
     }
     let Some(version) = size.version else {
         return Ok(Candidate::Invalid);
@@ -485,11 +492,13 @@ fn goal_body(
 ) -> Result<Option<Goal>> {
     let body = tx.query_row(
         "SELECT CASE WHEN octet_length(body)<=?3 THEN body END
-         FROM goals WHERE id=?1 AND project_id=?2",
+         FROM goals WHERE id=?1
+           AND CASE WHEN octet_length(project_id)<=?4 THEN project_id=?2 END",
         params![
             id.to_string(),
             project.to_string(),
-            COCKPIT_GOAL_BODY_BYTES as i64
+            COCKPIT_GOAL_BODY_BYTES as i64,
+            COCKPIT_KEY_BYTES as i64
         ],
         |row| Ok(text(row, 0)),
     )?;
@@ -539,8 +548,13 @@ pub(super) fn tasks(
     let (version, goal_bytes) = tx
         .query_row(
             "SELECT CASE WHEN typeof(version)='integer' THEN version END, octet_length(body)
-             FROM goals WHERE id=?1 AND project_id=?2",
-            params![goal.to_string(), project.to_string()],
+             FROM goals WHERE id=?1
+               AND CASE WHEN octet_length(project_id)<=?3 THEN project_id=?2 END",
+            params![
+                goal.to_string(),
+                project.to_string(),
+                COCKPIT_KEY_BYTES as i64
+            ],
             |row| Ok((positive_version(row, 0)?, row.get::<_, usize>(1)?)),
         )
         .optional()?
@@ -744,18 +758,25 @@ fn goal_status(tx: &Transaction<'_>, goal: &Goal) -> Result<(bool, bool, Cockpit
         [&goal_id],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
+    // Scope equality is decided in SQL behind the size guard, so a foreign
+    // key of any length is never materialised to report a mismatch.
     let run = tx
         .query_row(
-            "SELECT project_id,state FROM pipeline_runs WHERE goal_id=?1 AND kind='goal'",
-            [&goal_id],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            &format!(
+                "SELECT CASE WHEN {RUN_HEAD} THEN project_id=:project END,
+                        CASE WHEN {RUN_HEAD} AND octet_length(state)<=:word_cap THEN state END
+                 FROM pipeline_runs WHERE goal_id=:goal AND kind='goal'"
+            ),
+            named_params! {
+                ":goal": &goal_id, ":project": goal.project_id.to_string(),
+                ":key_cap": COCKPIT_KEY_BYTES as i64, ":word_cap": COCKPIT_PHASE_BYTES as i64,
+            },
+            |row| Ok((row.get::<_, Option<bool>>(0)?, text(row, 1))),
         )
         .optional()?;
     let run = match run {
         None => RunStatus::Absent,
-        Some((project, state)) if pipeline && project == goal.project_id.to_string() => {
-            RunStatus::Scoped(RunState::read(&state))
-        }
+        Some((Some(true), Some(state))) if pipeline => RunStatus::Scoped(RunState::read(&state)),
         Some(_) => RunStatus::Mismatch,
     };
     Ok((
@@ -863,40 +884,54 @@ fn bounded_column<T>(
     })
 }
 
+/// Every `pipeline_runs` column stored before `state` has a bounded size, so
+/// later columns can be read without a long value's overflow pages. Keys
+/// longer than `COCKPIT_KEY_BYTES` make the run a mismatch, never read.
+const RUN_HEAD: &str = "octet_length(id)<=:key_cap AND ifnull(octet_length(task_id),0)<=:key_cap
+     AND octet_length(goal_id)<=:key_cap AND octet_length(project_id)<=:key_cap
+     AND typeof(owner_epoch)='integer' AND typeof(version)='integer'";
+
+/// The columns between `state` and `worktree` are bounded as well.
+const RUN_LOCATION: &str = "octet_length(state)<=:word_cap AND typeof(round)='integer'
+     AND octet_length(base_commit)<=:key_cap AND octet_length(head_commit)<=:key_cap";
+
 fn task_run(tx: &Transaction<'_>, task: &Task, pipeline: bool) -> Result<TaskRun> {
-    let project = task.project_id.to_string();
-    let goal = task.goal_id.to_string();
     // Even a non-pipeline Goal can have a stray run. Probe by the partial
-    // unique index for mismatch, and gate all location text on scope equality.
+    // unique index for mismatch, and gate all location text on scope
+    // equality, which SQL decides behind the size guard.
     let run = tx
         .query_row(
-            "SELECT CASE WHEN octet_length(id)<=:key_cap THEN id END, state,
-                    project_id, goal_id,
-                    CASE WHEN :pipeline AND project_id=:project AND goal_id=:goal
-                         AND octet_length(worktree)<=:path_cap THEN worktree END,
-                    octet_length(worktree),
-                    CASE WHEN :pipeline AND project_id=:project AND goal_id=:goal
-                         AND octet_length(worktree)<=:path_cap
-                         AND octet_length(branch)<=:branch_cap THEN branch END,
-                    octet_length(branch)
-             FROM pipeline_runs WHERE task_id=:task AND kind='task'",
+            &format!(
+                "SELECT CASE WHEN {RUN_HEAD} THEN id END,
+                        CASE WHEN {RUN_HEAD} THEN project_id=:project AND goal_id=:goal END,
+                        CASE WHEN {RUN_HEAD} AND octet_length(state)<=:word_cap THEN state END,
+                        CASE WHEN :pipeline AND {RUN_HEAD} AND project_id=:project AND goal_id=:goal
+                             AND {RUN_LOCATION} AND octet_length(worktree)<=:path_cap
+                             THEN worktree END,
+                        octet_length(worktree),
+                        CASE WHEN :pipeline AND {RUN_HEAD} AND project_id=:project AND goal_id=:goal
+                             AND {RUN_LOCATION} AND octet_length(worktree)<=:path_cap
+                             AND octet_length(branch)<=:branch_cap THEN branch END,
+                        octet_length(branch)
+                 FROM pipeline_runs WHERE task_id=:task AND kind='task'"
+            ),
             named_params! {
-                ":task": task.id.to_string(), ":project": &project, ":goal": &goal,
-                ":pipeline": pipeline, ":key_cap": COCKPIT_KEY_BYTES as i64,
+                ":task": task.id.to_string(), ":project": task.project_id.to_string(),
+                ":goal": task.goal_id.to_string(), ":pipeline": pipeline,
+                ":key_cap": COCKPIT_KEY_BYTES as i64, ":word_cap": COCKPIT_PHASE_BYTES as i64,
                 ":path_cap": COCKPIT_PATH_BYTES as i64, ":branch_cap": COCKPIT_BRANCH_BYTES as i64,
             },
             |row| {
-                let Some(id) = text(row, 0) else {
+                let (Some(id), Some(true), Some(state)) =
+                    (text(row, 0), row.get::<_, Option<bool>>(1)?, text(row, 2))
+                else {
                     return Ok(TaskRun::Mismatch);
                 };
-                if !pipeline
-                    || row.get::<_, String>(2)? != project
-                    || row.get::<_, String>(3)? != goal
-                {
+                if !pipeline {
                     return Ok(TaskRun::Mismatch);
                 }
                 let worktree =
-                    bounded_column(row, 4, COCKPIT_PATH_BYTES, |text| path(PathBuf::from(text)))?;
+                    bounded_column(row, 3, COCKPIT_PATH_BYTES, |text| path(PathBuf::from(text)))?;
                 // Branch follows worktree in the SQLite record. Even a
                 // short branch can require the oversized worktree's pages.
                 let branch = if matches!(
@@ -907,11 +942,11 @@ fn task_run(tx: &Transaction<'_>, task: &Task, pipeline: bool) -> Result<TaskRun
                 ) {
                     withheld(Withheld::TooLarge)
                 } else {
-                    bounded_column(row, 6, COCKPIT_BRANCH_BYTES, branch)?
+                    bounded_column(row, 5, COCKPIT_BRANCH_BYTES, branch)?
                 };
                 Ok(TaskRun::Scoped {
                     id,
-                    state: RunState::read(&row.get::<_, String>(1)?),
+                    state: RunState::read(&state),
                     worktree,
                     branch,
                 })
@@ -922,10 +957,18 @@ fn task_run(tx: &Transaction<'_>, task: &Task, pipeline: bool) -> Result<TaskRun
 }
 
 fn pipeline_phase(tx: &Transaction<'_>, run: &str) -> Result<Shown<CockpitPhase>> {
+    // kind and state are read only behind the sizes of the columns before
+    // them, so a corrupt step row cannot make the probe read its overflow.
     let step = tx
         .query_row(
-            "SELECT kind,state FROM pipeline_steps WHERE run_id=?1 ORDER BY seq DESC, attempt DESC LIMIT 1",
-            [run],
+            "SELECT CASE WHEN typeof(seq)='integer' AND typeof(attempt)='integer'
+                         AND octet_length(kind)<=?2 THEN kind END,
+                    CASE WHEN typeof(seq)='integer' AND typeof(attempt)='integer'
+                         AND octet_length(kind)<=?2 AND ifnull(octet_length(provider),0)<=?2
+                         AND typeof(owner_epoch)='integer' AND typeof(round)='integer'
+                         AND octet_length(state)<=?2 THEN state END
+             FROM pipeline_steps WHERE run_id=?1 ORDER BY seq DESC, attempt DESC LIMIT 1",
+            params![run, COCKPIT_PHASE_BYTES as i64],
             |row| Ok((text(row, 0), text(row, 1))),
         )
         .optional()?;
@@ -1160,7 +1203,16 @@ mod tests {
     }
 
     fn read(db: &Connection, scope: Scope, after: Option<&str>, maximum: usize) -> ReadAnswer {
-        let tx = db.unchecked_transaction().unwrap();
+        try_read(db, scope, after, maximum).unwrap()
+    }
+
+    fn try_read(
+        db: &Connection,
+        scope: Scope,
+        after: Option<&str>,
+        maximum: usize,
+    ) -> Result<ReadAnswer> {
+        let tx = db.unchecked_transaction()?;
         let after = after.map(|key| CockpitKey::try_from(key.to_owned()).unwrap());
         let answer = match scope {
             Scope::Projects => projects(
@@ -1200,10 +1252,9 @@ mod tests {
                     .as_ref(),
                 maximum,
             ),
-        }
-        .unwrap();
-        tx.commit().unwrap();
-        answer
+        }?;
+        tx.commit()?;
+        Ok(answer)
     }
 
     fn page(response: ControlResponse) -> (Vec<String>, u32, Option<String>) {
@@ -2160,60 +2211,191 @@ mod tests {
         assert_eq!(second.bodies, 0);
     }
 
-    // T-A-STATE mutation: treat a run keyed by the Task as scope-equal,
-    // ignore its Goal or Project, or use its status for a native Goal.
+    fn insert_step(db: &Connection, run: &str, (seq, attempt): (u32, u32), kind: &str, epoch: u64) {
+        db.execute(
+            "INSERT INTO pipeline_steps VALUES(?1,?2,?3,?4,?5,?6,0,'planned',1,NULL,NULL,NULL,?7,?8,
+                NULL,NULL,json_object('version',1,'state','planned','epoch',?6))",
+            params![
+                run,
+                seq,
+                attempt,
+                kind,
+                (kind == "implement").then_some("codex"),
+                epoch,
+                "a".repeat(40),
+                "b".repeat(64)
+            ],
+        )
+        .unwrap();
+    }
+
+    fn move_step(db: &Connection, run: &str, (seq, attempt): (u32, u32), state: &str) {
+        db.execute(
+            "UPDATE pipeline_steps SET state=?4, version=version+1,
+                body=json_object('version',version+1,'state',?4,'epoch',owner_epoch)
+             WHERE run_id=?1 AND seq=?2 AND attempt=?3",
+            params![run, seq, attempt, state],
+        )
+        .unwrap();
+    }
+
+    // T-A-STATE mutations: treat a run keyed by the Task as scope-equal,
+    // drop the Project comparison (a run of this Goal under another Project),
+    // drop the Goal comparison (a run of another Goal of this Project), or
+    // use a run for a native Goal. Each case checks status, phase and
+    // location, for the Task run and for the Goal run.
     #[test]
     fn t_a_state_run_scope_checked_at_the_store() {
-        for (pipeline, foreign_project, foreign_goal) in [
-            (false, false, false),
+        let other_project = ProjectId(Uuid::from_u128(20));
+        let other_goal = GoalId(Uuid::from_u128(20));
+        for (pipeline, project_matches, goal_matches) in [
+            (false, true, true),
+            (true, true, false),
             (true, false, true),
             (true, true, true),
-            (true, false, false),
         ] {
             let mut store = Store::memory().unwrap();
             let (_, epoch) = store.begin_execution_epoch().unwrap();
             let db = &store.connection;
             let g = seed(db);
-            let other_project = if foreign_project {
-                let other = project(20);
-                insert_project(db, &other);
-                other.id
-            } else {
-                g.project_id
-            };
-            let other = goal(other_project, 20);
-            if foreign_goal {
-                insert_goal(db, &other);
-            }
             if pipeline {
                 model_pipeline(db, &g, epoch);
             }
-            model_run(
+            // A run outside the scope exists only through direct writes.
+            db.pragma_update(None, "foreign_keys", false).unwrap();
+            let run_goal = if goal_matches { g.id } else { other_goal };
+            let run_project = if project_matches {
+                g.project_id
+            } else {
+                other_project
+            };
+            let (run_goal, run_project) = (run_goal.to_string(), run_project.to_string());
+            let run_scope = (run_goal.as_str(), run_project.as_str());
+            let task_key = ordered_key(10);
+            insert_run(
                 db,
-                if foreign_goal { &other } else { &g },
+                "task-run",
+                Some(task_key.as_str()),
+                run_scope,
                 epoch,
-                &ordered_key(10),
-                "/run/path",
-                "run/path",
+                Some(("/run/path", "run/path")),
             );
+            insert_step(db, "task-run", (1, 1), "prepare", epoch);
+            insert_run(db, "goal-run", None, run_scope, epoch, None);
+            let scoped = pipeline && project_matches && goal_matches;
+
             let scope = Scope::Tasks(g.project_id, g.id);
-            let Shown::Value { value: fields } =
-                task_bodies(read(db, scope, None, 1).unwrap()).remove(0)
-            else {
+            let response = read(db, scope, None, 1).unwrap();
+            let ControlResponse::CockpitTaskPage { header, .. } = &response else {
+                panic!("Task page");
+            };
+            let CockpitGoalHeader::Readable { status, .. } = *header else {
+                panic!("readable Goal header");
+            };
+            let Shown::Value { value: fields } = task_bodies(response).remove(0) else {
                 panic!("readable task");
             };
-            if pipeline && !foreign_goal {
-                assert_eq!(fields.status.reason, CockpitStateReason::GoalNotAccepted);
-                assert_eq!(fields.location_source, CockpitLocationSource::PipelineRun);
+            let (task_reason, goal_reason) = if scoped {
+                (
+                    CockpitStateReason::GoalNotAccepted,
+                    CockpitStateReason::GoalNotAccepted,
+                )
             } else {
+                (
+                    CockpitStateReason::PipelineRunMismatch,
+                    CockpitStateReason::PipelineRunMismatch,
+                )
+            };
+            assert_eq!(fields.status.reason, task_reason);
+            assert_eq!(status.reason, goal_reason);
+            let goal_page =
+                serde_json::to_value(read(db, Scope::Goals(g.project_id), None, 1).unwrap())
+                    .unwrap();
+            assert_eq!(
+                goal_page["rows"][0]["body"]["value"]["status"],
+                serde_json::to_value(status).unwrap()
+            );
+            if scoped {
+                assert_eq!(fields.location_source, CockpitLocationSource::PipelineRun);
                 assert_eq!(
-                    fields.status.reason,
-                    CockpitStateReason::PipelineRunMismatch
+                    fields.phase,
+                    value(CockpitPhase::PipelineStep {
+                        kind: CockpitPipelineStep::Prepare,
+                        state: CockpitPipelineStepState::Planned,
+                    })
                 );
+                assert_eq!(fields.worktree, value(PathBuf::from("/run/path")));
+            } else {
                 assert_eq!(fields.location_source, CockpitLocationSource::TaskRecord);
+                assert_eq!(fields.phase, Shown::Absent {});
                 assert_eq!(fields.worktree, Shown::Absent {});
             }
         }
+    }
+
+    // T-A-PIPE mutations: order steps by attempt before seq, or by seq
+    // with attempts ascending. The latest seq wins over a later attempt of
+    // an earlier seq, and the latest attempt wins within a seq.
+    #[test]
+    fn t_a_pipe_latest_seq_then_attempt_decides_the_phase() {
+        let mut store = Store::memory().unwrap();
+        let (_, epoch) = store.begin_execution_epoch().unwrap();
+        let db = &store.connection;
+        let g = seed(db);
+        model_pipeline(db, &g, epoch);
+        let task_key = ordered_key(10);
+        model_run(db, &g, epoch, &task_key, "/run/path", "run/path");
+        let run = format!("fixture-run-{task_key}");
+        let phase = |db: &Connection| {
+            let Shown::Value { value: fields } =
+                task_bodies(read(db, Scope::Tasks(g.project_id, g.id), None, 1).unwrap()).remove(0)
+            else {
+                panic!("readable task");
+            };
+            fields.phase
+        };
+        let step = |kind, state| value(CockpitPhase::PipelineStep { kind, state });
+        // seq 1: attempt 1 interrupted, attempt 2 adopted.
+        insert_step(db, &run, (1, 1), "prepare", epoch);
+        move_step(db, &run, (1, 1), "running");
+        move_step(db, &run, (1, 1), "interrupted");
+        insert_step(db, &run, (1, 2), "prepare", epoch);
+        move_step(db, &run, (1, 2), "running");
+        move_step(db, &run, (1, 2), "adopted");
+        assert_eq!(
+            phase(db),
+            step(
+                CockpitPipelineStep::Prepare,
+                CockpitPipelineStepState::Adopted
+            )
+        );
+        // seq 2 attempt 1 outranks seq 1 attempt 2.
+        insert_step(db, &run, (2, 1), "implement", epoch);
+        assert_eq!(
+            phase(db),
+            step(
+                CockpitPipelineStep::Implement,
+                CockpitPipelineStepState::Planned
+            )
+        );
+        // seq 2 attempt 2 outranks seq 2 attempt 1.
+        move_step(db, &run, (2, 1), "abandoned");
+        insert_step(db, &run, (2, 2), "implement", epoch);
+        assert_eq!(
+            phase(db),
+            step(
+                CockpitPipelineStep::Implement,
+                CockpitPipelineStepState::Planned
+            )
+        );
+        move_step(db, &run, (2, 2), "held");
+        assert_eq!(
+            phase(db),
+            step(
+                CockpitPipelineStep::Implement,
+                CockpitPipelineStepState::Held
+            )
+        );
     }
 
     // T-A-WORK mutations: read body/root/run paths in the scan, replace
@@ -2347,8 +2529,10 @@ mod tests {
         );
     }
 
-    // T-A-WORK mutations: read root or run paths before length checks, or
-    // materialise and sort an oversized Task key before the inventory check.
+    // T-A-WORK mutations: read root or run paths before length checks, refuse
+    // the whole Projects scope for one long root instead of counting the row
+    // invalid, or materialise and sort an oversized Task key before the
+    // inventory check.
     #[test]
     fn t_a_work_root_run_paths_and_long_index_keys() {
         let dir = tempfile::tempdir().unwrap();
@@ -2356,6 +2540,7 @@ mod tests {
         let (_, epoch) = store.begin_execution_epoch().unwrap();
         let db = &store.connection;
         let g = seed(db);
+        insert_project(db, &project(20));
         let root = |bytes| format!("/{}", "r".repeat(bytes));
         let mut baseline_root = None;
         for bytes in [COCKPIT_PATH_BYTES, LARGE_FACTOR * COCKPIT_PATH_BYTES] {
@@ -2364,17 +2549,24 @@ mod tests {
                 params![root(bytes), g.project_id.to_string()],
             )
             .unwrap();
+            // The long-root row is consumed as invalid; the next row follows.
             let (answer, work) = measure(db, || read(db, Scope::Projects, None, 1));
-            assert!(matches!(
-                answer,
-                Err(UnavailableReason::ReadProjectionTooLarge)
-            ));
+            assert_eq!(
+                page(answer.unwrap()),
+                (vec![], 1, Some(g.project_id.to_string()))
+            );
+            assert_eq!(
+                page(read(db, Scope::Projects, Some(&g.project_id.to_string()), 1).unwrap()),
+                (vec![ordered_key(20)], 0, None)
+            );
             assert_eq!(work.bodies, 0);
             if let Some(expected) = &baseline_root {
                 assert_eq!(&work, expected);
             }
             baseline_root = Some(work);
         }
+        db.execute("DELETE FROM projects WHERE id=?1", [ordered_key(20)])
+            .unwrap();
         model_pipeline(db, &g, epoch);
         let other = goal(g.project_id, 20);
         insert_goal(db, &other);
@@ -2454,6 +2646,426 @@ mod tests {
             db.execute("DELETE FROM projects WHERE id=?1", [&key])
                 .unwrap();
         }
+    }
+
+    /// Pages a leaf split, or a different local part of an overflowing value,
+    /// can add between two sizes of one value. Every page counted below
+    /// scans fewer rows than this; an overflow chain read through a value
+    /// that grew adds far more.
+    const PAGE_SLACK: usize = 4;
+    /// Over-cap body sizes for the page counter: just over the cap, and
+    /// `PAGE_FACTOR` times the cap (the 64 × cap bodies are covered by the
+    /// VM-step and body counters of the test above).
+    const PAGE_FACTOR: usize = 4;
+    /// Tables whose b-trees (with their indexes) the readers may visit.
+    const READER_TABLES: [&str; 7] = [
+        "projects",
+        "goals",
+        "tasks",
+        "goal_authority",
+        "goal_execution_profiles",
+        "pipeline_runs",
+        "pipeline_steps",
+    ];
+
+    type Reader<'a> = &'a dyn Fn(&Connection) -> Result<ReadAnswer>;
+
+    /// Database pages one read visits, counted on a cold copy of the
+    /// file-backed Store by fault injection: a page counts when filling it
+    /// with 0xff changes the read's outcome (SQLite rejects the page, or its
+    /// value changes). Each b-tree page of `READER_TABLES` and their indexes
+    /// is tried alone. An overflow chain is tried through its first page,
+    /// which any read of the value or of a later column visits first, and
+    /// counts with all its pages. Every trial opens a new connection, so no
+    /// page is served from a cache.
+    fn pages_read(db: &Connection, store: &std::path::Path, read: Reader<'_>) -> usize {
+        use std::os::unix::fs::FileExt;
+        let busy: i64 = db
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(busy, 0, "the Store copy needs a complete checkpoint");
+        let copy = store.with_extension("pages");
+        std::fs::copy(store, &copy).unwrap();
+        let (page_size, sites) = {
+            let db = Connection::open(&copy).unwrap();
+            let mode: String = db
+                .query_row("PRAGMA journal_mode=DELETE", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(mode, "delete");
+            let page_size: u64 = db
+                .query_row("PRAGMA page_size", [], |row| row.get(0))
+                .unwrap();
+            let tables = READER_TABLES.map(|table| format!("'{table}'")).join(",");
+            let mut statement = db
+                .prepare(&format!(
+                    "SELECT pageno, pagetype, path FROM dbstat
+                     WHERE name IN (SELECT name FROM sqlite_schema WHERE tbl_name IN ({tables}))"
+                ))
+                .expect("the page counter needs dbstat (SQLITE_ENABLE_DBSTAT_VTAB)");
+            let pages = statement
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, u64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            let mut sites = Vec::new();
+            let mut chains = std::collections::BTreeMap::<String, (Option<u64>, usize)>::new();
+            for (page, kind, path) in pages {
+                if kind == "overflow" {
+                    let (cell, index) = path.rsplit_once('+').expect("overflow page path");
+                    let chain = chains.entry(cell.to_owned()).or_default();
+                    chain.1 += 1;
+                    if index == "000000" {
+                        chain.0 = Some(page);
+                    }
+                } else {
+                    sites.push((page, 1));
+                }
+            }
+            for (first, pages) in chains.into_values() {
+                sites.push((first.expect("first page of an overflow chain"), pages));
+            }
+            (page_size, sites)
+        };
+        let outcome = || {
+            let db = Connection::open_with_flags(&copy, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .unwrap();
+            format!("{:?}", read(&db))
+        };
+        let clean = outcome();
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&copy)
+            .unwrap();
+        let mut original = vec![0; page_size as usize];
+        let fault = vec![0xff; page_size as usize];
+        let mut visited = 0;
+        for (page, weight) in sites {
+            let offset = (page - 1) * page_size;
+            file.read_exact_at(&mut original, offset).unwrap();
+            file.write_all_at(&fault, offset).unwrap();
+            if outcome() != clean {
+                visited += weight;
+            }
+            file.write_all_at(&original, offset).unwrap();
+        }
+        assert_eq!(outcome(), clean, "the copy was restored");
+        visited
+    }
+
+    /// Page reads of the same decision with a value at two sizes.
+    fn assert_no_growth(what: &str, small: usize, large: usize) {
+        eprintln!("T-A-WORK page reads, {what}: {small} -> {large}");
+        assert!(
+            large <= small + PAGE_SLACK,
+            "page reads grew with the size of {what}: {small} -> {large}"
+        );
+    }
+
+    fn fill_body(db: &Connection, scope: Scope, key: &str, bytes: usize) {
+        db.execute(
+            &format!(
+                "UPDATE {} SET body='\"' || printf('%0*d',?1,0) || '\"' WHERE id=?2",
+                table(scope)
+            ),
+            params![bytes as i64, key],
+        )
+        .unwrap();
+    }
+
+    fn row_body(answer: ReadAnswer, key: &str) -> Value {
+        let json = serde_json::to_value(answer.unwrap()).unwrap();
+        json["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == key)
+            .map(|row| row["body"].clone())
+            .expect("row on the page")
+    }
+
+    // T-A-WORK page counter (R5-M4) for bodies and Project roots. Mutations
+    // that must fail: select a body in a scan; replace octet_length(body) or
+    // octet_length(root) by length(CAST(... AS BLOB)); drop
+    // `octet_length(root)<=:root_cap` from the Projects scan's version CASE
+    // (version is then read through the long root's overflow chain).
+    #[test]
+    fn t_a_work_page_reads_ignore_body_and_root_sizes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pages-body.db");
+        let store = Store::open(&path).unwrap();
+        let db = &store.connection;
+        let g = seed(db);
+        for number in [1, 20] {
+            insert_project(db, &project(number));
+            insert_goal(db, &goal(g.project_id, number));
+            insert_task(db, &task(&g, number));
+        }
+        let key = ordered_key(10);
+        for (scope, cap) in [
+            (Scope::Projects, COCKPIT_PROJECT_BODY_BYTES),
+            (Scope::Goals(g.project_id), COCKPIT_GOAL_BODY_BYTES),
+            (Scope::Tasks(g.project_id, g.id), COCKPIT_TASK_BODY_BYTES),
+        ] {
+            let stored: String = db
+                .query_row(
+                    &format!("SELECT body FROM {} WHERE id=?1", table(scope)),
+                    [&key],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let read = move |db: &Connection| try_read(db, scope, None, COCKPIT_PAGE_MAXIMUM);
+            let mut counts = Vec::new();
+            for bytes in [cap + 1, PAGE_FACTOR * cap] {
+                fill_body(db, scope, &key, bytes);
+                assert_eq!(
+                    row_body(read(db).unwrap(), &key),
+                    json!({"is":"withheld","reason":"too_large"})
+                );
+                counts.push(pages_read(db, &path, &read));
+            }
+            assert_no_growth(&format!("a {} body", table(scope)), counts[0], counts[1]);
+            replace_body(db, scope, &key, &stored);
+        }
+
+        let read = |db: &Connection| try_read(db, Scope::Projects, None, COCKPIT_PAGE_MAXIMUM);
+        let mut counts = Vec::new();
+        for bytes in [COCKPIT_PATH_BYTES, LARGE_FACTOR * COCKPIT_PATH_BYTES] {
+            db.execute(
+                "UPDATE projects SET root=?1 WHERE id=?2",
+                params![format!("/{}", "r".repeat(bytes - 1)), key],
+            )
+            .unwrap();
+            let (ids, invalid, next) = page(read(db).unwrap().unwrap());
+            if bytes > COCKPIT_PATH_BYTES {
+                // Sol 2 / Opus M1: counted invalid and consumed, not refused.
+                assert_eq!(
+                    (ids, invalid, next),
+                    (vec![ordered_key(1), ordered_key(20)], 1, None)
+                );
+            } else {
+                assert_eq!(ids.len(), 3);
+            }
+            counts.push(pages_read(db, &path, &read));
+        }
+        assert_no_growth("a Project root", counts[0], counts[1]);
+    }
+
+    fn insert_run(
+        db: &Connection,
+        id: &str,
+        task: Option<&str>,
+        (goal, project): (&str, &str),
+        epoch: u64,
+        location: Option<(&str, &str)>,
+    ) {
+        db.execute(
+            "INSERT INTO pipeline_runs VALUES(?1,?2,?3,?4,?5,?6,1,'running',0,?7,?7,?8,?9,
+              json_object('id',?1,'version',1,'state','running','epoch',?6))",
+            params![
+                id,
+                if task.is_some() { "task" } else { "goal" },
+                task,
+                goal,
+                project,
+                epoch,
+                "a".repeat(40),
+                location.map(|(worktree, _)| worktree),
+                location.map(|(_, branch)| branch),
+            ],
+        )
+        .unwrap();
+    }
+
+    // T-A-WORK page counter (R5-M4, Sol 4) for run locations and keys outside
+    // the scope. Mutations that must fail: replace octet_length(worktree) or
+    // octet_length(branch) by length(CAST(... AS BLOB)); drop the worktree
+    // or branch size from its CASE; select a Task run's project_id or
+    // goal_id, or a Goal run's project_id, outside the size guard (the
+    // previous `SELECT ..., project_id, goal_id`); read `state` before the
+    // key sizes.
+    #[test]
+    fn t_a_work_page_reads_ignore_run_locations_and_foreign_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pages-run.db");
+        let mut store = Store::open(&path).unwrap();
+        let (_, epoch) = store.begin_execution_epoch().unwrap();
+        let db = &store.connection;
+        let g = seed(db);
+        model_pipeline(db, &g, epoch);
+        // Keys outside the scope exist only through direct writes.
+        db.pragma_update(None, "foreign_keys", false).unwrap();
+        let (project, goal_key, task_key) =
+            (g.project_id.to_string(), g.id.to_string(), ordered_key(10));
+        let tasks = |db: &Connection| try_read(db, Scope::Tasks(g.project_id, g.id), None, 1);
+        let goals = |db: &Connection| try_read(db, Scope::Goals(g.project_id), None, 1);
+        let task_fields = |db: &Connection| {
+            let Shown::Value { value } = task_bodies(tasks(db).unwrap().unwrap()).remove(0) else {
+                panic!("projected Task");
+            };
+            value
+        };
+        let long = |byte: &str| byte.repeat(LARGE_FACTOR * COCKPIT_PATH_BYTES);
+        let foreign = Uuid::from_u128(99).to_string();
+        let large_worktree = format!("/{}", long("w"));
+        let large_branch = "b".repeat(LARGE_FACTOR * COCKPIT_BRANCH_BYTES);
+        let large_key = long("k");
+        let (goal_key, project, foreign) = (goal_key.as_str(), project.as_str(), foreign.as_str());
+        type Run<'a> = ((&'a str, &'a str), (&'a str, &'a str));
+        let small: Run<'_> = ((goal_key, project), ("/small", "small"));
+        let cases: [(&str, Run<'_>, Run<'_>); 4] = [
+            (
+                "a run worktree",
+                small,
+                ((goal_key, project), (large_worktree.as_str(), "small")),
+            ),
+            (
+                "a run branch",
+                small,
+                ((goal_key, project), ("/small", large_branch.as_str())),
+            ),
+            (
+                "a foreign run goal_id",
+                ((foreign, project), ("/small", "small")),
+                ((large_key.as_str(), project), ("/small", "small")),
+            ),
+            (
+                "a foreign run project_id",
+                ((goal_key, foreign), ("/small", "small")),
+                ((goal_key, large_key.as_str()), ("/small", "small")),
+            ),
+        ];
+        for (what, small, large) in cases {
+            let mut counts = Vec::new();
+            for (size, (scope, location)) in [small, large].into_iter().enumerate() {
+                db.execute("DELETE FROM pipeline_runs", []).unwrap();
+                insert_run(
+                    db,
+                    "fixture-run",
+                    Some(task_key.as_str()),
+                    scope,
+                    epoch,
+                    Some(location),
+                );
+                let fields = task_fields(db);
+                match what {
+                    "a run worktree" | "a run branch" => {
+                        assert_eq!(fields.location_source, CockpitLocationSource::PipelineRun);
+                        let small_worktree = || value(PathBuf::from("/small"));
+                        let (worktree, branch) = match (what, size) {
+                            (_, 0) => (small_worktree(), value(String::from("small"))),
+                            // A branch after an oversized worktree is withheld.
+                            ("a run worktree", _) => {
+                                (withheld(Withheld::TooLarge), withheld(Withheld::TooLarge))
+                            }
+                            _ => (small_worktree(), withheld(Withheld::TooLarge)),
+                        };
+                        assert_eq!((fields.worktree, fields.branch), (worktree, branch));
+                    }
+                    _ => {
+                        assert_eq!(
+                            fields.status.reason,
+                            CockpitStateReason::PipelineRunMismatch
+                        );
+                        assert_eq!(fields.location_source, CockpitLocationSource::TaskRecord);
+                    }
+                }
+                counts.push(pages_read(db, &path, &tasks));
+            }
+            assert_no_growth(what, counts[0], counts[1]);
+        }
+
+        db.execute("DELETE FROM pipeline_runs", []).unwrap();
+        let mut counts = Vec::new();
+        for project in [foreign, large_key.as_str()] {
+            db.execute("DELETE FROM pipeline_runs", []).unwrap();
+            insert_run(
+                db,
+                "fixture-goal-run",
+                None,
+                (goal_key, project),
+                epoch,
+                None,
+            );
+            let json = serde_json::to_value(goals(db).unwrap().unwrap()).unwrap();
+            assert_eq!(
+                json["rows"][0]["body"]["value"]["status"]["reason"],
+                "pipeline_run_mismatch"
+            );
+            counts.push(pages_read(db, &path, &goals));
+        }
+        assert_no_growth("a foreign Goal run project_id", counts[0], counts[1]);
+    }
+
+    /// The page reads of one Projects request with a key just over
+    /// `COCKPIT_KEY_BYTES` and one `LARGE_FACTOR` times over it, after
+    /// `valid` valid rows: the §17 residual of comparing a long key.
+    fn long_key_pages(dir: &std::path::Path, valid: u128, after: bool) -> (usize, usize) {
+        let mut counts = Vec::new();
+        for key_bytes in [COCKPIT_KEY_BYTES + 1, LARGE_FACTOR * COCKPIT_KEY_BYTES] {
+            let path = dir.join(format!("keys-{valid}-{after}-{key_bytes}.db"));
+            let store = Store::open(&path).unwrap();
+            let db = &store.connection;
+            for number in 1..=valid {
+                insert_project(db, &project(number));
+            }
+            invalid(db, Scope::Projects, &"z".repeat(key_bytes), &1i64);
+            let cursor = after.then(|| ordered_key(valid));
+            let read = |db: &Connection| {
+                try_read(db, Scope::Projects, cursor.as_deref(), COCKPIT_PAGE_MAXIMUM)
+            };
+            assert!(matches!(
+                read(db).unwrap(),
+                Err(UnavailableReason::ReadKeyUnrepresentable)
+            ));
+            counts.push(pages_read(db, &path, &read));
+        }
+        (counts[0], counts[1])
+    }
+
+    // T-A-WORK / R5-§17: page reads with a long key on the first page, on a
+    // continuation seek and during the scan are recorded, and the extra
+    // reads of the long key do not grow with the number of scanned rows. A
+    // long Task key is refused by the inventory before any sort, with no
+    // extra reads. Mutations that must fail: sort or select Task keys before
+    // the inventory size check; select a Projects key's text in the scan.
+    #[test]
+    fn t_a_work_long_key_page_reads_are_bounded_and_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        for after in [false, true] {
+            let few = long_key_pages(dir.path(), 1, after);
+            let many = long_key_pages(dir.path(), COCKPIT_PAGE_MAXIMUM as u128 - 1, after);
+            let page = if after { "continuation" } else { "first page" };
+            eprintln!("T-A-WORK long key page reads, {page}: 1 row {few:?}, many rows {many:?}");
+            let extra = |(short, long): (usize, usize)| long.saturating_sub(short);
+            assert!(
+                extra(many) <= extra(few) + PAGE_SLACK,
+                "long key reads grew with scanned rows on the {page}: {few:?} vs {many:?}"
+            );
+        }
+
+        let mut counts = Vec::new();
+        for key_bytes in [COCKPIT_KEY_BYTES + 1, LARGE_FACTOR * COCKPIT_KEY_BYTES] {
+            let path = dir.path().join(format!("task-key-{key_bytes}.db"));
+            let store = Store::open(&path).unwrap();
+            let db = &store.connection;
+            let g = seed(db);
+            let scope = Scope::Tasks(g.project_id, g.id);
+            invalid(db, scope, &"z".repeat(key_bytes), &1i64);
+            let read = |db: &Connection| try_read(db, scope, None, COCKPIT_PAGE_MAXIMUM);
+            assert!(matches!(
+                read(db).unwrap(),
+                Err(UnavailableReason::ReadKeyUnrepresentable)
+            ));
+            counts.push(pages_read(db, &path, &read));
+        }
+        assert_no_growth("a Task key", counts[0], counts[1]);
     }
 
     fn rust_tokens(source: &str) -> Vec<String> {
@@ -2770,16 +3382,56 @@ mod tests {
                 store()?.runtime_cockpit_tasks(ingress, *project, *goal, after.as_ref(), *maximum,)?,
         ";
         assert_eq!(rust_tokens(arms), rust_tokens(expected));
-        let transaction = include_str!("mod.rs")
-            .split("fn cockpit_read(")
+        // Sol 11 mutation: add a statement (an I/O call whose result is
+        // dropped) to a Store wrapper or to the shared transaction. Every
+        // token of the wrappers is fixed.
+        let wrappers = include_str!("mod.rs")
+            .split("impl Store {")
             .nth(1)
             .unwrap()
             .split("pub(super) const TABLES")
             .next()
             .unwrap();
-        assert!(transaction.contains("goals::owner_current(&tx, ingress)?;"));
-        assert!(transaction.contains("let answer = read(&tx, ingress.identity().1)?;"));
-        assert!(transaction.contains("read::finish(tx, answer)"));
+        let expected = "
+            pub(crate) fn runtime_cockpit_projects(
+                &self, ingress: &HumanIngress, after: Option<&CockpitCursor>, maximum: usize,
+            ) -> anyhow::Result<ReadAnswer> {
+                self.cockpit_read(ingress, maximum, |tx, epoch| {
+                    cockpit::projects(tx, epoch, after, maximum)
+                })
+            }
+            pub(crate) fn runtime_cockpit_goals(
+                &self, ingress: &HumanIngress, project: ProjectId, after: Option<&CockpitCursor>,
+                maximum: usize,
+            ) -> anyhow::Result<ReadAnswer> {
+                self.cockpit_read(ingress, maximum, |tx, epoch| {
+                    cockpit::goals(tx, epoch, project, after, maximum)
+                })
+            }
+            pub(crate) fn runtime_cockpit_tasks(
+                &self, ingress: &HumanIngress, project: ProjectId, goal: GoalId,
+                after: Option<&CockpitTaskCursor>, maximum: usize,
+            ) -> anyhow::Result<ReadAnswer> {
+                self.cockpit_read(ingress, maximum, |tx, epoch| {
+                    cockpit::tasks(tx, epoch, project, goal, after, maximum)
+                })
+            }
+            fn cockpit_read(
+                &self, ingress: &HumanIngress, maximum: usize,
+                read: impl FnOnce(&rusqlite::Transaction<'_>, u64) -> anyhow::Result<ReadAnswer>,
+            ) -> anyhow::Result<ReadAnswer> {
+                anyhow::ensure!(
+                    (1..=COCKPIT_PAGE_MAXIMUM).contains(&maximum),
+                    \"\"
+                );
+                let tx = self.connection.unchecked_transaction()?;
+                goals::owner_current(&tx, ingress)?;
+                let answer = read(&tx, ingress.identity().1)?;
+                read::finish(tx, answer)
+            }
+        }
+        ";
+        assert_eq!(rust_tokens(wrappers), rust_tokens(expected));
     }
 
     // T-A-PRIVATE mutations: include max_tasks or serialise a stored body.
@@ -2821,29 +3473,249 @@ mod tests {
         t.phase = Some("implement".into());
         insert_task(db, &t);
 
-        let base = "/outcome /epoch /rows /rows/id /rows/version /rows/body /rows/body/is /rows/body/reason /rows/body/value /invalid_rows /next /next/epoch /next/after";
-        let project = "/rows/body/value/name /rows/body/value/name/is /rows/body/value/name/value /rows/body/value/name/reason /rows/body/value/state /rows/body/value/blocked_reason /rows/body/value/root /rows/body/value/root/is /rows/body/value/root/value /rows/body/value/root/reason /rows/body/value/worktree_root /rows/body/value/worktree_root/is /rows/body/value/worktree_root/value /rows/body/value/worktree_root/reason /rows/body/value/base_branch /rows/body/value/base_branch/is /rows/body/value/base_branch/value /rows/body/value/base_branch/reason /rows/body/value/repository /rows/body/value/repository/is /rows/body/value/repository/reason /rows/body/value/repository/value /rows/body/value/repository/value/common_dir /rows/body/value/repository/value/base_root_commits /rows/body/value/updated_at";
-        let goal = "/project /rows/body/value/title /rows/body/value/title/is /rows/body/value/title/value /rows/body/value/title/reason /rows/body/value/state /rows/body/value/accepted /rows/body/value/pipeline /rows/body/value/status /rows/body/value/status/status /rows/body/value/status/reason /rows/body/value/updated_at";
-        let task = "/project /goal /goal_version /header /header/readable /header/readable/state /header/readable/accepted /header/readable/pipeline /header/readable/status /header/readable/status/status /header/readable/status/reason /header/unreadable /header/unreadable/reason /next/goal_version /rows/body/value/stored_state /rows/body/value/status /rows/body/value/status/status /rows/body/value/status/reason /rows/body/value/phase /rows/body/value/phase/is /rows/body/value/phase/reason /rows/body/value/phase/value /rows/body/value/phase/value/stored /rows/body/value/phase/value/stored/name /rows/body/value/phase/value/pipeline_step /rows/body/value/phase/value/pipeline_step/kind /rows/body/value/phase/value/pipeline_step/state /rows/body/value/title /rows/body/value/title/is /rows/body/value/title/value /rows/body/value/title/reason /rows/body/value/issue /rows/body/value/worktree /rows/body/value/worktree/is /rows/body/value/worktree/value /rows/body/value/worktree/reason /rows/body/value/branch /rows/body/value/branch/is /rows/body/value/branch/value /rows/body/value/branch/reason /rows/body/value/location_source /rows/body/value/updated_at";
         for (scope, allowed) in [
-            (Scope::Projects, project),
-            (Scope::Goals(p.id), goal),
-            (Scope::Tasks(p.id, g.id), task),
+            (Scope::Projects, PROJECT_KEYS),
+            (Scope::Goals(p.id), GOAL_KEYS),
+            (Scope::Tasks(p.id, g.id), TASK_KEYS),
         ] {
-            let value = serde_json::to_value(read(db, scope, None, 1).unwrap()).unwrap();
-            let mut paths = std::collections::BTreeSet::new();
-            key_paths(&value, "", &mut paths);
-            let allowed = base
-                .split_whitespace()
-                .chain(allowed.split_whitespace())
-                .collect::<std::collections::BTreeSet<_>>();
-            for path in paths {
-                assert!(allowed.contains(path.as_str()), "private path {path}");
-            }
-            let encoded = value.to_string();
-            assert!(!encoded.contains(PRIVATE));
-            assert!(!encoded.contains(&PRIVATE_LIMIT.to_string()));
+            assert_public(
+                &serde_json::to_value(read(db, scope, None, 1).unwrap()).unwrap(),
+                &[PAGE_KEYS, allowed],
+            );
         }
+    }
+
+    const PAGE_KEYS: &str = "/outcome /epoch /rows /rows/id /rows/version /rows/body /rows/body/is /rows/body/reason /rows/body/value /invalid_rows /next /next/epoch /next/after";
+    const PROJECT_KEYS: &str = "/rows/body/value/name /rows/body/value/name/is /rows/body/value/name/value /rows/body/value/name/reason /rows/body/value/state /rows/body/value/blocked_reason /rows/body/value/root /rows/body/value/root/is /rows/body/value/root/value /rows/body/value/root/reason /rows/body/value/worktree_root /rows/body/value/worktree_root/is /rows/body/value/worktree_root/value /rows/body/value/worktree_root/reason /rows/body/value/base_branch /rows/body/value/base_branch/is /rows/body/value/base_branch/value /rows/body/value/base_branch/reason /rows/body/value/repository /rows/body/value/repository/is /rows/body/value/repository/reason /rows/body/value/repository/value /rows/body/value/repository/value/common_dir /rows/body/value/repository/value/base_root_commits /rows/body/value/updated_at";
+    const GOAL_KEYS: &str = "/project /rows/body/value/title /rows/body/value/title/is /rows/body/value/title/value /rows/body/value/title/reason /rows/body/value/state /rows/body/value/accepted /rows/body/value/pipeline /rows/body/value/status /rows/body/value/status/status /rows/body/value/status/reason /rows/body/value/updated_at";
+    const TASK_KEYS: &str = "/project /goal /goal_version /header /header/readable /header/readable/state /header/readable/accepted /header/readable/pipeline /header/readable/status /header/readable/status/status /header/readable/status/reason /header/unreadable /header/unreadable/reason /next/goal_version /rows/body/value/stored_state /rows/body/value/status /rows/body/value/status/status /rows/body/value/status/reason /rows/body/value/phase /rows/body/value/phase/is /rows/body/value/phase/reason /rows/body/value/phase/value /rows/body/value/phase/value/stored /rows/body/value/phase/value/stored/name /rows/body/value/phase/value/pipeline_step /rows/body/value/phase/value/pipeline_step/kind /rows/body/value/phase/value/pipeline_step/state /rows/body/value/title /rows/body/value/title/is /rows/body/value/title/value /rows/body/value/title/reason /rows/body/value/issue /rows/body/value/worktree /rows/body/value/worktree/is /rows/body/value/worktree/value /rows/body/value/worktree/reason /rows/body/value/branch /rows/body/value/branch/is /rows/body/value/branch/value /rows/body/value/branch/reason /rows/body/value/location_source /rows/body/value/updated_at";
+    /// The JSON key paths of a cockpit overview page.
+    const OVERVIEW_KEYS: &str = "/banner /items /next /items/kind
+        /items/scope /items/scope/goals /items/scope/tasks /items/issue /items/unknown
+        /items/observed_at_ms /items/retained_rows /items/invalid_rows
+        /items/id /items/version /items/state /items/age_ms /items/blocked_reason /items/withheld
+        /items/project /items/goal /items/human_waits
+        /items/title /items/title/is /items/title/value /items/title/reason
+        /items/status /items/status/status /items/status/reason /items/status/observed_at_ms /items/status/age_ms
+        /items/details /items/details/updated_at /items/details/issue /items/details/location_source
+        /items/details/name /items/details/name/is /items/details/name/value /items/details/name/reason
+        /items/details/root /items/details/root/is /items/details/root/value /items/details/root/reason
+        /items/details/worktree_root /items/details/worktree_root/is /items/details/worktree_root/value /items/details/worktree_root/reason
+        /items/details/base_branch /items/details/base_branch/is /items/details/base_branch/value /items/details/base_branch/reason
+        /items/details/repository /items/details/repository/is /items/details/repository/reason
+        /items/details/repository/value /items/details/repository/value/common_dir /items/details/repository/value/base_root_commits
+        /items/details/phase /items/details/phase/is /items/details/phase/reason /items/details/phase/value
+        /items/details/phase/value/stored /items/details/phase/value/stored/name
+        /items/details/phase/value/pipeline_step /items/details/phase/value/pipeline_step/kind /items/details/phase/value/pipeline_step/state
+        /items/details/title /items/details/title/is /items/details/title/value /items/details/title/reason
+        /items/details/worktree /items/details/worktree/is /items/details/worktree/value /items/details/worktree/reason
+        /items/details/branch /items/details/branch/is /items/details/branch/value /items/details/branch/reason";
+
+    /// Key paths within the allowlists and no private marker.
+    fn assert_public(value: &Value, allowlists: &[&str]) {
+        let mut paths = std::collections::BTreeSet::new();
+        key_paths(value, "", &mut paths);
+        let allowed = allowlists
+            .iter()
+            .flat_map(|list| list.split_whitespace())
+            .collect::<std::collections::BTreeSet<_>>();
+        for path in paths {
+            assert!(allowed.contains(path.as_str()), "private path {path}");
+        }
+        let encoded = value.to_string();
+        assert!(!encoded.contains(PRIVATE));
+        assert!(!encoded.contains(&PRIVATE_LIMIT.to_string()));
+    }
+
+    /// The cockpit sweep served in-process by the readers on one connection.
+    struct StoreTransport<'a>(&'a Connection);
+
+    fn sweep_identity() -> crate::cli::transport::ServiceIdentity {
+        crate::cli::transport::ServiceIdentity {
+            state: "/fixture/state.db".into(),
+            instance: Uuid::from_u128(1).to_string(),
+            epoch: EPOCH,
+        }
+    }
+
+    impl crate::cockpit::projection::Transport for StoreTransport<'_> {
+        type Connection = ();
+
+        async fn discover(&mut self) -> crate::cockpit::projection::Discovery<()> {
+            crate::cockpit::projection::Discovery::Valid(sweep_identity(), ())
+        }
+
+        async fn request(
+            &mut self,
+            _connection: (),
+            identity: &crate::cli::transport::ServiceIdentity,
+            id: Uuid,
+            action: crate::runtime::control::ControlAction,
+        ) -> Result<(ControlResponse, usize)> {
+            use crate::runtime::control::ControlAction as A;
+            let tx = self.0.unchecked_transaction()?;
+            let epoch = identity.epoch;
+            let answer = match action {
+                A::CockpitProjects { after, maximum } => {
+                    projects(&tx, epoch, after.as_ref(), maximum)?
+                }
+                A::CockpitGoals {
+                    project,
+                    after,
+                    maximum,
+                } => goals(&tx, epoch, project, after.as_ref(), maximum)?,
+                A::CockpitTasks {
+                    project,
+                    goal,
+                    after,
+                    maximum,
+                } => tasks(&tx, epoch, project, goal, after.as_ref(), maximum)?,
+                other => anyhow::bail!("unexpected action {other:?}"),
+            };
+            tx.commit()?;
+            let response = answer.unwrap_or_else(|reason| ControlResponse::Unavailable {
+                request_id: id,
+                reason,
+            });
+            let size = serde_json::to_vec(&response)?.len();
+            Ok((response, size))
+        }
+    }
+
+    // T-A-PRIVATE mutations: serialise a stored body or the raw Project, or
+    // include max_tasks, in any page of a chain or in the overview. Markers
+    // are also placed in the §5.8 sources the readers never read (records,
+    // usage, audit, scheduler attention, quota rows, the Goal execution
+    // profile, pipeline run and step bodies).
+    #[tokio::test(start_paused = true)]
+    async fn t_a_private_every_page_and_the_overview() {
+        let mut store = Store::memory().unwrap();
+        let (_, epoch) = store.begin_execution_epoch().unwrap();
+        let db = &store.connection;
+        db.pragma_update(None, "foreign_keys", false).unwrap();
+        let mut goals_seen = Vec::new();
+        for number in [1, 2] {
+            let mut p = project(number);
+            p.blocked_reason = Some(format!("private: {PRIVATE}"));
+            p.config_ref = Some(format!("/{PRIVATE}").into());
+            p.environment_refs = vec![PRIVATE.into()];
+            p.max_tasks = PRIVATE_LIMIT;
+            insert_project(db, &p);
+            for goal_number in [10 * number, 10 * number + 1] {
+                let mut g = goal(p.id, goal_number);
+                g.objective = PRIVATE.into();
+                g.blockers = vec![PRIVATE.into()];
+                insert_goal(db, &g);
+                for task_number in [100 * goal_number, 100 * goal_number + 1] {
+                    let mut t = task(&g, task_number);
+                    t.acceptance_criteria = vec![PRIVATE.into()];
+                    t.next_action = Some(PRIVATE.into());
+                    t.executor = PRIVATE.into();
+                    insert_task(db, &t);
+                }
+                goals_seen.push(g);
+            }
+        }
+        let g = &goals_seen[0];
+        let task_key = ordered_key(1000);
+        let digest = format!("{:064x}", g.project_id.0.as_u128());
+        db.execute(
+            "INSERT INTO verification_profiles VALUES(?1,?2,'{}')",
+            params![g.project_id.to_string(), digest],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO goal_execution_profiles VALUES(?1,?2,'cli_pipeline',?3,?3,?3,?4,
+                json_object('private',?5))",
+            params![
+                g.id.to_string(),
+                g.project_id.to_string(),
+                digest,
+                epoch,
+                PRIVATE
+            ],
+        )
+        .unwrap();
+        model_run(db, g, epoch, &task_key, "/fixture/run", "fixture/run");
+        db.execute(
+            "INSERT INTO pipeline_steps VALUES(?1,1,1,'prepare',NULL,?2,0,'planned',1,NULL,NULL,NULL,?3,?4,
+                NULL,NULL,json_object('version',1,'state','planned','epoch',?2,'private',?5))",
+            params![format!("fixture-run-{task_key}"), epoch, "a".repeat(40), "b".repeat(64), PRIVATE],
+        )
+        .unwrap();
+        let (project_key, goal_key) = (g.project_id.to_string(), g.id.to_string());
+        let scope = params![project_key, goal_key, task_key, PRIVATE];
+        for sql in [
+            "INSERT INTO records VALUES('workflow-fixture','workflow',?1,?2,?3,1,json_object('private',?4))",
+            "INSERT INTO records VALUES('session-fixture','session',?1,?2,?3,1,json_object('native_ref',?4))",
+            "INSERT INTO usage(project_id,goal_id,task_id,session_id,body)
+             VALUES(?1,?2,?3,'session-fixture',json_object('private',?4))",
+            "INSERT INTO audit(project_id,goal_id,task_id,kind,at,data)
+             VALUES(?1,?2,?3,'workflow.wait',1,json_object('private',?4))",
+            "INSERT INTO scheduler_tasks VALUES(?3,?2,?1,1,?4,0)",
+        ] {
+            db.execute(sql, scope).unwrap();
+        }
+        db.execute(
+            "INSERT INTO quota_pools(provider,account_key) VALUES('codex',?1)",
+            [PRIVATE],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO quota_windows VALUES('codex',?1,'bucket',0,json_object('marker',?1))",
+            [PRIVATE],
+        )
+        .unwrap();
+
+        // Every page of every chain, one row per page.
+        let mut chains = vec![(Scope::Projects, PROJECT_KEYS)];
+        for g in &goals_seen {
+            chains.push((Scope::Goals(g.project_id), GOAL_KEYS));
+            chains.push((Scope::Tasks(g.project_id, g.id), TASK_KEYS));
+        }
+        let mut pages = 0;
+        for (scope, allowed) in chains {
+            let mut after = None;
+            loop {
+                let response = read(db, scope, after.as_deref(), 1).unwrap();
+                assert_public(
+                    &serde_json::to_value(&response).unwrap(),
+                    &[PAGE_KEYS, allowed],
+                );
+                pages += 1;
+                match page(response).2 {
+                    Some(next) => after = Some(next),
+                    None => break,
+                }
+            }
+        }
+        assert!(pages >= 1 + 4 + 8);
+
+        // The overview of a complete sweep, every page of it.
+        let mut sweep = crate::cockpit::projection::Sweep::default();
+        let mut transport = StoreTransport(db);
+        for _ in 0..8 {
+            sweep.run(&mut transport).await;
+            tokio::time::advance(crate::cockpit::limits::COCKPIT_SWEEP_INTERVAL).await;
+        }
+        let mut cursor = None;
+        let mut tasks_listed = 0;
+        loop {
+            let overview = sweep.overview(cursor.as_ref()).unwrap();
+            let value = serde_json::to_value(&overview).unwrap();
+            assert_public(&value, &[OVERVIEW_KEYS]);
+            tasks_listed += value["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|item| item["kind"] == "task")
+                .count();
+            match overview.next {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
+        assert_eq!(tasks_listed, 8, "the sweep read every Task");
     }
 
     // T-A-SCHEMA mutation: advance the Store version or change the installed layout.

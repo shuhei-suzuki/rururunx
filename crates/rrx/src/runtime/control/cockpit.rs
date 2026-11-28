@@ -465,6 +465,36 @@ mod tests {
         .unwrap();
         std::fs::remove_dir(&f.project.root).unwrap();
         let project = f.project.id;
+        // Two more Goals whose Tasks are refused: one key over its size, and
+        // one Task more than the inventory bound.
+        let long_key = GoalId(uuid::Uuid::from_u128(u128::MAX));
+        let too_many = GoalId(uuid::Uuid::from_u128(u128::MAX - 1));
+        for goal in [long_key, too_many] {
+            db.execute(
+                "INSERT INTO goals VALUES(?1,?2,1,'{}')",
+                rusqlite::params![goal.to_string(), project.to_string()],
+            )
+            .unwrap();
+        }
+        db.execute(
+            "INSERT INTO tasks VALUES(?1,?2,?3,NULL,1,'{}')",
+            rusqlite::params![
+                "z".repeat(crate::cockpit::limits::COCKPIT_KEY_BYTES + 1),
+                project.to_string(),
+                long_key.to_string()
+            ],
+        )
+        .unwrap();
+        db.execute(
+            "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<?3)
+             INSERT INTO tasks SELECT printf('inventory-%08d',x),?1,?2,NULL,1,'{}' FROM n",
+            rusqlite::params![
+                project.to_string(),
+                too_many.to_string(),
+                crate::cockpit::limits::COCKPIT_GOAL_TASKS as i64 + 1
+            ],
+        )
+        .unwrap();
         let epoch = f.owner.epoch();
         let baseline = f.store().lock().unwrap().cockpit_test_fingerprint();
         let ingress = HumanIngress::from_connection(&f.runtime, &f.socket).unwrap();
@@ -496,6 +526,71 @@ mod tests {
                 maximum: 1,
             },
         ];
+        let refusals = refusals.map(|action| (action, None)).into_iter().chain([
+            (
+                ControlAction::CockpitTasks {
+                    project,
+                    goal: long_key,
+                    after: None,
+                    maximum: 1,
+                },
+                Some(UnavailableReason::ReadKeyUnrepresentable),
+            ),
+            (
+                ControlAction::CockpitTasks {
+                    project,
+                    goal: too_many,
+                    after: None,
+                    maximum: 1,
+                },
+                Some(UnavailableReason::ReadProjectionTooLarge),
+            ),
+        ]);
+        let refusals = refusals.collect::<Vec<_>>();
+        // Unknown scopes are refused untyped (`Rejected` at the service).
+        let unknown = ProjectId(uuid::Uuid::from_u128(7));
+        let errors = actions(unknown, goal, 1)
+            .into_iter()
+            .skip(1)
+            .chain([ControlAction::CockpitTasks {
+                project,
+                goal: GoalId(uuid::Uuid::from_u128(7)),
+                after: None,
+                maximum: 1,
+            }])
+            .chain(actions(project, goal, 0))
+            .chain(actions(project, goal, COCKPIT_PAGE_MAXIMUM + 1))
+            .collect::<Vec<_>>();
+        // Sol 11 mutation: write on one refusal path only. Each refusal is
+        // checked against the fingerprint on its own, then repeated.
+        for (action, reason) in &refusals {
+            let response = f
+                .runtime
+                .handle_read(&ingress, &f.request(action.clone()))
+                .unwrap()
+                .unwrap();
+            if let Some(expected) = reason {
+                assert!(matches!(
+                    response,
+                    ControlResponse::Unavailable { reason, .. } if reason == *expected
+                ));
+            }
+            assert_eq!(
+                f.store().lock().unwrap().cockpit_test_fingerprint(),
+                baseline
+            );
+        }
+        for action in &errors {
+            assert!(
+                f.runtime
+                    .handle_read(&ingress, &f.request(action.clone()))
+                    .is_err()
+            );
+            assert_eq!(
+                f.store().lock().unwrap().cockpit_test_fingerprint(),
+                baseline
+            );
+        }
         for _ in 0..100 {
             for action in actions(project, goal, 1) {
                 let response = f
@@ -521,26 +616,24 @@ mod tests {
                     response => panic!("unexpected refusal {response:?}"),
                 }
             }
-            for action in refusals.clone() {
+            for (action, expected) in refusals.clone() {
                 let response = f
                     .runtime
                     .handle_read(&ingress, &f.request(action))
                     .unwrap()
                     .unwrap();
-                assert!(matches!(
-                    response,
-                    ControlResponse::Unavailable {
-                        reason: UnavailableReason::ReadScopeChanged
-                            | UnavailableReason::ReadCursorInvalid,
-                        ..
-                    }
+                let ControlResponse::Unavailable { reason, .. } = response else {
+                    panic!("expected a typed refusal, got {response:?}");
+                };
+                assert!(expected.map_or(
+                    matches!(
+                        reason,
+                        UnavailableReason::ReadScopeChanged | UnavailableReason::ReadCursorInvalid
+                    ),
+                    |expected| reason == expected
                 ));
             }
-            for action in actions(project, goal, 0).into_iter().chain(actions(
-                project,
-                goal,
-                COCKPIT_PAGE_MAXIMUM + 1,
-            )) {
+            for action in errors.clone() {
                 assert!(f.runtime.handle_read(&ingress, &f.request(action)).is_err());
             }
         }

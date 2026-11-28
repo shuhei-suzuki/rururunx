@@ -15,11 +15,14 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, VecDeque},
     io::{self, Write},
-    path::{Path, PathBuf},
+    path::PathBuf,
+    time::Duration,
 };
 use tokio::{
     io::BufReader,
     net::UnixStream,
+    runtime::Handle,
+    task::{self, JoinHandle},
     time::{self, Instant},
 };
 use uuid::Uuid;
@@ -43,18 +46,48 @@ pub(crate) trait Transport {
     ) -> anyhow::Result<(ControlResponse, usize)>;
 }
 
-pub(crate) struct RrxdTransport<'a>(pub &'a Path);
+pub(crate) struct RrxdTransport {
+    state: PathBuf,
+    discovering: Option<JoinHandle<endpoint::Discovery>>,
+}
 
-impl Transport for RrxdTransport<'_> {
+impl RrxdTransport {
+    pub(crate) fn new(state: PathBuf) -> Self {
+        Self {
+            state,
+            discovering: None,
+        }
+    }
+}
+
+impl Transport for RrxdTransport {
     type Connection = BufReader<UnixStream>;
 
+    /// Descriptor checks make blocking file system calls. They run on the
+    /// blocking pool so that `COCKPIT_DISCOVER_TIMEOUT` ends the wait. A
+    /// discovery that outlives its timeout is kept, and no other discovery
+    /// (or connection) starts until it has ended.
     async fn discover(&mut self) -> Discovery<Self::Connection> {
-        match endpoint::discover(self.0).await {
-            endpoint::Discovery::Valid(identity, connection) => {
+        if self
+            .discovering
+            .as_ref()
+            .is_some_and(|task| !task.is_finished())
+        {
+            return Discovery::Invalid;
+        }
+        let runtime = Handle::current();
+        let state = self.state.clone();
+        let pending = self.discovering.insert(task::spawn_blocking(move || {
+            runtime.block_on(endpoint::discover(&state))
+        }));
+        let discovered = pending.await;
+        self.discovering = None;
+        match discovered {
+            Ok(endpoint::Discovery::Valid(identity, connection)) => {
                 Discovery::Valid(identity, connection)
             }
-            endpoint::Discovery::Absent => Discovery::Absent,
-            endpoint::Discovery::Invalid(_) => Discovery::Invalid,
+            Ok(endpoint::Discovery::Absent) => Discovery::Absent,
+            Ok(endpoint::Discovery::Invalid(_)) | Err(_) => Discovery::Invalid,
         }
     }
 
@@ -244,17 +277,6 @@ impl<R> ReadScope<R> {
             + self.partial.as_ref().map_or(0, |(chain, _)| chain.bytes)
     }
 
-    fn reserved_rows(&self) -> usize {
-        // Reserve slots for either generation of this scope. Both generations
-        // still count against the serialized byte limit.
-        let published = self.published.as_ref().map_or(0, |chain| chain.rows.len());
-        let pending = self
-            .partial
-            .as_ref()
-            .map_or(0, |(chain, _)| chain.rows.len());
-        published.max(pending)
-    }
-
     fn invalidate(&mut self, at: Observation, reason: UnknownReason) {
         self.invalidation = Some(Invalidation { at, reason });
     }
@@ -293,6 +315,8 @@ trait ProjectionRow: Serialize {
     type Id: Copy + Ord;
 
     fn id(&self) -> Self::Id;
+    /// The stored key text, which orders rows like the rrxd scan.
+    fn key(&self) -> String;
     fn version(&self) -> u64;
     fn readable(&self) -> bool;
 }
@@ -304,6 +328,9 @@ macro_rules! projection_row {
 
             fn id(&self) -> Self::Id {
                 self.id
+            }
+            fn key(&self) -> String {
+                self.id.to_string()
             }
             fn version(&self) -> u64 {
                 self.version
@@ -400,14 +427,23 @@ impl<R: ProjectionRow> ReadScope<R> {
             self.invalidate(at, UnknownReason::ChangedSinceObserved);
         }
 
-        let slots = row_limit.saturating_sub(chain.rows.len());
-        let count_cut = page.rows.len() > slots;
-        if page.next.is_some() && count_cut {
-            // An unfinished chain cannot replace the last complete scope.
-            self.fail(at, ScopeIssue::Truncated);
-            return PageOutcome::Failed;
+        // Count the rows both generations actually hold: a row of the new
+        // chain whose id is also published is one row, any other is another.
+        let published = self.published.as_ref().map_or(&[][..], |old| &old.rows[..]);
+        let mut held = published.len() + new_rows(published, &chain.rows);
+        let mut kept = 0;
+        for row in &page.rows {
+            let added = usize::from(!holds(published, row.id()));
+            if held + added > row_limit {
+                break;
+            }
+            held += added;
+            kept += 1;
         }
-        page.rows.truncate(slots);
+        // Rows beyond a cap are not held. The chain is published here with
+        // the rows within the cap, and the scope is marked truncated.
+        let count_cut = kept < page.rows.len();
+        page.rows.truncate(kept);
         let bytes = page
             .rows
             .iter()
@@ -427,7 +463,7 @@ impl<R: ProjectionRow> ReadScope<R> {
             value,
             invalidated: false,
         }));
-        if let Some(cursor) = page.next {
+        if let Some(cursor) = page.next.filter(|_| !count_cut) {
             self.partial = Some((chain, cursor));
             return PageOutcome::Continued;
         }
@@ -435,11 +471,32 @@ impl<R: ProjectionRow> ReadScope<R> {
         self.recover(chain.observed, parent_matches);
         self.published = Some(chain);
         if count_cut {
+            // The held rows were read in this chain and stay current; only
+            // the rows beyond the cap are missing.
             self.issue = Some(ScopeIssue::Truncated);
-            self.invalidate(at, UnknownReason::ReadFailed);
         }
         PageOutcome::Published
     }
+
+    /// Distinct rows held by the published and the in-progress generation.
+    fn held_rows(&self) -> usize {
+        let published = self.published.as_ref().map_or(&[][..], |old| &old.rows[..]);
+        published.len()
+            + self
+                .partial
+                .as_ref()
+                .map_or(0, |(chain, _)| new_rows(published, &chain.rows))
+    }
+}
+
+fn holds<R: ProjectionRow>(rows: &[Row<R>], id: R::Id) -> bool {
+    rows.binary_search_by_key(&id, |row| row.value.id()).is_ok()
+}
+
+fn new_rows<R: ProjectionRow>(published: &[Row<R>], rows: &[Row<R>]) -> usize {
+    rows.iter()
+        .filter(|row| !holds(published, row.value.id()))
+        .count()
 }
 
 struct GoalRead {
@@ -669,11 +726,20 @@ fn verified_page<R: ProjectionRow>(
     after: Option<&Continuation>,
     epoch: u64,
 ) -> Option<Page<R>> {
+    // Rows lie after the request's cursor and at or before the page's own.
+    let first = page.rows.first().map(ProjectionRow::key);
+    let last = page.rows.last().map(ProjectionRow::key);
     if page.rows.len() > COCKPIT_PAGE_MAXIMUM
         || page
             .rows
             .windows(2)
             .any(|rows| rows[0].id() >= rows[1].id())
+        || first
+            .zip(after)
+            .is_some_and(|(first, after)| first.as_str() <= after.after.as_str())
+        || last
+            .zip(page.next.as_ref())
+            .is_some_and(|(last, next)| last.as_str() > next.after.as_str())
         || page.next.as_ref().is_some_and(|next| {
             next.epoch != epoch
                 || next.goal_version != page.header.map(|header| header.version)
@@ -821,17 +887,44 @@ impl Sweep {
         }
     }
 
+    /// A Project last received as `Removed` or `Withheld` has unknown state,
+    /// so its Goals are not requested until a Projects page shows it readable.
+    fn requestable(&self, scope: Scope) -> bool {
+        match scope {
+            Scope::Goals(project) => self
+                .snapshot
+                .goals
+                .get(&project)
+                .is_some_and(|read| read.project_readable),
+            Scope::Projects | Scope::Tasks(_, _) => true,
+        }
+    }
+
     fn next_scope(&mut self) -> Scope {
-        if self.pending.is_empty() {
-            std::mem::swap(&mut self.pending, &mut self.finished);
+        if !self.pending.iter().any(|scope| self.requestable(*scope)) {
+            // Start the next round. Held-back scopes stay queued behind it.
+            let held_back = std::mem::take(&mut self.pending);
+            self.pending = std::mem::take(&mut self.finished);
+            self.pending.extend(held_back);
         }
         let is_focus = |scope: &Scope| self.focus.is_some() && scope.project() == self.focus;
         let index = self
             .pending
             .iter()
-            .position(|scope| is_focus(scope) == self.focus_next)
-            .unwrap_or(0);
-        self.pending[index]
+            .position(|scope| self.requestable(*scope) && is_focus(scope) == self.focus_next)
+            .or_else(|| {
+                self.pending
+                    .iter()
+                    .position(|scope| self.requestable(*scope))
+            });
+        match index {
+            Some(index) => self.pending[index],
+            None => {
+                // The Projects scope is always queued; restore it if not.
+                self.pending.push_front(Scope::Projects);
+                Scope::Projects
+            }
+        }
     }
 
     fn take_turn(&mut self, scope: Scope) {
@@ -868,8 +961,11 @@ impl Sweep {
         self.pending.push_back(scope);
     }
 
-    /// Run the due turns. The sweep deadline prevents new turns while the
-    /// separately timed discovery and exchange can finish an admitted turn.
+    /// Run the due turns. The sweep deadline also ends a later turn during
+    /// its discovery or its exchange; that turn stays queued and is resumed
+    /// by the next sweep without a banner. The first turn of a sweep has only
+    /// its stage timeouts, so an rrxd slower than the deadline still advances
+    /// one page per sweep.
     pub(crate) async fn run(&mut self, transport: &mut impl Transport) {
         let start = Instant::now();
         if self.next_sweep.is_some_and(|next| start < next)
@@ -879,24 +975,40 @@ impl Sweep {
         }
         self.next_sweep = Some(start + COCKPIT_SWEEP_INTERVAL);
         let deadline = start + COCKPIT_SWEEP_DEADLINE;
+        // Response bytes, including the newline that frames each response.
         let mut bytes = 0;
-        for _ in 0..COCKPIT_SWEEP_REQUESTS {
+        for turn in 0..COCKPIT_SWEEP_REQUESTS {
             if Instant::now() >= deadline || bytes + READ_PAGE_BYTES + 1 > COCKPIT_SWEEP_BYTES {
                 break;
             }
+            // The stage's own timeout, or the time left before the sweep
+            // deadline when that is shorter (`true`: the deadline decides).
+            let stage = |timeout: Duration| -> (Duration, bool) {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if turn > 0 && left < timeout {
+                    (left, true)
+                } else {
+                    (timeout, false)
+                }
+            };
             let mut scope = self.next_scope();
-            let (identity, connection) =
-                match time::timeout(COCKPIT_DISCOVER_TIMEOUT, transport.discover()).await {
-                    Ok(Discovery::Valid(identity, connection)) => (identity, connection),
-                    Ok(Discovery::Absent) => {
-                        self.connection_failed(scope, Banner::Absent);
-                        break;
-                    }
-                    Ok(Discovery::Invalid) | Err(_) => {
-                        self.connection_failed(scope, Banner::Unavailable);
-                        break;
-                    }
-                };
+            let (limit, cut) = stage(COCKPIT_DISCOVER_TIMEOUT);
+            let (identity, connection) = match time::timeout(limit, transport.discover()).await {
+                Ok(Discovery::Valid(identity, connection)) => (identity, connection),
+                Ok(Discovery::Absent) => {
+                    self.connection_failed(scope, Banner::Absent);
+                    break;
+                }
+                Err(_) if cut => break,
+                Ok(Discovery::Invalid) | Err(_) => {
+                    self.connection_failed(scope, Banner::Unavailable);
+                    break;
+                }
+            };
+            if turn > 0 && Instant::now() >= deadline {
+                // Discovery ended at the deadline: no request is sent.
+                break;
+            }
             if self.identity.as_ref().is_none_or(|known| {
                 (known.epoch, &known.instance) != (identity.epoch, &identity.instance)
             }) {
@@ -905,22 +1017,29 @@ impl Sweep {
             }
             let cursor = self.snapshot.cursor(scope);
             let id = Uuid::new_v4();
+            let (limit, cut) = stage(COCKPIT_REQUEST_TIMEOUT);
             let response = time::timeout(
-                COCKPIT_REQUEST_TIMEOUT,
+                limit,
                 transport.request(connection, &identity, id, scope.action(cursor)),
             )
             .await;
-            let Ok(Ok((response, size))) = response else {
-                self.connection_failed(scope, Banner::Unreachable);
-                break;
+            let response = match response {
+                Ok(Ok(response)) => response,
+                // The sweep deadline, not rrxd, ended the wait.
+                Err(_) if cut => break,
+                Ok(Err(_)) | Err(_) => {
+                    self.connection_failed(scope, Banner::Unreachable);
+                    break;
+                }
             };
+            let (response, size) = response;
             let Some(reply) = Reply::from_response(response, scope, id, identity.epoch, cursor)
                 .filter(|_| size <= READ_PAGE_BYTES)
             else {
                 self.connection_failed(scope, Banner::Unreachable);
                 break;
             };
-            bytes += size + 1; // One newline frames every control response.
+            bytes += size + 1;
             self.snapshot.banner = None;
             self.take_turn(scope);
             self.apply(scope, reply);
@@ -930,7 +1049,7 @@ impl Sweep {
     fn apply(&mut self, scope: Scope, reply: Reply) {
         let at = self.observe();
         self.snapshot.revision = Uuid::new_v4();
-        let free_bytes = COCKPIT_SNAPSHOT_BYTES - self.snapshot.bytes();
+        let free_bytes = COCKPIT_SNAPSHOT_BYTES.saturating_sub(self.snapshot.bytes());
         let outcome = match (scope, reply) {
             (Scope::Projects, Reply::Projects(page)) => {
                 self.snapshot.observe_projects(&page.rows, at);
@@ -950,10 +1069,11 @@ impl Sweep {
                     .goals
                     .iter()
                     .filter(|(id, _)| **id != project)
-                    .map(|(_, read)| read.scope.reserved_rows())
+                    .map(|(_, read)| read.scope.held_rows())
                     .sum::<usize>();
                 let read = self.snapshot.goals.get_mut(&project).expect("Goals scope");
-                let allowed = COCKPIT_GOALS_PER_PROJECT.min(COCKPIT_CACHE_GOALS - used);
+                let allowed =
+                    COCKPIT_GOALS_PER_PROJECT.min(COCKPIT_CACHE_GOALS.saturating_sub(used));
                 let parent_matches =
                     read.project_readable && !self.snapshot.projects.blocks_children;
                 let outcome = read
@@ -970,7 +1090,7 @@ impl Sweep {
                     .tasks
                     .iter()
                     .filter(|(ids, _)| **ids != (project, goal))
-                    .map(|(_, read)| read.scope.reserved_rows())
+                    .map(|(_, read)| read.scope.held_rows())
                     .sum::<usize>();
                 let parent = &self.snapshot.goals[&project];
                 let read = self
@@ -986,7 +1106,7 @@ impl Sweep {
                 read.scope.receive(
                     page,
                     at,
-                    COCKPIT_CACHE_TASKS - used,
+                    COCKPIT_CACHE_TASKS.saturating_sub(used),
                     free_bytes,
                     parent_matches,
                 )
@@ -1256,7 +1376,10 @@ impl Snapshot {
             goals_status
         };
 
+        // A truncated Tasks scope lacks rows beyond the cap, so its waits
+        // cannot be counted.
         let count = (task_read.scope.invalidation.is_none()
+            && task_read.scope.issue.is_none()
             && tasks.invalid_rows == 0
             && !matches!(status.reason, StatusReason::Unknown(_)))
         .then(|| {

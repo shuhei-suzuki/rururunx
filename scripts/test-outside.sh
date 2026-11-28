@@ -25,6 +25,20 @@ main() {
         return 2
     fi
 
+    # Every in-process test that binds the rrxd Unix endpoint. The tests are
+    # not ignored, so the host `cargo test` runs them too; this entry runs
+    # them by exact name and fails unless each one ran and passed.
+    local -a endpoint_tests=(
+        cli::endpoint::tests::actual_endpoint_connects_without_epoch_effect_and_refuses_second_publisher
+        cli::endpoint::tests::discovery_refuses_changed_descriptor_and_actual_hello_without_deleting_it
+        cli::endpoint::tests::c_s1e_protocol_1_hello_is_refused_before_any_request
+        cli::endpoint::tests::c_s1e2_bind_replaces_known_leftovers_and_refuses_foreign
+        cli::endpoint::tests::c_s4i_live_protocol_3_descriptor_is_invalid_not_absent
+        cli::endpoint::tests::missing_or_symlinked_discovery_refuses_without_creating_state
+        cli::endpoint::tests::actual_fifo_descriptor_refuses_connect_drop_and_stale_bind_without_blocking
+        cli::transport::tests::t_a_proto_exact_discovery_and_replaceable_leftovers
+    )
+
     local log_root="$PWD/.rrx/test-outside"
     local log_dir="$log_root/rrxd-endpoint"
     if [[ -L $PWD/.rrx || -L $log_root || -L $log_dir ]]; then
@@ -37,22 +51,32 @@ main() {
     trap 'exit 130' INT
     trap 'exit 143' TERM
 
-    local log result=0
+    local log result=0 test_name ran
     for name in "$@"; do
         log=$(mktemp "$log_dir/run.XXXXXX") || return 2
         printf '%s\n' "$log"
-        if TMPDIR="$outside_temp" env -u GITHUB_TOKEN -u GH_TOKEN \
+        if ! TMPDIR="$outside_temp" env -u GITHUB_TOKEN -u GH_TOKEN \
             -u GH_ENTERPRISE_TOKEN -u GITHUB_ENTERPRISE_TOKEN \
             cargo test -p rrx --locked --offline --lib -- --test-threads=1 --exact \
-            cli::endpoint::tests::actual_endpoint_connects_without_epoch_effect_and_refuses_second_publisher \
-            cli::endpoint::tests::c_s1e_protocol_1_hello_is_refused_before_any_request \
-            cli::endpoint::tests::c_s1e2_bind_replaces_known_leftovers_and_refuses_foreign \
-            cli::endpoint::tests::c_s4i_live_protocol_3_descriptor_is_invalid_not_absent \
-            cli::transport::tests::t_a_proto_exact_discovery_and_replaceable_leftovers \
-            >"$log" 2>&1; then
-            printf '%s PASS\n' "$name"
-        else
+            "${endpoint_tests[@]}" >"$log" 2>&1; then
             printf '%s FAIL\n' "$name"
+            result=1
+            continue
+        fi
+        # A renamed or removed test selects nothing and cargo still exits 0.
+        ran=0
+        for test_name in "${endpoint_tests[@]}"; do
+            if grep -Fxq -- "test $test_name ... ok" "$log"; then
+                ran=$((ran + 1))
+            else
+                printf 'missing: %s\n' "$test_name" >>"$log"
+            fi
+        done
+        if [ "$ran" -eq "${#endpoint_tests[@]}" ] &&
+            grep -Eq "^test result: ok\. ${#endpoint_tests[@]} passed; 0 failed;" "$log"; then
+            printf '%s PASS (%s tests)\n' "$name" "$ran"
+        else
+            printf '%s FAIL (%s of %s tests ran)\n' "$name" "$ran" "${#endpoint_tests[@]}"
             result=1
         fi
     done
