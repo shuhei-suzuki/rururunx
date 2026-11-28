@@ -2295,17 +2295,17 @@ mod tests {
             let Shown::Value { value: fields } = task_bodies(response).remove(0) else {
                 panic!("readable task");
             };
-            let (task_reason, goal_reason) = if scoped {
-                (
-                    CockpitStateReason::GoalNotAccepted,
-                    CockpitStateReason::GoalNotAccepted,
-                )
-            } else {
-                (
-                    CockpitStateReason::PipelineRunMismatch,
-                    CockpitStateReason::PipelineRunMismatch,
-                )
+            // The Goal run is found by `goal_id` (`pipeline_run_per_goal`),
+            // so a run of another Goal is no run of this Goal: its header
+            // has no run and reaches "not accepted" (§5.7 Goal row 7).
+            let reason = |no_mismatch: bool| {
+                if no_mismatch {
+                    CockpitStateReason::GoalNotAccepted
+                } else {
+                    CockpitStateReason::PipelineRunMismatch
+                }
             };
+            let (task_reason, goal_reason) = (reason(scoped), reason(scoped || !goal_matches));
             assert_eq!(fields.status.reason, task_reason);
             assert_eq!(status.reason, goal_reason);
             let goal_page =
@@ -2893,14 +2893,21 @@ mod tests {
     #[test]
     fn t_a_work_page_reads_ignore_run_locations_and_foreign_keys() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("pages-run.db");
-        let mut store = Store::open(&path).unwrap();
-        let (_, epoch) = store.begin_execution_epoch().unwrap();
-        let db = &store.connection;
-        let g = seed(db);
-        model_pipeline(db, &g, epoch);
-        // Keys outside the scope exist only through direct writes.
-        db.pragma_update(None, "foreign_keys", false).unwrap();
+        let g = goal(project(10).id, 10);
+        // Pipeline history is never deleted or replaced (the
+        // `pipeline_runs` triggers), so each measured run is the only run
+        // of its own file-backed Store with the same seed.
+        let fresh = |name: &str| {
+            let path = dir.path().join(format!("pages-run-{name}.db"));
+            let mut store = Store::open(&path).unwrap();
+            let (_, epoch) = store.begin_execution_epoch().unwrap();
+            let db = &store.connection;
+            assert_eq!(seed(db).id, g.id);
+            model_pipeline(db, &g, epoch);
+            // Keys outside the scope exist only through direct writes.
+            db.pragma_update(None, "foreign_keys", false).unwrap();
+            (path, store, epoch)
+        };
         let (project, goal_key, task_key) =
             (g.project_id.to_string(), g.id.to_string(), ordered_key(10));
         let tasks = |db: &Connection| try_read(db, Scope::Tasks(g.project_id, g.id), None, 1);
@@ -2941,10 +2948,11 @@ mod tests {
                 ((goal_key, large_key.as_str()), ("/small", "small")),
             ),
         ];
-        for (what, small, large) in cases {
+        for (case, (what, small, large)) in cases.into_iter().enumerate() {
             let mut counts = Vec::new();
             for (size, (scope, location)) in [small, large].into_iter().enumerate() {
-                db.execute("DELETE FROM pipeline_runs", []).unwrap();
+                let (path, store, epoch) = fresh(&format!("task-{case}-{size}"));
+                let db = &store.connection;
                 insert_run(
                     db,
                     "fixture-run",
@@ -2981,10 +2989,10 @@ mod tests {
             assert_no_growth(what, counts[0], counts[1]);
         }
 
-        db.execute("DELETE FROM pipeline_runs", []).unwrap();
         let mut counts = Vec::new();
-        for project in [foreign, large_key.as_str()] {
-            db.execute("DELETE FROM pipeline_runs", []).unwrap();
+        for (size, project) in [foreign, large_key.as_str()].into_iter().enumerate() {
+            let (path, store, epoch) = fresh(&format!("goal-{size}"));
+            let db = &store.connection;
             insert_run(
                 db,
                 "fixture-goal-run",
