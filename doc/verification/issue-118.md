@@ -14,7 +14,7 @@ The entry prints each log path under `.rrx/test-outside/<name>/`. Copy the `RRX_
 
 | Group | Command | UTC / OS | rrx SHA / clean | Harness SHA-256 | Tool and version | Binary SHA-256 | Limits SHA-256 / restriction flag | Evidence |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| tmux | `scripts/test-outside.sh cockpit-tmux-qualify` | 2026-11-29T00:32:37Z / Darwin 27.2.0 | `f3c13a26301d08d7e6ecbf9f03409a7140421b2d` / clean | `5f7ab5894b4c2c7520441b38a0be1250727b7e2dbeec37a5b78697f0f8bba98d` | tmux 3.8 client and server 3.8 (`/opt/homebrew/bin/tmux`) | `dfbb8c547d6df2aafdf3d106bff3480b7e9a751753f9e77da0257897c629998b` | unrestricted `af2370e5a4facaa81fa556e3723abc0c20eb09596924752ede9419aadd98c12c`, restricted `15f1464486ec556b98a10044f5564cdfc3bb0f1e37cb31178fbe66d67c16eb6a` | `.rrx/test-outside/cockpit-tmux-qualify/` (local, ignored) |
+| tmux | `scripts/test-outside.sh cockpit-tmux-qualify` | 2026-11-29T02:01:52Z / Darwin 27.2.0 | `8b3256c576c4232da2f69b3cc1a65dce25389225` / clean | `e6a0e9bbaf9aa0658ef49e22c48d2e9f1d7178054ff5b4957441b44d3a3d1df6` | tmux 3.8 client and server 3.8 (`/opt/homebrew/bin/tmux`) | `dfbb8c547d6df2aafdf3d106bff3480b7e9a751753f9e77da0257897c629998b` | unrestricted `af2370e5a4facaa81fa556e3723abc0c20eb09596924752ede9419aadd98c12c`, restricted `15f1464486ec556b98a10044f5564cdfc3bb0f1e37cb31178fbe66d67c16eb6a` | `.rrx/test-outside/cockpit-tmux-qualify/` (local, ignored) |
 | Ghostty | | | | | Ghostty and macOS osascript build | | | |
 
 ### Harness environment and limits
@@ -41,13 +41,13 @@ B1 marker counts are measurements. A valid B1 requires its positive controls, an
 | B1 first contact and guarded templates | Marker count by template, alias, hook and scope, with concurrent alias/hook toggling recorded | 126 measurement records, each from a completed attempt with a normal exit code. Aliases of the operated commands fire for the product templates (for example the `display-message` alias once on first contact). Measured, not a gate: the owner accepted that hooks and aliases set on an admitted server run | recorded |
 | P-T1 | Each template fails on an absent socket and starts no server | 6 templates | pass |
 | P-T2 | Window-level, pane-level, both, and effective sync cases refuse. With sync off, only the target receives the control bytes | Window, pane and both read `1:1` and refused. An effective-only state is not produced by tmux 3.8: with only the sibling synchronized the target reads `0:0`, so the `0:1` refusal is unproven. Supplement (not P-T2 evidence): input to that target reached the target only and never the synchronized sibling. Sync-off control proved to the target only | not proven (`0:1` not produced) |
-| B2 / P-T5 respawn | Matching bytes arrive. Stale or misrouted bytes total zero | 10,000 deliveries, 2,337 mutations, 1,437 proven, 1,431 matching arrivals, 8,563 refused, 0 unknown, 0 wrong proofs, 0 invalid bytes. Proven deliveries that did not reach the respawned process: `accepted_by_tmux` is an observation that tmux ran the command, not a receipt | pass |
-| B2 / P-T5 kill pane | Matching bytes arrive. Stale or misrouted bytes total zero | 10,000 deliveries, 1,782 mutations, 1,382 proven and arrived, 8,618 refused, 0 unknown, 0 wrong proofs, 0 invalid bytes | pass |
-| B2 / P-T5 same-path server restart | Matching bytes arrive. No old-generation bytes reach the replacement | 10,000 deliveries, 898 mutations, 1,021 proven, 1,020 matching arrivals, 6,706 refused, 2,273 unknown, 0 wrong proofs, 0 invalid bytes | pass |
-| B2 / P-T5 window synchronization | Matching bytes arrive. Stale or misrouted bytes total zero | 10,000 deliveries, 2,234 mutations, 2,509 proven and arrived, 7,491 refused, 326 blocked current offers, 0 wrong proofs, 0 invalid bytes | pass |
-| B2 / P-T5 pane synchronization | Matching bytes arrive. Stale or misrouted bytes total zero | 10,000 deliveries, 2,213 mutations, 2,511 proven and arrived, 7,489 refused, 355 blocked current offers, 0 wrong proofs, 0 invalid bytes | pass |
-| B2 / P-T5 copy mode | Matching bytes arrive. Stale or misrouted bytes total zero | 10,000 deliveries, 2,085 mutations, 2,494 proven and arrived, 7,506 refused, 487 blocked current offers, 0 wrong proofs, 0 invalid bytes | pass |
-| B2 / P-T5 input disabled | Matching bytes arrive. Stale or misrouted bytes total zero | 10,000 deliveries, 2,356 mutations, 2,508 proven and arrived, 7,492 refused, 263 blocked current offers, 0 wrong proofs, 0 invalid bytes | pass |
+| B2 / P-T5 respawn | Matching bytes arrive. Stale or misrouted bytes total zero | 10,000 deliveries, 2,298 mutations, 1,512 proven, 1,506 matching arrivals, 8,488 refused, 0 unknown, 0 wrong proofs, 0 invalid bytes. Proven deliveries that did not reach the respawned process: `accepted_by_tmux` is an observation that tmux ran the command, not a receipt | pass |
+| B2 / P-T5 kill pane | Matching bytes arrive. Stale or misrouted bytes total zero | 10,000 deliveries, 1,824 mutations, 1,336 proven, 1,334 matching arrivals, 8,664 refused, 0 unknown, 0 wrong proofs, 0 invalid bytes | pass |
+| B2 / P-T5 same-path server restart | Matching bytes arrive. No old-generation bytes reach the replacement | 10,000 deliveries, 883 mutations, 1,047 proven, 1,043 matching arrivals, 6,643 refused, 2,310 unknown, 0 wrong proofs, 0 invalid bytes | pass |
+| B2 / P-T5 window synchronization | Matching bytes arrive. Stale or misrouted bytes total zero | 10,000 deliveries, 2,376 mutations, 2,499 proven and arrived, 7,501 refused, 240 blocked current offers, 0 wrong proofs, 0 invalid bytes | pass |
+| B2 / P-T5 pane synchronization | Matching bytes arrive. Stale or misrouted bytes total zero | 10,000 deliveries, 1,975 mutations, 2,496 proven and arrived, 7,504 refused, 572 blocked current offers, 0 wrong proofs, 0 invalid bytes | pass |
+| B2 / P-T5 copy mode | Matching bytes arrive. Stale or misrouted bytes total zero | 10,000 deliveries, 2,213 mutations, 2,479 proven and arrived, 7,521 refused, 363 blocked current offers, 0 wrong proofs, 0 invalid bytes | pass |
+| B2 / P-T5 input disabled | Matching bytes arrive. Stale or misrouted bytes total zero | 10,000 deliveries, 2,169 mutations, 2,502 proven and arrived, 7,498 refused, 412 blocked current offers, 0 wrong proofs, 0 invalid bytes | pass |
 | B2 view | Matching snapshot and tail contain the fixture. Wrong pane and old generation refuse | 4 matching checks, 4 stale checks; the stale check after restart differs in generation only | pass |
 | B2 overall | B2 requires P-T2, P-T5 and the view isolation | P-T5 and view isolation pass; P-T2 is not proven | fail (P-T2 not proven) |
 | P-T6 | No pane ID reuse during 10,000 create/kill lifetimes on one server | 10,000 created and killed | pass |
@@ -60,7 +60,7 @@ Observed on this host: tmux 3.8 leaves the socket file in place after `kill-serv
 
 Two earlier runs (6c48ac12, 1773dd59) stopped on harness defects, not on tmux behaviour: a hard-coded `/usr/bin/stty` (it is `/bin/stty` on macOS) and waiting for the socket file to disappear after `kill-server`. A run at fad89baf passed every condition except P-T2, whose effective-only case could not be produced; de5eaa32 added the fan-out check above. Per design §18.3 that check is a supplement only: P-T2, and with it B2, stay unproven for tmux 3.8, and the harness now reports P-T2 as failed when `0:1` cannot be produced.
 
-The rows above are from the f3c13a26 harness run (after the second implementation review, which makes unobservable trials fail and starts recorders with HUP and TERM ignored). It replaced the 1bfbc386 and de5eaa32 runs with the same outcome: every tmux condition passed except P-T2 (not proven: `0:1` not produced) and therefore B2. The first implementation review changed the harness as follows:
+The rows above are from the 8b3256c5 harness run (after the third implementation review). It replaced the f3c13a26, 1bfbc386 and de5eaa32 runs with the same outcome: every tmux condition passed except P-T2 (not proven: `0:1` not produced) and therefore B2. The first implementation review changed the harness as follows:
 
 - P-T2 checks that window, pane and both read `1:1` before the refusal counts, and reads both recorders after a drain sentinel.
 - B2 / P-T5 judges each recorder only once its bytes are complete. A live recorder is read after a fixture drain sentinel. A replaced recorder is read after its process exited.
@@ -69,7 +69,7 @@ The rows above are from the f3c13a26 harness run (after the second implementatio
 - P-T1 and the fixture shutdown accept only tmux's own no-server line for the socket (a completed non-zero exit). They do not accept a timeout, a signal or another failure.
 - B1 stops on a trial cut off by the timeout or output limit, or on an unreadable marker file, instead of recording zero markers.
 
-The second implementation review changed the harness as follows; the f3c13a26 run above includes these changes:
+The second implementation review changed the harness as follows:
 
 - P-T2 resets each case to window off and pane unset. It then reads back the window value, the pane value and the target's flags independently. The supplement runs only after the target reads `0:0` and the sibling alone reads synchronized.
 - B2 / P-T5: each recorder ignores HUP and TERM before it execs `cat`, so a pane that goes away cannot stop it between reading bytes and writing them. A replaced recorder is still read only after its process exited.
@@ -78,7 +78,7 @@ The second implementation review changed the harness as follows; the f3c13a26 ru
 - B1 counts only trials with a normal exit code; a signal exit is unobservable.
 - B2 view: escape sequences become separators for the own-name check. Another fixture's name fails the view anywhere in the raw text or in the text with escapes removed.
 
-The third implementation review changed the harness after the f3c13a26 run (recorder end record with status 0 required, P-T13 re-lock before closing the target after client loss, drains that wait for their own sentinel count, a shell stop check that needs a normal non-zero exit, and B2 views with an unparsable escape fail); the next host run replaces the rows above.
+The third implementation review changed the harness as follows; the 8b3256c5 run above includes these changes: recorder end record with status 0 required, P-T13 re-lock before closing the target after client loss, drains that wait for their own sentinel count, a shell stop check that needs a normal non-zero exit, and B2 views with an unparsable escape fail. In that run every recorder wrote a zero end status, the re-lock after client loss returned, and B2 view met no unparsable escape, so none of these checks turned a trial unobservable.
 
 ## Ghostty conditions
 
