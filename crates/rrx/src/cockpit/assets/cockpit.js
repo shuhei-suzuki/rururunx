@@ -1,0 +1,1323 @@
+// rrx cockpit page.
+//
+// Every external string (titles, paths, names, reasons) is inserted as text
+// through `text`, which shows control characters as escapes. The page holds
+// the view token in memory only and keeps no browser storage.
+"use strict";
+
+(() => {
+  const BUILD = document.querySelector('meta[name="rrx-build"]').getAttribute("content");
+  const SUBPROTOCOL = "rrx-cockpit." + BUILD;
+  const OVERVIEW_INTERVAL_MS = 2000;
+  const OVERVIEW_HIDDEN_INTERVAL_MS = 10000;
+  const OVERVIEW_PAGES = 64;
+  const TARGET_TOKEN = /^[0-9a-f]{64}$/;
+  const TERM_FONT = 'Menlo, Monaco, "Courier New", monospace';
+  const encoder = new TextEncoder();
+
+  // The tab's authority. Nothing here is written to any storage.
+  const session = {
+    token: null,
+    label: "",
+    inputEligible: false,
+    pendingInputBytes: 0,
+    inputFrameBytes: 0,
+  };
+
+  const $ = (id) => document.getElementById(id);
+
+  // C0, DEL and C1 characters are shown as `\xNN`, so they neither act on
+  // the page nor hide the text around them. HTML is never parsed.
+  const CONTROL = /[\u0000-\u001f\u007f-\u009f]/g;
+
+  function visible(value) {
+    return String(value).replace(
+      CONTROL,
+      (c) => "\\x" + c.charCodeAt(0).toString(16).padStart(2, "0"),
+    );
+  }
+
+  function text(node, value) {
+    node.textContent = visible(value);
+    return node;
+  }
+
+  function el(tag, className, value) {
+    const node = document.createElement(tag);
+    if (className) {
+      node.className = className;
+    }
+    if (value !== undefined) {
+      text(node, value);
+    }
+    return node;
+  }
+
+  function setStatus(id, value) {
+    text($(id), value);
+  }
+
+  function reasonOf(value, status) {
+    if (value && typeof value.error === "string") {
+      return value.error;
+    }
+    return "http_" + status;
+  }
+
+  function duration(ms) {
+    if (typeof ms !== "number" || !Number.isFinite(ms) || ms < 0) {
+      return "unknown";
+    }
+    const seconds = Math.floor(ms / 1000);
+    if (seconds < 60) {
+      return seconds + "s";
+    }
+    const minutes = Math.floor(seconds / 60);
+    if (minutes < 60) {
+      return minutes + "m " + (seconds % 60) + "s";
+    }
+    const hours = Math.floor(minutes / 60);
+    if (hours < 48) {
+      return hours + "h " + (minutes % 60) + "m";
+    }
+    return Math.floor(hours / 24) + "d " + (hours % 24) + "h";
+  }
+
+  function clock(ms) {
+    if (typeof ms !== "number" || !Number.isFinite(ms)) {
+      return "unknown";
+    }
+    return new Date(ms).toLocaleString();
+  }
+
+  // ---- HTTP ----
+
+  async function api(path, body) {
+    const headers = { "Content-Type": "application/json", "X-Rrx-Build": BUILD };
+    if (session.token) {
+      headers.Authorization = "Bearer " + session.token;
+    }
+    let response;
+    try {
+      response = await fetch(path, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(body),
+        cache: "no-store",
+        credentials: "omit",
+        redirect: "error",
+        referrerPolicy: "no-referrer",
+      });
+    } catch (_) {
+      return { status: 0, value: { error: "cockpit_unreachable" } };
+    }
+    let value = null;
+    try {
+      value = await response.json();
+    } catch (_) {
+      value = null;
+    }
+    return { status: response.status, value };
+  }
+
+  // A refusal that ends the tab's session.
+  function sessionRefused(status, value) {
+    if (status === 401) {
+      clearSession("The session ended or was revoked (unauthorized). Run `rrx cockpit open` for a new launch code.");
+      return true;
+    }
+    if (status === 409 && reasonOf(value, status) === "reload_required") {
+      clearSession("This page belongs to another cockpit build (reload_required). Run `rrx cockpit open` again.");
+      return true;
+    }
+    return false;
+  }
+
+  // ---- Session ----
+
+  async function start() {
+    installPalette();
+    // The code is taken from the fragment and the fragment is removed before
+    // anything else runs. The code is never stored.
+    const code = location.hash.length > 1 ? location.hash.slice(1) : "";
+    if (location.hash) {
+      history.replaceState(null, "", location.pathname + location.search);
+    }
+    if (!code) {
+      setStatus("status", "No launch code. Run `rrx cockpit open` to open a session.");
+      return;
+    }
+    setStatus("status", "Exchanging the launch code.");
+    const { status, value } = await api("/api/session", { code });
+    if (status !== 200 || !value || typeof value.token !== "string") {
+      setStatus("status", "The launch code was refused (" + reasonOf(value, status) + "). Run `rrx cockpit open` again.");
+      return;
+    }
+    session.token = value.token;
+    session.label = typeof value.label === "string" ? value.label : "";
+    session.inputEligible = value.input_eligible === true;
+    session.pendingInputBytes = Number.isInteger(value.pending_input_bytes) ? value.pending_input_bytes : 0;
+    session.inputFrameBytes = Number.isInteger(value.input_frame_bytes) ? value.input_frame_bytes : 0;
+    renderSession();
+    setStatus("status", "Session open. Match the label with the one `rrx cockpit open` printed.");
+    pollOverview();
+  }
+
+  function renderSession() {
+    const open = session.token !== null;
+    text($("session-label"), open ? session.label : "none");
+    text($("session-input"), open ? (session.inputEligible ? "input eligible" : "view only") : "no session");
+    $("logout").disabled = !open;
+    $("ghostty-discover").disabled = !open;
+    updatePaneControls();
+  }
+
+  function clearSession(message) {
+    endPane("session ended");
+    session.token = null;
+    session.label = "";
+    session.inputEligible = false;
+    clearTimeout(overview.timer);
+    overview.timer = 0;
+    overview.focus = null;
+    $("overview").replaceChildren();
+    $("terminals").replaceChildren();
+    $("ghostty-list").replaceChildren();
+    $("banner").hidden = true;
+    setStatus("overview-freshness", "");
+    setStatus("ghostty-status", "");
+    renderSession();
+    setStatus("status", message);
+  }
+
+  async function logout() {
+    if (!session.token) {
+      return;
+    }
+    endPane("session ended");
+    const { status, value } = await api("/api/session/end", {});
+    const deliveries = value && Array.isArray(value.deliveries) ? value.deliveries : [];
+    clearSession(status === 200 ? "Session ended." : "Session end returned " + reasonOf(value, status) + ".");
+    showDeliveries(deliveries, "at logout");
+  }
+
+  // ---- Overview ----
+
+  const overview = { timer: 0, busy: false, focus: null };
+
+  function scheduleOverview() {
+    clearTimeout(overview.timer);
+    overview.timer = setTimeout(pollOverview, document.hidden ? OVERVIEW_HIDDEN_INTERVAL_MS : OVERVIEW_INTERVAL_MS);
+  }
+
+  async function pollOverview() {
+    if (!session.token || overview.busy) {
+      return;
+    }
+    overview.busy = true;
+    try {
+      const result = await readOverview();
+      if (!session.token) {
+        return;
+      }
+      if (result.ok) {
+        renderOverview(result.page);
+      } else if (!sessionRefused(result.status, result.value)) {
+        renderOverviewRefusal(reasonOf(result.value, result.status));
+      }
+    } finally {
+      overview.busy = false;
+      if (session.token) {
+        scheduleOverview();
+      }
+    }
+  }
+
+  // Read every page of one snapshot. A snapshot that changed between pages
+  // restarts at its first item, the Projects scope.
+  async function readOverview() {
+    let items = [];
+    let banner = null;
+    let cursor = null;
+    for (let page = 0; page < OVERVIEW_PAGES; page += 1) {
+      const { status, value } = await api("/api/overview", { cursor, focus_project: overview.focus });
+      if (status !== 200 || !value || !Array.isArray(value.items)) {
+        return { ok: false, status, value };
+      }
+      const first = value.items[0];
+      if (page > 0 && first && first.kind === "scope" && first.scope === "projects") {
+        items = [];
+      }
+      items = items.concat(value.items);
+      banner = typeof value.banner === "string" ? value.banner : null;
+      if (typeof value.next !== "string") {
+        return { ok: true, page: { banner, items, complete: true, received: Date.now() } };
+      }
+      cursor = value.next;
+    }
+    return { ok: true, page: { banner, items, complete: false, received: Date.now() } };
+  }
+
+  const BANNERS = {
+    rrxd_absent: "rrxd is not running (rrxd_absent). Start it with `rrx serve`; terminals are still listed.",
+    rrxd_unavailable: "rrxd is unavailable (rrxd_unavailable): discovery failed or timed out.",
+    rrxd_unreachable: "rrxd is unreachable (rrxd_unreachable): a request timed out or failed. Statuses are unknown until they are read again.",
+  };
+
+  function renderOverviewRefusal(reason) {
+    const banner = $("banner");
+    banner.hidden = false;
+    text(banner, "The overview is unavailable (" + reason + ").");
+  }
+
+  function shown(value) {
+    if (value && typeof value === "object") {
+      if (value.is === "value") {
+        return { ok: true, value: value.value, text: String(value.value) };
+      }
+      if (value.is === "withheld") {
+        return { ok: false, value: null, text: "withheld (" + value.reason + ")" };
+      }
+      if (value.is === "absent") {
+        return { ok: false, value: null, text: "absent" };
+      }
+    }
+    return { ok: false, value: null, text: "unknown" };
+  }
+
+  function phaseText(phase) {
+    const field = shown(phase);
+    if (!field.ok) {
+      return field.text;
+    }
+    const value = field.value;
+    if (value && value.stored && typeof value.stored.name === "string") {
+      return value.stored.name;
+    }
+    if (value && value.pipeline_step) {
+      return "pipeline " + value.pipeline_step.kind + " (" + value.pipeline_step.state + ")";
+    }
+    return "unknown";
+  }
+
+  function scopeKey(scope) {
+    if (scope === "projects") {
+      return "projects";
+    }
+    if (scope && typeof scope.goals === "string") {
+      return "goals:" + scope.goals;
+    }
+    if (scope && Array.isArray(scope.tasks)) {
+      return "tasks:" + scope.tasks[0] + ":" + scope.tasks[1];
+    }
+    return "other";
+  }
+
+  const STATUS_CLASS = {
+    active: "status-active",
+    waiting_for_human: "status-waiting_for_human",
+    stopped: "status-stopped",
+    failed: "status-failed",
+    unknown: "status-unknown",
+  };
+
+  // A status cell: the status, its reason and its age at the time shown.
+  function statusCell(status, received) {
+    const cell = el("td");
+    if (!status || typeof status !== "object") {
+      cell.append(el("span", "status-unknown", "unknown"));
+      return cell;
+    }
+    const name = typeof status.status === "string" ? status.status : "unknown";
+    cell.append(el("span", STATUS_CLASS[name] || "status-unknown", name));
+    cell.append(el("div", "source", "runtime · " + status.reason));
+    if (typeof status.age_ms === "number") {
+      cell.append(el("div", "source", "observed " + duration(status.age_ms + Date.now() - received) + " ago"));
+    }
+    return cell;
+  }
+
+  function scopeNote(item) {
+    if (!item || (!item.issue && !item.unknown)) {
+      return null;
+    }
+    const parts = [];
+    if (item.issue) {
+      parts.push(item.issue);
+    }
+    if (item.unknown) {
+      parts.push("unknown (" + item.unknown + ")");
+    }
+    if (item.invalid_rows) {
+      parts.push(item.invalid_rows + " invalid rows");
+    }
+    return parts.join(" · ");
+  }
+
+  function renderOverview(page) {
+    const banner = $("banner");
+    if (page.banner) {
+      banner.hidden = false;
+      text(banner, BANNERS[page.banner] || page.banner);
+    } else {
+      banner.hidden = true;
+    }
+    const scopes = new Map();
+    const projects = new Map();
+    const goals = new Map();
+    const tasks = [];
+    const terminals = [];
+    for (const item of page.items) {
+      if (!item || typeof item !== "object") {
+        continue;
+      }
+      if (item.kind === "scope") {
+        scopes.set(scopeKey(item.scope), item);
+      } else if (item.kind === "project") {
+        projects.set(item.id, item);
+      } else if (item.kind === "goal") {
+        goals.set(item.project + ":" + item.id, item);
+      } else if (item.kind === "task") {
+        tasks.push(item);
+      } else if (item.kind === "terminal") {
+        terminals.push(item);
+      }
+    }
+    const nodes = [];
+    const projectsNote = scopeNote(scopes.get("projects"));
+    if (projectsNote) {
+      nodes.push(el("p", "note", "Projects: " + projectsNote));
+    }
+    for (const project of projects.values()) {
+      nodes.push(renderProject(project, scopes, goals, tasks, page.received));
+    }
+    if (projects.size === 0) {
+      nodes.push(el("p", "muted", "No Projects have been read."));
+    }
+    $("overview").replaceChildren(...nodes);
+    const freshness = page.complete ? "" : " (partial: the snapshot has more pages)";
+    setStatus("overview-freshness", "Read " + new Date(page.received).toLocaleTimeString() + freshness);
+    renderTerminals(terminals);
+  }
+
+  function renderProject(project, scopes, goals, tasks, received) {
+    const box = el("section", "project");
+    const details = project.details || {};
+    const name = shown(details.name);
+    const head = el("div", "project-head");
+    head.append(el("h3", "", name.ok ? name.text : "Project " + project.id + " (" + name.text + ")"));
+    head.append(el("span", "source", "state " + (project.state || "unknown")));
+    const focus = el("button", "", overview.focus === project.id ? "Reading first" : "Read first");
+    focus.type = "button";
+    focus.addEventListener("click", (event) => {
+      if (!event.isTrusted) {
+        return;
+      }
+      overview.focus = overview.focus === project.id ? null : project.id;
+      clearTimeout(overview.timer);
+      pollOverview();
+    });
+    head.append(focus);
+    box.append(head);
+    box.append(el("p", "meta", "root " + shown(details.root).text + " · base " + shown(details.base_branch).text));
+    box.append(el("p", "meta", "observed " + duration(project.age_ms + Date.now() - received) + " ago"));
+    if (project.blocked_reason) {
+      box.append(el("p", "note", "blocked: " + project.blocked_reason));
+    }
+    if (project.withheld) {
+      box.append(el("p", "note", "withheld (" + project.withheld + ")"));
+    }
+    if (project.unknown) {
+      box.append(el("p", "note", "unknown (" + project.unknown + ")"));
+    }
+    const goalsNote = scopeNote(scopes.get("goals:" + project.id));
+    if (goalsNote) {
+      box.append(el("p", "note", "Goals: " + goalsNote));
+    }
+
+    const projectGoals = [...goals.values()].filter((goal) => goal.project === project.id);
+    if (projectGoals.length > 0) {
+      const table = el("table");
+      table.append(headerRow(["Goal", "Status", "Human waits"]));
+      for (const goal of projectGoals) {
+        const row = el("tr");
+        const title = shown(goal.title);
+        row.append(el("td", "", title.ok ? title.text : goal.id + " (" + title.text + ")"));
+        row.append(statusCell(goal.status, received));
+        row.append(el("td", "", typeof goal.human_waits === "number" ? String(goal.human_waits) : "unknown"));
+        table.append(row);
+        const tasksNote = scopeNote(scopes.get("tasks:" + project.id + ":" + goal.id));
+        if (tasksNote) {
+          const noteRow = el("tr");
+          const cell = el("td", "note", "Tasks: " + tasksNote);
+          cell.colSpan = 3;
+          noteRow.append(cell);
+          table.append(noteRow);
+        }
+      }
+      box.append(table);
+    }
+
+    // Tasks grouped by the worktree their location names.
+    const worktrees = new Map();
+    for (const task of tasks.filter((task) => task.project === project.id)) {
+      const location = task.details ? shown(task.details.worktree) : shown(null);
+      const key = location.ok ? location.text : "(worktree " + location.text + ")";
+      if (!worktrees.has(key)) {
+        worktrees.set(key, []);
+      }
+      worktrees.get(key).push(task);
+    }
+    for (const [path, members] of worktrees) {
+      box.append(renderWorktree(path, members, goals, received));
+    }
+    return box;
+  }
+
+  function headerRow(names) {
+    const row = el("tr");
+    for (const name of names) {
+      row.append(el("th", "", name));
+    }
+    return row;
+  }
+
+  function renderWorktree(path, members, goals, received) {
+    const box = el("div", "worktree");
+    box.append(el("h4", "", path));
+    if (members.length > 1) {
+      box.append(el("p", "note", "ambiguous: " + members.length + " Tasks name this worktree; all are listed"));
+    }
+    const table = el("table");
+    table.append(headerRow(["Goal / Task", "Phase", "Issue", "Branch", "Status", "Agent", "Model", "PR", "Last update"]));
+    for (const task of members) {
+      const details = task.details;
+      const goal = goals.get(task.project + ":" + task.goal);
+      const goalTitle = goal ? shown(goal.title) : shown(null);
+      const row = el("tr");
+      const name = el("td");
+      name.append(el("div", "", goalTitle.ok ? goalTitle.text : "Goal " + task.goal + " (" + goalTitle.text + ")"));
+      const title = details ? shown(details.title) : shown(null);
+      name.append(el("div", "source", title.ok ? title.text : "Task " + task.id + " (" + (task.withheld ? "withheld (" + task.withheld + ")" : title.text) + ")"));
+      row.append(name);
+      row.append(el("td", "", details ? phaseText(details.phase) : "unknown"));
+      row.append(el("td", "", details && typeof details.issue === "number" ? "#" + details.issue : "unknown"));
+      row.append(el("td", "", details ? shown(details.branch).text : "unknown"));
+      row.append(statusCell(task.status, received));
+      row.append(el("td", "", "unavailable"));
+      row.append(el("td", "", "unavailable"));
+      row.append(el("td", "", "unavailable"));
+      const updated = el("td");
+      if (details && typeof details.updated_at === "number") {
+        updated.append(el("div", "", clock(details.updated_at)));
+        updated.append(el("div", "source", duration(Date.now() - details.updated_at) + " ago"));
+      } else {
+        updated.append(el("div", "", "unknown"));
+      }
+      if (details) {
+        updated.append(el("div", "source", "source runtime (" + details.location_source + ")"));
+      }
+      row.append(updated);
+      table.append(row);
+    }
+    box.append(table);
+    return box;
+  }
+
+  // Terminal entries are listed when the overview carries them. A build with
+  // the terminal backend disabled lists none.
+  const TERMINAL_FIELDS = ["server", "session", "window", "title", "cwd", "project", "worktree", "branch", "agent", "state", "last_activity"];
+
+  function terminalFields(item) {
+    const fields = [];
+    for (const name of TERMINAL_FIELDS) {
+      const value = item[name];
+      if (typeof value === "string" || typeof value === "number") {
+        fields.push([name, String(value)]);
+      } else if (value && typeof value === "object" && value.is) {
+        fields.push([name, shown(value).text]);
+      }
+    }
+    return fields;
+  }
+
+  function renderTerminals(items) {
+    const nodes = [];
+    for (const item of items) {
+      if (typeof item.target_token !== "string" || !TARGET_TOKEN.test(item.target_token)) {
+        continue;
+      }
+      const box = el("div", "terminal");
+      const fields = terminalFields(item);
+      for (const [name, value] of fields) {
+        box.append(el("div", "meta", name + ": " + value));
+      }
+      const source = typeof item.source === "string" ? item.source : "unknown";
+      const inferred = item.inferred === true ? " · inferred" : "";
+      box.append(el("div", "source", "association " + source + inferred));
+      const open = el("button", "", "View");
+      open.type = "button";
+      const target = item.target_token;
+      open.addEventListener("click", (event) => {
+        if (event.isTrusted) {
+          openPane(target, fields);
+        }
+      });
+      box.append(open);
+      nodes.push(box);
+    }
+    if (nodes.length === 0) {
+      nodes.push(el("p", "muted", "No terminals are listed: the terminal backend is disabled in this build, or no admitted tmux server has panes."));
+    }
+    $("terminals").replaceChildren(...nodes);
+  }
+
+  // ---- xterm.js palette ----
+
+  const LEVELS = [0, 95, 135, 175, 215, 255];
+  const ANSI = [
+    [46, 52, 54], [204, 0, 0], [78, 154, 6], [196, 160, 0],
+    [52, 101, 164], [117, 80, 123], [6, 152, 154], [211, 215, 207],
+    [85, 87, 83], [239, 41, 41], [138, 226, 52], [252, 233, 79],
+    [114, 159, 207], [173, 127, 168], [52, 226, 226], [238, 238, 236],
+  ];
+
+  function paletteRgb(index) {
+    if (index < 16) {
+      return ANSI[index];
+    }
+    if (index < 232) {
+      const n = index - 16;
+      return [LEVELS[Math.floor(n / 36)], LEVELS[Math.floor(n / 6) % 6], LEVELS[n % 6]];
+    }
+    const v = 8 + 10 * (index - 232);
+    return [v, v, v];
+  }
+
+  // xterm.js writes its palette into a <style> element that the style-src
+  // policy does not apply. The same classes are built here from numbers only
+  // and adopted as a constructed stylesheet.
+  function installPalette() {
+    if (typeof CSSStyleSheet !== "function" || !("adoptedStyleSheets" in document)) {
+      return;
+    }
+    const sheet = new CSSStyleSheet();
+    for (let index = 0; index < 256; index += 1) {
+      const [r, g, b] = paletteRgb(index);
+      const rgb = r + ", " + g + ", " + b;
+      sheet.insertRule(".xterm .xterm-fg-" + index + " { color: rgb(" + rgb + "); }", sheet.cssRules.length);
+      sheet.insertRule(".xterm .xterm-fg-" + index + ".xterm-dim { color: rgba(" + rgb + ", 0.5); }", sheet.cssRules.length);
+      sheet.insertRule(".xterm .xterm-bg-" + index + " { background-color: rgb(" + rgb + "); }", sheet.cssRules.length);
+    }
+    document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
+  }
+
+  function level(v) {
+    if (v < 48) {
+      return 0;
+    }
+    if (v < 115) {
+      return 1;
+    }
+    return Math.min(5, Math.floor((v - 35) / 40));
+  }
+
+  function distance(a, b) {
+    return (a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 + (a[2] - b[2]) ** 2;
+  }
+
+  function nearest256(rgb) {
+    const cube = [level(rgb[0]), level(rgb[1]), level(rgb[2])];
+    const cubeIndex = 16 + 36 * cube[0] + 6 * cube[1] + cube[2];
+    const average = (rgb[0] + rgb[1] + rgb[2]) / 3;
+    const grayIndex = Math.min(23, Math.max(0, Math.round((average - 8) / 10)));
+    const gray = 8 + 10 * grayIndex;
+    if (distance(rgb, [gray, gray, gray]) < distance(rgb, cube.map((n) => LEVELS[n]))) {
+      return 232 + grayIndex;
+    }
+    return cubeIndex;
+  }
+
+  // xterm.js applies a direct (24-bit) colour as an inline style attribute,
+  // which the style-src policy refuses. Such colours become the nearest
+  // palette colour, which xterm.js applies with a class.
+  function paletteSgr(params) {
+    const parts = params.split(";");
+    const out = [];
+    for (let i = 0; i < parts.length; i += 1) {
+      const part = parts[i];
+      const extended = part === "38" || part === "48" || part === "58";
+      if (extended && parts[i + 1] === "2" && i + 4 < parts.length) {
+        const rgb = [parts[i + 2], parts[i + 3], parts[i + 4]].map((n) => Math.min(255, Number(n) || 0));
+        out.push(part, "5", String(nearest256(rgb)));
+        i += 4;
+      } else if (extended && parts[i + 1] === "5" && i + 2 < parts.length) {
+        out.push(part, "5", parts[i + 2]);
+        i += 2;
+      } else {
+        out.push(part);
+      }
+    }
+    return out.join(";");
+  }
+
+  // The server sends only printable text, `\n` and SGR. Anything else that
+  // reaches the page is removed again before xterm.js parses it.
+  const SCREEN = /(\x1b\[[0-9;]*m)|[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/g;
+
+  function screenText(cells) {
+    let value = cells.replace(SCREEN, (match, sgr) => (sgr ? "\x1b[" + paletteSgr(sgr.slice(2, -1)) + "m" : ""));
+    if (value.endsWith("\n")) {
+      value = value.slice(0, -1);
+    }
+    return value;
+  }
+
+  function clampInt(value, low, high) {
+    if (!Number.isInteger(value)) {
+      return low;
+    }
+    return Math.min(high, Math.max(low, value));
+  }
+
+  // ---- Pane view ----
+  //
+  // Each view has a generation. Ending a view (revoked, close, logout,
+  // pagehide, another view) bumps it, cancels the scheduled render, drops the
+  // queued frame and disposes the terminal with its unparsed writes. A frame
+  // is drawn only when its generation is still current at the render, so no
+  // frame received before the end, however many were queued, is drawn after
+  // it.
+
+  const pane = {
+    generation: 0,
+    socket: null,
+    terminal: null,
+    target: null,
+    fields: [],
+    connectionId: null,
+    queued: null,
+    render: 0,
+    lastFrameId: null,
+    shownFrameId: null,
+    grant: null,
+    grantRequested: false,
+    nextDelivery: 1,
+    inFlight: null,
+    pending: [],
+    pendingBytes: 0,
+    dropped: 0,
+    refused: 0,
+    note: "",
+  };
+
+  function updatePaneControls() {
+    const live = pane.socket !== null && pane.socket.readyState === WebSocket.OPEN && pane.connectionId !== null;
+    $("pane-grant").disabled = !(live && session.inputEligible && pane.shownFrameId !== null && !pane.inFlight && !pane.grantRequested);
+    $("pane-revoke").disabled = !live;
+    $("pane-close").disabled = pane.socket === null;
+    const input = $("pane-input");
+    input.disabled = !(live && pane.grant !== null);
+    if (input.disabled) {
+      input.value = "";
+    }
+    let note = "";
+    if (pane.grant !== null) {
+      note = "Input granted to this pane.";
+    } else if (pane.socket !== null) {
+      note = session.inputEligible ? "Input disabled: no grant." : "Input disabled: this session is view only.";
+    }
+    if (pane.pendingBytes > 0) {
+      note += " Waiting to send " + pane.pendingBytes + " bytes.";
+    }
+    if (pane.refused > 0) {
+      note += " Refused locally (queue full): " + pane.refused + " bytes.";
+    }
+    if (pane.dropped > 0) {
+      note += " Dropped unsent: " + pane.dropped + " bytes.";
+    }
+    setStatus("pane-input-status", note);
+  }
+
+  function openPane(target, fields) {
+    if (!session.token || !TARGET_TOKEN.test(target)) {
+      return;
+    }
+    if (typeof Terminal !== "function") {
+      setStatus("pane-status", "The terminal renderer did not load.");
+      return;
+    }
+    endPane("another view was opened");
+    pane.dropped = 0;
+    pane.refused = 0;
+    $("pane-deliveries").replaceChildren();
+    const generation = pane.generation;
+    pane.target = target;
+    pane.fields = fields;
+    text($("pane-target"), "Target " + target.slice(0, 12) + "… " + fields.map(([name, value]) => name + "=" + value).join(" "));
+    pane.terminal = newTerminal();
+    let socket;
+    try {
+      socket = new WebSocket("ws://" + location.host + "/ws/pane?target_token=" + target, SUBPROTOCOL);
+    } catch (_) {
+      endPane("the view could not be opened");
+      return;
+    }
+    pane.socket = socket;
+    setStatus("pane-status", "Connecting.");
+    socket.addEventListener("open", () => {
+      if (generation !== pane.generation) {
+        return;
+      }
+      if (!session.token) {
+        endPane("session ended");
+        return;
+      }
+      socket.send(JSON.stringify({ type: "auth", token: session.token }));
+      sendVisibility();
+    });
+    socket.addEventListener("message", (event) => {
+      if (generation === pane.generation && typeof event.data === "string") {
+        paneMessage(generation, event.data);
+      }
+    });
+    socket.addEventListener("close", (event) => {
+      if (generation === pane.generation) {
+        const refusal = pane.note ? ", " + pane.note : "";
+        endPane("closed" + (event.reason ? " (" + event.reason + ")" : "") + refusal);
+      }
+    });
+    updatePaneControls();
+  }
+
+  function newTerminal() {
+    const screen = $("pane-screen");
+    screen.replaceChildren();
+    const terminal = new Terminal({
+      cols: 80,
+      rows: 24,
+      disableStdin: true,
+      convertEol: true,
+      scrollback: 0,
+      cursorBlink: false,
+      cursorStyle: "block",
+      fontFamily: TERM_FONT,
+      fontSize: 13,
+      minimumContrastRatio: 1,
+      allowProposedApi: false,
+    });
+    terminal.open(screen);
+    return terminal;
+  }
+
+  function endPane(reason) {
+    const active = pane.socket !== null || pane.terminal !== null;
+    pane.generation += 1;
+    if (pane.render) {
+      cancelAnimationFrame(pane.render);
+      pane.render = 0;
+    }
+    pane.queued = null;
+    const socket = pane.socket;
+    pane.socket = null;
+    if (socket && (socket.readyState === WebSocket.CONNECTING || socket.readyState === WebSocket.OPEN)) {
+      socket.close(1000);
+    }
+    if (pane.terminal) {
+      pane.terminal.dispose();
+      pane.terminal = null;
+    }
+    $("pane-screen").replaceChildren();
+    dropPending();
+    pane.grant = null;
+    pane.grantRequested = false;
+    pane.inFlight = null;
+    pane.connectionId = null;
+    pane.lastFrameId = null;
+    pane.shownFrameId = null;
+    pane.nextDelivery = 1;
+    pane.target = null;
+    pane.fields = [];
+    pane.note = "";
+    if ($("grant-dialog").open) {
+      $("grant-dialog").close();
+    }
+    if (active) {
+      text($("pane-target"), "No pane is open.");
+      setStatus("pane-status", "View ended: " + reason + ". The view was cleared.");
+    }
+    updatePaneControls();
+  }
+
+  function paneMessage(generation, data) {
+    let message;
+    try {
+      message = JSON.parse(data);
+    } catch (_) {
+      return;
+    }
+    if (!message || typeof message !== "object") {
+      return;
+    }
+    switch (message.type) {
+      case "ready":
+        pane.connectionId = typeof message.connection_id === "string" ? message.connection_id : null;
+        setStatus("pane-status", "Connected. Waiting for a frame.");
+        break;
+      case "frame":
+        queueFrame(generation, message);
+        break;
+      case "grant":
+        setGrant(message.grant_id);
+        break;
+      case "refused":
+        refused(message);
+        break;
+      case "delivery":
+        delivered(message);
+        break;
+      case "revoked":
+        showDeliveries(Array.isArray(message.deliveries) ? message.deliveries : [], "at revocation");
+        endPane("revoked (" + message.reason + ")");
+        return;
+      default:
+        return;
+    }
+    updatePaneControls();
+  }
+
+  // Only the newest frame waits for the next animation frame.
+  function queueFrame(generation, frame) {
+    if (frame.target_token !== pane.target || !Number.isInteger(frame.frame_id)) {
+      return;
+    }
+    pane.lastFrameId = frame.frame_id;
+    pane.queued = { generation, frame };
+    if (!pane.render) {
+      pane.render = requestAnimationFrame(drawQueued);
+    }
+  }
+
+  function drawQueued() {
+    pane.render = 0;
+    const queued = pane.queued;
+    pane.queued = null;
+    // Checked immediately before drawing: a frame of an ended view is dropped.
+    if (!queued || queued.generation !== pane.generation || pane.terminal === null) {
+      return;
+    }
+    drawFrame(pane.terminal, queued.frame);
+    pane.shownFrameId = queued.frame.frame_id;
+    setStatus("pane-status", "Showing frame " + queued.frame.frame_id + (queued.frame.alternate_on ? " (alternate screen)" : "") + (queued.frame.mode_on ? " (pane in a mode)" : "") + ".");
+    updatePaneControls();
+  }
+
+  function drawFrame(terminal, frame) {
+    const cols = clampInt(frame.width, 2, 1000);
+    const rows = clampInt(frame.height, 1, 500);
+    if (terminal.cols !== cols || terminal.rows !== rows) {
+      terminal.resize(cols, rows);
+    }
+    const body = screenText(typeof frame.cells === "string" ? frame.cells : "");
+    let cursor = "\x1b[?25l";
+    if (Array.isArray(frame.cursor) && frame.cursor.length === 2) {
+      const column = clampInt(frame.cursor[0], 0, cols - 1);
+      const row = clampInt(frame.cursor[1], 0, rows - 1);
+      cursor = "\x1b[" + (row + 1) + ";" + (column + 1) + "H\x1b[?25h";
+    }
+    terminal.write("\x1b[0m\x1b[H\x1b[2J" + body + "\x1b[0m" + cursor);
+  }
+
+  function sendVisibility() {
+    if (pane.socket && pane.socket.readyState === WebSocket.OPEN) {
+      pane.socket.send(JSON.stringify({ type: "visibility", hidden: document.hidden }));
+    }
+  }
+
+  // ---- Grant and input ----
+
+  function setGrant(grantId) {
+    pane.grantRequested = false;
+    if (typeof grantId !== "string") {
+      return;
+    }
+    if (pane.grant !== grantId) {
+      dropPending();
+    }
+    pane.grant = grantId;
+    setStatus("pane-status", "Input granted for this view.");
+    $("pane-input").disabled = false;
+    $("pane-input").focus();
+  }
+
+  function dropPending() {
+    pane.dropped += pane.pendingBytes;
+    pane.pending = [];
+    pane.pendingBytes = 0;
+  }
+
+  // The grant ends, locally at once; pending bytes are dropped.
+  function grantEnded(reason) {
+    pane.grant = null;
+    dropPending();
+    setStatus("pane-status", "Input disabled: " + reason + ". View a fresh frame and allow input again.");
+  }
+
+  const GRANT_KEPT = new Set(["frame_stale", "busy", "replayed", "too_large", "input_bytes_unsupported", "invalid_input", "rate_limited"]);
+
+  function refused(message) {
+    const reason = typeof message.reason === "string" ? message.reason : "unknown";
+    if (Number.isInteger(message.delivery_id)) {
+      if (pane.inFlight && pane.inFlight.id === message.delivery_id) {
+        pane.inFlight = null;
+      }
+      addDelivery(message.delivery_id, "refused (" + reason + ")");
+      if (GRANT_KEPT.has(reason)) {
+        flush();
+      } else {
+        grantEnded("refused (" + reason + ")");
+      }
+      return;
+    }
+    if (pane.grantRequested) {
+      pane.grantRequested = false;
+      setStatus("pane-status", "Input was not allowed (" + reason + ").");
+      return;
+    }
+    pane.note = "refused (" + reason + ")";
+    setStatus("pane-status", "Refused (" + reason + ").");
+  }
+
+  function delivered(message) {
+    if (message.connection_id !== pane.connectionId) {
+      return;
+    }
+    if (pane.inFlight && pane.inFlight.id === message.delivery_id) {
+      pane.inFlight = null;
+    }
+    addDelivery(message.delivery_id, outcomeText(message));
+    if (message.outcome === "accepted_by_tmux") {
+      flush();
+    } else {
+      grantEnded(outcomeText(message));
+    }
+  }
+
+  function outcomeText(result) {
+    if (result.outcome === "accepted_by_tmux") {
+      return "arrived";
+    }
+    if (result.outcome === "unknown") {
+      return "unknown: may still arrive";
+    }
+    return "refused (" + result.reason + ")";
+  }
+
+  function addDelivery(id, outcome) {
+    $("pane-deliveries").append(el("li", "", "delivery " + id + ": " + outcome));
+  }
+
+  function showDeliveries(results, when) {
+    const list = $("pane-deliveries");
+    if (results.length === 0) {
+      list.append(el("li", "muted", "No delivery was in flight " + when + "."));
+      return;
+    }
+    for (const result of results) {
+      list.append(el("li", "", "delivery " + result.delivery_id + " on connection " + result.connection_id + " " + when + ": " + outcomeText(result)));
+    }
+  }
+
+  function inputOpen() {
+    return pane.grant !== null && pane.socket !== null && pane.socket.readyState === WebSocket.OPEN;
+  }
+
+  // Bytes go out one delivery at a time. While one is in flight, typed bytes
+  // wait in memory, tagged with their grant, up to the session's limit.
+  function sendBytes(bytes) {
+    if (!inputOpen() || bytes.length === 0) {
+      return;
+    }
+    if (pane.pendingBytes + bytes.length > session.pendingInputBytes) {
+      pane.refused += bytes.length;
+      updatePaneControls();
+      return;
+    }
+    pane.pending.push({ grant: pane.grant, bytes });
+    pane.pendingBytes += bytes.length;
+    flush();
+  }
+
+  function flush() {
+    if (!inputOpen() || pane.inFlight || pane.pending.length === 0 || pane.shownFrameId === null) {
+      updatePaneControls();
+      return;
+    }
+    const limit = Math.max(1, session.inputFrameBytes);
+    const out = [];
+    while (pane.pending.length > 0 && out.length < limit) {
+      const entry = pane.pending[0];
+      if (entry.grant !== pane.grant) {
+        pane.pending.shift();
+        pane.pendingBytes -= entry.bytes.length;
+        pane.dropped += entry.bytes.length;
+        continue;
+      }
+      const take = Math.min(limit - out.length, entry.bytes.length);
+      for (let i = 0; i < take; i += 1) {
+        out.push(entry.bytes[i]);
+      }
+      pane.pendingBytes -= take;
+      if (take === entry.bytes.length) {
+        pane.pending.shift();
+      } else {
+        entry.bytes = entry.bytes.subarray(take);
+      }
+    }
+    if (out.length === 0) {
+      updatePaneControls();
+      return;
+    }
+    const id = pane.nextDelivery;
+    pane.nextDelivery += 1;
+    pane.inFlight = { id, count: out.length };
+    pane.socket.send(JSON.stringify({
+      type: "input",
+      grant_id: pane.grant,
+      delivery_id: id,
+      seen_frame_id: pane.shownFrameId,
+      bytes: out,
+    }));
+    updatePaneControls();
+  }
+
+  const KEYS = {
+    Enter: [13],
+    Backspace: [127],
+    Tab: [9],
+    Escape: [27],
+    ArrowUp: [27, 91, 65],
+    ArrowDown: [27, 91, 66],
+    ArrowRight: [27, 91, 67],
+    ArrowLeft: [27, 91, 68],
+    Home: [27, 91, 72],
+    End: [27, 91, 70],
+    Insert: [27, 91, 50, 126],
+    Delete: [27, 91, 51, 126],
+    PageUp: [27, 91, 53, 126],
+    PageDown: [27, 91, 54, 126],
+  };
+
+  const CONTROL_KEYS = { "@": 0, " ": 0, "[": 27, "\\": 28, "]": 29, "^": 30, "_": 31 };
+
+  function keyBytes(event) {
+    if (event.ctrlKey && !event.altKey) {
+      const key = event.key.length === 1 ? event.key.toLowerCase() : "";
+      if (key >= "a" && key <= "z") {
+        return Uint8Array.of(key.charCodeAt(0) - 96);
+      }
+      if (Object.hasOwn(CONTROL_KEYS, event.key)) {
+        return Uint8Array.of(CONTROL_KEYS[event.key]);
+      }
+      return null;
+    }
+    if (event.key === "Tab" && event.shiftKey) {
+      return Uint8Array.of(27, 91, 90);
+    }
+    if (Object.hasOwn(KEYS, event.key)) {
+      return Uint8Array.from(KEYS[event.key]);
+    }
+    if ([...event.key].length === 1) {
+      return encoder.encode(event.key);
+    }
+    return null;
+  }
+
+  function bindInput() {
+    const input = $("pane-input");
+    input.addEventListener("keydown", (event) => {
+      if (!event.isTrusted || event.isComposing || event.keyCode === 229 || event.metaKey) {
+        return;
+      }
+      const bytes = keyBytes(event);
+      if (!bytes) {
+        return;
+      }
+      event.preventDefault();
+      sendBytes(bytes);
+    });
+    input.addEventListener("paste", (event) => {
+      event.preventDefault();
+      if (!event.isTrusted || !inputOpen() || !event.clipboardData) {
+        return;
+      }
+      const pasted = event.clipboardData.getData("text/plain");
+      if (!pasted) {
+        return;
+      }
+      if (/[\r\n]/.test(pasted) && !window.confirm("The pasted text has a line break, which the pane may run as a command. Send it?")) {
+        return;
+      }
+      sendBytes(encoder.encode(pasted.replace(/\r\n|\r|\n/g, "\r")));
+    });
+    input.addEventListener("compositionend", (event) => {
+      if (event.isTrusted && inputOpen() && event.data) {
+        sendBytes(encoder.encode(event.data));
+      }
+      input.value = "";
+    });
+    input.addEventListener("input", (event) => {
+      if (!event.isComposing) {
+        input.value = "";
+      }
+    });
+    input.addEventListener("drop", (event) => event.preventDefault());
+  }
+
+  function bindPaneControls() {
+    let dialogGeneration = -1;
+    $("pane-grant").addEventListener("click", (event) => {
+      if (!event.isTrusted || $("pane-grant").disabled) {
+        return;
+      }
+      dialogGeneration = pane.generation;
+      const identity = $("grant-identity");
+      identity.replaceChildren();
+      identity.append(el("dt", "", "target"), el("dd", "", pane.target));
+      for (const [name, value] of pane.fields) {
+        identity.append(el("dt", "", name), el("dd", "", value));
+      }
+      identity.append(el("dt", "", "frame"), el("dd", "", String(pane.shownFrameId)));
+      $("grant-dialog").showModal();
+    });
+    $("grant-confirm").addEventListener("click", (event) => {
+      $("grant-dialog").close();
+      if (!event.isTrusted || dialogGeneration !== pane.generation || !pane.socket || pane.socket.readyState !== WebSocket.OPEN) {
+        return;
+      }
+      pane.grantRequested = true;
+      pane.socket.send(JSON.stringify({ type: "grant_request", target_token: pane.target }));
+      updatePaneControls();
+    });
+    $("grant-cancel").addEventListener("click", () => $("grant-dialog").close());
+    $("pane-revoke").addEventListener("click", (event) => {
+      if (!event.isTrusted || !pane.socket || pane.socket.readyState !== WebSocket.OPEN) {
+        return;
+      }
+      // Input stops here, before the server reports completion.
+      grantEnded("revoked locally");
+      pane.socket.send(JSON.stringify({ type: "revoke" }));
+      setStatus("pane-status", "Revoking: waiting for the deliveries in flight.");
+      updatePaneControls();
+    });
+    $("pane-close").addEventListener("click", (event) => {
+      if (event.isTrusted) {
+        endPane("closed by the operator");
+      }
+    });
+  }
+
+  // ---- Ghostty ----
+
+  const GHOSTTY_STATES = {
+    terminal_disabled: "Ghostty operations are disabled in this build (terminal_disabled).",
+    rate_limited: "Wait a second between Ghostty requests (rate_limited).",
+  };
+
+  function ghosttyRefusal(status, value) {
+    if (sessionRefused(status, value)) {
+      return;
+    }
+    const reason = reasonOf(value, status);
+    setStatus("ghostty-status", GHOSTTY_STATES[reason] || "Ghostty request refused (" + reason + ").");
+  }
+
+  async function discoverGhostty() {
+    const button = $("ghostty-discover");
+    button.disabled = true;
+    try {
+      const { status, value } = await api("/api/ghostty/discover", {});
+      if (status !== 200 || !value || !Array.isArray(value.terminals)) {
+        ghosttyRefusal(status, value);
+        return;
+      }
+      const nodes = [];
+      for (const terminal of value.terminals) {
+        if (!terminal || typeof terminal.target_token !== "string" || !TARGET_TOKEN.test(terminal.target_token)) {
+          continue;
+        }
+        const item = el("li");
+        item.append(el("div", "", typeof terminal.title === "string" ? terminal.title : "(no title)"));
+        if (typeof terminal.working_directory === "string") {
+          item.append(el("div", "meta", terminal.working_directory));
+        }
+        item.append(el("div", "source", "inferred"));
+        const focus = el("button", "", "Focus");
+        focus.type = "button";
+        const target = terminal.target_token;
+        focus.addEventListener("click", (event) => {
+          if (event.isTrusted) {
+            focusGhostty(target);
+          }
+        });
+        item.append(focus);
+        nodes.push(item);
+      }
+      $("ghostty-list").replaceChildren(...nodes);
+      setStatus("ghostty-status", nodes.length + " Ghostty terminals.");
+    } finally {
+      button.disabled = session.token === null;
+    }
+  }
+
+  async function focusGhostty(target) {
+    const { status, value } = await api("/api/ghostty/focus", { target_token: target });
+    if (status === 200 && value && value.state === "focused") {
+      setStatus("ghostty-status", "Focused.");
+      return;
+    }
+    ghosttyRefusal(status, value);
+  }
+
+  // ---- Page lifecycle ----
+
+  function bindPage() {
+    $("logout").addEventListener("click", (event) => {
+      if (event.isTrusted) {
+        logout();
+      }
+    });
+    $("ghostty-discover").addEventListener("click", (event) => {
+      if (event.isTrusted && session.token) {
+        discoverGhostty();
+      }
+    });
+    document.addEventListener("visibilitychange", () => {
+      sendVisibility();
+      if (session.token && !overview.busy) {
+        scheduleOverview();
+      }
+    });
+    // Leaving the page ends the session and forgets the token.
+    window.addEventListener("pagehide", () => {
+      const token = session.token;
+      clearSession("The page was hidden; the session ended.");
+      if (token) {
+        fetch("/api/session/end", {
+          method: "POST",
+          keepalive: true,
+          headers: { "Content-Type": "application/json", "X-Rrx-Build": BUILD, Authorization: "Bearer " + token },
+          body: "{}",
+          cache: "no-store",
+          credentials: "omit",
+          referrerPolicy: "no-referrer",
+        }).catch(() => {});
+      }
+    });
+    bindInput();
+    bindPaneControls();
+  }
+
+  bindPage();
+  start();
+})();

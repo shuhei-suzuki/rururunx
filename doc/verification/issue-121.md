@@ -27,6 +27,140 @@ The carried conditions are R5-H2, R5-M9 and R5-M10 in
 | Ghostty interval | `t_ghostty_discover_and_focus_share_a_per_session_interval` checks that a second call in either order returns `rate_limited` before the backend is reached, that another session can call independently, and that the interval reopens. |
 | `cockpit-serve` | `t_host_origin_and_bind_net_over_tcp` checks the production listener, Host, Origin and subprotocol. `t_auth_query_ignored_over_tcp` checks the source of WS credentials. `t_limits_tcp_preauth_headers_body_and_fragmented_websocket` checks the limits on live connections, including a chunked body that passes the body limit with actual bytes. `t_limits_tcp_responses_without_a_token_close_the_connection` checks that 200, 421, 404, 405, 403 and 401 responses close their connection, also on an authenticated connection. `t_limits_tcp_other_sites_cannot_hold_the_preauth_budget` fills the unauthenticated budget with 16 other-site connections and two page loads while a user view waits for its first message: a new view and the waiting view both reach `ready`. `t_limits_tcp_preauth_deadline_counts_from_accept` checks the close at the deadline for a silent connection, a partial head and a WebSocket upgraded one second before it, and a request completed before it. `t_nocred_tcp_parser_errors_have_the_policy_or_no_response` sends requests the HTTP parser refuses. `t_frame_revoke_tcp_discards_the_incomplete_websocket_message` stops a TCP frame write after the locked re-check, before the first write and during a partial write, and checks that the invalidation ends it before the send timeout. `t_retain_local_socket_round_trip_leaves_no_session_data_on_disk` exercises the private CLI socket and checks disk retention. |
 
+## Step B: browser page
+
+### Assets
+
+`GET /` and the closed list below need no token. Each passes the Host check
+first, carries the common response policy and closes its connection, like
+every reply to a request without a valid view token. Any other path under
+`/assets/` is `404`, and another method on a listed path is `405`.
+
+| Path | Type | Source |
+| --- | --- | --- |
+| `/` | `text/html; charset=utf-8` | `assets/index.html`, with the build identifier in `<meta name="rrx-build">` |
+| `/assets/cockpit.js` | `text/javascript; charset=utf-8` | app |
+| `/assets/cockpit.css` | `text/css; charset=utf-8` | app |
+| `/assets/vendor/xterm-5.5.0/xterm.js` | `text/javascript; charset=utf-8` | vendored |
+| `/assets/vendor/xterm-5.5.0/xterm.css` | `text/css; charset=utf-8` | vendored |
+| `/assets/vendor/xterm-5.5.0/LICENSE` | `text/plain; charset=utf-8` | vendored (MIT notice) |
+
+### Vendored xterm.js
+
+Files of the npm package `@xterm/xterm` 5.5.0 (tarball SHA-1
+`275fb8f6e14afa6e8a0c05d4ebc94523ff775396`), unchanged, no addons:
+
+| File | From | SHA-256 |
+| --- | --- | --- |
+| `assets/vendor/xterm-5.5.0/xterm.js` | `package/lib/xterm.js` | `1f991ac3b4b283ebf96e60ae23a00a52765dd3a2e46fa6fdda9f1aab032f7495` |
+| `assets/vendor/xterm-5.5.0/xterm.css` | `package/css/xterm.css` | `ba8e6985669488981ccf40c0cefe3aba80722cb6c92de7ad628b0bd717faf2b6` |
+| `assets/vendor/xterm-5.5.0/LICENSE` | `package/LICENSE` | `b569f629d00f2626a8100df2a1798210535621e42164dfd426a6fe5aac7b0ccd` |
+
+The two first digests are checked by
+`t_render_vendored_xterm_matches_the_recorded_digests`; the LICENSE digest was
+computed with `shasum -a 256` when this record was written.
+
+### xterm.js under the unchanged CSP
+
+The CSP (`style-src 'self'`, `script-src 'self'`) is unchanged. The xterm.js
+5.5.0 DOM renderer needs three things the policy does not allow, and the page
+supplies each without inline style:
+
+- It writes its theme and cell-size rules into two `<style>` elements, which
+  the policy does not apply. `cockpit.css` carries the same rules for the fixed
+  options of `cockpit.js` (font family, font size, default colours, cursor,
+  selection, row spans). Chrome reports the refused `<style>` elements in the
+  console when a terminal opens and when it resizes; these reports are
+  expected.
+- Its 256 palette classes (`xterm-fg-N`, `xterm-bg-N`, dim variants) are in
+  that refused theme element. `cockpit.js` builds them from numbers only into a
+  constructed stylesheet (`CSSStyleSheet.insertRule`,
+  `document.adoptedStyleSheets`). CSSOM rules are not inline style; whether
+  Chrome applies them under this CSP is to be confirmed in headed Chrome.
+- It applies a direct (24-bit) SGR colour with `setAttribute("style")`, which
+  the policy refuses. `cockpit.js` rewrites `38;2`, `48;2` and `58;2` SGR
+  parameters to the nearest palette colour (`38;5;N` …) before writing a
+  frame, so xterm.js uses a class. The vendored file has no other
+  `setAttribute("style")`, no `eval` and no `new Function`; the minimum
+  contrast option, which would also set inline style, stays at 1.
+
+### Page behaviour
+
+- The launch code is read from the fragment, the fragment is removed with
+  `history.replaceState` before the exchange, and the code is not kept. The
+  view token is held in memory only (no `localStorage`, `sessionStorage`,
+  IndexedDB or cookies; the design's `sessionStorage` is not used). It is
+  forgotten on `pagehide` (which also sends `/api/session/end` with
+  `keepalive`), on logout, and on any `401` or `reload_required`.
+- The overview polls `POST /api/overview` every 2 s (10 s while hidden), reads
+  all pages of one snapshot, and starts again when a later page begins with the
+  Projects scope (the snapshot changed). It groups Tasks by Project and by the
+  worktree their location names; several Tasks naming one worktree are listed
+  together with an `ambiguous` note. Agent, model and PR show `unavailable`.
+  Status, reason and observation age come from the page; banners
+  `rrxd_absent`, `rrxd_unavailable` and `rrxd_unreachable` and per-scope
+  issues are shown as text. "Read first" sets `focus_project`.
+- Terminal entries are listed when the overview carries `kind: "terminal"`
+  items with a 64-hex `target_token`; the current backend lists none, and the
+  page says so. The display fields read from such an item are a provisional
+  contract to be fixed with the tmux adapter.
+- A pane view opens `/ws/pane?target_token=…` with the subprotocol
+  `rrx-cockpit.<build>` and sends `{type:"auth", token}` first. Frames are drawn
+  with xterm.js (`disableStdin`, no scrollback, no link handling). The page
+  removes again anything other than printable text, `\n` and SGR before
+  drawing. `cursor` is read as `[column, row]`, zero-based.
+- Input: the grant button is enabled only for an input-eligible session with a
+  drawn frame and no delivery in flight. It opens a dialog that shows the
+  target; only a trusted click on its confirm button sends `grant_request`.
+  The input box is enabled only with a grant. Trusted `keydown`, `paste` (a
+  line break needs a confirmation) and `compositionend` events become bytes;
+  one delivery is in flight at a time, with `seen_frame_id` of the drawn frame;
+  bytes typed meanwhile wait in memory, tagged with their grant, up to
+  `pending_input_bytes`, and further bytes are refused with a visible count.
+  A grant change, a refusal that ends the grant, an `unknown` outcome,
+  `revoked` and the close drop waiting bytes and show the count. Outcomes are
+  listed as "arrived", "unknown: may still arrive" or "refused (…)".
+- R5-M9: each view has a generation. `revoked`, the close, logout, `pagehide`
+  and opening another view bump it, cancel the scheduled render, drop the one
+  queued frame and dispose the xterm.js instance with its unparsed writes, and
+  clear the screen. A frame is drawn only if its generation is still current
+  immediately before drawing, so no frame received before the end is drawn
+  after it, however many were queued. Messages of an ended connection are
+  ignored.
+- Ghostty: Discover and Focus show the typed result as text, including
+  `terminal_disabled` and HTTP 429 `rate_limited`.
+- Every external string is inserted with `textContent` through `visible`,
+  which shows C0, DEL and C1 characters as `\xNN`; HTML is shown as text.
+
+### Step B tests
+
+| Condition | Test and property |
+| --- | --- |
+| Assets | `t_assets_closed_list_with_fixed_types_after_the_host_check`: every served asset is in an approved list with its approved type, has the response policy and the build identifier, closes the connection and returns the embedded bytes; POST is `405`; a wrong Host is `421` with the fixed body; the required assets are served; prefixes, case variants, dot segments, maps and other files under `/assets/` are `404`. |
+| T-RENDER | `t_render_index_names_the_build_and_loads_only_listed_assets`: the page names the build, has no inline script, style or event attribute, and every `src`/`href` is a served asset. `t_render_app_assets_have_no_markup_or_code_sinks`: the app assets use no HTML sink, `eval`, `Function`, `setAttribute`, browser storage, `document.write`, string timers, `@import` or `url(`; every `textContent` assignment goes through `visible`, which escapes C0, DEL and C1. `t_render_vendored_xterm_matches_the_recorded_digests`: the vendored and served xterm.js and xterm.css match the recorded SHA-256. |
+| T-PRIVATE-BROWSER | `t_private_browser_http_credentials_only_in_their_carrying_messages`: with a running sweep against an absent rrxd, the session response carries the token and not the code; overview pages (also with the token as cursor), refusals, Ghostty replies, a second exchange, logout and the post-logout `401` carry neither; overview keys are `banner`, `items`, `next`. `t_private_browser_websocket_messages_carry_no_credentials`: through the production WebSocket handler, `ready`, frames, `grant`, `refused`, `delivery`, `revoked` and the delivery ring carry neither credential, and each message's fields stay within an approved list per type. |
+
+### Step B mutations (named, not yet run)
+
+| Mutation | Test expected to fail |
+| --- | --- |
+| Serve any path under `/assets/` by prefix | `t_assets_closed_list_with_fixed_types_after_the_host_check` |
+| Serve an asset as `text/plain` or without a type | `t_assets_closed_list_with_fixed_types_after_the_host_check` |
+| Route `/assets/` before the Host check | `t_assets_closed_list_with_fixed_types_after_the_host_check` |
+| Keep the connection of an asset reply (`(reply, true)`) | `t_assets_closed_list_with_fixed_types_after_the_host_check` |
+| Serve `index.html` without replacing the build placeholder | `t_render_index_names_the_build_and_loads_only_listed_assets` |
+| Add an inline `<script>` or an `onclick` attribute to `index.html` | `t_render_index_names_the_build_and_loads_only_listed_assets` |
+| Render a title with an HTML sink in `cockpit.js` | `t_render_app_assets_have_no_markup_or_code_sinks` |
+| Assign `textContent` without `visible` | `t_render_app_assets_have_no_markup_or_code_sinks` |
+| Keep the token in `sessionStorage` | `t_render_app_assets_have_no_markup_or_code_sinks` |
+| Change one byte of the vendored xterm.js | `t_render_vendored_xterm_matches_the_recorded_digests` |
+| Echo the overview cursor into the page | `t_private_browser_http_credentials_only_in_their_carrying_messages` |
+| Return the launch code in the session response | `t_private_browser_http_credentials_only_in_their_carrying_messages` |
+| Add the token to `ready`, or a field to frames | `t_private_browser_websocket_messages_carry_no_credentials` |
+
+The page's runtime behaviour (R5-M9, input, the CSP points above) has no
+in-process test; it is checked in headed Chrome.
+
 ## Mutations
 
 | Mutation | Test expected to fail |
@@ -163,4 +297,6 @@ monotonic session deadlines.
 | `cargo test --locked --workspace --no-fail-fast` | | | not run yet (part of `scripts/local-ci.sh`) |
 | `/bin/bash scripts/test-outside.sh cockpit-serve` | `1c5ca16d` | 10 | pass |
 | `scripts/local-ci.sh` | | | |
+| Step B tests (`cargo test --locked -p rrx --lib cockpit::server::tests::browser`) | | | not run yet |
+| Step B page in headed Chrome (overview, empty terminals, Ghostty states, CSP console) | | | not run yet |
 | P-C1 and P-C2, headed Chrome | | | |

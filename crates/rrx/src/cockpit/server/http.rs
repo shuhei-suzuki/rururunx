@@ -7,11 +7,47 @@ use hyper::{
     header::{self, HeaderMap, HeaderValue},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use tokio::time;
 use uuid::Uuid;
 
-const INDEX: &[u8] = include_bytes!("../assets/index.html");
+const INDEX_TEMPLATE: &str = include_str!("../assets/index.html");
+const INDEX_BUILD_PLACEHOLDER: &str = "__RRX_COCKPIT_BUILD_ID__";
+/// The page names the build that served it, so its API requests and its
+/// WebSocket subprotocol carry that build's identifier.
+static INDEX: LazyLock<Bytes> =
+    LazyLock::new(|| Bytes::from(INDEX_TEMPLATE.replace(INDEX_BUILD_PLACEHOLDER, BUILD_ID)));
+const JAVASCRIPT: &str = "text/javascript; charset=utf-8";
+const STYLESHEET: &str = "text/css; charset=utf-8";
+/// The closed list of static assets: path, type and embedded bytes. Any other
+/// path under `/assets/` is not found.
+pub(super) const ASSETS: [(&str, &str, &[u8]); 5] = [
+    (
+        "/assets/cockpit.js",
+        JAVASCRIPT,
+        include_bytes!("../assets/cockpit.js"),
+    ),
+    (
+        "/assets/cockpit.css",
+        STYLESHEET,
+        include_bytes!("../assets/cockpit.css"),
+    ),
+    (
+        "/assets/vendor/xterm-5.5.0/xterm.js",
+        JAVASCRIPT,
+        include_bytes!("../assets/vendor/xterm-5.5.0/xterm.js"),
+    ),
+    (
+        "/assets/vendor/xterm-5.5.0/xterm.css",
+        STYLESHEET,
+        include_bytes!("../assets/vendor/xterm-5.5.0/xterm.css"),
+    ),
+    (
+        "/assets/vendor/xterm-5.5.0/LICENSE",
+        "text/plain; charset=utf-8",
+        include_bytes!("../assets/vendor/xterm-5.5.0/LICENSE"),
+    ),
+];
 pub(super) const HOST_REFUSED: &[u8] = b"Misdirected request\n";
 const JSON: &str = "application/json";
 const X_BUILD: &str = "x-rrx-build";
@@ -68,6 +104,18 @@ fn method(allowed: &'static str) -> Reply {
         .headers_mut()
         .insert(header::ALLOW, HeaderValue::from_static(allowed));
     reply
+}
+
+/// A static asset of the closed list. Assets need no token; the reply closes
+/// its connection like every reply to a request without one.
+fn asset(verb: &Method, path: &str) -> Reply {
+    let Some(&(_, content_type, bytes)) = ASSETS.iter().find(|(name, _, _)| *name == path) else {
+        return error(StatusCode::NOT_FOUND, "not_found");
+    };
+    if *verb != Method::GET {
+        return method("GET");
+    }
+    response(StatusCode::OK, content_type, Bytes::from_static(bytes))
 }
 
 fn closing(mut reply: Reply) -> Reply {
@@ -174,11 +222,12 @@ where
             let reply = response(
                 StatusCode::OK,
                 "text/html; charset=utf-8",
-                Bytes::from_static(INDEX),
+                Bytes::clone(&INDEX),
             );
             return (reply, false);
         }
         "/" => return (method("GET"), false),
+        path if path.starts_with("/assets/") => return (asset(request.method(), path), false),
         "/api/session" => Api::Session,
         "/api/session/end" => Api::End,
         "/api/overview" => Api::Overview,

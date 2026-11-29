@@ -202,6 +202,45 @@ Ghostty Discover and Focus share a one-second interval per session. Requests
 inside that interval receive HTTP 429 (`rate_limited`) before calling the
 backend. A call that returns a backend refusal still consumes the interval.
 
+### Cockpit page
+
+`GET /` returns the page with the build identifier in a `meta` element. The
+page loads only the closed asset list below; any other path under `/assets/`
+is not found and another method is not allowed. Assets need no token, pass the
+Host check first and close their connection.
+
+| Path | Content |
+| --- | --- |
+| `/assets/cockpit.js`, `/assets/cockpit.css` | The app |
+| `/assets/vendor/xterm-5.5.0/xterm.js`, `xterm.css`, `LICENSE` | xterm.js 5.5.0 (`@xterm/xterm`), unchanged, no addons |
+
+The page has no inline script, inline style or event attribute. The app
+inserts every external string as text and shows control characters as
+escapes. The CSP stays `style-src 'self'`: the page carries the xterm.js DOM
+renderer rules in `cockpit.css`, builds the palette classes as a constructed
+stylesheet, and rewrites direct SGR colours to palette colours, because
+xterm.js would otherwise use `<style>` elements and inline style attributes.
+
+The page reads the launch code from the URL fragment, removes the fragment
+before exchanging the code, and keeps the view token in memory only. It
+forgets the token on `pagehide`, logout, `401` and `reload_required`, and ends
+the session on `pagehide`. It polls the overview, reads every page of one
+snapshot, and shows Projects, Goals and Tasks grouped by worktree with
+status, reason, observation age, rrxd banners and scope issues. Agent, model
+and PR are `unavailable`. Terminal entries appear when the overview lists
+them; the disabled terminal backend lists none.
+
+A pane view is one WebSocket with the build subprotocol and the token as its
+first message. Frames are drawn with xterm.js. Each view has a generation:
+`revoked`, the close, logout, `pagehide` and opening another view end it,
+drop the queued frame, dispose the terminal and clear the screen, and a frame
+is drawn only if its generation is current immediately before drawing. Input
+needs an input-eligible session, a drawn frame and a grant confirmed in a
+dialog that shows the target. One delivery is in flight at a time; bytes typed
+meanwhile wait in memory, tagged with their grant, up to the session's limit,
+and are dropped with a visible count when the grant changes or ends. Ghostty
+Discover and Focus show their typed result.
+
 ### Project Manager
 
 Owns registered repository/workspace identity and project-scoped configuration.

@@ -45,6 +45,8 @@ use tokio_tungstenite::{
     },
 };
 
+mod browser;
+
 const HOST: &str = "127.0.0.1:34567";
 const ORIGIN: &str = "http://127.0.0.1:34567";
 const MARKER: &str = "synthetic terminal output 659649";
