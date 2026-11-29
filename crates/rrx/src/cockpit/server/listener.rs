@@ -433,10 +433,16 @@ impl ConnectionBudget {
     }
 
     /// Leave the pre-authentication budget for a valid view token. False
-    /// when the connection was evicted or passed its deadline first.
+    /// when the connection was evicted, or when its deadline has passed,
+    /// whether or not the deadline timer has run yet.
     pub(super) fn authenticated(&self) -> bool {
         if self.authenticated.load(Ordering::SeqCst) {
             return true;
+        }
+        // Past the deadline the entry stays in the pool, so the deadline
+        // timer still takes it and ends the connection.
+        if Instant::now() >= self.deadline {
+            return false;
         }
         let taken = self.pool.take(self.id);
         self.authenticated.store(taken, Ordering::SeqCst);

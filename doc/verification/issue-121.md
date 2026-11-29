@@ -12,12 +12,13 @@ The carried conditions are R5-H2, R5-M9 and R5-M10 in
 | T-ORIGIN | `t_origin_checks_http_and_upgrade` checks POST, JSON, Origin, Fetch Metadata and the HTTP and WebSocket build identifiers. |
 | T-NOCRED | `t_nocred_and_security_headers_on_success_and_refusal` checks the response policy, against expected values written independently of the implementation, and absence of CORS and cookies across route outcomes. |
 | T-AUTH | `t_auth_one_atomic_exchange_and_process_local_token` races 32 exchanges and checks process-local tokens. `t_auth_launch_idle_and_absolute_expiration` checks monotonic expiry. `t_auth_websocket_first_message_deadline` checks the first-message deadline with an in-memory transport. `t_auth_session_body_is_an_exact_json_object` refuses an array or an extra field and leaves the launch code unused. |
-| T-SEP | `t_sep_view_only_cannot_grant_and_http_has_no_write_route` checks view-only and grantless sessions and the closed routes. `t_sep_websocket_messages_are_exact_json_objects` refuses WebSocket messages as arrays or with unknown fields and leaves the view unchanged. |
+| T-SEP | `t_sep_view_only_cannot_grant_and_http_has_no_write_route` checks view-only and grantless sessions and the closed routes. `t_sep_websocket_messages_are_exact_json_objects` refuses WebSocket messages as arrays or with unknown fields and leaves the view unchanged. `t_sep_websocket_authentication_is_an_exact_json_object` closes a connection whose first message is an array or has an extra field, without `ready`, and lets the exact object with the same token reach `ready`. |
 | Overview | `t_overview_uses_published_snapshot_while_rrxd_is_waiting` checks that a pending discovery does not block or supply the browser response. `t_overview_answers_published_rows_while_a_request_is_held` holds the continuation request: overview returns only published rows, the sweep sends one request, and after the request timeout the page reports `rrxd_unreachable` with unknown statuses. |
 | T-NOAUTO | `t_noauto_admission_capture_and_reconnect_never_grant` checks that observation, admission and reconnect confer no input grant. |
-| T-COMMIT | `t_commit_record_precedes_spawn_and_revocation_waits` holds the record between commit and spawn. `t_commit_handed_then_lost_and_timeout_are_final_unknown` checks two targets: one client hands over its bytes and loses its pipe, the other never hands them over and times out; it checks the bytes each start received. `t_commit_freshness_busy_and_sequence` checks frame and grant expiry, busy state and monotonic delivery IDs. `t_commit_revocation_cannot_enter_between_final_check_and_spawn` holds a start inside its spawn and checks that revocation waits. `t_commit_disconnect_is_marked_before_the_start_gate` ends the WebSocket while another start holds the gate: an unstarted delivery starts no client, a started one resolves `unknown`, and nothing is resent. |
+| T-COMMIT | `t_commit_record_precedes_spawn_and_revocation_waits` holds the record between commit and spawn. `t_commit_handed_then_lost_and_timeout_are_final_unknown` checks two targets: one client hands over its bytes and loses its pipe, the other never hands them over and times out; it checks the bytes each start received. `t_commit_freshness_busy_and_sequence` checks frame and grant expiry, busy state and monotonic delivery IDs. `t_commit_revocation_cannot_enter_between_final_check_and_spawn` holds a start inside its spawn, polls the revocation future in the test until it waits, and checks that it has not invalidated, so it waits at the start gate; the revocation then waits for the outcome. `t_commit_disconnect_is_recorded_before_the_transport_drops` ends the WebSocket and checks, in a hook that runs when the handler drops the transport, that the disconnect is already recorded: a delivery held before its final check by the gate starts no client, and a started one whose terminal accepts the bytes in that hook resolves `unknown`; nothing is resent. `t_commit_disconnect_after_the_final_check_is_started_and_unknown` records the disconnect inside the spawn, after the final check: the client starts once, stops, and the delivery resolves `unknown`, also after a late acceptance. |
 | T-GRANT-RACE | `t_grant_race_replacement_and_late_outcome_are_connection_scoped` covers replacement, disconnect, equal IDs and duplicate completion. `t_grant_race_late_outcome_keeps_a_newer_grant` checks the grant ID comparison of a first outcome. `t_grant_race_ten_thousand_interleavings` checks attribution and no late spawn across 10,000 interleavings. |
-| T-FRAME-REVOKE | `t_frame_revoke_aborts_the_marked_write_and_rejects_old_capture` checks the locked frame boundary and waits on the write mark. |
+| T-FRAME-REVOKE | `t_frame_revoke_aborts_the_marked_write_and_rejects_old_capture` checks the locked frame boundary and waits on the write mark. `t_frame_revoke_identity_change_waits_for_the_marked_write` holds a marked frame write in the production handler, lets the fake terminal report another pane identity, and checks that the capture comparison ends the view, that a revocation stays pending while the mark is held, and that the frame is never written. |
+| Pre-auth deadline | `t_limits_preauth_deadline_bounds_http_authentication` and `t_limits_preauth_deadline_bounds_websocket_authentication` use paused time: a valid token 1 ms before the deadline authenticates, and at the deadline it fails both when the request (or first message) is processed before the deadline timer and when the timer runs first. `t_limits_preauth_close_does_not_wait_past_the_deadline` stalls the close of a refused and of an oversized first message, received one second before the deadline, and checks that the handler ends at the deadline. |
 | T-RETAIN | `t_retain_ring_and_http_errors_do_not_carry_terminal_data_or_secrets` delivers through the fake terminal and checks that the ring entry has only the retained fields, and that records and error bodies carry no synthetic marker or credential. |
 | T-BIND-NET | `t_bind_net_exact_loopback_address_and_rrxd_unix_endpoint` checks the address allowlist and the rrxd listener source. |
 | R5-M10 | `limits_digest_covers_the_websocket_message_limit` checks that the digest input has `COCKPIT_WS_MESSAGE_BYTES` and that changing only that value changes the digest. |
@@ -34,9 +35,16 @@ The carried conditions are R5-H2, R5-M9 and R5-M10 in
 | Remove the deadline counted from the accept | `t_limits_tcp_preauth_deadline_counts_from_accept` |
 | Refuse a new connection when the budget is full, or evict regardless of the Origin shown | `t_limits_tcp_other_sites_cannot_hold_the_preauth_budget` |
 | Pass the parser's own responses through the writer | `t_nocred_tcp_parser_errors_have_the_policy_or_no_response` |
-| Mark the disconnect only in `close_view` | `t_commit_disconnect_is_marked_before_the_start_gate` |
+| Mark the disconnect only in `close_view` | `t_commit_disconnect_is_recorded_before_the_transport_drops` |
+| Record the disconnect after the transport drops (after the `select!` of `ws::run`) | `t_commit_disconnect_is_recorded_before_the_transport_drops` |
+| Let a disconnect after the final check cancel the spawn, or report the outcome of a client started before it | `t_commit_disconnect_after_the_final_check_is_started_and_unknown` |
 | Remove the invalidation branch of the frame write | `t_frame_revoke_tcp_discards_the_incomplete_websocket_message` |
-| Release the start gate before the spawn | `t_commit_revocation_cannot_enter_between_final_check_and_spawn` |
+| Release the start gate before the spawn, or let revocation invalidate without the gate | `t_commit_revocation_cannot_enter_between_final_check_and_spawn` |
+| Leave the budget in `ConnectionBudget::authenticated` without comparing the time with the deadline | `t_limits_preauth_deadline_bounds_http_authentication`, `t_limits_preauth_deadline_bounds_websocket_authentication` |
+| Send the refusal or size close of an unauthenticated WebSocket with only the send timeout | `t_limits_preauth_close_does_not_wait_past_the_deadline` |
+| Decode the first WebSocket message without the object check, or ignore its unknown fields | `t_sep_websocket_authentication_is_an_exact_json_object` |
+| Compare a capture without its pane identity | `t_frame_revoke_identity_change_waits_for_the_marked_write` |
+| Complete an invalidation without waiting for the write mark | `t_frame_revoke_identity_change_waits_for_the_marked_write`, `t_frame_revoke_aborts_the_marked_write_and_rejects_old_capture` |
 | Skip the grant ID comparison of a first outcome | `t_grant_race_late_outcome_keeps_a_newer_grant` |
 | Drop `COCKPIT_WS_MESSAGE_BYTES` from the digest input | `limits_digest_covers_the_websocket_message_limit` |
 | Decode JSON bodies or WebSocket messages without the object check, or make `revoke` a unit variant | `t_auth_session_body_is_an_exact_json_object`, `t_sep_websocket_messages_are_exact_json_objects` |
@@ -70,6 +78,34 @@ byte for byte, worktree clean afterwards): every unmutated test passed, and all
 Not run: the WebSocket half of the object check, the unit `revoke` variant and
 keeping delivered bytes in a ring entry (each needs a structural change rather
 than a one-line mutation).
+
+The table above is the observation at `2f6a1263`. A later revision replaced
+`t_commit_disconnect_is_marked_before_the_start_gate` with
+`t_commit_disconnect_is_recorded_before_the_transport_drops`. The mutations
+added to the first table for the delivery commit point, the pre-auth deadline,
+the first WebSocket message and the capture identity have not been run yet.
+
+## Delivery commit point
+
+A delivery is committed to start at its final check, which holds the start
+gate and is followed by the spawn under the same gate. A disconnect is not a
+cancellation and does not take the gate. When the disconnect is recorded
+before the final check, the start refuses and no client starts. When it is
+recorded after the final check, the delivery counts as started: its client
+stops, the delivery resolves `unknown`, and it is not resent. The handler
+records the disconnect as soon as its reading or writing side ends, before it
+drops the transport, so an outcome that arrives once the peer can see the end
+resolves `unknown` rather than `accepted_by_tmux`. Revocation, which takes the
+input authority away, keeps its order through the gate.
+
+## Pre-auth deadline
+
+`ConnectionBudget::authenticated` succeeds only while the current time is
+before the deadline counted from the accept. Past it the entry stays in the
+budget, so the deadline timer still ends the connection, and the result does
+not depend on whether the request or the timer is processed first. The close
+frame of a refused or oversized first WebSocket message is attempted, but its
+send ends at that deadline or an eviction.
 
 ## `cockpit-serve` selection
 

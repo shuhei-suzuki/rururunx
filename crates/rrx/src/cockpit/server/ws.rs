@@ -206,6 +206,28 @@ async fn send(
         .map_err(|_| ())
 }
 
+/// Send before authentication. A write that the transport takes at once still
+/// goes out, but the send never waits past the deadline counted from the
+/// accept, or past an eviction.
+async fn send_preauth(
+    sink: &mut (impl Sink<Message, Error = Error> + Unpin),
+    message: Message,
+    budget: &ConnectionBudget,
+) {
+    tokio::select! {
+        biased;
+        _ = send(sink, message) => {}
+        () = budget.ended() => {}
+    }
+}
+
+/// Run one side of the transport and record the disconnect as soon as it
+/// ends, while the handler still holds the transport.
+async fn until_ended(side: impl future::Future<Output = ()>, state: &State, view: View) {
+    side.await;
+    state.disconnect(view);
+}
+
 pub(super) async fn run<S: AsyncRead + AsyncWrite + Unpin>(
     mut ws: WebSocketStream<S>,
     state: &Arc<State>,
@@ -224,13 +246,16 @@ pub(super) async fn run<S: AsyncRead + AsyncWrite + Unpin>(
                 AuthMessage::Auth { token } => state.authenticate(&token).ok(),
             }),
         Ok(Some(Err(Error::Capacity(_)))) => {
-            let _ = send(&mut ws, close(CloseCode::Size, "message_too_large")).await;
+            let oversize = close(CloseCode::Size, "message_too_large");
+            send_preauth(&mut ws, oversize, budget).await;
             return;
         }
         _ => None,
     };
+    // Fails at or past the deadline even when the message won the race
+    // against the deadline timer.
     let Some(session) = session.filter(|_| budget.authenticated()) else {
-        let _ = send(&mut ws, close(CloseCode::Policy, "auth_required")).await;
+        send_preauth(&mut ws, close(CloseCode::Policy, "auth_required"), budget).await;
         return;
     };
     let opened = target.ok_or(Refusal::TargetStale).and_then(|token| {
@@ -256,20 +281,23 @@ pub(super) async fn run<S: AsyncRead + AsyncWrite + Unpin>(
     };
     // All three futures share the lifetime of the transport. A canceled write
     // exits this scope without trying to flush a partial WebSocket message.
+    // The side that ends records the disconnect before the transport drops,
+    // without the start gate: a start that has not passed its final check
+    // refuses, and a started client stops and resolves `unknown`, also when
+    // its outcome arrives as the peer sees the end.
     {
         let (mut sink, mut stream) = ws.split();
         let (reply, receive) = mpsc::channel(COCKPIT_INPUT_FRAMES_PER_SECOND);
         let (visibility, hidden) = watch::channel(false);
+        let writer = write_loop(&mut sink, state, view, events, receive);
+        let reader = read_loop(&mut stream, state, view, reply, visibility);
         tokio::select! {
             biased;
-            _ = write_loop(&mut sink, state, view, events, receive) => {}
-            _ = read_loop(&mut stream, state, view, reply, visibility) => {}
-            _ = capture_loop(state, view, hidden) => {}
+            () = until_ended(writer, state, view) => {}
+            () = until_ended(reader, state, view) => {}
+            () = capture_loop(state, view, hidden) => {}
         }
     }
-    // The transport has ended. Stop new client starts and mark started ones
-    // unknown now, before the close waits for the start gate.
-    state.disconnect(view);
     state.close_view(view).await;
 }
 

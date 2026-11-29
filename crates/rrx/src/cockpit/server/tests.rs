@@ -15,7 +15,7 @@ use std::{
     pin::Pin,
     sync::{
         Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     task::{Context, Poll},
     time::Duration,
@@ -395,6 +395,8 @@ struct Fake {
     stops: Arc<AtomicUsize>,
     /// Runs inside the synchronous start, after the final check.
     before_spawn: Mutex<Option<SpawnHook>>,
+    /// Captures report another pane identity, as after the pane was replaced.
+    replaced: AtomicBool,
 }
 
 impl Fake {
@@ -410,7 +412,10 @@ impl TerminalBackend for Fake {
             .ok_or(Refusal::TargetStale)
     }
 
-    fn capture(&self, pane: Pane) -> BackendFuture<'_, Result<Capture, Refusal>> {
+    fn capture(&self, mut pane: Pane) -> BackendFuture<'_, Result<Capture, Refusal>> {
+        if self.replaced.load(Ordering::SeqCst) {
+            pane.identity = Uuid::new_v4();
+        }
         Box::pin(async move { Ok(capture(pane)) })
     }
 
@@ -494,6 +499,7 @@ fn fixture() -> (Arc<State>, Arc<Fake>, mpsc::UnboundedReceiver<Spawned>) {
         submitted: Arc::default(),
         stops: Arc::new(AtomicUsize::new(0)),
         before_spawn: Mutex::default(),
+        replaced: AtomicBool::new(false),
     });
     let state = State::new(fake.clone());
     state.admit_fixture(fake.pane);
@@ -1055,22 +1061,25 @@ async fn t_commit_revocation_cannot_enter_between_final_check_and_spawn() {
     let delivery = tokio::spawn(async move { worker.deliver(view, pending, given).await });
     // The start passed its final check and is inside the spawn.
     at_spawn.await.unwrap();
-    let revoker = state.clone();
-    let revoke = tokio::spawn(async move { revoker.revoke(Some(&label)).await.unwrap() });
-    time::sleep(Duration::from_millis(100)).await;
+    // Run the revocation here up to its first wait. Its only wait before the
+    // locked invalidation is the start gate, which the start holds.
+    let revoke = state.revoke(Some(&label));
+    tokio::pin!(revoke);
+    assert!(futures_util::poll!(&mut revoke).is_pending());
     assert!(
         events.invalidated.borrow().is_none(),
         "revocation entered before the spawn"
     );
-    assert!(!revoke.is_finished());
     resume.send(()).unwrap();
     let child = spawned.recv().await.unwrap();
-    // The boundary follows the spawn, so revocation waits for its outcome.
-    drop(events.invalidated.wait_for(Option::is_some).await.unwrap());
-    assert!(!revoke.is_finished());
-    child.finish(Outcome::AcceptedByTmux);
-    delivery.await.unwrap();
-    let results = revoke.await.unwrap();
+    let observe = async {
+        // The boundary follows the spawn, so revocation waits for its outcome.
+        drop(events.invalidated.wait_for(Option::is_some).await.unwrap());
+        child.finish(Outcome::AcceptedByTmux);
+        delivery.await.unwrap();
+    };
+    let (results, ()) = tokio::join!(revoke, observe);
+    let results = results.unwrap();
     assert_eq!(results.len(), 1);
     assert_eq!(results[0].outcome, Outcome::AcceptedByTmux);
     assert_eq!(fake.count.load(Ordering::SeqCst), 1);
@@ -1991,14 +2000,8 @@ async fn reply_of<S: AsyncRead + AsyncWrite + Unpin>(
 
 type Memory = WebSocketStream<DuplexStream>;
 
-/// Run the production WebSocket handler on an in-memory transport. Returns
-/// the client after `ready` and the first frame, the handler task, the view
-/// ID and that frame.
-async fn memory_view(
-    state: &Arc<State>,
-    target: TargetToken,
-    token: &str,
-) -> (Memory, JoinHandle<()>, Uuid, Value) {
+/// Start the production WebSocket handler on an in-memory transport.
+async fn memory_handler(state: &Arc<State>, target: TargetToken) -> (Memory, JoinHandle<()>) {
     let (client, server) = tokio::io::duplex(1 << 20);
     let worker = tokio::spawn({
         let state = state.clone();
@@ -2008,7 +2011,19 @@ async fn memory_view(
             ws::run(server, &state, &budget(), Some(target)).await;
         }
     });
-    let mut client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+    let client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+    (client, worker)
+}
+
+/// Run the production WebSocket handler on an in-memory transport. Returns
+/// the client after `ready` and the first frame, the handler task, the view
+/// ID and that frame.
+async fn memory_view(
+    state: &Arc<State>,
+    target: TargetToken,
+    token: &str,
+) -> (Memory, JoinHandle<()>, Uuid, Value) {
+    let (mut client, worker) = memory_handler(state, target).await;
     send_ws_json(&mut client, json!({ "type": "auth", "token": token })).await;
     let ready = ws_json(&mut client).await;
     assert_eq!(ready["type"], "ready");
@@ -2030,19 +2045,88 @@ async fn send_input<S: AsyncRead + AsyncWrite + Unpin>(
     send_ws_json(ws, input).await;
 }
 
-// T-COMMIT / R5-H2 mutation: mark a disconnect only when the close obtains the
-// start gate. A start queued at the gate then spawns for a client that is
-// gone, or a started client resolves accepted after its transport ended.
+/// An in-memory server transport that runs a check when the handler drops
+/// it, which is when the peer can first observe the end.
+struct ObservedDrop {
+    inner: DuplexStream,
+    on_drop: Arc<Mutex<Option<SpawnHook>>>,
+}
+
+impl AsyncRead for ObservedDrop {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for ObservedDrop {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+impl Drop for ObservedDrop {
+    fn drop(&mut self) {
+        let hook = self.on_drop.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+}
+
+// T-COMMIT / R5-H2 mutations: record the disconnect after the transport drops
+// (after the `select!` of `ws::run`), or only when the close obtains the start
+// gate. A started client whose outcome arrives as the peer sees the end then
+// resolves `accepted_by_tmux`, or a start whose final check follows the end
+// spawns a client for a peer that is gone.
 #[tokio::test]
-async fn t_commit_disconnect_is_marked_before_the_start_gate() {
+async fn t_commit_disconnect_is_recorded_before_the_transport_drops() {
     for started in [false, true] {
         let (state, fake, mut spawned) = fixture();
         let token = new_token(&state, true);
-        let (mut client, worker, id, frame) = memory_view(&state, fake.target, &token).await;
+        let on_drop: Arc<Mutex<Option<SpawnHook>>> = Arc::default();
+        let (client, server) = tokio::io::duplex(1 << 20);
+        let transport = ObservedDrop {
+            inner: server,
+            on_drop: on_drop.clone(),
+        };
+        let worker = tokio::spawn({
+            let state = state.clone();
+            let target = fake.target;
+            async move {
+                let server =
+                    WebSocketStream::from_raw_socket(transport, Role::Server, Some(ws::config()))
+                        .await;
+                ws::run(server, &state, &budget(), Some(target)).await;
+            }
+        });
+        let mut client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+        send_ws_json(&mut client, json!({ "type": "auth", "token": token })).await;
+        let ready = ws_json(&mut client).await;
+        assert_eq!(ready["type"], "ready");
+        let id = serde_json::from_value(ready["connection_id"].clone()).unwrap();
+        let frame = ws_json(&mut client).await;
+        assert_eq!(frame["type"], "frame");
         let request = json!({ "type": "grant_request", "target_token": fake.target });
         send_ws_json(&mut client, request).await;
         let grant = reply_of(&mut client, "grant").await;
-        // Unstarted: the start queues behind another holder of the gate.
+        // Unstarted: the gate is held, so the final check of the start
+        // follows the end of the transport.
         let gate = if started {
             None
         } else {
@@ -2055,35 +2139,63 @@ async fn t_commit_disconnect_is_marked_before_the_start_gate() {
             while !state.in_flight_fixture(id) {
                 tokio::task::yield_now().await;
             }
-            yield_turns(16).await;
             None
         };
-        let gate = match gate {
-            Some(gate) => gate,
-            None => state.start_gate_fixture().await,
-        };
-        // The transport ends while another start holds the gate.
-        drop(client);
-        for _ in 0..1_000 {
-            if state.disconnected_fixture(id) {
-                break;
+        let (observed, at_drop) = oneshot::channel();
+        let observer = state.clone();
+        *on_drop.lock().unwrap() = Some(Box::new(move || {
+            let marked = observer.disconnected_fixture(id);
+            if let Some(child) = child {
+                // The terminal accepts the bytes as the peer sees the end.
+                child.finish(Outcome::AcceptedByTmux);
             }
-            tokio::task::yield_now().await;
-        }
-        let marked = state.disconnected_fixture(id);
-        assert!(marked, "the disconnect waited for the gate");
-        if let Some(child) = child {
-            // The terminal accepts the bytes only after the transport ended.
-            child.finish(Outcome::AcceptedByTmux);
-        }
+            let _ = observed.send(marked);
+        }));
+        drop(client);
+        assert!(
+            at_drop.await.unwrap(),
+            "the transport dropped before the disconnect was recorded"
+        );
         drop(gate);
         worker.await.unwrap();
         let ring: Vec<Value> = serde_json::from_str(&state.ring_fixture()).unwrap();
         assert_eq!(ring.len(), 1);
         assert_eq!(ring[0]["outcome"], "unknown");
+        // One start at most, and nothing is resent.
         assert_eq!(fake.count.load(Ordering::SeqCst), usize::from(started));
+        assert_eq!(fake.received().len(), usize::from(started));
         assert_eq!(fake.stops.load(Ordering::SeqCst), usize::from(started));
     }
+}
+
+// T-COMMIT mutations: let a disconnect after the final check cancel the
+// spawn, report the outcome of a client started before the disconnect, or
+// start it again. The final check under the start gate is the commit point.
+#[tokio::test]
+async fn t_commit_disconnect_after_the_final_check_is_started_and_unknown() {
+    let (state, fake, mut spawned) = fixture();
+    let (view, _events, _) = view(&state, fake.pane, true);
+    let frame = show(&state, view);
+    let grant = state.grant(view, view.target_token).unwrap();
+    let given = input(grant, 1, frame);
+    let record = state.commit(view, &given).unwrap();
+    // The transport ends inside the spawn, after the final check.
+    let observer = state.clone();
+    *fake.before_spawn.lock().unwrap() = Some(Box::new(move || observer.disconnect(view)));
+    state.deliver(view, record.clone(), given).await;
+    assert_eq!(record.result().await.outcome, Outcome::Unknown);
+    let child = spawned.try_recv().expect("the delivery started");
+    assert!(spawned.try_recv().is_err());
+    // A late acceptance by the terminal does not change the outcome.
+    child.finish(Outcome::AcceptedByTmux);
+    state.finish_delivery(&record, Outcome::AcceptedByTmux);
+    assert_eq!(record.result().await.outcome, Outcome::Unknown);
+    assert_eq!(fake.count.load(Ordering::SeqCst), 1);
+    assert_eq!(fake.received(), vec![MARKER.as_bytes().to_vec()]);
+    assert_eq!(fake.stops.load(Ordering::SeqCst), 1);
+    let ring: Vec<Value> = serde_json::from_str(&state.ring_fixture()).unwrap();
+    assert_eq!(ring.len(), 1);
+    assert_eq!(ring[0]["outcome"], "unknown");
 }
 
 // T-SEP mutation: accept a WebSocket message as an array or with an unknown
@@ -2110,4 +2222,200 @@ async fn t_sep_websocket_messages_are_exact_json_objects() {
     reply_of(&mut client, "revoked").await;
     drop(client);
     worker.await.unwrap();
+}
+
+// T-SEP mutations: decode the first WebSocket message without the object
+// check (serde accepts the auth variant as an array), or ignore its unknown
+// fields, so a malformed authentication reaches `ready`.
+#[tokio::test]
+async fn t_sep_websocket_authentication_is_an_exact_json_object() {
+    let (state, fake, _spawned) = fixture();
+    let token = new_token(&state, true);
+    for refused in [
+        json!(["auth", token]),
+        json!({ "type": "auth", "token": token, "label": "extra" }),
+    ] {
+        let (mut client, worker) = memory_handler(&state, fake.target).await;
+        send_ws_json(&mut client, refused).await;
+        assert_close(next_ws(&mut client).await, CloseCode::Policy);
+        drop(client);
+        worker.await.unwrap();
+    }
+    // Control: the exact object reaches `ready` with the same token.
+    let (client, worker, _, _) = memory_view(&state, fake.target, &token).await;
+    drop(client);
+    worker.await.unwrap();
+}
+
+// T-FRAME-REVOKE mutations: compare a capture without its pane identity, or
+// complete an invalidation while a frame write mark is still held.
+#[tokio::test]
+async fn t_frame_revoke_identity_change_waits_for_the_marked_write() {
+    let (state, fake, _spawned) = fixture();
+    let token = new_token(&state, true);
+    let (reached, paused) = oneshot::channel();
+    let (resume, resumed) = oneshot::channel();
+    state.pause_frame_fixture(FrameHook {
+        reached,
+        resume: resumed,
+    });
+    let (mut client, worker) = memory_handler(&state, fake.target).await;
+    send_ws_json(&mut client, json!({ "type": "auth", "token": token })).await;
+    let ready = ws_json(&mut client).await;
+    assert_eq!(ready["type"], "ready");
+    let id = serde_json::from_value(ready["connection_id"].clone()).unwrap();
+    // The writer marked the first frame and holds the mark.
+    paused.await.unwrap();
+    fake.replaced.store(true, Ordering::SeqCst);
+    // A later capture reports another identity; only the comparison in
+    // `offer` ends the view.
+    time::timeout(COCKPIT_HEADER_TIMEOUT, async {
+        while !state.invalidated_fixture(id) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the identity change ended the view");
+    // A revocation includes the held mark and must wait for it.
+    let revoke = state.revoke(None);
+    tokio::pin!(revoke);
+    assert!(
+        futures_util::poll!(&mut revoke).is_pending(),
+        "the revocation completed while the write mark was held"
+    );
+    resume.send(()).unwrap();
+    let results = time::timeout(COCKPIT_HEADER_TIMEOUT / 2, revoke)
+        .await
+        .expect("the writer aborted the marked frame")
+        .unwrap();
+    assert!(results.is_empty());
+    // The frame of the old identity is never written.
+    let received = time::timeout(COCKPIT_HEADER_TIMEOUT, client.next())
+        .await
+        .unwrap();
+    assert!(!matches!(received, Some(Ok(Message::Text(_)))));
+    worker.await.unwrap();
+}
+
+/// An authenticated Ghostty request, which the disabled backend refuses.
+fn discover_request(token: &str) -> Request<Full<Bytes>> {
+    let mut request = api("/api/ghostty/discover", json!({}));
+    request.headers_mut().insert(
+        header::AUTHORIZATION,
+        format!("Bearer {token}").parse().unwrap(),
+    );
+    request
+}
+
+// T-LIMITS mutation: let `ConnectionBudget::authenticated` leave the budget
+// without comparing the time with the deadline, so a request processed before
+// the deadline timer authenticates at or past the deadline.
+#[tokio::test(start_paused = true)]
+async fn t_limits_preauth_deadline_bounds_http_authentication() {
+    let just_before = COCKPIT_HEADER_TIMEOUT - Duration::from_millis(1);
+    for (wait, timer_first, authenticated) in [
+        (just_before, false, true),
+        (COCKPIT_HEADER_TIMEOUT, false, false),
+        (COCKPIT_HEADER_TIMEOUT, true, false),
+    ] {
+        let state = State::disabled();
+        let token = new_token(&state, false);
+        let server = server(state);
+        let permit = budget();
+        time::advance(wait).await;
+        if timer_first {
+            permit.ended().await;
+        }
+        let reply = http::handle(&server, discover_request(&token), &permit).await;
+        let closing = reply
+            .headers()
+            .get(header::CONNECTION)
+            .is_some_and(|value| value == "close");
+        let ended = permit.ended();
+        tokio::pin!(ended);
+        if authenticated {
+            assert_eq!(reply.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert!(!closing);
+            // The connection left the budget; the deadline no longer ends it.
+            assert!(futures_util::poll!(&mut ended).is_pending());
+        } else {
+            assert_eq!(reply.status(), StatusCode::UNAUTHORIZED, "{timer_first}");
+            assert!(closing);
+            if !timer_first {
+                // The entry stayed in the budget, so the deadline ends it.
+                assert!(futures_util::poll!(&mut ended).is_ready());
+            }
+        }
+    }
+}
+
+// T-LIMITS mutation: let `ConnectionBudget::authenticated` leave the budget
+// without comparing the time with the deadline, so a first message received
+// together with the deadline timer authenticates the WebSocket.
+#[tokio::test(start_paused = true)]
+async fn t_limits_preauth_deadline_bounds_websocket_authentication() {
+    let just_before = COCKPIT_HEADER_TIMEOUT - Duration::from_millis(1);
+    for (wait, timer_first, authenticated) in [
+        (just_before, false, true),
+        (COCKPIT_HEADER_TIMEOUT, false, false),
+        (COCKPIT_HEADER_TIMEOUT, true, false),
+    ] {
+        let (state, fake, _spawned) = fixture();
+        let token = new_token(&state, true);
+        let permit = budget();
+        let (client, server) = tokio::io::duplex(1 << 20);
+        let mut client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+        let server =
+            WebSocketStream::from_raw_socket(server, Role::Server, Some(ws::config())).await;
+        // The first message is already received when the handler starts, so
+        // its biased select reads it before it looks at the deadline timer.
+        send_ws_json(&mut client, json!({ "type": "auth", "token": token })).await;
+        time::advance(wait).await;
+        if timer_first {
+            permit.ended().await;
+        }
+        let observe = async move {
+            let first = time::timeout(COCKPIT_HEADER_TIMEOUT, client.next())
+                .await
+                .unwrap();
+            // Ends the handler of an authenticated view.
+            drop(client);
+            first
+        };
+        let ((), first) =
+            tokio::join!(ws::run(server, &state, &permit, Some(fake.target)), observe);
+        let ready = matches!(
+            &first,
+            Some(Ok(Message::Text(text))) if text.contains(r#""type":"ready""#)
+        );
+        assert_eq!(ready, authenticated, "{wait:?} {timer_first}");
+    }
+}
+
+// T-LIMITS mutation: send the authentication refusal or the size close of an
+// unauthenticated WebSocket with only the send timeout, past the deadline
+// counted from the accept.
+#[tokio::test(start_paused = true)]
+async fn t_limits_preauth_close_does_not_wait_past_the_deadline() {
+    let refused = json!({ "type": "auth", "token": "none" }).to_string();
+    let oversize = " ".repeat(COCKPIT_WS_MESSAGE_BYTES + 1);
+    for first in [refused, oversize] {
+        let state = State::disabled();
+        let permit = budget();
+        let start = Instant::now();
+        // No close frame fits in the transport, and the client never reads.
+        let (client, server) = tokio::io::duplex(4);
+        let mut client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+        let server =
+            WebSocketStream::from_raw_socket(server, Role::Server, Some(ws::config())).await;
+        // The first message arrives one second before the deadline; the
+        // send timeout alone would end the close four seconds after it.
+        time::advance(COCKPIT_HEADER_TIMEOUT - Duration::from_secs(1)).await;
+        let send = async {
+            let _ = client.send(Message::Text(first.into())).await;
+        };
+        tokio::join!(ws::run(server, &state, &permit, None), send);
+        let elapsed = Instant::now() - start;
+        assert!(elapsed <= COCKPIT_HEADER_TIMEOUT, "{elapsed:?}");
+    }
 }

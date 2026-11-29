@@ -448,7 +448,9 @@ impl State {
 
     /// Record that the transport of a view has ended. It takes only the
     /// authority lock: a start waiting at the gate then refuses, and a
-    /// started delivery stops and resolves `unknown`.
+    /// started delivery stops and resolves `unknown`. A delivery is started
+    /// once its final check under the start gate passes, so a disconnect
+    /// after that check does not cancel the spawn and nothing is resent.
     pub(super) fn disconnect(&self, view: View) {
         if let Some(connection) = self.lock().connections.get(&view.id) {
             connection.disconnected.send_replace(true);

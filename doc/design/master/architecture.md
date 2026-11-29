@@ -166,7 +166,10 @@ A connection holds a slot of the unauthenticated budget from its accept until
 a request carries a valid view token or its WebSocket authenticates. It closes
 when that does not happen within the header timeout of the accept; the
 timeout covers the wait for the first byte, the wait between requests and the
-WebSocket upgrade. A response to a request without a valid view token closes
+WebSocket upgrade. Authentication succeeds only before that deadline: a valid
+token checked at or after it fails, whether the request or the deadline timer
+is processed first. The close frame for a refused or oversized first
+WebSocket message is not awaited past the deadline. A response to a request without a valid view token closes
 its connection, also on a connection that authenticated before, and a
 WebSocket upgrade is accepted only on a connection that has not authenticated.
 When the unauthenticated budget is full, a new connection displaces the oldest
@@ -181,9 +184,16 @@ can request a connection-specific grant against a fresh frame of that pane.
 One authority mutex orders grant changes, delivery commits and view
 invalidation. A separate start gate orders client spawn against invalidation.
 Revocation waits for committed delivery outcomes and in-progress frame writes.
-When the transport of a pane connection ends, the authority records it at once,
-without the start gate: a start of that connection then refuses, and a started
-client stops and resolves `unknown`.
+A delivery is started at its final check, which holds the start gate and is
+followed by the client spawn under the same gate. Revocation and other
+invalidations take the start gate, so they come either before the final check
+(no client starts) or after the spawn (the outcome is awaited). When the
+reading or writing side of a pane connection ends, the authority records the
+disconnect at once, without the start gate and before the transport is
+dropped. A disconnect is not a cancellation: a start whose final check follows
+it refuses, and a delivery whose final check preceded it is started; its
+client stops and the delivery resolves `unknown`, even when the terminal
+accepts the bytes afterwards.
 An uncertain delivery is recorded as `unknown` and input is never resent.
 Deliveries are kept in a bounded memory ring without input bytes. A view has
 one queued frame, and revocation aborts a frame write in progress. The active
