@@ -75,16 +75,12 @@ pub async fn run(state: &Path, command: Command) -> Result<()> {
             let url = format!("http://127.0.0.1:{port}/#{code}");
             println!("{url}");
             io::stdout().flush()?;
-            let opened = time::timeout_at(
-                deadline,
-                process::Command::new("/usr/bin/open")
-                    .arg(&url)
-                    .kill_on_drop(true)
-                    .status(),
-            )
-            .await
-            .context("cockpit launch code expired")?
-            .context("cannot open the cockpit URL")?;
+            let mut command = process::Command::new("/usr/bin/open");
+            command.arg(&url).kill_on_drop(true);
+            let opened = time::timeout_at(deadline, rrx_spawn_hygiene::status_tokio(command))
+                .await
+                .context("cockpit launch code expired")?
+                .context("cannot open the cockpit URL")?;
             ensure!(opened.success(), "could not open the cockpit URL");
             match time::timeout_at(deadline, local_socket::receive(&mut peer))
                 .await

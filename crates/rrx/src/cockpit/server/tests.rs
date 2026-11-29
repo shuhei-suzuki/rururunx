@@ -1050,6 +1050,11 @@ async fn t_limits_tcp_preauth_headers_body_and_fragmented_websocket() {
             .await
             .is_err()
     );
+    let chunked_request = request.replace(
+        "Content-Length: 2\r\n\r\n{}",
+        "Transfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n",
+    );
+    assert_terminal_disabled(&mut authenticated_http, &chunked_request).await;
     assert_terminal_disabled(&mut authenticated_http, &request).await;
     assert!(
         next_ws(&mut active)
@@ -1087,13 +1092,16 @@ async fn t_limits_tcp_preauth_headers_body_and_fragmented_websocket() {
         }
     }
     drop(active);
-    let huge = "x".repeat(COCKPIT_HEADER_BYTES);
-    let bytes = live
-        .raw(format!(
-            "GET / HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nX-Large: {huge}\r\n\r\n",
-            live.host
-        ))
-        .await;
+    let prefix = format!(
+        "GET / HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nX-Large: ",
+        live.host
+    );
+    let suffix = "\r\n\r\n";
+    let padding = COCKPIT_HEADER_BYTES - prefix.len() - suffix.len();
+    let head = |padding| format!("{prefix}{}{suffix}", "x".repeat(padding));
+    let bytes = live.raw(head(padding)).await;
+    assert!(bytes.starts_with(b"HTTP/1.1 200"));
+    let bytes = live.raw(head(padding + 1)).await;
     assert!(!bytes.starts_with(b"HTTP/1.1 200"));
     if !bytes.is_empty() {
         assert!(bytes.ends_with(b"\r\n\r\n"));

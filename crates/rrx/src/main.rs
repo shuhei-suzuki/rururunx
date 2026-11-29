@@ -991,7 +991,6 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 .enable_all()
                 .build()?;
             executor.block_on(cockpit::run(&state, command))?;
-            Ok(ExitCode::SUCCESS)
         }
         Some(Command::Pipeline { command }) => {
             ensure!(

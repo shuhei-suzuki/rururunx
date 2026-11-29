@@ -141,10 +141,10 @@ impl Sessions {
         now: Instant,
     ) -> Result<Exchange, Refusal> {
         let code = digest(code)?;
-        if !self
+        if self
             .launches
             .get(&code)
-            .is_some_and(|launch| now < launch.expires)
+            .is_none_or(|launch| now >= launch.expires)
         {
             return Err(Refusal::Unauthorized);
         }
