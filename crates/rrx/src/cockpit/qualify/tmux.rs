@@ -104,8 +104,11 @@ fn shows_fixture(payload: &[u8], tag: &str) -> bool {
 /// `start - 1`, or `None` when the sequence cannot be removed. A CSI ends at
 /// a final byte in 0x40..=0x7e, an OSC or other string sequence at BEL or
 /// ST, and an ESC followed by a byte in 0x30..=0x7e is two bytes long. An
-/// intermediate byte (as in `ESC ( B`), a control byte or a sequence cut off
-/// by the end of the payload has no known end.
+/// intermediate byte (as in `ESC ( B`), a sequence cut off by the end of the
+/// payload, or a C0 control byte inside a CSI or string sequence other than
+/// the BEL or ESC that ends it has no known end: CAN and SUB cancel the
+/// sequence and a terminal shows the bytes after them, and other controls
+/// are executed in the middle of the sequence.
 fn escape_end(payload: &[u8], start: usize) -> Option<usize> {
     match *payload.get(start)? {
         b'[' => {
@@ -121,6 +124,7 @@ fn escape_end(payload: &[u8], start: usize) -> Option<usize> {
                 match *payload.get(end)? {
                     0x07 => return Some(end + 1),
                     0x1b => return (payload.get(end + 1) == Some(&b'\\')).then_some(end + 2),
+                    0x00..=0x06 | 0x08..=0x1a | 0x1c..=0x1f => return None,
                     _ => end += 1,
                 }
             }
@@ -1590,10 +1594,14 @@ mod tests {
         // Mutations: tokenize the raw view (no escape handling), match
         // another fixture only as a whole token, ignore a name split by
         // decoration, or treat an escape the harness cannot parse (`ESC ( B`,
-        // an unterminated sequence) as one byte or as the rest of the view.
+        // an unterminated sequence) as one byte or as the rest of the view,
+        // or skip a C0 control byte (CAN cancels the OSC and shows the rest)
+        // inside a string sequence or a CSI instead of failing the view.
         let own = b"\x1b[0m80\t24\n\x1b[31mfixture-view-a\x1b[0m\x1b7\r\n";
         assert!(view_isolated(own, "view-a", &["view-b"]));
-        let leaks: [&[u8]; 9] = [
+        let leaks: [&[u8]; 11] = [
+            b"fixture-view-a\r\nfix\x1b]0;title\x18ture-view-b\x07\r\n",
+            b"fixture-view-a\r\nfix\x1b[1\x18ture-view-b\r\n",
             b"fixture-view-a\x1b[31mfixture-view-b\r\n",
             b"\x1b[31mfixture-view-a\x1b[31mfixture-view-b\x1b[0m\r\n",
             b"fixture-view-a\r\nfix\x1b[1mture-view-b\r\n",

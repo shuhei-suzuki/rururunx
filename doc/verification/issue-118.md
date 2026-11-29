@@ -58,6 +58,14 @@ Owner decision (2026-11-29): the unproven `0:1` case of P-T2 on tmux 3.8 is acce
 
 Observed on this host: tmux 3.8 leaves the socket file in place after `kill-server`. Discovery on the product path must treat such a file as an unconnectable socket (#120).
 
+Limit (B2 / P-T5, input not yet read when a pane closes): P-T5 counts the bytes a recorder process received. A recorder's `.end` of 0 shows that `cat` wrote every byte it read and then read end of file. It does not show that the terminal held no unread input when the pane closed. Bytes that tmux wrote into a pane's pseudo-terminal and that the recorder had not read when the pane closed are not counted. They do not count as misdelivery, because no process receives them:
+
+- When a pane closes (`kill-pane`), tmux closes the pane's pseudo-terminal master. On macOS the master close is a disconnect of the terminal. termios(4) "Modem Disconnect" states that every later read returns zero (end of file), so input still queued is not delivered; the BSD pseudo-terminal close also flushes the queues. The recorder ignores SIGHUP, so it reads end of file and exits 0. Linux hangs the terminal up on master close in the same way.
+- `respawn-pane -k` closes the old master and starts the new process on a new pseudo-terminal (`forkpty`), so input left in the old terminal does not reach the new process.
+- A server restart (`kill-server`) ends the server process, which closes every pane's master.
+
+Checked against: the termios(4) page of the macOS SDK, and the recorder in `qualify/tmux.rs` (`recorder_command`). Not checked here: the tmux 3.8 source (the respawn and pane-close paths above follow the tmux sources as known to the author, not a reading of the 3.8 release in this worktree), the macOS kernel's master-close code, and Linux, where this harness has not run. The harness also does not produce the case (no negative control writes into a pane and closes it before the read). Rerun P-T5 for a tmux version that reuses a pane's pseudo-terminal on respawn or keeps it open after the pane closes.
+
 Two earlier runs (6c48ac12, 1773dd59) stopped on harness defects, not on tmux behaviour: a hard-coded `/usr/bin/stty` (it is `/bin/stty` on macOS) and waiting for the socket file to disappear after `kill-server`. A run at fad89baf passed every condition except P-T2, whose effective-only case could not be produced; de5eaa32 added the fan-out check above. Per design §18.3 that check is a supplement only: P-T2, and with it B2, stay unproven for tmux 3.8, and the harness now reports P-T2 as failed when `0:1` cannot be produced.
 
 The rows above are from the 8b3256c5 harness run (after the third implementation review). It replaced the f3c13a26, 1bfbc386 and de5eaa32 runs with the same outcome: every tmux condition passed except P-T2 (not proven: `0:1` not produced) and therefore B2. The first implementation review changed the harness as follows:
@@ -80,6 +88,8 @@ The second implementation review changed the harness as follows:
 
 The third implementation review changed the harness as follows; the 8b3256c5 run above includes these changes: recorder end record with status 0 required, P-T13 re-lock before closing the target after client loss, drains that wait for their own sentinel count, a shell stop check that needs a normal non-zero exit, and B2 views with an unparsable escape fail. In that run every recorder wrote a zero end status, the re-lock after client loss returned, and B2 view met no unparsable escape, so none of these checks turned a trial unobservable.
 
+The fourth implementation review changed the B2 view check after the 8b3256c5 run: a CSI or string sequence (OSC, DCS and the like) that holds a C0 control byte other than the BEL or ESC that ends it, such as CAN or SUB, fails the view as unparsable. The rows above are from the run before this change.
+
 ## Ghostty conditions
 
 The tool reports a condition with negative cases (P-G2's missing ID, P-G5, the three P-G6 negative cases and B3) as `needs_operator` when it found no movement, and as `fail` when it did. Such a condition passes only when the tool reports `needs_operator` and the operator check for each of its cases is recorded as unchanged. Positive-only conditions (P-G1, P-G3, P-G4, P-G6 positive control, P-G7) are decided by the tool.
@@ -96,14 +106,15 @@ The tool reports a condition with negative cases (P-G2's missing ID, P-G5, the t
 | P-G6 foreign process reuses PID | Actual PID reuse is observed. No launch, activation or focus change | | | | | | |
 | P-G6 new Ghostty reuses PID | Actual same-PID new generation and new terminal IDs. No launch, activation or focus change during the call | | | | | | |
 | P-G7 | A later Discover reports the same terminal's new cwd. Product worktree reclassification is verified when association is wired | | | | | n/a | |
-| B3 | All required cases produced and independently observed for this version | | | | | all negative cases above: | |
+| B3 | All required cases produced and independently observed for this version | | | | | summary of the negative-case records above (P-G2 missing ID, P-G5, the three P-G6 negative cases): | |
 
 Operator check procedure:
 
 1. Before the run, note which window is frontmost (the terminal running the entry, or the fixture window the harness prompt names).
-2. The harness prints `<condition>: watch the screen now` on the controlling terminal when a condition with negative cases starts, and `<condition> ended with tool status …` when it ends (the test log is shown only after the run). In between, watch the screen. Look for a change of the frontmost window or application, a Ghostty window coming forward, a Ghostty launch (Dock icon, new window) or an Automation prompt. Harness prompts that ask you to quit, relaunch or arrange the fixture are part of the case setup. Judge only the periods between them.
-3. At the end notice, write yes or no and the UTC time in the condition's row. Write no if anything in step 2 happened, even briefly. A no fails the condition and B3. After the run, check that the log's `"status"` for the condition is `needs_operator` and that each of its `whole_call` lines has `"tool_verdict":"needs_operator"`.
-4. Do not move the mouse, switch apps or type into a fixture window during a negative case except at a harness prompt. A change you caused yourself makes the check unusable; record it and rerun the case.
+2. Watch only the negative cases. The harness prints `<condition>: watch the screen now` on the controlling terminal when a negative case starts (P-G2, P-G5, P-G6-exited, P-G6-foreign-reuse, P-G6-ghostty-reuse), and `<condition> ended with tool status …` when it ends (the test log is shown only after the run). In between, watch the screen. Look for a change of the frontmost window or application, a Ghostty window coming forward, a Ghostty launch (Dock icon, new window) or an Automation prompt. Harness prompts that ask you to quit, relaunch or arrange the fixture are part of the case setup. Judge only the periods between them. Do not watch for movement outside these spans: the positive control (P-G6 positive) and the P-G1, P-G3, P-G4 and P-G7 conditions move focus or prompt on purpose and are decided by the tool. The `B3 started` and `B3 ended` notices bracket the whole run, including these positive cases, and do not start or end a watch.
+3. At each negative case's end notice, write yes, no or not confirmed and the UTC time in the condition's row. Write no if anything in step 2 happened, even briefly. Write not confirmed if you did not see the whole span between that case's two notices (you looked away, or a notice was missed). A no fails the condition and B3. A not confirmed leaves the condition and B3 unproven; rerun the case. After the run, check that the log's `"status"` for the condition is `needs_operator` and that each of its `whole_call` lines has `"tool_verdict":"needs_operator"`.
+4. The B3 row is the summary of the negative-case records, not a separate watch. Write yes only if every negative case is yes, no if any is no, and not confirmed otherwise.
+5. Do not move the mouse, switch apps or type into a fixture window during a negative case except at a harness prompt. A change you caused yourself makes the check unusable; record it as not confirmed and rerun the case.
 
 Proven version entries require the later qualification and acceptance evidence in B4.
 

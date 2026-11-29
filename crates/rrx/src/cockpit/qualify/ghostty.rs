@@ -321,7 +321,7 @@ fn operator_condition(name: &'static str, run: impl FnOnce() -> Result<()>) -> R
     let status = operator_status(result.is_ok());
     emit(json!({"condition": name, "status": status}));
     notice(&format!(
-        "{name} ended with tool status {status}. Record the operator check for {name} now."
+        "{name} ended with tool status {status}. Record the operator check for {name} now: yes, no, or not confirmed if you did not watch the whole span."
     ))?;
     result
 }
@@ -569,8 +569,19 @@ impl Harness {
 #[ignore = "real macOS GUI and operator fixtures; run through scripts/test-outside.sh"]
 fn cockpit_ghostty_qualify() -> Result<()> {
     // B3 has negative cases, so the tool reports it as needs_operator at
-    // best; it passes only with the operator's records.
-    operator_condition("B3", qualify)
+    // best; it passes only with the operator's records. Its operator check
+    // summarizes the per-case records, so its notices do not ask for a watch:
+    // the span also holds the positive control, which moves focus on purpose.
+    notice(
+        "B3 started. Watch the screen only between each negative case's watch notice and its end notice, not during other conditions.",
+    )?;
+    let result = qualify();
+    let status = operator_status(result.is_ok());
+    emit(json!({"condition": "B3", "status": status}));
+    notice(&format!(
+        "B3 ended with tool status {status}. Record B3 from the negative cases' records: yes only if every one is yes, no if any is no, otherwise not confirmed."
+    ))?;
+    result
 }
 
 fn qualify() -> Result<()> {
