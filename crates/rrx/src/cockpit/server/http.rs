@@ -377,7 +377,19 @@ async fn execute(
                 cursor,
                 focus_project,
             } = parse(bytes)?;
-            let page = server.overview.page(cursor, focus_project).await;
+            let terminals = if cursor.is_none() {
+                server
+                    .state
+                    .tmux
+                    .as_ref()
+                    .map_or_else(Vec::new, |adapter| adapter.overview())
+            } else {
+                Vec::new()
+            };
+            let page = server
+                .overview
+                .page_with_terminals(cursor, focus_project, terminals)
+                .await;
             if !session.is_some_and(|id| server.state.session_live(id)) {
                 return Ok(refusal(Refusal::Unauthorized));
             }

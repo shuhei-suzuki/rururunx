@@ -485,6 +485,11 @@
         return { ok: true, changed: true };
       }
       const received = Date.now();
+      if (cursor === null && Array.isArray(value.terminals)) {
+        for (const item of value.terminals) {
+          entries.push({ item, received });
+        }
+      }
       for (const item of value.items) {
         entries.push({ item, received });
       }
@@ -654,7 +659,7 @@
         goals.set(item.project + ":" + item.id, item);
       } else if (item.kind === "task") {
         tasks.push(item);
-      } else if (item.kind === "terminal") {
+      } else if (item.kind === "terminal" || item.kind === "tmux_server") {
         terminals.push(item);
       }
     }
@@ -810,16 +815,23 @@
     return box;
   }
 
-  // Terminal entries are listed when the overview carries them. A build with
-  // the terminal backend disabled lists none.
-  const TERMINAL_FIELDS = ["server", "session", "window", "title", "cwd", "project", "worktree", "branch", "agent", "state", "last_activity"];
+  const TERMINAL_FIELDS = ["server", "session", "window", "title", "cwd", "project", "worktree", "branch", "agent", "state", "last_activity", "elapsed_seconds"];
 
   function terminalFields(item) {
     const fields = [];
     for (const name of TERMINAL_FIELDS) {
       const value = item[name];
       if (typeof value === "string" || typeof value === "number") {
-        fields.push([name, String(value)]);
+        const reason = name === "state" && item.kind === "tmux_server" && item.reason
+          ? " (" + item.reason + ")" : "";
+        fields.push([name, String(value) + reason]);
+      } else if (value && typeof value === "object" && value.is === "inferred") {
+        const rule = value.rule_id ? " · " + value.rule_id : "";
+        const observed = Number.isFinite(value.observed_at_ms)
+          ? " · " + new Date(value.observed_at_ms).toLocaleTimeString() : "";
+        fields.push([name, String(value.value) + " (inferred" + rule + observed + ")"]);
+      } else if (value && typeof value === "object" && value.is === "unknown") {
+        fields.push([name, "unknown (" + value.reason + ")"]);
       } else if (value && typeof value === "object" && value.is) {
         fields.push([name, shown(value).text]);
       }
@@ -830,17 +842,21 @@
   function renderTerminals(items) {
     const nodes = [];
     for (const item of items) {
-      if (typeof item.target_token !== "string" || !TARGET_TOKEN.test(item.target_token)) {
-        continue;
-      }
       const box = el("div", "terminal");
       const fields = terminalFields(item);
       for (const [name, value] of fields) {
         box.append(el("div", "meta", name + ": " + value));
       }
+      nodes.push(box);
+      if (item.kind !== "terminal") {
+        continue;
+      }
       const source = typeof item.source === "string" ? item.source : "unknown";
       const inferred = item.inferred === true ? " · inferred" : "";
       box.append(el("div", "source", "association " + source + inferred));
+      if (typeof item.target_token !== "string" || !TARGET_TOKEN.test(item.target_token)) {
+        continue;
+      }
       const open = el("button", "", "View");
       open.type = "button";
       const target = item.target_token;
@@ -850,10 +866,9 @@
         }
       });
       box.append(open);
-      nodes.push(box);
     }
     if (nodes.length === 0) {
-      nodes.push(el("p", "muted", "No terminals are listed: the terminal backend is disabled in this build, or no admitted tmux server has panes."));
+      nodes.push(el("p", "muted", "No tmux sockets or panes found."));
     }
     $("terminals").replaceChildren(...nodes);
   }

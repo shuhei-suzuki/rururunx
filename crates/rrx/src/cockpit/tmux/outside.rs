@@ -1,0 +1,553 @@
+//! Real-machine checks through the product adapter with fixture-only pins.
+use super::{
+    Adapter, Directory, ProvenVersion, TMUX, identity, limits_digest,
+    spawn::{Client, Executable, Output, Request, Running, Spawner, System},
+    template::{GuardResult, Nonce, PaneIdentity, ServerGeneration, Template},
+    tests::markers,
+};
+use crate::cockpit::{
+    limits::*,
+    qualify::{self, tmux::Server},
+    sanitize,
+    server::{Outcome, Pane, Refusal, Screen},
+};
+use anyhow::{Context, Result, ensure};
+use serde_json::json;
+use std::{
+    fs,
+    io::{self, Write},
+    os::unix::{
+        fs::{MetadataExt, symlink},
+        prelude::FileTypeExt,
+    },
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+use tokio::time::{self, Instant};
+
+const FIXTURE_PIN_MARKER: &str = "rrx-tmux-adapter-test-only-pin-issue-120";
+
+#[derive(Default)]
+struct MeasuredSpawner(AtomicUsize);
+
+impl Spawner for MeasuredSpawner {
+    fn executable(&self) -> io::Result<Option<Executable>> {
+        System.executable()
+    }
+
+    fn spawn(&self, request: Request<'_>) -> io::Result<Box<dyn Client>> {
+        if matches!(request, Request::Command(_)) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+        System.spawn(request)
+    }
+}
+
+struct Fixture<'a> {
+    server: Server<'a>,
+    spawner: Arc<MeasuredSpawner>,
+    adapter: Arc<Adapter>,
+    pane: Pane,
+}
+
+fn create_server(dir: &Path) -> Result<Server<'_>> {
+    let socket = dir
+        .join("s")
+        .to_str()
+        .context("fixture socket path is not UTF-8")?
+        .to_owned();
+    ensure!(
+        socket.len() < COCKPIT_SOCKET_PATH_BYTES
+            && socket
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_./-".contains(&b))
+            && dir.symlink_metadata()?.mode() & 0o7777 == 0o700
+            && dir.symlink_metadata()?.uid() == rustix::process::getuid().as_raw(),
+        "fixture path must be short, canonical and private",
+    );
+    ensure!(
+        fs::symlink_metadata(&socket).is_err_and(|e| e.kind() == io::ErrorKind::NotFound),
+        "fixture socket already present",
+    );
+    fs::write(dir.join("tmux-owned"), b"")?;
+    Ok(Server { dir, socket })
+}
+
+async fn adapter(
+    dir: &Path,
+    spawner: Arc<MeasuredSpawner>,
+    generation: &ServerGeneration,
+    restricted: bool,
+    condition: &str,
+) -> Result<Arc<Adapter>> {
+    let directory = Directory::fixture(dir);
+    let versions = Adapter::new(directory.clone(), spawner.clone(), &[])
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    let client = versions
+        .client_version()
+        .await
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    let digest = limits_digest(restricted);
+    qualify::provenance(dir, "tmux-adapter", "tmux", Path::new(TMUX), &client)?;
+    qualify::emit(json!({
+        "condition": condition, "marker": FIXTURE_PIN_MARKER, "client_version": client,
+        "server_version": generation.version, "limits_sha256": digest,
+        "restricted_input": restricted,
+    }));
+    let pin = ProvenVersion {
+        client: Box::leak(client.into_boxed_str()),
+        server: Box::leak(generation.version.clone().into_boxed_str()),
+        restricted_input: restricted,
+        limits_digest: Box::leak(digest.into_boxed_str()),
+    };
+    let adapter = Adapter::new(directory, spawner, Box::leak(Box::new([pin])))
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    let pending = adapter
+        .prepare_admission("s")
+        .await
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    adapter
+        .confirm_admission(pending)
+        .await
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    adapter.refresh().await;
+    Ok(adapter)
+}
+
+async fn fixture<'a>(
+    dir: &'a Path,
+    tag: &str,
+    condition: &str,
+) -> Result<(Fixture<'a>, PaneIdentity)> {
+    let server = create_server(dir)?;
+    let target = server.start(tag)?.pane;
+    let spawner = Arc::new(MeasuredSpawner::default());
+    let adapter = adapter(dir, spawner.clone(), &target.generation, false, condition).await?;
+    let pane = handle(&adapter, &target)?;
+    Ok((
+        Fixture {
+            server,
+            spawner,
+            adapter,
+            pane,
+        },
+        target,
+    ))
+}
+
+fn handle(adapter: &Adapter, target: &PaneIdentity) -> Result<Pane> {
+    adapter
+        .resolve_pane(identity::token(&adapter.key, target))
+        .map_err(|e| anyhow::anyhow!("{e:?}"))
+}
+
+async fn deliver(adapter: &Arc<Adapter>, pane: Pane, bytes: &[u8]) -> Result<()> {
+    let start = adapter
+        .prepare_input(pane, bytes)
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    let mut child = start().map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    let outcome = child.wait().await;
+    ensure!(
+        outcome == Outcome::AcceptedByTmux,
+        "delivery outcome: {outcome:?}"
+    );
+    Ok(())
+}
+
+async fn send_template(invocation: &super::template::Invocation) -> Result<Output> {
+    let child = System.spawn(Request::Command(invocation))?;
+    Running::new(child, |result| result)
+        .wait()
+        .await
+        .context("client lost")?
+        .map_err(|e| anyhow::anyhow!("client failed: {e:?}"))
+}
+
+#[tokio::test]
+#[ignore = "isolated real tmux; use scripts/test-outside.sh cockpit-tmux-adapter"]
+async fn p_t4_socket_path_and_restart() -> Result<()> {
+    let dir = qualify::directory()?;
+    let (fixture, target) = fixture(&dir, "t4", "P-T4").await?;
+    let socket = Path::new(&fixture.server.socket);
+    let first = socket.symlink_metadata()?;
+    let symlinked = dir.join("symlink");
+    let hard = dir.join("hard");
+    symlink(socket, &symlinked)?;
+    fs::hard_link(socket, &hard)?;
+    for alias in [&symlinked, &hard] {
+        let path = alias.to_str().context("non-UTF8 fixture alias")?;
+        let command = Template::FirstContact(path)
+            .build(&Nonce::random())
+            .map_err(|_| anyhow::anyhow!("bad alias"))?;
+        let output = send_template(&command).await?;
+        ensure!(output.success, "fixture alias could not connect");
+        ensure!(
+            ServerGeneration::parse(std::str::from_utf8(&output.stdout)?, &fixture.server.socket)
+                .is_ok(),
+            "server reported a path other than its bind path"
+        );
+        fs::remove_file(alias)?;
+    }
+
+    // Observe a stale pathname before the fixture helper removes it.
+    let _ = fixture.server.fixture(&["kill-server"]);
+    let deadline = Instant::now() + TMUX_COMMAND_TIMEOUT;
+    loop {
+        fixture.adapter.refresh().await;
+        let entries = fixture.adapter.overview();
+        if entries.iter().all(|entry| entry["kind"] != "tmux_server")
+            || entries
+                .iter()
+                .any(|entry| entry["state"] == "unconnectable")
+        {
+            if socket
+                .symlink_metadata()
+                .is_ok_and(|m| m.file_type().is_socket())
+            {
+                ensure!(
+                    entries
+                        .iter()
+                        .any(|entry| entry["state"] == "unconnectable"),
+                    "stale socket was not identified"
+                );
+                qualify::emit(json!({"condition": "P-T4", "leftover_socket": "unconnectable"}));
+            }
+            break;
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "socket did not become unconnectable"
+        );
+        time::sleep(Duration::from_millis(10)).await;
+    }
+    fixture.server.kill()?;
+    let replacement = fixture.server.start("t4-new")?;
+    let second = socket.symlink_metadata()?;
+    ensure!(
+        (first.dev(), first.ino()) != (second.dev(), second.ino()),
+        "socket inode reused"
+    );
+    ensure!(
+        target.generation != replacement.pane.generation,
+        "server generation unchanged"
+    );
+    let before = fixture.spawner.0.load(Ordering::SeqCst);
+    ensure!(
+        fixture.adapter.capture(fixture.pane).await.err() == Some(Refusal::TargetStale),
+        "old pane resolved"
+    );
+    ensure!(
+        fixture.spawner.0.load(Ordering::SeqCst) == before,
+        "stale view spawned a client"
+    );
+    fixture.server.kill()?;
+    qualify::emit(json!({"condition": "P-T4", "status": "pass"}));
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "isolated real tmux; use scripts/test-outside.sh cockpit-tmux-adapter"]
+async fn p_t7_input_bytes_and_restricted_set() -> Result<()> {
+    let dir = qualify::directory()?;
+    let server = create_server(&dir)?;
+    let target = server.start("t7-full")?;
+    let restricted_target = server.split(&target.pane.pane_id, "t7-restricted")?;
+    let spawner = Arc::new(MeasuredSpawner::default());
+    let unrestricted = adapter(
+        &dir,
+        spawner.clone(),
+        &target.pane.generation,
+        false,
+        "P-T7",
+    )
+    .await?;
+    let all: Vec<_> = (u8::MIN..=u8::MAX).collect();
+    let pane = handle(&unrestricted, &target.pane)?;
+    let accepted = deliver(&unrestricted, pane, &all).await.is_ok();
+    let actual = server.drained(&target)?;
+    qualify::emit(json!({
+        "condition": "P-T7", "status": if accepted && actual == all { "pass" } else { "fail" },
+        "expected_bytes": all.len(), "received_bytes": actual.len(),
+    }));
+
+    let restricted = adapter(
+        &dir,
+        spawner.clone(),
+        &target.pane.generation,
+        true,
+        "P-T7-restricted",
+    )
+    .await?;
+    let pane = handle(&restricted, &restricted_target.pane)?;
+    let before = spawner.0.load(Ordering::SeqCst);
+    for byte in all
+        .into_iter()
+        .filter(|b| !TMUX_RESTRICTED_INPUT_BYTES.contains(b))
+    {
+        ensure!(
+            restricted.prepare_input(pane, &[b'a', byte]).err()
+                == Some(Refusal::InputBytesUnsupported),
+            "restricted input did not refuse the frame"
+        );
+    }
+    ensure!(
+        spawner.0.load(Ordering::SeqCst) == before,
+        "restricted byte reached spawn"
+    );
+    let allowed: Vec<_> = TMUX_RESTRICTED_INPUT_BYTES.collect();
+    deliver(&restricted, pane, &allowed).await?;
+    ensure!(
+        server.drained(&restricted_target)? == allowed,
+        "restricted recorder bytes differ"
+    );
+    server.kill()?;
+    qualify::emit(json!({"condition": "P-T7-restricted", "status": "pass"}));
+    Ok(())
+}
+
+fn write_screen(server: &Server<'_>, pane: &str, text: &[u8]) -> Result<()> {
+    let tty = server.fixture(&["display-message", "-p", "-t", pane, "#{pane_tty}"])?;
+    let tty = std::str::from_utf8(&tty)?.trim_end_matches('\n');
+    let valid = tty
+        .strip_prefix("/dev/ttys")
+        .or_else(|| tty.strip_prefix("/dev/pts/"))
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    ensure!(valid, "fixture did not report a tty device");
+    fs::OpenOptions::new()
+        .write(true)
+        .open(tty)?
+        .write_all(text)?;
+    Ok(())
+}
+
+async fn wait_screen(fixture: &Fixture<'_>, test: impl Fn(&Screen) -> bool) -> Result<Screen> {
+    let deadline = Instant::now() + TMUX_COMMAND_TIMEOUT;
+    loop {
+        let screen = fixture
+            .adapter
+            .capture(fixture.pane)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?
+            .screen;
+        if test(&screen) {
+            return Ok(screen);
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "snapshot did not show the fixture state"
+        );
+        time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "isolated real tmux; use scripts/test-outside.sh cockpit-tmux-adapter"]
+async fn p_t8_snapshot_modes_size_and_markers() -> Result<()> {
+    let dir = qualify::directory()?;
+    let (fixture, target) = fixture(&dir, "t8", "P-T8").await?;
+    let id = target.pane_id.as_str();
+    let sibling = fixture.server.split(id, "t8-other")?;
+    let normal = wait_screen(&fixture, |screen| {
+        !screen.alternate_on
+            && !screen.mode_on
+            && screen.cells.contains("fixture-t8")
+            && !screen.cells.contains("fixture-t8-other")
+    })
+    .await?;
+    write_screen(
+        &fixture.server,
+        id,
+        b"\x1b[?1049h\x1b[2J\x1b[Halternate-fixture",
+    )?;
+    wait_screen(&fixture, |screen| {
+        screen.alternate_on && screen.cells.contains("alternate-fixture")
+    })
+    .await?;
+    write_screen(&fixture.server, id, b"\x1b[?1049l")?;
+    wait_screen(&fixture, |screen| {
+        !screen.alternate_on && screen.cells.contains("fixture-t8")
+    })
+    .await?;
+
+    fixture.server.fixture(&["copy-mode", "-t", id])?;
+    let mode = wait_screen(&fixture, |screen| screen.mode_on).await?;
+    let reference = fixture
+        .server
+        .fixture(&["capture-pane", "-p", "-e", "-M", "-t", id])?;
+    ensure!(
+        mode.cells == sanitize::screen(&reference),
+        "copy-mode buffer differed"
+    );
+    fixture
+        .server
+        .fixture(&["send-keys", "-X", "-t", id, "cancel"])?;
+    fixture
+        .server
+        .fixture(&["select-pane", "-t", &sibling.pane.pane_id])?;
+    fixture
+        .server
+        .fixture(&["resize-pane", "-t", id, "-y", "7"])?;
+    let resized = wait_screen(&fixture, |screen| !screen.mode_on && screen.height == 7).await?;
+    let sibling_height = fixture.server.fixture(&[
+        "display-message",
+        "-p",
+        "-t",
+        &sibling.pane.pane_id,
+        "#{pane_height}",
+    ])?;
+    ensure!(
+        resized.height != normal.height
+            && resized.height.to_string() != std::str::from_utf8(&sibling_height)?.trim_end(),
+        "resize did not distinguish the non-active pane from its sibling",
+    );
+
+    let command = Template::Snapshot(&target)
+        .build(&Nonce::random())
+        .map_err(|_| anyhow::anyhow!("fixture identity invalid"))?;
+    let (begin, end, refused) = markers(&command);
+    write_screen(
+        &fixture.server,
+        id,
+        format!("\x1b[2J\x1b[H{refused}\r\n").as_bytes(),
+    )?;
+    wait_screen(&fixture, |screen| {
+        screen.cells.lines().any(|line| line == refused)
+    })
+    .await?;
+    let output = send_template(&command).await?;
+    ensure!(
+        matches!(
+            command.classify(output.success, &output.stdout),
+            GuardResult::Proven(_)
+        ),
+        "pane output forged a refused result"
+    );
+    write_screen(
+        &fixture.server,
+        id,
+        format!("{begin}\r\n{end}\r\n").as_bytes(),
+    )?;
+    wait_screen(&fixture, |screen| {
+        screen.cells.lines().any(|line| line == end)
+    })
+    .await?;
+    let output = send_template(&command).await?;
+    ensure!(
+        output.success
+            && output
+                .stdout
+                .split(|&b| b == b'\n')
+                .filter(|line| *line == end.as_bytes())
+                .count()
+                >= 2,
+        "duplicate marker was not produced by the fixture"
+    );
+    ensure!(
+        command.classify(output.success, &output.stdout) == GuardResult::Unknown,
+        "duplicated markers proved a frame"
+    );
+    fixture.server.kill()?;
+    qualify::emit(json!({"condition": "P-T8-adapter", "status": "pass"}));
+    qualify::emit(
+        json!({"condition": "P-T8", "status": "not proven", "ghostty_visual_comparison": "not run"}),
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "isolated real tmux; use scripts/test-outside.sh cockpit-tmux-adapter"]
+async fn p_t9_maximum_frame() -> Result<()> {
+    let dir = qualify::directory()?;
+    let server = create_server(&dir)?;
+    let target = server.start("t9")?;
+    let spawner = Arc::new(MeasuredSpawner::default());
+    for restricted in [false, true] {
+        let adapter = adapter(
+            &dir,
+            spawner.clone(),
+            &target.pane.generation,
+            restricted,
+            "P-T9",
+        )
+        .await?;
+        let pane = handle(&adapter, &target.pane)?;
+        let worst_case = json!({
+            "type": "input", "grant_id": "ffffffff-ffff-ffff-ffff-ffffffffffff",
+            "delivery_id": u64::MAX, "seen_frame_id": u64::MAX,
+            "bytes": vec![if restricted { *TMUX_RESTRICTED_INPUT_BYTES.end() } else { u8::MAX }; COCKPIT_INPUT_FRAME_BYTES],
+        });
+        ensure!(
+            serde_json::to_vec(&worst_case)?.len() <= COCKPIT_WS_MESSAGE_BYTES,
+            "frame exceeds the client message limit"
+        );
+        deliver(
+            &adapter,
+            pane,
+            &vec![if restricted { b'y' } else { b'x' }; COCKPIT_INPUT_FRAME_BYTES],
+        )
+        .await?;
+    }
+    let expected = [
+        vec![b'x'; COCKPIT_INPUT_FRAME_BYTES],
+        vec![b'y'; COCKPIT_INPUT_FRAME_BYTES],
+    ]
+    .concat();
+    ensure!(
+        server.drained(&target)? == expected,
+        "maximal input frames differed from the recorder"
+    );
+    server.kill()?;
+    qualify::emit(json!({"condition": "P-T9", "status": "pass"}));
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "isolated real tmux; use scripts/test-outside.sh cockpit-tmux-adapter"]
+async fn p_t14_last_output_time() -> Result<()> {
+    let dir = qualify::directory()?;
+    let (fixture, target) = fixture(&dir, "t14", "P-T14").await?;
+    let admission = fixture
+        .adapter
+        .registry
+        .live()
+        .pop()
+        .context("fixture not admitted")?;
+    let read = || async {
+        let rows = fixture
+            .adapter
+            .read_panes(&admission)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        Ok::<_, anyhow::Error>(
+            rows.into_iter()
+                .find(|row| row.identity == target)
+                .context("fixture pane absent from PANEFMT")?
+                .last_output,
+        )
+    };
+    let before = read().await?;
+    time::sleep(Duration::from_millis(1100)).await;
+    write_screen(
+        &fixture.server,
+        &target.pane_id,
+        b"\r\nlast-output-marker\r\n",
+    )?;
+    wait_screen(&fixture, |screen| {
+        screen.cells.contains("last-output-marker")
+    })
+    .await?;
+    let after = read().await?;
+    let advanced = before
+        .zip(after)
+        .is_some_and(|(before, after)| after > before);
+    qualify::emit(json!({
+        "condition": "P-T14", "status": if advanced { "pass" } else { "not proven" },
+        "advanced": advanced, "decimal_value_observed": before.is_some() || after.is_some(),
+    }));
+    fixture.server.kill()?;
+    Ok(())
+}

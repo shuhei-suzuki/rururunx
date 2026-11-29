@@ -396,7 +396,7 @@ fn new_token(state: &State, eligible: bool) -> String {
 /// A started client. The test decides separately when it hands its bytes to
 /// the terminal (`submit`) and which outcome it then observes (`result`).
 struct Spawned {
-    identity: Uuid,
+    identity: TargetToken,
     submit: oneshot::Sender<()>,
     result: oneshot::Sender<Outcome>,
 }
@@ -433,20 +433,13 @@ impl Fake {
     }
 }
 
-impl TerminalBackend for Fake {
-    fn resolve_pane(&self, token: TargetToken) -> Result<Pane, Refusal> {
-        (token == self.target)
-            .then_some(self.pane)
-            .ok_or(Refusal::TargetStale)
-    }
+fn fake_identity() -> TargetToken {
+    let mut token = [0; 32];
+    getrandom::fill(&mut token).unwrap();
+    TargetToken(token)
+}
 
-    fn capture(&self, mut pane: Pane) -> BackendFuture<'_, Result<Capture, Refusal>> {
-        if self.replaced.load(Ordering::SeqCst) {
-            pane.identity = Uuid::new_v4();
-        }
-        Box::pin(async move { Ok(capture(pane)) })
-    }
-
+impl Fake {
     fn spawn_delivery(&self, pane: Pane, bytes: &[u8]) -> Result<Box<dyn DeliveryClient>, Refusal> {
         let hook = self.before_spawn.lock().unwrap().take();
         if let Some(hook) = hook {
@@ -467,6 +460,29 @@ impl TerminalBackend for Fake {
             submitted: self.submitted.clone(),
             stops: self.stops.clone(),
         }))
+    }
+}
+
+impl TerminalBackend for Fake {
+    fn resolve_pane(&self, token: TargetToken) -> Result<Pane, Refusal> {
+        (token == self.target)
+            .then_some(self.pane)
+            .ok_or(Refusal::TargetStale)
+    }
+
+    fn capture(&self, mut pane: Pane) -> BackendFuture<'_, Result<Capture, Refusal>> {
+        if self.replaced.load(Ordering::SeqCst) {
+            pane.identity = fake_identity();
+        }
+        Box::pin(async move { Ok(capture(pane)) })
+    }
+
+    fn prepare_delivery<'a>(
+        &'a self,
+        pane: Pane,
+        bytes: &'a [u8],
+    ) -> Result<StartDelivery<'a>, Refusal> {
+        Ok(Box::new(move || self.spawn_delivery(pane, bytes)))
     }
 
     fn ghostty_discover(&self) -> Result<(), Refusal> {
@@ -509,7 +525,7 @@ impl DeliveryClient for FakeClient {
 
 fn pane() -> Pane {
     Pane {
-        identity: Uuid::new_v4(),
+        identity: fake_identity(),
         admission: Uuid::new_v4(),
         restricted_input: false,
     }

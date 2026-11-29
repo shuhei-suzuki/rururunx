@@ -8,6 +8,6 @@ pub(crate) mod local_socket;
 pub(crate) mod projection;
 #[cfg(test)]
 mod qualify;
+mod sanitize;
 pub(crate) mod server;
-#[allow(dead_code)]
 pub(crate) mod tmux;

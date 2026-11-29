@@ -140,6 +140,8 @@ impl Nonce {
 pub(crate) enum Template<'a> {
     FirstContact(&'a str),
     List(&'a ServerGeneration),
+    // Snapshot and tail already prove identity in their own command.
+    #[cfg_attr(not(test), allow(dead_code))]
     Identity(&'a PaneIdentity),
     Snapshot(&'a PaneIdentity),
     Tail(&'a PaneIdentity),

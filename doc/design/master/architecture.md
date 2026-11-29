@@ -196,11 +196,49 @@ client stops and the delivery resolves `unknown`, even when the terminal
 accepts the bytes afterwards.
 An uncertain delivery is recorded as `unknown` and input is never resent.
 Deliveries are kept in a bounded memory ring without input bytes. A view has
-one queued frame, and revocation aborts a frame write in progress. The active
-terminal backend returns a typed disabled state for terminal operations.
+one queued frame, and revocation aborts a frame write in progress.
 Ghostty Discover and Focus share a one-second interval per session. Requests
 inside that interval receive HTTP 429 (`rate_limited`) before calling the
 backend. A call that returns a backend refusal still consumes the interval.
+
+### Cockpit tmux adapter
+
+The cockpit lists same-UID, single-link sockets in the UID's 0700 directory
+under the canonical root-owned sticky temporary directory. A directory with
+an ACL or an unreadable ACL check is refused. A local Unix datagram lookup
+distinguishes a stale socket pathname without opening a tmux stream or sending
+a command. The first authenticated overview page carries the socket names
+and terminal display metadata within the overview byte budget.
+
+The private CLI socket handles `admit` and `unadmit`. Admission checks the
+fixed client version against the build's pin table. The CLI prints the fixed
+hook, alias and socket-swap warning and waits for an interactive `y`. The
+cockpit rechecks the directory and socket before the first query and records
+the returned generation only if the bind path, client/server pair and
+limits digest match. Pending tickets and live admissions are process-local.
+A socket, directory or client executable change or a proven guard refusal
+expires the admission. Unadmit invalidates matching views and waits for their
+delivery, frame-write and adapter client barriers before listing the delivery
+outcomes. It can cancel pending
+first contact or prevent an in-flight first contact from registering.
+
+Each tmux command runs a one-shot `-N -S` client with fixed argv, cleared
+environment, bounded output and a deadline. After first contact, the closed
+templates use a server-side generation or pane guard and per-command nonce
+markers. Background observation lists panes and scans a bounded portion of
+the visible screen of known agents. The cockpit holds the latest observation
+and derived rule result. Screen captures retain printable text, newline and
+SGR. Browser target tokens are process-keyed HMACs of the complete pane
+identity. Input preparation checks the qualified byte set, builds the
+guarded invocation and rechecks the filesystem before the Authority start
+gate. The final Authority check still commits the delivery under that gate,
+and the prepared operation commits the admission before spawning the client.
+An incomplete proof yields an unknown outcome.
+
+The shipped tmux version and last-output qualification lists are empty, so
+terminal sessions cannot be admitted. Socket inventory remains available.
+The public page receives display fields and opaque tokens. Ghostty Discover
+and Focus return a typed disabled state.
 
 ### Cockpit page
 

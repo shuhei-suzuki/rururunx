@@ -1,10 +1,7 @@
 use super::*;
 use crate::cockpit::{
-    limits::{COCKPIT_LIST_BYTES, TMUX_COMMAND_TIMEOUT},
-    tmux::{
-        limits_digest,
-        template::{GuardResult, Invocation, Nonce, PaneIdentity, ServerGeneration, Template},
-    },
+    limits::{COCKPIT_LIST_BYTES, TMUX_COMMAND_TIMEOUT, limits_digest},
+    tmux::template::{GuardResult, Invocation, Nonce, PaneIdentity, ServerGeneration, Template},
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -24,14 +21,14 @@ const FRAME_BYTES: usize = 16;
 // one frame long and never matches a delivery frame.
 const SENTINEL: &[u8; FRAME_BYTES] = b"RRXSENTINEL0000\n";
 
-struct Server<'a> {
-    dir: &'a Path,
-    socket: String,
+pub(in crate::cockpit) struct Server<'a> {
+    pub(in crate::cockpit) dir: &'a Path,
+    pub(in crate::cockpit) socket: String,
 }
 
 #[derive(Clone)]
-struct Recorder {
-    pane: PaneIdentity,
+pub(in crate::cockpit) struct Recorder {
+    pub(in crate::cockpit) pane: PaneIdentity,
     tag: String,
 }
 
@@ -261,7 +258,7 @@ fn sync_verdict(effective_only: bool, bytes_as_expected: bool) -> Result<()> {
 }
 
 impl Server<'_> {
-    fn fixture(&self, args: &[&str]) -> Result<Vec<u8>> {
+    pub(in crate::cockpit) fn fixture(&self, args: &[&str]) -> Result<Vec<u8>> {
         let reply = self.fixture_reply(args)?;
         ensure!(reply.success(), "fixture tmux command failed: {}", args[0]);
         Ok(reply.stdout)
@@ -305,7 +302,7 @@ impl Server<'_> {
             .map_err(|_| anyhow::anyhow!("invalid tmux generation or foreign socket"))
     }
 
-    fn start(&self, tag: &str) -> Result<Recorder> {
+    pub(in crate::cockpit) fn start(&self, tag: &str) -> Result<Recorder> {
         ensure!(
             !Path::new(&self.socket).exists(),
             "fixture socket already present"
@@ -332,7 +329,7 @@ impl Server<'_> {
         self.recorder(id, tag)
     }
 
-    fn kill(&self) -> Result<()> {
+    pub(in crate::cockpit) fn kill(&self) -> Result<()> {
         // A server that already stopped leaves its socket and makes
         // kill-server fail, so only the absence probes below decide.
         if self.state()? != ServerState::Absent {
@@ -375,7 +372,7 @@ impl Server<'_> {
         )
     }
 
-    fn split(&self, target: &str, tag: &str) -> Result<Recorder> {
+    pub(in crate::cockpit) fn split(&self, target: &str, tag: &str) -> Result<Recorder> {
         let fixture = Self::recorder_command(tag);
         let id = self.fixture(&[
             "split-window",
@@ -452,7 +449,7 @@ impl Server<'_> {
     /// the observed commands. A pane receives its bytes in order, so once the
     /// sentinel is in the file every earlier byte for that pane is there too.
     /// Mutation: read after a fixed sleep instead of the sentinel.
-    fn drained(&self, recorder: &Recorder) -> Result<Vec<u8>> {
+    pub(in crate::cockpit) fn drained(&self, recorder: &Recorder) -> Result<Vec<u8>> {
         self.drained_nth(recorder, 1)
     }
 

@@ -9,7 +9,7 @@ main() {
     CDPATH= cd -P -- "$script_dir/.." || return 2
 
     local LC_ALL=C
-    local available='Available tests: rrxd-endpoint cockpit-serve cockpit-tmux-qualify cockpit-ghostty-qualify'
+    local available='Available tests: rrxd-endpoint cockpit-serve cockpit-tmux-qualify cockpit-ghostty-qualify cockpit-tmux-adapter'
     local name names_pattern='^[A-Za-z0-9][A-Za-z0-9_.:=/-]{0,127}$'
     if [ "$#" -eq 0 ] || [ "$#" -gt 8 ]; then
         printf '%s\n' "$available" >&2
@@ -21,7 +21,7 @@ main() {
             return 2
         fi
         case "$name" in
-            rrxd-endpoint|cockpit-serve|cockpit-tmux-qualify|cockpit-ghostty-qualify) ;;
+            rrxd-endpoint|cockpit-serve|cockpit-tmux-qualify|cockpit-ghostty-qualify|cockpit-tmux-adapter) ;;
             *) printf '%s\n' "$available" >&2; return 2 ;;
         esac
     done
@@ -252,12 +252,112 @@ main() {
         fi
     )
 
+    run_cockpit_tmux_adapter() (
+        local -a adapter_tests=(
+            cockpit::tmux::outside::p_t4_socket_path_and_restart
+            cockpit::tmux::outside::p_t7_input_bytes_and_restricted_set
+            cockpit::tmux::outside::p_t8_snapshot_modes_size_and_markers
+            cockpit::tmux::outside::p_t9_maximum_frame
+            cockpit::tmux::outside::p_t14_last_output_time
+        )
+        local evidence="$log_root/cockpit-tmux-adapter"
+        [ ! -L "$evidence" ] || return 2
+        mkdir -p -- "$evidence" || return 2
+        local log tool physical_temp temp socket sha test_name ran=0
+        log=$(mktemp "$evidence/run.XXXXXX") || return 2
+        printf '%s\n' "$log"
+        case "$(/usr/bin/uname -s):$(/usr/bin/uname -m)" in
+            Darwin:arm64) tool=/opt/homebrew/bin/tmux ;;
+            Darwin:*) tool=/usr/local/bin/tmux ;;
+            *) tool=/usr/bin/tmux ;;
+        esac
+        if [ ! -x "$tool" ]; then
+            printf '%s\n' 'fixed tmux executable is unavailable' >>"$log"
+            return 1
+        fi
+        local tmp_pattern='^/[A-Za-z0-9_./-]+$'
+        [[ $TMPDIR =~ $tmp_pattern ]] || return 2
+        physical_temp=$(CDPATH= cd -P -- "$TMPDIR" && pwd -P) || return 2
+        [[ $physical_temp =~ $tmp_pattern ]] || return 2
+        temp=$(mktemp -d "$physical_temp/rrx-o.XXXXXX") || return 2
+        socket="$temp/s"
+        cleanup_adapter() {
+            local probe status tries=0
+            if [[ -f "$temp/tmux-owned" && -S $socket ]]; then
+                /usr/bin/env -i PATH=/usr/bin:/bin HOME="$temp" LANG=en_US.UTF-8 \
+                    "$tool" -N -S "$socket" kill-server >/dev/null 2>&1
+                while :; do
+                    probe=$(/usr/bin/env -i PATH=/usr/bin:/bin HOME="$temp" LANG=en_US.UTF-8 \
+                        "$tool" -N -S "$socket" list-sessions 2>&1 >/dev/null)
+                    status=$?
+                    [ "$status" -eq 0 ] || break
+                    tries=$((tries + 1))
+                    [ "$tries" -lt 50 ] || return 1
+                    /bin/sleep 0.1
+                done
+                [ "$status" -le 128 ] || return 1
+                case "$probe" in
+                    "no server running on $socket" | \
+                        "error connecting to $socket (No such file or directory)") ;;
+                    *) return 1 ;;
+                esac
+            fi
+            rm -rf -- "$temp"
+        }
+        trap 'cleanup_adapter || { printf "cleanup failed: %s\n" "$temp" >>"$log"; exit 1; }' EXIT
+        trap 'exit 130' INT
+        trap 'exit 143' TERM
+
+        [ "${#socket}" -lt 104 ] || return 2
+        sha=$(/usr/bin/env -i PATH=/usr/bin:/bin HOME="$temp" GIT_CONFIG_NOSYSTEM=1 \
+            /usr/bin/git rev-parse --verify HEAD) || return 2
+        local dirty
+        dirty=$(/usr/bin/env -i PATH=/usr/bin:/bin HOME="$temp" GIT_CONFIG_NOSYSTEM=1 \
+            /usr/bin/git --no-optional-locks -c core.fsmonitor=false status \
+            --porcelain --untracked-files=normal --ignore-submodules=all) || return 2
+        if [ -n "$dirty" ]; then
+            printf '%s\n' 'source_tree=dirty (adapter evidence only)' >>"$log"
+        else
+            printf '%s\n' 'source_tree=clean' >>"$log"
+        fi
+
+        if ! TMPDIR="$temp" RRX_QUALIFY_TEMP="$temp" RRX_QUALIFY_COMMIT="$sha" \
+            env -u GITHUB_TOKEN -u GH_TOKEN -u GH_ENTERPRISE_TOKEN -u GITHUB_ENTERPRISE_TOKEN \
+            cargo test -p rrx --locked --offline --lib -- --ignored --test-threads=1 --exact \
+            --show-output "${adapter_tests[@]}" >>"$log" 2>&1; then
+            return 1
+        fi
+        for test_name in "${adapter_tests[@]}"; do
+            if [ "$(grep -Fxc -- "test $test_name ... ok" "$log")" -eq 1 ]; then
+                ran=$((ran + 1))
+            else
+                printf 'missing or repeated: %s\n' "$test_name" >>"$log"
+            fi
+        done
+        [ "$ran" -eq "${#adapter_tests[@]}" ] &&
+            grep -Eq "^test result: ok\. ${#adapter_tests[@]} passed; 0 failed;" "$log" || return 1
+        local cleanup_status=0
+        cleanup_adapter || cleanup_status=$?
+        trap - EXIT
+        if [ "$cleanup_status" -ne 0 ]; then
+            printf 'cleanup failed: %s\n' "$temp" >>"$log"
+            return 1
+        fi
+        printf 'cockpit-tmux-adapter PASS (%s tests)\n' "$ran"
+    )
+
     local status result=0
     for name in "$@"; do
         status=0
         case "$name" in
             rrxd-endpoint) run_rrxd_endpoint rrxd-endpoint || status=$? ;;
             cockpit-serve) run_cockpit_serve || status=$? ;;
+            cockpit-tmux-adapter)
+                if ! run_cockpit_tmux_adapter; then
+                    printf '%s FAIL\n' "$name"
+                    status=1
+                fi
+                ;;
             cockpit-tmux-qualify|cockpit-ghostty-qualify)
                 if qualify "$name"; then
                     printf '%s PASS (1 test)\n' "$name"
