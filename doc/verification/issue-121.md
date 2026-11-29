@@ -525,18 +525,39 @@ monotonic session deadlines.
 
 | Command or condition | SHA | Count | Result |
 | --- | --- | --- | --- |
-| `cargo fmt --all -- --check` | `1c5ca16d` | | pass |
-| `cargo clippy --locked --workspace --all-targets -- -D warnings` | `1c5ca16d` | | pass |
-| `cargo build --locked -p rrx --bins` | `1c5ca16d` | | pass |
-| `cargo test --locked -p rrx --lib cockpit::` (subset, not the workspace run) | `1c5ca16d` | 87 | pass |
+| `cargo fmt --all -- --check` | `91574988` | | pass |
+| `cargo clippy --locked --workspace --all-targets -- -D warnings` | `91574988` | | pass |
+| `cargo build --locked -p rrx --bins` | `91574988` | | pass |
+| `cargo test --locked -p rrx --lib cockpit::` (subset, not the workspace run; includes the step B browser tests) | `91574988` | 100 | pass |
 | `cargo test --locked --workspace --no-fail-fast` | | | not run yet (part of `scripts/local-ci.sh`) |
-| `/bin/bash scripts/test-outside.sh cockpit-serve` | `1c5ca16d` | 10 | pass |
+| `/bin/bash scripts/test-outside.sh cockpit-serve` | `91574988` | 10 | pass |
 | `scripts/local-ci.sh` | | | |
-| Step B tests (`cargo test --locked -p rrx --lib cockpit::server::tests::browser`) | | | not run yet |
+| Step B mutations on the real `browser.rs` (one at a time, `--exact`, files restored byte for byte, worktree clean afterwards) | `91574988` | 16 | 16 detected (table below) |
 | `node --check crates/rrx/src/cockpit/assets/cockpit.js` | `d6b69faa` + security fix diff | 1 | pass |
 | `rustfmt --check --edition 2024 crates/rrx/src/cockpit/server/tests/browser.rs` | `d6b69faa` + security fix diff | 1 | pass |
 | Security scan assertions isolated from `browser.rs` (`rustc --edition 2024 --test`), with the app assets embedded directly | `d6b69faa` + security fix diff | 4 assertion groups, 16 mutations, 1 read-only control | pass, each mutation tripped its expected assertion |
 | Cockpit JavaScript run in memory with stub DOM, WebSocket, xterm.js and fetch | `d6b69faa` + security fix diff | 6 groups | pass, including all 64 paste control characters and all 16 format characters |
 | `node --check crates/rrx/src/cockpit/assets/cockpit.js` | `bad751b9` + second-review fix diff | 1 | pass |
-| Step B page in headed Chrome (overview, empty terminals, Ghostty states, CSP console) | | | not run yet |
+| Step B page in headed Chrome with empty synthetic state, no rrxd (launch-code exchange and fragment cleared, label matches the launcher, `rrxd_absent`, empty terminal list, Ghostty `rate_limited`, End session clears the page, `localhost` gets the fixed 421 body, no console messages) | `e6d6d5db` | 1 run | pass; pane view, colours, input and R5-M9 need the #120 adapter (#123) |
 | P-C1 and P-C2, headed Chrome | | | |
+
+Step B mutations observed at `91574988`:
+
+| Mutation | Named test | Result |
+| --- | --- | --- |
+| Serve any asset path that starts with a listed name | `t_assets_closed_list_with_fixed_types_after_the_host_check` | detected |
+| Add an `onclick` attribute to `index.html` | `t_render_index_names_the_build_and_loads_only_listed_assets` | detected |
+| Remove Cancel's `autofocus` | `t_render_index_names_the_build_and_loads_only_listed_assets` | detected |
+| Assign `textContent` without `visible` | `t_render_app_assets_have_no_markup_or_code_sinks` | detected |
+| Write `node["inner" + "HTML"]` | `t_render_app_assets_have_no_markup_or_code_sinks` | detected |
+| Store a value in `sessionStorage` | `t_render_app_assets_have_no_markup_or_code_sinks` | detected |
+| Call `window.open` | `t_render_app_assets_have_no_markup_or_code_sinks` | detected |
+| Remove the no-op `linkHandler` | `t_render_app_assets_have_no_markup_or_code_sinks` | detected |
+| Pass a string variable named `asyncText` to `setTimeout` | `t_render_app_assets_have_no_markup_or_code_sinks` | detected |
+| Drop the `g` flag of `CONTROL` | `t_render_visible_escapes_control_characters_and_keeps_text` | detected |
+| Narrow `CONTROL` to C0 | `t_render_visible_escapes_control_characters_and_keeps_text` | detected |
+| Remove the `padStart` of the `\xNN` form | `t_render_visible_escapes_control_characters_and_keeps_text` | detected |
+| Limit the paste guard to CR and LF | `t_paste_requires_confirmation_for_non_tab_controls` | detected |
+| Add the `g` flag to the paste guard | `t_paste_requires_confirmation_for_non_tab_controls` | detected |
+| Cap the overview poll at 64 pages | `t_overview_poll_reads_one_whole_snapshot` | detected |
+| Change one byte of the vendored xterm.js | `t_render_vendored_xterm_matches_the_recorded_digests` | detected |
