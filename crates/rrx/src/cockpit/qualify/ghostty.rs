@@ -1,0 +1,1204 @@
+use super::*;
+use crate::cockpit::ghostty::{
+    process::{DiscoveryError, Generation, candidates, select},
+    scripts::{OSASCRIPT, Script, checked_call},
+};
+use rrx_process_tracker::macos_metadata::{executable, live_identity, process_ids};
+use std::{
+    io::{BufRead, BufReader, Write},
+    process::{Child, ChildStdin},
+    sync::mpsc::{self, Receiver},
+};
+
+const SCRIPT_TIMEOUT: Duration = Duration::from_secs(45);
+const OBSERVER_TIMEOUT: Duration = Duration::from_secs(10);
+const FOCUS_RUNS: usize = 1_000;
+const EXITED_RUNS: usize = 1_000;
+const PID_ATTEMPTS: usize = 130_000;
+const TITLE_A: &str = "rrx-118-a";
+const TITLE_B: &str = "rrx-118-b";
+
+struct Harness {
+    dir: PathBuf,
+    evidence: PathBuf,
+    list: PathBuf,
+    focus: PathBuf,
+    version: String,
+    observer: Observer,
+    screenshots: usize,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ScriptReply {
+    status: String,
+    #[serde(default)]
+    terminals: Vec<Terminal>,
+    frontmost_id: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct Terminal {
+    id: String,
+    title: String,
+    cwd: String,
+}
+
+struct Observer {
+    child: Child,
+    stdin: ChildStdin,
+    replies: Receiver<Value>,
+    reader: Option<thread::JoinHandle<()>>,
+    // The last close mark sent; each interval gets a fresh one, so a late
+    // reply for an earlier interval cannot close this one.
+    marks: u64,
+}
+
+struct OwnedFixture(Child);
+
+impl Drop for OwnedFixture {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+impl Observer {
+    fn start(dir: &Path) -> Result<Self> {
+        let mut compiler = command(Path::new("/usr/bin/swiftc"), dir);
+        let source = dir.join("observer.swift");
+        fs::write(&source, include_bytes!("ghostty-observer.swift"))?;
+        let binary = dir.join("ghostty-observer");
+        compiler
+            .args(["-swift-version", "5", "-module-cache-path"])
+            .arg(dir.join("swift-cache"))
+            .arg("-o")
+            .arg(&binary)
+            .arg(&source);
+        let compile = run(compiler, dir, 64 * 1024, Duration::from_secs(120))?;
+        if !compile.success() {
+            anyhow::bail!(
+                "observer compile failed: {}",
+                String::from_utf8_lossy(&compile.stderr)
+                    .replace(&dir.to_string_lossy().to_string(), "<fixture>")
+            );
+        }
+        // The source is in the harness hash; record the binary that ran too.
+        emit(json!({"group": "ghostty", "observer_binary_sha256": digest(&binary)?}));
+        let mut cmd = command(&binary, dir);
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = rrx_spawn_hygiene::spawn_std(cmd)?;
+        let stdin = child.stdin.take().expect("piped");
+        let stdout = child.stdout.take().expect("piped");
+        let (send, replies) = mpsc::channel();
+        let reader = thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                let Ok(value) = serde_json::from_str(&line) else {
+                    break;
+                };
+                if send.send(value).is_err() {
+                    break;
+                }
+            }
+        });
+        let observer = Self {
+            child,
+            stdin,
+            replies,
+            reader: Some(reader),
+            marks: 0,
+        };
+        ensure!(
+            observer.replies.recv_timeout(OBSERVER_TIMEOUT)?["started"] == true,
+            "observer did not start"
+        );
+        Ok(observer)
+    }
+
+    fn request(&mut self, request: &str) -> Result<Value> {
+        writeln!(self.stdin, "{request}")?;
+        Ok(self.replies.recv_timeout(OBSERVER_TIMEOUT)?)
+    }
+}
+
+impl Drop for Observer {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
+    }
+}
+
+fn operator(instruction: &str) -> Result<()> {
+    // Cargo logs stdout/stderr; use the controlling tty for explicit fixture
+    // coordination. Neither the tty response nor screen data enters the log.
+    let mut tty = File::options().read(true).write(true).open("/dev/tty")?;
+    writeln!(
+        tty,
+        "rrx #118 — {instruction}\nType ready to continue or anything else to stop B3."
+    )?;
+    let mut answer = String::new();
+    BufReader::new(tty).read_line(&mut answer)?;
+    ensure!(
+        answer.trim() == "ready",
+        "operator did not produce or observe the fixture case"
+    );
+    Ok(())
+}
+
+/// The operator's report of a screen observation. Only the exact `expected`
+/// answer passes; `ready`, an empty line or any other text fails the case, so
+/// an unwatched step cannot pass by continuing.
+/// Mutation: accept `ready` here, or accept any answer.
+fn operator_observed(question: &str, expected: &str) -> Result<()> {
+    let mut tty = File::options().read(true).write(true).open("/dev/tty")?;
+    writeln!(
+        tty,
+        "rrx #118 — {question}\nType {expected} only if you watched the whole step and that is what you saw; anything else fails this case."
+    )?;
+    let mut answer = String::new();
+    BufReader::new(tty).read_line(&mut answer)?;
+    observed_answer(&answer, expected)
+}
+
+fn observed_answer(answer: &str, expected: &str) -> Result<()> {
+    ensure!(
+        answer.trim() == expected,
+        "operator did not confirm the observation ({expected})"
+    );
+    Ok(())
+}
+
+fn status(reply: &ScriptReply) -> &str {
+    match reply.status.as_str() {
+        "ok" => "ok",
+        "stale" => "stale",
+        "ambiguous" => "ambiguous",
+        "process_gone" => "process_gone",
+        "unavailable" => "unavailable",
+        "consent_required" => "consent_required",
+        "invalid" => "invalid",
+        _ => "script_error",
+    }
+}
+
+fn process_list_digest(mut pids: Vec<u32>) -> String {
+    pids.sort_unstable();
+    let mut hash = Sha256::new();
+    for pid in pids {
+        hash.update(pid.to_be_bytes());
+    }
+    format!("{:x}", hash.finalize())
+}
+
+fn begin_request(required: &[u32]) -> String {
+    let mut line = String::from("begin");
+    for pid in required {
+        line.push(' ');
+        line.push_str(&pid.to_string());
+    }
+    line
+}
+
+fn watched_pids(reply: &Value) -> Option<Vec<u64>> {
+    reply["watched"]
+        .as_array()
+        .map(|watched| watched.iter().filter_map(Value::as_u64).collect())
+}
+
+/// The observer confirmed, before the script starts, a watch on every
+/// required pid and on the frontmost application. The observer's own focus
+/// is not watched, so the observer being frontmost is unobservable.
+fn registered(reply: &Value, required: &[u32], observer_pid: u32) -> bool {
+    let Some(watched) = watched_pids(reply) else {
+        return false;
+    };
+    let frontmost = reply["frontmost"].as_u64().unwrap_or(0);
+    reply["ready"] == true
+        && required
+            .iter()
+            .all(|pid| watched.contains(&u64::from(*pid)))
+        && frontmost != 0
+        && frontmost != u64::from(observer_pid)
+        && watched.contains(&frontmost)
+}
+
+fn end_request(mark: u64) -> String {
+    format!("end {mark:016x}")
+}
+
+/// The reply is the observer's close of the interval opened for this mark,
+/// every watch stayed on, every watched application answered a round trip
+/// after the script exited, and the frontmost application at the close is a
+/// watched one other than the observer. Anything else leaves the case
+/// unobservable and stops B3. A close that holds is still no evidence that
+/// nothing moved (see `Negative`).
+fn closed(reply: &Value, mark: u64, watched: &[u64], observer_pid: u32) -> bool {
+    let frontmost = reply["frontmost"].as_u64().unwrap_or(0);
+    reply["mark"].as_str() == Some(format!("{mark:016x}").as_str())
+        && reply["intact"] == true
+        && reply["responsive"] == true
+        && reply["state_changed"].is_boolean()
+        && frontmost != 0
+        && frontmost != u64::from(observer_pid)
+        && watched.contains(&frontmost)
+}
+
+/// What one call showed that can only come from something moving: the
+/// observer's launch, activation and focus notification counts and focus
+/// state comparison, the Ghostty generations libproc lists, and the
+/// harness's before and after captures (window and frontmost application)
+/// and frontmost terminal.
+struct Movement {
+    launches: u64,
+    activations: u64,
+    focus: u64,
+    state_changed: bool,
+    generations_changed: bool,
+    capture_changed: bool,
+    terminal_changed: bool,
+}
+
+impl Movement {
+    /// The observer's counts from its close reply, with the harness's own
+    /// comparisons. A missing count makes the case unobservable.
+    fn observed(
+        close: &Value,
+        generations_changed: bool,
+        capture_changed: bool,
+        terminal_changed: bool,
+    ) -> Result<Self> {
+        Ok(Self {
+            launches: close["launches"]
+                .as_u64()
+                .context("missing launch notifications")?,
+            activations: close["activations"]
+                .as_u64()
+                .context("missing activation notifications")?,
+            focus: close["focus"]
+                .as_u64()
+                .context("missing focus notifications")?,
+            state_changed: close["state_changed"]
+                .as_bool()
+                .context("missing focus state comparison")?,
+            generations_changed,
+            capture_changed,
+            terminal_changed,
+        })
+    }
+}
+
+/// The tool's result for a case that must not launch, activate or move
+/// focus. There is no passing variant. Notifications are evidence that
+/// something moved, but macOS does not order them against the replies an
+/// application sends, so their absence does not show that nothing moved.
+/// With no movement observed the case needs the operator's record that the
+/// frontmost window stayed the same.
+#[derive(Debug, Eq, PartialEq)]
+enum Negative {
+    Moved(&'static str),
+    NeedsOperator,
+}
+
+fn negative_verdict(movement: &Movement) -> Negative {
+    [
+        (movement.launches > 0, "launch notification"),
+        (movement.activations > 0, "activation notification"),
+        (movement.focus > 0, "focus notification"),
+        (movement.state_changed, "focus state"),
+        (movement.generations_changed, "Ghostty generations"),
+        (
+            movement.capture_changed,
+            "captured window or frontmost application",
+        ),
+        (movement.terminal_changed, "frontmost terminal"),
+    ]
+    .into_iter()
+    .find_map(|(seen, what)| seen.then_some(what))
+    .map_or(Negative::NeedsOperator, Negative::Moved)
+}
+
+/// A condition with negative cases: the tool can fail it but never pass it.
+/// It passes only with the operator's record for each of its cases.
+fn operator_status(ok: bool) -> &'static str {
+    if ok { "needs_operator" } else { "fail" }
+}
+
+/// Tell the operator on the controlling tty when to watch the screen. Test
+/// output is shown only after the test ends, so the log cannot do this.
+fn notice(text: &str) -> Result<()> {
+    let mut tty = File::options().write(true).open("/dev/tty")?;
+    writeln!(tty, "rrx #118 — {text}")?;
+    Ok(())
+}
+
+fn operator_condition(name: &'static str, run: impl FnOnce() -> Result<()>) -> Result<()> {
+    let result = notice(&format!(
+        "{name}: watch the screen now, until the end notice for {name}."
+    ))
+    .and_then(|()| run());
+    let status = operator_status(result.is_ok());
+    emit(json!({"condition": name, "status": status}));
+    notice(&format!(
+        "{name} ended with tool status {status}. Record the operator check for {name} now: yes, no, or not confirmed if you did not watch the whole span."
+    ))?;
+    result
+}
+
+fn frontmost_fixture(list: Option<&ScriptReply>) -> Option<&str> {
+    let list = list?;
+    let id = list.frontmost_id.as_ref()?;
+    list.terminals
+        .iter()
+        .find(|terminal| &terminal.id == id)
+        .map(|terminal| terminal.title.as_str())
+}
+
+impl Harness {
+    fn current(&self) -> Option<Generation> {
+        select(candidates().ok()?, &[&self.version]).ok()
+    }
+
+    fn script(&self, script: Script<'_>, pid: u32) -> Result<ScriptReply> {
+        let file = match script {
+            Script::List => &self.list,
+            Script::Focus(_) => &self.focus,
+        };
+        let args = script.argv(file, pid).context("invalid script arguments")?;
+        let mut cmd = command(Path::new(OSASCRIPT), &self.dir);
+        cmd.args(args);
+        let reply = run(cmd, &self.dir, 1024 * 1024, SCRIPT_TIMEOUT)?;
+        ensure!(
+            reply.success(),
+            "JXA child did not exit successfully within its limits"
+        );
+        let result: ScriptReply = serde_json::from_slice(&reply.stdout)
+            .map_err(|_| anyhow::anyhow!("invalid JXA fixture response"))?;
+        Ok(result)
+    }
+
+    fn list(&self, generation: &Generation) -> Result<ScriptReply> {
+        let reply = checked_call(
+            generation,
+            || self.current(),
+            || self.script(Script::List, generation.pid),
+        )
+        .map_err(|_| anyhow::anyhow!("list generation changed"))??;
+        ensure!(status(&reply) == "ok", "list did not succeed");
+        Ok(reply)
+    }
+
+    fn fixture_list(&self, generation: &Generation) -> Result<ScriptReply> {
+        let reply = self.list(generation)?;
+        ensure!(
+            reply.terminals.len() == 2
+                && reply
+                    .terminals
+                    .iter()
+                    .filter(|t| t.title == TITLE_A)
+                    .count()
+                    == 1
+                && reply
+                    .terminals
+                    .iter()
+                    .filter(|t| t.title == TITLE_B)
+                    .count()
+                    == 1,
+            "expected exactly two synthetic terminals with the prescribed titles"
+        );
+        ensure!(
+            reply.terminals[0].id != reply.terminals[1].id
+                && reply.terminals.iter().all(|t| Script::Focus(&t.id)
+                    .argv(&self.focus, generation.pid)
+                    .is_some()),
+            "fixture terminal IDs invalid or equal"
+        );
+        ensure!(
+            reply
+                .frontmost_id
+                .as_ref()
+                .is_some_and(|id| reply.terminals.iter().any(|t| &t.id == id)),
+            "frontmost terminal was not observable"
+        );
+        Ok(reply)
+    }
+
+    fn screenshot(&mut self, pid: u32) -> Result<(u64, u64)> {
+        let state = self.observer.request(&format!("state {pid}"))?;
+        let window = state["window"]
+            .as_u64()
+            .context("fixture window is not visible")?;
+        let frontmost = state["frontmost"]
+            .as_u64()
+            .context("frontmost app is unavailable")?;
+        self.screenshots += 1;
+        let path = self
+            .evidence
+            .join(format!("fixture-{:05}.png", self.screenshots));
+        let mut capture = command(Path::new("/usr/sbin/screencapture"), &self.dir);
+        capture
+            .args(["-x", "-o", "-l", &window.to_string()])
+            .arg(&path);
+        checked(capture, &self.dir, 4096, OBSERVER_TIMEOUT)?;
+        let mut signature = [0; 8];
+        File::open(path)?.read_exact(&mut signature)?;
+        ensure!(
+            &signature == b"\x89PNG\r\n\x1a\n",
+            "invalid fixture screenshot"
+        );
+        Ok((window, frontmost))
+    }
+
+    // This bracket encloses the entire JXA child lifetime. The before/after
+    // snapshots, acknowledgements, and event evidence are independent of the
+    // script result and of the product generation check.
+    fn observed(
+        &mut self,
+        case: &str,
+        visible: Option<&Generation>,
+        pid: u32,
+        script: Script<'_>,
+        positive: bool,
+    ) -> Result<ScriptReply> {
+        let before_list = visible
+            .map(|generation| self.fixture_list(generation))
+            .transpose()?;
+        let visible_pid = visible.map_or(0, |g| g.pid);
+        let before = self.screenshot(visible_pid)?;
+        let processes_before = process_ids()?;
+        let candidates_before =
+            candidates().map_err(|_| anyhow::anyhow!("unobservable process list"))?;
+        // Every Ghostty generation libproc shows, including the recipient
+        // when it is one, and the frontmost application must be watched
+        // before the script starts (R5-M3). A non-GUI foreign occupant has no
+        // focus to watch; launches and activations are workspace-wide.
+        // Mutation: skip this check (B3 could pass with no watch on the target).
+        let required: Vec<u32> = candidates_before.iter().map(|g| g.pid).collect();
+        let registration = self.observer.request(&begin_request(&required))?;
+        ensure!(
+            registered(&registration, &required, self.observer.child.id()),
+            "unobservable: {case} watches were not registered before the script; B3 stops"
+        );
+        let mut script_result = None;
+        let stable_call = visible
+            .filter(|generation| generation.pid == pid)
+            .filter(|_| matches!(case, "P-G6-positive" | "P-G2-stale-id"));
+        let product_result = stable_call.map(|expected| {
+            checked_call(
+                expected,
+                || self.current(),
+                || {
+                    script_result = Some(self.script(script, pid));
+                },
+            )
+        });
+        if product_result.is_none() {
+            script_result = Some(self.script(script, pid));
+        }
+        // The script child has exited. Close the interval with a fresh mark;
+        // only a reply that closed it counts (see `closed`).
+        // Mutation: count notifications up to a fixed delay instead.
+        self.observer.marks += 1;
+        let mark = self.observer.marks;
+        let events = self.observer.request(&end_request(mark))?;
+        let processes_after = process_ids()?;
+        let candidates_after =
+            candidates().map_err(|_| anyhow::anyhow!("unobservable process list"))?;
+        let after = self.screenshot(visible_pid)?;
+        let after_list = visible
+            .map(|generation| self.fixture_list(generation))
+            .transpose()?;
+        let front_before = before_list
+            .as_ref()
+            .and_then(|list| list.frontmost_id.as_deref());
+        let front_after = after_list
+            .as_ref()
+            .and_then(|list| list.frontmost_id.as_deref());
+        let movement = Movement::observed(
+            &events,
+            candidates_before != candidates_after,
+            before != after,
+            front_before != front_after,
+        )?;
+        let verdict = (!positive).then(|| negative_verdict(&movement));
+        let tool_verdict = match &verdict {
+            None => "positive_control".to_owned(),
+            Some(Negative::Moved(what)) => format!("moved: {what}"),
+            Some(Negative::NeedsOperator) => "needs_operator".to_owned(),
+        };
+        emit(
+            json!({"condition": case, "type": "whole_call", "tool_verdict": tool_verdict,
+            "script_result": script_result.as_ref().map(|result| result.as_ref().map_or("child_failure", status)),
+            "product_result": product_result.map(|result| if result.is_ok() {"generation_confirmed"} else {"stale"}),
+            "launches": movement.launches, "activations": movement.activations,
+            "focus_events": movement.focus,
+            "front_app_changed": before.1 != after.1, "front_terminal_changed": front_before != front_after,
+            "fixture_frontmost_before": visible.is_some() && before.1 == u64::from(visible_pid),
+            "fixture_frontmost_after": visible.is_some() && after.1 == u64::from(visible_pid),
+            "front_terminal_before": frontmost_fixture(before_list.as_ref()),
+            "front_terminal_after": frontmost_fixture(after_list.as_ref()),
+            "pids_before": processes_before.len(), "pids_after": processes_after.len(),
+            "ghostty_before": candidates_before.len(), "ghostty_after": candidates_after.len(),
+            "recipient_pid_present_before": processes_before.contains(&pid),
+            "recipient_pid_present_after": processes_after.contains(&pid),
+            "process_list_before_sha256": process_list_digest(processes_before),
+            "process_list_after_sha256": process_list_digest(processes_after),
+            "watched_pids": registration["watched"], "required_pids": required,
+            "focus_state_changed": movement.state_changed, "close_mark": events["mark"],
+            "watches_intact": events["intact"], "round_trips_answered": events["responsive"],
+            "frontmost_at_close": events["frontmost"], "screenshots": self.screenshots}),
+        );
+        let watched = watched_pids(&registration).unwrap_or_default();
+        ensure!(
+            closed(&events, mark, &watched, self.observer.child.id()),
+            "unobservable: {case} interval was not closed with every watch observed; B3 stops"
+        );
+        ensure!(
+            movement.launches == 0 && !movement.generations_changed,
+            "call caused a launch or changed the Ghostty generations"
+        );
+        match verdict {
+            None => {
+                let Script::Focus(id) = script else {
+                    unreachable!()
+                };
+                ensure!(
+                    movement.focus > 0
+                        && before.0 != after.0
+                        && front_before != Some(id)
+                        && front_after == Some(id)
+                        && after.1 == u64::from(visible_pid),
+                    "positive control did not produce observable exact focus"
+                );
+            }
+            // Mutation: pass the case on the tool's observations alone (no
+            // `Negative` variant can), or let a notification count through.
+            Some(Negative::Moved(what)) => anyhow::bail!("negative case moved: {what}"),
+            Some(Negative::NeedsOperator) => {}
+        }
+        ensure!(
+            product_result.is_none_or(|result| result.is_ok()),
+            "stable generation changed"
+        );
+        script_result.context("generation refused before script dispatch")?
+    }
+}
+
+#[test]
+#[ignore = "real macOS GUI and operator fixtures; run through scripts/test-outside.sh"]
+fn cockpit_ghostty_qualify() -> Result<()> {
+    // B3 has negative cases, so the tool reports it as needs_operator at
+    // best; it passes only with the operator's records. Its operator check
+    // summarizes the per-case records, so its notices do not ask for a watch:
+    // the span also holds the positive control, which moves focus on purpose.
+    notice(
+        "B3 started. Watch the screen only between each negative case's watch notice and its end notice, not during other conditions.",
+    )?;
+    let result = qualify();
+    let status = operator_status(result.is_ok());
+    emit(json!({"condition": "B3", "status": status}));
+    notice(&format!(
+        "B3 ended with tool status {status}. Record B3 from the negative cases' records: yes only if every one is yes, no if any is no, otherwise not confirmed."
+    ))?;
+    result
+}
+
+fn qualify() -> Result<()> {
+    let dir = directory()?;
+    operator(
+        "Use a dedicated GUI session with no real terminal data. Start one fixture instance with precisely two visible windows named rrx-118-a and rrx-118-b. Start with Automation consent unset. Enable Accessibility and window capture for the observer host. Watch the screen during every case the harness reports as needs_operator, and record for each whether the frontmost window changed or an application launched.",
+    )?;
+    let mut found = candidates().map_err(|_| anyhow::anyhow!("cannot enumerate Ghostty"))?;
+    ensure!(found.len() == 1, "a single Ghostty fixture is required");
+    let original = found.remove(0);
+    provenance(
+        &dir,
+        "ghostty",
+        "ghostty",
+        &original.executable_path,
+        &original.version,
+    )?;
+    let mut macos = command(Path::new("/usr/bin/sw_vers"), &dir);
+    macos.arg("-buildVersion");
+    let os_build = checked(macos, &dir, 4096, OBSERVER_TIMEOUT)?;
+    emit(
+        json!({"group": "ghostty", "osascript_sha256": digest(Path::new(OSASCRIPT))?,
+        "osascript_macos_build": String::from_utf8(os_build)?.trim(),
+        "focus_iterations": FOCUS_RUNS, "exited_iterations": EXITED_RUNS}),
+    );
+    let log_dir = PathBuf::from(
+        std::env::var_os("RRX_QUALIFY_EVIDENCE").context("missing outside-entry evidence path")?,
+    );
+    ensure!(
+        log_dir.is_absolute() && log_dir.canonicalize()? == log_dir,
+        "invalid evidence path"
+    );
+    let evidence = tempfile::Builder::new()
+        .prefix("ghostty-fixtures.")
+        .tempdir_in(log_dir)?
+        .keep();
+    let list = dir.join("list.js");
+    let focus = dir.join("focus.js");
+    fs::write(&list, Script::List.source())?;
+    fs::write(&focus, Script::Focus("").source())?;
+    let mut harness = Harness {
+        observer: Observer::start(&dir)?,
+        dir,
+        evidence,
+        list,
+        focus,
+        version: original.version.clone(),
+        screenshots: 0,
+    };
+    println!(
+        "Ghostty synthetic screenshots: {}",
+        harness.evidence.display()
+    );
+
+    condition("P-G3", || consent(&harness, &original))?;
+    let initial = harness.fixture_list(&original);
+    condition("P-G1", || {
+        ensure!(
+            initial.is_ok(),
+            "pid-addressed list did not produce the fixture"
+        );
+        Ok(())
+    })?;
+    let initial = initial?;
+    condition("P-G6-positive", || {
+        positive(&mut harness, &original, &initial)
+    })?;
+    operator_condition("P-G2", || {
+        let reply = harness.observed(
+            "P-G2-stale-id",
+            Some(&original),
+            original.pid,
+            Script::Focus("rrx-118-no-terminal"),
+            false,
+        )?;
+        ensure!(status(&reply) == "stale", "nonexistent ID did not refuse");
+        Ok(())
+    })?;
+    condition("P-G7", || cwd(&harness, &original))?;
+    let old_id = &initial.terminals[0].id;
+    operator_condition("P-G5", || restart_boundary(&mut harness, &original, old_id))?;
+    let relaunched = harness.current().context("relaunch fixture missing")?;
+    condition("P-G4", || {
+        id_and_instance_tests(&harness, &initial, &relaunched)
+    })?;
+    operator_condition("P-G6-exited", || exited(&mut harness, &relaunched))?;
+    operator_condition("P-G6-foreign-reuse", || foreign_reuse(&mut harness))?;
+    operator_condition("P-G6-ghostty-reuse", || ghostty_reuse(&mut harness))?;
+    emit(json!({"condition": "P-G6", "status": operator_status(true), "cases": 4}));
+    Ok(())
+}
+
+fn consent(harness: &Harness, original: &Generation) -> Result<()> {
+    let mut stale = original.clone();
+    stale.start_time.1 ^= 1;
+    let attempted = std::cell::Cell::new(false);
+    let precheck = checked_call(&stale, || harness.current(), || attempted.set(true));
+    ensure!(
+        precheck.is_err() && !attempted.get(),
+        "stale precheck attempted a script before Discover"
+    );
+    operator(
+        "Confirm no Automation prompt has appeared. The next step is Discover. When its consent prompt appears, choose Don't Allow.",
+    )?;
+    let denied = checked_call(
+        original,
+        || harness.current(),
+        || harness.script(Script::List, original.pid),
+    )
+    .map_err(|_| anyhow::anyhow!("fixture changed during Discover"))??;
+    ensure!(
+        status(&denied) == "consent_required",
+        "Discover did not expose the denied consent state"
+    );
+    operator(
+        "Confirm the Automation prompt appeared during Discover and that you denied it. Do not change the setting yet. The next step is a focus call outside Discover: watch the screen from now until the next question (P-G3 watch interval).",
+    )?;
+    // A non-Discover call on the valid, generation-matching target while
+    // consent is denied must report the typed state without a prompt.
+    // Mutation: drop this call, or accept another status.
+    let focus = checked_call(
+        original,
+        || harness.current(),
+        || harness.script(Script::Focus("rrx-118-no-terminal"), original.pid),
+    )
+    .map_err(|_| anyhow::anyhow!("fixture changed during the non-Discover call"))??;
+    ensure!(
+        status(&focus) == "consent_required",
+        "non-Discover focus with denied consent did not report consent_required"
+    );
+    // The absence of a prompt is a screen observation, not a continue key.
+    operator_observed(
+        "P-G3 watch interval ends. Did an Automation prompt appear during the focus call?",
+        "no-prompt",
+    )?;
+    operator(
+        "Enable the caller's Ghostty permission in System Settings → Privacy & Security → Automation. Return with consent granted and the same fixture instance.",
+    )?;
+    // With consent unset, any Apple Event can prompt; only the product's
+    // Discover gate keeps non-Discover paths from sending one. #118 measures
+    // the denied state; the unset state on the product path is #120's.
+    emit(json!({"condition": "P-G3", "stale_precheck_spawned": false,
+        "discover_denied": "consent_required", "non_discover_denied": "consent_required",
+        "non_discover_unset": "product_path_120"}));
+    Ok(())
+}
+
+fn positive(harness: &mut Harness, generation: &Generation, initial: &ScriptReply) -> Result<()> {
+    let mut index = usize::from(initial.frontmost_id.as_ref() == Some(&initial.terminals[0].id));
+    for _ in 0..FOCUS_RUNS {
+        let id = &initial.terminals[index].id;
+        let reply = harness.observed(
+            "P-G6-positive",
+            Some(generation),
+            generation.pid,
+            Script::Focus(id),
+            true,
+        )?;
+        ensure!(
+            status(&reply) == "ok",
+            "positive focus script did not succeed"
+        );
+        index ^= 1;
+    }
+    emit(json!({"condition": "P-G6-positive", "iterations": FOCUS_RUNS, "product_result": "ok"}));
+    Ok(())
+}
+
+fn cwd(harness: &Harness, generation: &Generation) -> Result<()> {
+    let fixture = harness.dir.join("cwd-fixture");
+    let first = fixture.join("before");
+    let second = fixture.join("after");
+    fs::create_dir_all(&first)?;
+    fs::create_dir_all(&second)?;
+    operator(&format!(
+        "In {TITLE_A}, cd to {} and restore the synthetic title if needed.",
+        first.display()
+    ))?;
+    let before = harness.fixture_list(generation)?;
+    let before = before
+        .terminals
+        .iter()
+        .find(|terminal| terminal.title == TITLE_A)
+        .context("fixture missing")?;
+    operator(&format!(
+        "In the same terminal, cd to {} and keep its synthetic title.",
+        second.display()
+    ))?;
+    let after = harness.fixture_list(generation)?;
+    let after = after
+        .terminals
+        .iter()
+        .find(|terminal| terminal.id == before.id)
+        .context("terminal ID changed")?;
+    ensure!(
+        Path::new(&before.cwd).canonicalize()? == first
+            && Path::new(&after.cwd).canonicalize()? == second,
+        "Discover did not follow the terminal cwd change"
+    );
+    emit(
+        json!({"condition": "P-G7", "cwd_transition": true, "worktree_reclassification": "product_not_wired"}),
+    );
+    Ok(())
+}
+
+fn restart_boundary(harness: &mut Harness, original: &Generation, old_id: &str) -> Result<()> {
+    let version = harness.version.clone();
+    let lookup = || select(candidates().ok()?, &[&version]).ok();
+    let mut attempted = None;
+    let product = checked_call(original, lookup, || -> Result<()> {
+        operator(
+            "Quit the fixture completely and relaunch the same version. Restore the two synthetic windows before continuing. This is the injected pause after the before-read.",
+        )?;
+        let next = harness.current().context("relaunch case not produced")?;
+        ensure!(&next != original, "old generation is still running");
+        let reply = harness.observed(
+            "P-G5",
+            Some(&next),
+            original.pid,
+            Script::Focus(old_id),
+            false,
+        )?;
+        ensure!(
+            matches!(status(&reply), "process_gone" | "stale"),
+            "unexpected script result after relaunch"
+        );
+        attempted = Some(());
+        Ok(())
+    });
+    if let Ok(inner) = product {
+        inner?;
+        anyhow::bail!("relaunch did not invalidate the product result");
+    }
+    ensure!(
+        attempted.is_some(),
+        "relaunch case not produced or not observed"
+    );
+    emit(json!({"condition": "P-G5", "product_result": "stale"}));
+    Ok(())
+}
+
+fn id_and_instance_tests(
+    harness: &Harness,
+    initial: &ScriptReply,
+    generation: &Generation,
+) -> Result<()> {
+    let after = harness.fixture_list(generation)?;
+    ensure!(
+        initial
+            .terminals
+            .iter()
+            .all(|old| after.terminals.iter().all(|new| old.id != new.id)),
+        "a terminal ID was reused after relaunch"
+    );
+    operator(
+        "Launch a second copy of the same fixture bundle from a different path, keeping the first running. Do not replace the first copy.",
+    )?;
+    let copies = candidates().map_err(|_| anyhow::anyhow!("cannot enumerate copies"))?;
+    ensure!(
+        copies.len() == 2
+            && copies[0].executable_path != copies[1].executable_path
+            && select(copies, &[&harness.version]) == Err(DiscoveryError::AmbiguousInstances),
+        "ambiguous instance case was not produced"
+    );
+    operator(
+        "Quit just the second fixture copy. Leave both windows of the original fixture running.",
+    )?;
+    ensure!(
+        harness.current().as_ref() == Some(generation),
+        "sole fixture generation did not recover"
+    );
+    Ok(())
+}
+
+fn exited(harness: &mut Harness, original: &Generation) -> Result<()> {
+    let fixture = harness.fixture_list(original)?;
+    let id = &fixture.terminals[0].id;
+    let version = harness.version.clone();
+    let lookup = || select(candidates().ok()?, &[&version]).ok();
+    let mut detail = None;
+    let product = checked_call(original, lookup, || {
+        detail = Some((|| -> Result<()> {
+            operator(
+                "Quit all Ghostty fixture instances. Keep them closed during the exited-PID cohort.",
+            )?;
+            ensure!(
+                harness.current().is_none() && !process_ids()?.contains(&original.pid),
+                "exited-PID case was not produced"
+            );
+            let reply =
+                harness.observed("B3-exited-list", None, original.pid, Script::List, false)?;
+            ensure!(
+                status(&reply) == "process_gone",
+                "list did not report process_gone"
+            );
+            for _ in 0..EXITED_RUNS {
+                ensure!(
+                    !process_ids()?.contains(&original.pid),
+                    "exited PID was reused during the cohort"
+                );
+                let reply = harness.observed(
+                    "P-G6-exited",
+                    None,
+                    original.pid,
+                    Script::Focus(id),
+                    false,
+                )?;
+                ensure!(
+                    status(&reply) == "process_gone" && !process_ids()?.contains(&original.pid),
+                    "focus did not report the original pid gone"
+                );
+            }
+            Ok(())
+        })());
+    });
+    detail.context("before-read rejected the exited-PID fixture")??;
+    ensure!(product.is_err(), "exited generation was not stale");
+    emit(json!({"condition": "P-G6-exited", "iterations": EXITED_RUNS, "product_result": "stale"}));
+    Ok(())
+}
+
+fn cycle_pid(dir: &Path, pid: u32, ghostty: Option<&Path>) -> Result<OwnedFixture> {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let (program, snippet) = match ghostty {
+        Some(path) => (
+            path,
+            "if [ \"$$\" -eq \"$1\" ]; then exec \"$2\" --config-default-files=false; fi",
+        ),
+        None => (
+            Path::new("/bin/sleep"),
+            "if [ \"$$\" -eq \"$1\" ]; then exec \"$2\" 60; fi",
+        ),
+    };
+    for _ in 0..PID_ATTEMPTS {
+        if Instant::now() >= deadline {
+            break;
+        }
+        let mut cmd = command(Path::new("/bin/sh"), dir);
+        cmd.args(["-c", snippet, "rrx-118-pid-fixture", &pid.to_string()])
+            .arg(program)
+            .env("XDG_CONFIG_HOME", dir)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut child = rrx_spawn_hygiene::spawn_std(cmd)?;
+        if child.id() == pid {
+            let mut owned = OwnedFixture(child);
+            let executable_path = program.canonicalize()?;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !executable(pid)
+                .and_then(|path| path.canonicalize())
+                .is_ok_and(|path| path == executable_path)
+            {
+                ensure!(
+                    Instant::now() < deadline && owned.0.try_wait()?.is_none(),
+                    "not produced: owned PID fixture did not exec the expected program"
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+            return Ok(owned);
+        }
+        child.wait()?;
+    }
+    anyhow::bail!("not produced: requested PID was not reused by the owned fixture within bounds");
+}
+
+fn foreign_reuse(harness: &mut Harness) -> Result<()> {
+    operator(
+        "Start one Ghostty fixture with the two synthetic windows. The next step will pause after a successful generation read and ask you to quit it.",
+    )?;
+    let current = harness
+        .current()
+        .context("expected single Ghostty fixture")?;
+    let listing = harness.fixture_list(&current)?;
+    let id = &listing.terminals[0].id;
+    let version = harness.version.clone();
+    let lookup = || select(candidates().ok()?, &[&version]).ok();
+    let mut detail = None;
+    let product = checked_call(&current, lookup, || {
+        detail = Some((|| -> Result<()> {
+            operator(
+                "Quit the Ghostty fixture. The harness will try bounded PID cycling with an owned shell fixture.",
+            )?;
+            ensure!(
+                !process_ids()?.contains(&current.pid) && harness.current().is_none(),
+                "original pid not free"
+            );
+            let _foreign = cycle_pid(&harness.dir, current.pid, None)?;
+            (|| {
+                let before = live_identity(current.pid)?;
+                ensure!(
+                    before.birth != current.start_time
+                        && !executable(current.pid)?.ends_with("Contents/MacOS/ghostty"),
+                    "not produced: foreign pid occupant"
+                );
+                let reply = harness.observed(
+                    "P-G6-foreign-reuse",
+                    None,
+                    current.pid,
+                    Script::Focus(id),
+                    false,
+                )?;
+                ensure!(
+                    live_identity(current.pid)? == before,
+                    "foreign process changed during observation"
+                );
+                ensure!(
+                    matches!(status(&reply), "stale" | "unavailable" | "process_gone"),
+                    "non-Ghostty recipient did not refuse the focus"
+                );
+                Ok(())
+            })()
+        })());
+    });
+    detail.context("foreign reuse before-read failed")??;
+    ensure!(product.is_err(), "foreign reuse did not result in stale");
+    emit(json!({"condition": "P-G6-foreign-reuse", "product_result": "stale"}));
+    Ok(())
+}
+
+fn ghostty_reuse(harness: &mut Harness) -> Result<()> {
+    operator(
+        "Start one Ghostty fixture with the two synthetic windows. Prepare to reproduce actual PID reuse with a same-version relaunch in this dedicated GUI session.",
+    )?;
+    let current = harness
+        .current()
+        .context("expected single Ghostty fixture")?;
+    let old = harness.fixture_list(&current)?;
+    let id = &old.terminals[0].id;
+    let version = harness.version.clone();
+    let lookup = || select(candidates().ok()?, &[&version]).ok();
+    let mut detail = None;
+    let mut replacement = None;
+    let product = checked_call(&current, lookup, || {
+        detail = Some((|| -> Result<()> {
+            operator(
+                "Quit the original instance. The harness will cycle owned shell processes and exec the same Ghostty binary when one receives the old PID.",
+            )?;
+            ensure!(
+                !process_ids()?.contains(&current.pid) && harness.current().is_none(),
+                "original pid not free"
+            );
+            replacement = Some(cycle_pid(
+                &harness.dir,
+                current.pid,
+                Some(&current.executable_path),
+            )?);
+            operator(
+                "Set up two fresh synthetic windows in the harness-launched replacement. Continue only when both are visible.",
+            )?;
+            let next = harness
+                .current()
+                .context("not produced: replacement Ghostty generation missing")?;
+            ensure!(
+                next.pid == current.pid && next.start_time != current.start_time,
+                "not produced: a new Ghostty generation at the original PID"
+            );
+            let new = harness.fixture_list(&next)?;
+            ensure!(
+                old.terminals
+                    .iter()
+                    .all(|a| new.terminals.iter().all(|b| a.id != b.id)),
+                "terminal ID reused by replacement"
+            );
+            let reply = harness.observed(
+                "P-G6-ghostty-reuse",
+                Some(&next),
+                current.pid,
+                Script::Focus(id),
+                false,
+            )?;
+            ensure!(
+                status(&reply) == "stale",
+                "same-PID replacement did not refuse old terminal ID"
+            );
+            Ok(())
+        })());
+    });
+    detail.context("same-PID Ghostty reuse before-read failed")??;
+    ensure!(
+        replacement.is_some() && product.is_err(),
+        "new same-PID Ghostty generation was not stale"
+    );
+    emit(json!({"condition": "P-G6-ghostty-reuse", "product_result": "stale"}));
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    #[test]
+    fn t_ghostty_qualify_registration() {
+        // Mutations: trust `ready` alone, skip a required pid, or skip the
+        // frontmost application's watch.
+        assert_eq!(begin_request(&[]), "begin");
+        assert_eq!(begin_request(&[42, 7]), "begin 42 7");
+        // Mutation: exempt the observer itself as the frontmost application.
+        let reply = |ready: bool, watched: &[u32], frontmost: u32| json!({"ready": ready, "watched": watched, "frontmost": frontmost});
+        assert!(registered(&reply(true, &[42, 9], 9), &[42], 100));
+        assert!(registered(&reply(true, &[9], 9), &[], 100));
+        assert!(!registered(&reply(true, &[42], 100), &[42], 100));
+        assert!(!registered(&reply(true, &[42, 100], 100), &[42], 100));
+        assert!(!registered(&reply(false, &[42, 9], 9), &[42], 100));
+        assert!(!registered(&reply(true, &[9], 9), &[42], 100));
+        assert!(!registered(&reply(true, &[42], 9), &[42], 100));
+        assert!(!registered(&reply(true, &[42], 0), &[42], 100));
+        assert!(!registered(&json!({"ready": true}), &[], 100));
+    }
+
+    #[test]
+    fn t_ghostty_qualify_close() {
+        // Mutations: accept a reply for another mark, drop the intact,
+        // round-trip or state-comparison check, or accept the observer or an
+        // unwatched application as frontmost at the close.
+        assert_eq!(end_request(26), "end 000000000000001a");
+        let watched = [42, 9];
+        let close = |field: &str, value: Value| {
+            let mut reply = json!({"mark": "000000000000001a", "intact": true,
+                "responsive": true, "state_changed": false, "frontmost": 9});
+            if !field.is_empty() {
+                reply[field] = value;
+            }
+            reply
+        };
+        assert!(closed(&close("", Value::Null), 26, &watched, 100));
+        assert!(closed(
+            &close("state_changed", json!(true)),
+            26,
+            &watched,
+            100
+        ));
+        assert!(!closed(&close("", Value::Null), 27, &watched, 100));
+        for (field, value) in [
+            ("mark", json!("000000000000001b")),
+            ("mark", Value::Null),
+            ("intact", json!(false)),
+            ("responsive", json!(false)),
+            ("state_changed", Value::Null),
+            ("frontmost", json!(0)),
+            ("frontmost", json!(100)),
+            ("frontmost", json!(7)),
+        ] {
+            assert!(
+                !closed(&close(field, value.clone()), 26, &watched, 100),
+                "{field}: {value}"
+            );
+        }
+    }
+
+    #[test]
+    fn t_ghostty_qualify_observation_needs_the_exact_answer() {
+        // Mutations: accept `ready` or any answer for a screen observation.
+        assert!(observed_answer("no-prompt\n", "no-prompt").is_ok());
+        for answer in ["ready\n", "\n", "yes\n", "prompt\n", "no-prompt?\n"] {
+            assert!(observed_answer(answer, "no-prompt").is_err(), "{answer:?}");
+        }
+    }
+
+    #[test]
+    fn t_ghostty_qualify_negative() {
+        // Mutations: pass a negative case when nothing moved (add a passing
+        // verdict or report a tool-only pass), let any one kind of movement
+        // through, or read a missing count as zero.
+        let quiet = json!({"mark": "000000000000001a", "launches": 0, "activations": 0,
+            "focus": 0, "state_changed": false, "intact": true, "responsive": true,
+            "frontmost": 9});
+        let still = Movement::observed(&quiet, false, false, false).unwrap();
+        assert_eq!(negative_verdict(&still), Negative::NeedsOperator);
+        assert_eq!(operator_status(true), "needs_operator");
+        assert_eq!(operator_status(false), "fail");
+        for (field, value) in [
+            ("launches", json!(1)),
+            ("activations", json!(1)),
+            ("focus", json!(3)),
+            ("state_changed", json!(true)),
+        ] {
+            let mut moved = quiet.clone();
+            moved[field] = value;
+            let movement = Movement::observed(&moved, false, false, false).unwrap();
+            assert!(
+                matches!(negative_verdict(&movement), Negative::Moved(_)),
+                "{field}"
+            );
+            moved[field] = Value::Null;
+            assert!(Movement::observed(&moved, false, false, false).is_err());
+        }
+        for (generations, capture, terminal) in [
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
+            let movement = Movement::observed(&quiet, generations, capture, terminal).unwrap();
+            assert!(matches!(negative_verdict(&movement), Negative::Moved(_)));
+        }
+    }
+}

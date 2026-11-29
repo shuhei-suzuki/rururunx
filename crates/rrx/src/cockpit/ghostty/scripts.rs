@@ -1,0 +1,385 @@
+use std::{ffi::OsString, path::Path};
+
+use super::process::Generation;
+
+pub(crate) const OSASCRIPT: &str = "/usr/bin/osascript";
+const LIST: &str = include_str!("list.js");
+const FOCUS: &str = include_str!("focus.js");
+
+#[derive(Clone, Copy)]
+pub(crate) enum Script<'a> {
+    List,
+    Focus(&'a str),
+}
+
+impl Script<'_> {
+    pub(crate) fn source(self) -> &'static str {
+        match self {
+            Self::List => LIST,
+            Self::Focus(_) => FOCUS,
+        }
+    }
+
+    pub(crate) fn argv(self, script_file: &Path, pid: u32) -> Option<Vec<OsString>> {
+        if pid == 0 || i32::try_from(pid).is_err() || !script_file.is_absolute() {
+            return None;
+        }
+        let mut argv = vec![
+            "-l".into(),
+            "JavaScript".into(),
+            script_file.into(),
+            pid.to_string().into(),
+        ];
+        if let Self::Focus(id) = self {
+            if !(1..=64).contains(&id.len())
+                || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            {
+                return None;
+            }
+            argv.push(id.into());
+        }
+        Some(argv)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Stale;
+
+/// The runner owns the closed invocation and its result. A changed generation
+/// invalidates that result even if the script returned success.
+pub(crate) fn checked_call<T>(
+    expected: &Generation,
+    mut read_generation: impl FnMut() -> Option<Generation>,
+    run: impl FnOnce() -> T,
+) -> Result<T, Stale> {
+    if read_generation().as_ref() != Some(expected) {
+        return Err(Stale);
+    }
+    let result = run();
+    if read_generation().as_ref() != Some(expected) {
+        return Err(Stale);
+    }
+    Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cockpit::ghostty::process::{DiscoveryError, select};
+
+    enum Step {
+        Next,
+        Return(&'static str),
+    }
+
+    const MATCHES: &str =
+        "const matches = app.terminals().filter(terminal => terminal.id() === argv[1]);";
+
+    /// One simple statement of the `focus.js` try block. Any statement
+    /// outside this closed set fails the test.
+    fn step(line: &str, defined: &mut bool, calls: &mut usize) -> Step {
+        match line {
+            // The application is addressed by pid only (§12).
+            "const app = Application(pid);" => Step::Next,
+            MATCHES => {
+                assert!(!*defined, "matches defined twice");
+                *defined = true;
+                Step::Next
+            }
+            "matches[0].focus();" => {
+                assert!(*defined, "focus before matches");
+                // With no match this would throw; it still counts as a call.
+                *calls += 1;
+                Step::Next
+            }
+            "return JSON.stringify({status: \"stale\"});" => Step::Return("stale"),
+            "return JSON.stringify({status: \"ambiguous\"});" => Step::Return("ambiguous"),
+            "return JSON.stringify({status: \"ok\"});" => Step::Return("ok"),
+            other => panic!("unexpected statement in focus.js: {other}"),
+        }
+    }
+
+    const INVALID: &str = "return JSON.stringify({status: \"invalid\"});";
+
+    /// The index of the first statement of the `try` block that `run`
+    /// reaches with valid arguments. Before it, `run` may only bind `pid`
+    /// and hold argument guards whose whole body returns `invalid` (their
+    /// conditions are not evaluated). After the block, only its `catch`
+    /// follows, with no `ok` status and no focus call, and then the end of
+    /// `run`. Any other statement or nesting fails the test.
+    fn try_entry(lines: &[&str]) -> usize {
+        assert_eq!(lines.first(), Some(&"function run(argv) {"), "entry");
+        assert_eq!(lines.last(), Some(&"}"), "end of run");
+        let mut index = 1;
+        loop {
+            let line = lines[index];
+            index += 1;
+            match line {
+                "try {" => break,
+                "const pid = Number(argv[0]);" => {}
+                _ if line.starts_with("if (") => {
+                    let mut head = line;
+                    while !head.ends_with(") {") {
+                        assert!(!head.contains(';'), "guard condition: {head}");
+                        head = lines[index];
+                        index += 1;
+                    }
+                    assert_eq!(lines[index], INVALID, "guard body after {line}");
+                    assert_eq!(lines[index + 1], "}", "guard end after {line}");
+                    index += 2;
+                }
+                other => panic!("unexpected statement in run before try: {other}"),
+            }
+        }
+        let catch = index
+            + lines[index..]
+                .iter()
+                .position(|line| *line == "} catch (error) {")
+                .expect("catch block");
+        let mut depth = 1usize;
+        for (offset, line) in lines[catch + 1..].iter().enumerate() {
+            assert!(
+                !line.contains("status: \"ok\"") && !line.contains(".focus("),
+                "catch: {line}"
+            );
+            depth += line.matches('{').count();
+            depth = depth
+                .checked_sub(line.matches('}').count())
+                .expect("catch braces");
+            if depth == 0 {
+                assert_eq!(catch + 1 + offset, lines.len() - 2, "statement after catch");
+                return index;
+            }
+        }
+        panic!("unterminated catch block in focus.js");
+    }
+
+    /// Run `focus.js` from its `run` entry with valid arguments, for a
+    /// terminal list holding `matches` terminals with the requested id, and
+    /// return the number of focus calls and the returned status. No
+    /// JavaScript engine is available to the tests, so this interprets a
+    /// closed grammar (see `try_entry`, then one statement per line and two
+    /// known count branches in the try block); any other statement, branch
+    /// condition or nesting fails the test.
+    fn focus_calls(source: &str, matches: usize) -> (usize, &'static str) {
+        let lines: Vec<&str> = source
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .collect();
+        let start = try_entry(&lines);
+        let end = start
+            + lines[start..]
+                .iter()
+                .position(|line| *line == "} catch (error) {")
+                .expect("catch block");
+        let mut defined = false;
+        let mut calls = 0;
+        let mut index = start;
+        while index < end {
+            let line = lines[index];
+            index += 1;
+            let taken = match line {
+                "if (matches.length === 0) {" => matches == 0,
+                "if (matches.length !== 1) {" => matches != 1,
+                _ => {
+                    assert!(
+                        !line.ends_with('{') && line != "}",
+                        "unexpected block in focus.js: {line}"
+                    );
+                    if let Step::Return(status) = step(line, &mut defined, &mut calls) {
+                        return (calls, status);
+                    }
+                    continue;
+                }
+            };
+            assert!(defined, "branch before matches");
+            while lines[index] != "}" {
+                assert!(index < end, "unterminated branch in focus.js");
+                let body = lines[index];
+                index += 1;
+                if taken {
+                    if let Step::Return(status) = step(body, &mut defined, &mut calls) {
+                        return (calls, status);
+                    }
+                } else {
+                    // An untaken body must still use the closed grammar.
+                    step(body, &mut defined.clone(), &mut 0);
+                }
+            }
+            index += 1;
+        }
+        panic!("focus.js fell through its try block");
+    }
+
+    #[test]
+    fn t_ghostty_closed() {
+        // Mutations: add a variant or forbidden verb, name an application in
+        // Application(), or remove focus's exact-match count.
+        fn closed(script: Script<'_>) -> &'static str {
+            match script {
+                Script::List => "list",
+                Script::Focus(_) => "focus",
+            }
+        }
+        for script in [Script::List, Script::Focus("TERM-1")] {
+            let source = script.source();
+            assert_eq!(source.matches("Application(").count(), 1);
+            assert!(source.contains("const app = Application(pid);"));
+            assert!(source.contains("const pid = Number(argv[0]);"));
+            let lower = source.to_ascii_lowercase();
+            for forbidden in [
+                "ghostty",
+                "/applications/",
+                "com.mitchellh",
+                "perform action",
+                "performaction",
+                "doshellscript",
+                "objc",
+                "$.",
+                "application.currentapplication",
+                "input text",
+                "inputtext",
+                "keystroke",
+                "do script",
+                "doscript",
+                "write",
+                "sendkey",
+                "system events",
+                "accessibility",
+                ".activate(",
+                ".launch(",
+                "app[",
+                "terminal[",
+                "eval(",
+                "function(",
+            ] {
+                assert!(
+                    !lower.contains(forbidden),
+                    "{}: {forbidden}",
+                    closed(script)
+                );
+            }
+            // The scripts use only the fixed queries, one dedicated verb,
+            // and JavaScript collection and serialization helpers.
+            for tail in source.split('.').skip(1).map(str::trim_start) {
+                let method = tail
+                    .split(|c: char| !c.is_ascii_alphanumeric())
+                    .next()
+                    .unwrap_or_default();
+                if !method.is_empty() && tail[method.len()..].trim_start().starts_with('(') {
+                    assert!(
+                        [
+                            "terminals",
+                            "id",
+                            "name",
+                            "workingDirectory",
+                            "frontWindow",
+                            "selectedTab",
+                            "focusedTerminal",
+                            "focus",
+                            "map",
+                            "filter",
+                            "match",
+                            "test",
+                            "stringify",
+                        ]
+                        .contains(&method),
+                        "{}: unexpected method {method}",
+                        closed(script)
+                    );
+                }
+            }
+        }
+        // The only focus call follows two returning branches: zero matches
+        // and more than one match return before it, so it runs exactly once
+        // and only on the single terminal whose id equals argv[1].
+        // Mutations: drop the `return` in the zero or duplicate branch, widen
+        // either count test, focus a terminal other than matches[0], move
+        // the guard into a branch that does not run, or wrap the whole
+        // try/catch in `if (false) { … }` and return `ok` after it.
+        let focus = Script::Focus("TERM-1").source();
+        for (matches, calls, status) in [(0, 0, "stale"), (1, 1, "ok"), (2, 0, "ambiguous")] {
+            assert_eq!(
+                focus_calls(focus, matches),
+                (calls, status),
+                "{matches} matches"
+            );
+        }
+        assert_eq!(focus.matches(".focus(").count(), 1);
+        assert_eq!(focus.matches("matches[").count(), 1);
+        assert!(!Script::List.source().contains(".focus("));
+        let file = Path::new("/private/tmp/scripts/focus.js");
+        for bad in [
+            "",
+            "-- abc",
+            "bad;id",
+            "bad\n",
+            "bad'\"",
+            "bad_id",
+            "$bad",
+            "x#y",
+            "not/ascii",
+            "日本語",
+        ] {
+            assert!(Script::Focus(bad).argv(file, 42).is_none());
+        }
+        assert!(Script::Focus(&"x".repeat(65)).argv(file, 42).is_none());
+        assert!(Script::List.argv(file, 0).is_none());
+        assert!(Script::List.argv(file, u32::MAX).is_none());
+        assert!(Script::List.argv(Path::new("list.js"), 42).is_none());
+        assert_eq!(
+            Script::Focus("TERM-1").argv(file, 42).unwrap(),
+            [
+                "-l",
+                "JavaScript",
+                "/private/tmp/scripts/focus.js",
+                "42",
+                "TERM-1"
+            ]
+            .map(OsString::from)
+        );
+    }
+
+    #[test]
+    fn t_ghostty_gen() {
+        // Mutation: skip the after-read or accept a changed pre-call generation.
+        let generation = Generation {
+            pid: 42,
+            start_time: (5, 4),
+            executable_path: "/fixture/one".into(),
+            version: "1.4.0".into(),
+        };
+        let mut restarted = generation.clone();
+        restarted.start_time.1 += 1;
+        assert_eq!(
+            checked_call(
+                &generation,
+                || Some(restarted.clone()),
+                || panic!("stale spawn")
+            ),
+            Err(Stale)
+        );
+        let mut reads = [generation.clone(), restarted.clone()].into_iter();
+        assert_eq!(
+            checked_call(&generation, || reads.next(), || "script success"),
+            Err(Stale)
+        );
+        assert_eq!(
+            checked_call(
+                &generation,
+                || Some(generation.clone()),
+                || "script success"
+            ),
+            Ok("script success")
+        );
+        assert_eq!(
+            select([generation.clone(), restarted], &["1.4.0"]),
+            Err(DiscoveryError::AmbiguousInstances)
+        );
+        assert_eq!(
+            select([generation], &[]),
+            Err(DiscoveryError::UnsupportedVersion)
+        );
+    }
+}
