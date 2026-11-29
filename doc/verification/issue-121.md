@@ -267,6 +267,24 @@ ended state):
   are shown; Tasks without a known worktree are not `ambiguous`; the bytes a
   view dropped stay visible after a switch to another view.
 
+### Step B page fixes after the third review
+
+The review ended at its third round. Only the findings that change what the
+page shows were fixed; the test-strength finding (T-RENDER still accepting a
+`return` split by a newline and `function () {} + ""` as a timer) and the
+Lows were recorded in #126.
+
+- Logout: the held view's connection is kept until its `revoked` arrives
+  (at most `LOGOUT_LATE_MS`) whether or not the report still has an
+  unresolved delivery, so a delivery the server settled before the end request
+  and listed only in `revoked` is shown whichever of the end reply and
+  `revoked` arrives first.
+- Observation times are shown as clock times (`observed at …`, or the age
+  before the read with the read's time) instead of a relative "ago" fixed at
+  render time, so a run of polls discarded by revision changes cannot leave a
+  stale "observed 0s ago". The Project update time is shown as its clock time
+  only.
+
 ### Step B page fixes after the second review
 
 The same kinds of findings came twice (logout outcomes, overview paging,

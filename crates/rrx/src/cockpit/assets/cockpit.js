@@ -294,8 +294,8 @@
   // entry of `revoked` or of the reply) or, without one, that it may still
   // arrive. Whatever order the results arrive in, a delivery in flight at the
   // click is never shown as absent. After the view ends, its connection is
-  // kept only while such a delivery has no outcome, at most LOGOUT_LATE_MS,
-  // and its late results change this report and nothing else.
+  // kept until `revoked` arrives, at most LOGOUT_LATE_MS, and its late
+  // results change this report and nothing else.
   let logoutReport = null;
 
   function startLogoutReport() {
@@ -361,12 +361,14 @@
     report.node.replaceChildren(el("div", lines.length > 0 ? "" : "muted", head), list);
   }
 
-  // Keeps the held view's connection past the end of the view while a
-  // delivery of the report has no outcome.
+  // Keeps the held view's connection past the end of the view until its
+  // `revoked` arrives (or LOGOUT_LATE_MS), whatever the report holds now: a
+  // delivery the server settled before the end request is listed only in
+  // `revoked`, so the result must not depend on whether the end reply or
+  // `revoked` comes first.
   function keepLogoutSocket(report) {
     const open = pane.socket !== null && pane.socket.readyState === WebSocket.OPEN;
-    const unresolved = [...report.entries.values()].some((entry) => entry.outcome === null);
-    if (!open || !unresolved) {
+    if (!open) {
       return;
     }
     report.socket = pane.socket;
@@ -561,15 +563,17 @@
     unknown: "status-unknown",
   };
 
-  // When rrxd observed a row (its clock time, and its age now, from the age
-  // the page carried and the time the page arrived). The time the page was
-  // read is shown separately, in the freshness line.
+  // When rrxd observed a row, as a clock time. A relative "ago" would freeze
+  // between renders (a poll discarded by a revision change does not render),
+  // so the age is shown relative to the read instead, with the read's time.
   function observed(ageMs, observedAtMs, received) {
+    if (typeof observedAtMs === "number") {
+      return "observed at " + clock(observedAtMs);
+    }
     if (typeof ageMs !== "number") {
       return "observed: unknown";
     }
-    const at = typeof observedAtMs === "number" ? " (at " + clock(observedAtMs) + ")" : "";
-    return "observed " + duration(ageMs + Date.now() - received) + " ago" + at;
+    return "observed " + duration(ageMs) + " before the read at " + clock(received);
   }
 
   // A status cell: the status, its reason and when it was observed.
@@ -788,7 +792,6 @@
       const updated = el("td");
       if (details && typeof details.updated_at === "number") {
         updated.append(el("div", "", clock(details.updated_at)));
-        updated.append(el("div", "source", duration(Date.now() - details.updated_at) + " ago"));
       } else {
         updated.append(el("div", "", "unknown"));
       }
