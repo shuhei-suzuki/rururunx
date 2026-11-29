@@ -150,6 +150,29 @@ fn operator(instruction: &str) -> Result<()> {
     Ok(())
 }
 
+/// The operator's report of a screen observation. Only the exact `expected`
+/// answer passes; `ready`, an empty line or any other text fails the case, so
+/// an unwatched step cannot pass by continuing.
+/// Mutation: accept `ready` here, or accept any answer.
+fn operator_observed(question: &str, expected: &str) -> Result<()> {
+    let mut tty = File::options().read(true).write(true).open("/dev/tty")?;
+    writeln!(
+        tty,
+        "rrx #118 — {question}\nType {expected} only if you watched the whole step and that is what you saw; anything else fails this case."
+    )?;
+    let mut answer = String::new();
+    BufReader::new(tty).read_line(&mut answer)?;
+    observed_answer(&answer, expected)
+}
+
+fn observed_answer(answer: &str, expected: &str) -> Result<()> {
+    ensure!(
+        answer.trim() == expected,
+        "operator did not confirm the observation ({expected})"
+    );
+    Ok(())
+}
+
 fn status(reply: &ScriptReply) -> &str {
     match reply.status.as_str() {
         "ok" => "ok",
@@ -697,7 +720,7 @@ fn consent(harness: &Harness, original: &Generation) -> Result<()> {
         "Discover did not expose the denied consent state"
     );
     operator(
-        "Confirm the Automation prompt appeared during Discover and that you denied it. Do not change the setting yet. The next step is a focus call outside Discover.",
+        "Confirm the Automation prompt appeared during Discover and that you denied it. Do not change the setting yet. The next step is a focus call outside Discover: watch the screen from now until the next question (P-G3 watch interval).",
     )?;
     // A non-Discover call on the valid, generation-matching target while
     // consent is denied must report the typed state without a prompt.
@@ -712,8 +735,13 @@ fn consent(harness: &Harness, original: &Generation) -> Result<()> {
         status(&focus) == "consent_required",
         "non-Discover focus with denied consent did not report consent_required"
     );
+    // The absence of a prompt is a screen observation, not a continue key.
+    operator_observed(
+        "P-G3 watch interval ends. Did an Automation prompt appear during the focus call?",
+        "no-prompt",
+    )?;
     operator(
-        "Confirm that no Automation prompt appeared for the focus call. Then enable the caller's Ghostty permission in System Settings → Privacy & Security → Automation. Return with consent granted and the same fixture instance.",
+        "Enable the caller's Ghostty permission in System Settings → Privacy & Security → Automation. Return with consent granted and the same fixture instance.",
     )?;
     // With consent unset, any Apple Event can prompt; only the product's
     // Discover gate keeps non-Discover paths from sending one. #118 measures
@@ -1124,6 +1152,15 @@ mod tests {
                 !closed(&close(field, value.clone()), 26, &watched, 100),
                 "{field}: {value}"
             );
+        }
+    }
+
+    #[test]
+    fn t_ghostty_qualify_observation_needs_the_exact_answer() {
+        // Mutations: accept `ready` or any answer for a screen observation.
+        assert!(observed_answer("no-prompt\n", "no-prompt").is_ok());
+        for answer in ["ready\n", "\n", "yes\n", "prompt\n", "no-prompt?\n"] {
+            assert!(observed_answer(answer, "no-prompt").is_err(), "{answer:?}");
         }
     }
 
