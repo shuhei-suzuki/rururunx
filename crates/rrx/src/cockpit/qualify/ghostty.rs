@@ -208,22 +208,122 @@ fn end_request(mark: u64) -> String {
     format!("end {mark:016x}")
 }
 
-/// The observer closed the interval opened for this mark: every watch stayed
-/// on, every watched application answered a round trip after the script
-/// exited, the notification queue went quiet before the deadline, and the
-/// frontmost application at the close is a watched one other than the
-/// observer. Anything else leaves the case unobservable and stops B3.
+/// The reply is the observer's close of the interval opened for this mark,
+/// every watch stayed on, every watched application answered a round trip
+/// after the script exited, and the frontmost application at the close is a
+/// watched one other than the observer. Anything else leaves the case
+/// unobservable and stops B3. A close that holds is still no evidence that
+/// nothing moved (see `Negative`).
 fn closed(reply: &Value, mark: u64, watched: &[u64], observer_pid: u32) -> bool {
     let frontmost = reply["frontmost"].as_u64().unwrap_or(0);
     reply["mark"].as_str() == Some(format!("{mark:016x}").as_str())
-        && reply["complete"] == true
         && reply["intact"] == true
         && reply["responsive"] == true
-        && reply["drained"] == true
         && reply["state_changed"].is_boolean()
         && frontmost != 0
         && frontmost != u64::from(observer_pid)
         && watched.contains(&frontmost)
+}
+
+/// What one call showed that can only come from something moving: the
+/// observer's launch, activation and focus notification counts and focus
+/// state comparison, the Ghostty generations libproc lists, and the
+/// harness's before and after captures (window and frontmost application)
+/// and frontmost terminal.
+struct Movement {
+    launches: u64,
+    activations: u64,
+    focus: u64,
+    state_changed: bool,
+    generations_changed: bool,
+    capture_changed: bool,
+    terminal_changed: bool,
+}
+
+impl Movement {
+    /// The observer's counts from its close reply, with the harness's own
+    /// comparisons. A missing count makes the case unobservable.
+    fn observed(
+        close: &Value,
+        generations_changed: bool,
+        capture_changed: bool,
+        terminal_changed: bool,
+    ) -> Result<Self> {
+        Ok(Self {
+            launches: close["launches"]
+                .as_u64()
+                .context("missing launch notifications")?,
+            activations: close["activations"]
+                .as_u64()
+                .context("missing activation notifications")?,
+            focus: close["focus"]
+                .as_u64()
+                .context("missing focus notifications")?,
+            state_changed: close["state_changed"]
+                .as_bool()
+                .context("missing focus state comparison")?,
+            generations_changed,
+            capture_changed,
+            terminal_changed,
+        })
+    }
+}
+
+/// The tool's result for a case that must not launch, activate or move
+/// focus. There is no passing variant. Notifications are evidence that
+/// something moved, but macOS does not order them against the replies an
+/// application sends, so their absence does not show that nothing moved.
+/// With no movement observed the case needs the operator's record that the
+/// frontmost window stayed the same.
+#[derive(Debug, Eq, PartialEq)]
+enum Negative {
+    Moved(&'static str),
+    NeedsOperator,
+}
+
+fn negative_verdict(movement: &Movement) -> Negative {
+    [
+        (movement.launches > 0, "launch notification"),
+        (movement.activations > 0, "activation notification"),
+        (movement.focus > 0, "focus notification"),
+        (movement.state_changed, "focus state"),
+        (movement.generations_changed, "Ghostty generations"),
+        (
+            movement.capture_changed,
+            "captured window or frontmost application",
+        ),
+        (movement.terminal_changed, "frontmost terminal"),
+    ]
+    .into_iter()
+    .find_map(|(seen, what)| seen.then_some(what))
+    .map_or(Negative::NeedsOperator, Negative::Moved)
+}
+
+/// A condition with negative cases: the tool can fail it but never pass it.
+/// It passes only with the operator's record for each of its cases.
+fn operator_status(ok: bool) -> &'static str {
+    if ok { "needs_operator" } else { "fail" }
+}
+
+/// Tell the operator on the controlling tty when to watch the screen. Test
+/// output is shown only after the test ends, so the log cannot do this.
+fn notice(text: &str) -> Result<()> {
+    let mut tty = File::options().write(true).open("/dev/tty")?;
+    writeln!(tty, "rrx #118 — {text}")?;
+    Ok(())
+}
+
+fn operator_condition(name: &'static str, run: impl FnOnce() -> Result<()>) -> Result<()> {
+    let result = notice(&format!(
+        "{name}: watch the screen now, until the end notice for {name}."
+    ))
+    .and_then(|()| run());
+    let status = operator_status(result.is_ok());
+    emit(json!({"condition": name, "status": status}));
+    notice(&format!(
+        "{name} ended with tool status {status}. Record the operator check for {name} now."
+    ))?;
+    result
 }
 
 fn frontmost_fixture(list: Option<&ScriptReply>) -> Option<&str> {
@@ -389,28 +489,30 @@ impl Harness {
         let after_list = visible
             .map(|generation| self.fixture_list(generation))
             .transpose()?;
-        let launch_count = events["launches"]
-            .as_u64()
-            .context("missing launch notifications")?;
-        let activation_count = events["activations"]
-            .as_u64()
-            .context("missing activation notifications")?;
-        let focus_count = events["focus"]
-            .as_u64()
-            .context("missing focus notifications")?;
-        let state_changed = events["state_changed"]
-            .as_bool()
-            .context("missing focus state comparison")?;
         let front_before = before_list
             .as_ref()
             .and_then(|list| list.frontmost_id.as_deref());
         let front_after = after_list
             .as_ref()
             .and_then(|list| list.frontmost_id.as_deref());
-        emit(json!({"condition": case, "type": "whole_call",
+        let movement = Movement::observed(
+            &events,
+            candidates_before != candidates_after,
+            before != after,
+            front_before != front_after,
+        )?;
+        let verdict = (!positive).then(|| negative_verdict(&movement));
+        let tool_verdict = match &verdict {
+            None => "positive_control".to_owned(),
+            Some(Negative::Moved(what)) => format!("moved: {what}"),
+            Some(Negative::NeedsOperator) => "needs_operator".to_owned(),
+        };
+        emit(
+            json!({"condition": case, "type": "whole_call", "tool_verdict": tool_verdict,
             "script_result": script_result.as_ref().map(|result| result.as_ref().map_or("child_failure", status)),
             "product_result": product_result.map(|result| if result.is_ok() {"generation_confirmed"} else {"stale"}),
-            "launches": launch_count, "activations": activation_count, "focus_events": focus_count,
+            "launches": movement.launches, "activations": movement.activations,
+            "focus_events": movement.focus,
             "front_app_changed": before.1 != after.1, "front_terminal_changed": front_before != front_after,
             "fixture_frontmost_before": visible.is_some() && before.1 == u64::from(visible_pid),
             "fixture_frontmost_after": visible.is_some() && after.1 == u64::from(visible_pid),
@@ -423,40 +525,37 @@ impl Harness {
             "process_list_before_sha256": process_list_digest(processes_before),
             "process_list_after_sha256": process_list_digest(processes_after),
             "watched_pids": registration["watched"], "required_pids": required,
-            "focus_state_changed": state_changed, "close_mark": events["mark"],
+            "focus_state_changed": movement.state_changed, "close_mark": events["mark"],
             "watches_intact": events["intact"], "round_trips_answered": events["responsive"],
-            "notifications_drained": events["drained"], "frontmost_at_close": events["frontmost"],
-            "complete": events["complete"], "screenshots": self.screenshots}));
+            "frontmost_at_close": events["frontmost"], "screenshots": self.screenshots}),
+        );
         let watched = watched_pids(&registration).unwrap_or_default();
         ensure!(
             closed(&events, mark, &watched, self.observer.child.id()),
             "unobservable: {case} interval was not closed with every watch observed; B3 stops"
         );
         ensure!(
-            launch_count == 0 && candidates_before == candidates_after,
+            movement.launches == 0 && !movement.generations_changed,
             "call caused a launch or changed the Ghostty generations"
         );
-        if positive {
-            let Script::Focus(id) = script else {
-                unreachable!()
-            };
-            ensure!(
-                focus_count > 0
-                    && before.0 != after.0
-                    && front_before != Some(id)
-                    && front_after == Some(id)
-                    && after.1 == u64::from(visible_pid),
-                "positive control did not produce observable exact focus"
-            );
-        } else {
-            ensure!(
-                activation_count == 0
-                    && focus_count == 0
-                    && !state_changed
-                    && before == after
-                    && front_before == front_after,
-                "negative case changed activation or focus"
-            );
+        match verdict {
+            None => {
+                let Script::Focus(id) = script else {
+                    unreachable!()
+                };
+                ensure!(
+                    movement.focus > 0
+                        && before.0 != after.0
+                        && front_before != Some(id)
+                        && front_after == Some(id)
+                        && after.1 == u64::from(visible_pid),
+                    "positive control did not produce observable exact focus"
+                );
+            }
+            // Mutation: pass the case on the tool's observations alone (no
+            // `Negative` variant can), or let a notification count through.
+            Some(Negative::Moved(what)) => anyhow::bail!("negative case moved: {what}"),
+            Some(Negative::NeedsOperator) => {}
         }
         ensure!(
             product_result.is_none_or(|result| result.is_ok()),
@@ -469,13 +568,15 @@ impl Harness {
 #[test]
 #[ignore = "real macOS GUI and operator fixtures; run through scripts/test-outside.sh"]
 fn cockpit_ghostty_qualify() -> Result<()> {
-    condition("B3", qualify)
+    // B3 has negative cases, so the tool reports it as needs_operator at
+    // best; it passes only with the operator's records.
+    operator_condition("B3", qualify)
 }
 
 fn qualify() -> Result<()> {
     let dir = directory()?;
     operator(
-        "Use a dedicated GUI session with no real terminal data. Start one fixture instance with precisely two visible windows named rrx-118-a and rrx-118-b. Start with Automation consent unset. Enable Accessibility and window capture for the observer host.",
+        "Use a dedicated GUI session with no real terminal data. Start one fixture instance with precisely two visible windows named rrx-118-a and rrx-118-b. Start with Automation consent unset. Enable Accessibility and window capture for the observer host. Watch the screen during every case the harness reports as needs_operator, and record for each whether the frontmost window changed or an application launched.",
     )?;
     let mut found = candidates().map_err(|_| anyhow::anyhow!("cannot enumerate Ghostty"))?;
     ensure!(found.len() == 1, "a single Ghostty fixture is required");
@@ -537,7 +638,7 @@ fn qualify() -> Result<()> {
     condition("P-G6-positive", || {
         positive(&mut harness, &original, &initial)
     })?;
-    condition("P-G2", || {
+    operator_condition("P-G2", || {
         let reply = harness.observed(
             "P-G2-stale-id",
             Some(&original),
@@ -550,15 +651,15 @@ fn qualify() -> Result<()> {
     })?;
     condition("P-G7", || cwd(&harness, &original))?;
     let old_id = &initial.terminals[0].id;
-    condition("P-G5", || restart_boundary(&mut harness, &original, old_id))?;
+    operator_condition("P-G5", || restart_boundary(&mut harness, &original, old_id))?;
     let relaunched = harness.current().context("relaunch fixture missing")?;
     condition("P-G4", || {
         id_and_instance_tests(&harness, &initial, &relaunched)
     })?;
-    condition("P-G6-exited", || exited(&mut harness, &relaunched))?;
-    condition("P-G6-foreign-reuse", || foreign_reuse(&mut harness))?;
-    condition("P-G6-ghostty-reuse", || ghostty_reuse(&mut harness))?;
-    emit(json!({"condition": "P-G6", "status": "pass", "cases": 4}));
+    operator_condition("P-G6-exited", || exited(&mut harness, &relaunched))?;
+    operator_condition("P-G6-foreign-reuse", || foreign_reuse(&mut harness))?;
+    operator_condition("P-G6-ghostty-reuse", || ghostty_reuse(&mut harness))?;
+    emit(json!({"condition": "P-G6", "status": operator_status(true), "cases": 4}));
     Ok(())
 }
 
@@ -977,16 +1078,14 @@ mod tests {
 
     #[test]
     fn t_ghostty_qualify_close() {
-        // Mutations: trust `complete` alone, accept a reply for another
-        // mark, drop the intact, round-trip, drain or state-comparison
-        // check, or accept the observer or an unwatched application as
-        // frontmost at the close.
+        // Mutations: accept a reply for another mark, drop the intact,
+        // round-trip or state-comparison check, or accept the observer or an
+        // unwatched application as frontmost at the close.
         assert_eq!(end_request(26), "end 000000000000001a");
         let watched = [42, 9];
         let close = |field: &str, value: Value| {
-            let mut reply = json!({"mark": "000000000000001a", "complete": true,
-                "intact": true, "responsive": true, "drained": true,
-                "state_changed": false, "frontmost": 9});
+            let mut reply = json!({"mark": "000000000000001a", "intact": true,
+                "responsive": true, "state_changed": false, "frontmost": 9});
             if !field.is_empty() {
                 reply[field] = value;
             }
@@ -1003,11 +1102,8 @@ mod tests {
         for (field, value) in [
             ("mark", json!("000000000000001b")),
             ("mark", Value::Null),
-            ("complete", json!(false)),
             ("intact", json!(false)),
             ("responsive", json!(false)),
-            ("drained", json!(false)),
-            ("drained", Value::Null),
             ("state_changed", Value::Null),
             ("frontmost", json!(0)),
             ("frontmost", json!(100)),
@@ -1017,6 +1113,44 @@ mod tests {
                 !closed(&close(field, value.clone()), 26, &watched, 100),
                 "{field}: {value}"
             );
+        }
+    }
+
+    #[test]
+    fn t_ghostty_qualify_negative() {
+        // Mutations: pass a negative case when nothing moved (add a passing
+        // verdict or report a tool-only pass), let any one kind of movement
+        // through, or read a missing count as zero.
+        let quiet = json!({"mark": "000000000000001a", "launches": 0, "activations": 0,
+            "focus": 0, "state_changed": false, "intact": true, "responsive": true,
+            "frontmost": 9});
+        let still = Movement::observed(&quiet, false, false, false).unwrap();
+        assert_eq!(negative_verdict(&still), Negative::NeedsOperator);
+        assert_eq!(operator_status(true), "needs_operator");
+        assert_eq!(operator_status(false), "fail");
+        for (field, value) in [
+            ("launches", json!(1)),
+            ("activations", json!(1)),
+            ("focus", json!(3)),
+            ("state_changed", json!(true)),
+        ] {
+            let mut moved = quiet.clone();
+            moved[field] = value;
+            let movement = Movement::observed(&moved, false, false, false).unwrap();
+            assert!(
+                matches!(negative_verdict(&movement), Negative::Moved(_)),
+                "{field}"
+            );
+            moved[field] = Value::Null;
+            assert!(Movement::observed(&moved, false, false, false).is_err());
+        }
+        for (generations, capture, terminal) in [
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
+            let movement = Movement::observed(&quiet, generations, capture, terminal).unwrap();
+            assert!(matches!(negative_verdict(&movement), Negative::Moved(_)));
         }
     }
 }

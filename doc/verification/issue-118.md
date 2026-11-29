@@ -10,7 +10,7 @@ Run the entry in the foreground with Bash 3.2 or later, an absolute `TMPDIR` and
 - `/bin/bash <worktree>/scripts/test-outside.sh cockpit-ghostty-qualify`. Requires a dedicated macOS GUI session, a controlling terminal, Ghostty with two separate visible synthetic windows named `rrx-118-a` and `rrx-118-b`, Apple Swift compiler tools, Accessibility permission for the observer, Screen Recording permission for window capture, and the operator's Automation consent action. Start with consent unset so Discover can prompt, then deny and explicitly enable it. Follow the fixture prompts for the two directory changes, relaunch and the second bundle copy. The same-PID cases use bounded cycling of owned children. A missing fixture, permission, PID reuse, or independent observation fails B3. Run from a terminal separate from the two Ghostty fixture windows.
 - `/bin/bash <worktree>/scripts/test-outside.sh rrxd-endpoint`. Runs the #119 endpoint selection after its endpoint tests are integrated. Requires local Unix sockets.
 
-The entry prints each log path under `.rrx/test-outside/<name>/`. Copy the `RRX_QUALIFY` fields and counts into this record. The Ghostty observer records workspace launch and activation events. It also records Accessibility focus events (focused window, main window, focused element) from before the script child starts until the observer closes the interval. Every focus event counts, so a change that reverts before the call ends still shows. The harness names every Ghostty generation that libproc shows. Before each script starts, the observer must confirm a watch on each of them and on the frontmost application, which must not be the observer itself. Otherwise the case is unobservable and B3 stops (R5-M3). After the script child exits, the harness sends a fresh close mark. The observer then needs an Accessibility round trip answered by every watched application. It compares each application's focus state with the state at the opening, and waits until no notification has arrived for five consecutive 20 ms steps (2 s at most). It echoes the mark only with every watch still on and a watched application other than itself frontmost. A missing round trip, a lost watch, a queue that does not go quiet, another mark or the observer being frontmost makes the case unobservable and stops B3. A changed focus state counts as a focus change even when its notification never arrived. The observer binary's SHA-256 is emitted with the provenance. Keep raw script status, generation-checked status, and observations distinct. Screenshots capture only the named synthetic windows or the observer's neutral window. Keep these local and record a relative evidence path. Remove the fixture bundle copy and close operator-created fixture windows when the run ends.
+The entry prints each log path under `.rrx/test-outside/<name>/`. Copy the `RRX_QUALIFY` fields and counts into this record. The Ghostty observer records workspace launch and activation events. It also records Accessibility focus events (focused window, main window, focused element) from before the script child starts until the observer replies to the close mark. The harness names every Ghostty generation that libproc shows. Before each script starts, the observer must confirm a watch on each of them and on the frontmost application, which must not be the observer itself. Otherwise the case is unobservable and B3 stops (R5-M3). After the script child exits, the harness sends a fresh close mark. The observer asks every watched application for its focus state and compares it with the state at the opening. It then collects notifications until five consecutive 20 ms steps bring none, or for 2 s at most, and replies. The reply always echoes the mark, with the counts, the state comparison, whether every watch stayed on (`intact`), whether every application answered (`responsive`) and the frontmost application. The harness stops B3 as unobservable on another mark, a lost watch, a missing answer, or a frontmost application that is the observer or unwatched. Notifications and a changed focus state are evidence that something moved, and fail a negative case. Their absence is no evidence that nothing moved, because macOS does not order an application's notifications against its replies. The tool therefore reports every negative case that showed no movement as `needs_operator`, never as a pass (see "Operator check" below). The observer binary's SHA-256 is emitted with the provenance. Keep raw script status, generation-checked status, and observations distinct. Screenshots capture only the named synthetic windows or the observer's neutral window. Keep these local and record a relative evidence path. Remove the fixture bundle copy and close operator-created fixture windows when the run ends.
 
 | Group | Command | UTC / OS | rrx SHA / clean | Harness SHA-256 | Tool and version | Binary SHA-256 | Limits SHA-256 / restriction flag | Evidence |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -69,7 +69,7 @@ The rows above are from the f3c13a26 harness run (after the second implementatio
 - P-T1 and the fixture shutdown accept only tmux's own no-server line for the socket (a completed non-zero exit). They do not accept a timeout, a signal or another failure.
 - B1 stops on a trial cut off by the timeout or output limit, or on an unreadable marker file, instead of recording zero markers.
 
-The second implementation review changed the harness again. The rows above come from the run before these changes, and the next host run replaces them:
+The second implementation review changed the harness as follows; the f3c13a26 run above includes these changes:
 
 - P-T2 resets each case to window off and pane unset. It then reads back the window value, the pane value and the target's flags independently. The supplement runs only after the target reads `0:0` and the sibling alone reads synchronized.
 - B2 / P-T5: each recorder ignores HUP and TERM before it execs `cat`, so a pane that goes away cannot stop it between reading bytes and writing them. A replaced recorder is still read only after its process exited.
@@ -78,29 +78,40 @@ The second implementation review changed the harness again. The rows above come 
 - B1 counts only trials with a normal exit code; a signal exit is unobservable.
 - B2 view: escape sequences become separators for the own-name check. Another fixture's name fails the view anywhere in the raw text or in the text with escapes removed.
 
+The third implementation review changed the harness after the f3c13a26 run (recorder end record with status 0 required, P-T13 re-lock before closing the target after client loss, drains that wait for their own sentinel count, a shell stop check that needs a normal non-zero exit, and B2 views with an unparsable escape fail); the next host run replaces the rows above.
+
 ## Ghostty conditions
 
-| Condition | Required observation | Script result | Product result | Counts / evidence | Result |
-| --- | --- | --- | --- | --- | --- |
-| P-G1 | PID-addressed list returns the two synthetic terminals | | | | |
-| P-G2 | Dedicated verb focuses the exact terminal. A missing ID refuses and preserves focus | | | | |
-| P-G3 | Denied consent is detected. Only Discover can prompt. Measured here: no script before a stale precheck, Discover prompts and reports denial, and a non-Discover focus on the valid target with denied consent reports `consent_required` with no prompt. The unset state outside Discover depends on the product's Discover gate (#120) | | | | |
-| P-G4 | IDs differ after same-version relaunch. A second qualified bundle copy is ambiguous | | | | |
-| P-G5 | Relaunch during the pause after the before-read makes the call stale. Replacement does not focus or activate | | | | |
-| P-G6 positive control | 1,000 alternating calls focus the chosen live terminal, with independently observed focus transitions | | | | |
-| P-G6 exited PID | List and 1,000 focus calls do not launch, activate or change focus | | | | |
-| P-G6 foreign process reuses PID | Actual PID reuse is observed. No launch, activation or focus change | | | | |
-| P-G6 new Ghostty reuses PID | Actual same-PID new generation and new terminal IDs. No launch, activation or focus change during the call | | | | |
-| P-G7 | A later Discover reports the same terminal's new cwd. Product worktree reclassification is verified when association is wired | | | | |
-| B3 | All required cases produced and independently observed for this version | | | | |
+The tool reports a condition with negative cases (P-G2's missing ID, P-G5, the three P-G6 negative cases and B3) as `needs_operator` when it found no movement, and as `fail` when it did. Such a condition passes only when the tool reports `needs_operator` and the operator check for each of its cases is recorded as unchanged. Positive-only conditions (P-G1, P-G3, P-G4, P-G6 positive control, P-G7) are decided by the tool.
+
+| Condition | Required observation | Script result | Product result | Counts / evidence | Tool status | Operator check (front window unchanged, no launch: yes / no, UTC) | Result |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| P-G1 | PID-addressed list returns the two synthetic terminals | | | | | n/a | |
+| P-G2 | Dedicated verb focuses the exact terminal. A missing ID refuses and preserves focus | | | | | missing ID: | |
+| P-G3 | Denied consent is detected. Only Discover can prompt. Measured here: no script before a stale precheck, Discover prompts and reports denial, and a non-Discover focus on the valid target with denied consent reports `consent_required` with no prompt. The unset state outside Discover depends on the product's Discover gate (#120) | | | | | n/a (prompts confirmed at the harness prompts) | |
+| P-G4 | IDs differ after same-version relaunch. A second qualified bundle copy is ambiguous | | | | | n/a | |
+| P-G5 | Relaunch during the pause after the before-read makes the call stale. Replacement does not focus or activate | | | | | | |
+| P-G6 positive control | 1,000 alternating calls focus the chosen live terminal, with independently observed focus transitions | | | | | n/a | |
+| P-G6 exited PID | List and 1,000 focus calls do not launch, activate or change focus | | | | | | |
+| P-G6 foreign process reuses PID | Actual PID reuse is observed. No launch, activation or focus change | | | | | | |
+| P-G6 new Ghostty reuses PID | Actual same-PID new generation and new terminal IDs. No launch, activation or focus change during the call | | | | | | |
+| P-G7 | A later Discover reports the same terminal's new cwd. Product worktree reclassification is verified when association is wired | | | | | n/a | |
+| B3 | All required cases produced and independently observed for this version | | | | | all negative cases above: | |
+
+Operator check procedure:
+
+1. Before the run, note which window is frontmost (the terminal running the entry, or the fixture window the harness prompt names).
+2. The harness prints `<condition>: watch the screen now` on the controlling terminal when a condition with negative cases starts, and `<condition> ended with tool status …` when it ends (the test log is shown only after the run). In between, watch the screen. Look for a change of the frontmost window or application, a Ghostty window coming forward, a Ghostty launch (Dock icon, new window) or an Automation prompt. Harness prompts that ask you to quit, relaunch or arrange the fixture are part of the case setup. Judge only the periods between them.
+3. At the end notice, write yes or no and the UTC time in the condition's row. Write no if anything in step 2 happened, even briefly. A no fails the condition and B3. After the run, check that the log's `"status"` for the condition is `needs_operator` and that each of its `whole_call` lines has `"tool_verdict":"needs_operator"`.
+4. Do not move the mouse, switch apps or type into a fixture window during a negative case except at a harness prompt. A change you caused yourself makes the check unusable; record it and rerun the case.
 
 Proven version entries require the later qualification and acceptance evidence in B4.
 
-The second implementation review changed the Ghostty harness: the observer closes each interval with the close mark described under Runs instead of counting for a fixed 150 ms, and no longer exempts itself as the frontmost application.
+The second implementation review changed the Ghostty harness: the observer closes each interval with the close mark described under Runs instead of counting for a fixed 150 ms, and no longer exempts itself as the frontmost application. The third implementation review removed the observer's quiet-window (`drained`) and `complete` verdicts. The tool no longer passes a negative case, and reports `needs_operator` for the operator check above.
 
-Residual risk (B3 close): macOS gives no ordering between an application's Accessibility reply and the notifications it posted earlier. The close relies on each application sending those notifications before it answers a later request, and on the quiet window. A reverting focus change whose notification arrives after the close would be missed. A non-reverting change is still caught by the state comparison. Neither assumption is measured here.
+Limit (B3 negative cases): macOS gives no ordering between an application's Accessibility reply and the notifications it posted earlier. A focus change that reverts, and whose notification arrives after the observer's reply, is missed by the tool. A non-reverting change is still caught by the state comparison and the before and after captures. The operator check covers what the tool cannot show. It is a human observation, so a change too brief to notice is still missed.
 
-Limit (T-GHOSTTY-CLOSED): the unit tests have no JavaScript engine. They interpret the `focus.js` try block over a closed statement grammar for 0, 1 and 2 matches. Any statement, branch condition or nesting outside that grammar fails the test, but the real JXA evaluation is not executed.
+Limit (T-GHOSTTY-CLOSED): the unit tests have no JavaScript engine. They interpret `focus.js` from its `run` entry with valid arguments over a closed grammar. Before the try block only the `pid` binding and argument guards that return `invalid` may appear. The guard conditions are not evaluated. After the try block only its catch, with no `ok` status and no focus call, may appear. The try block is interpreted for 0, 1 and 2 matches. Any statement, branch condition or nesting outside that grammar fails the test, but the real JXA evaluation is not executed.
 
 Residual risk (P-G6): the foreign PID occupant is the non-GUI `/bin/sleep`. A GUI app that takes over the old PID would receive the Apple Event itself. macOS could then show an Automation prompt for that other app outside Discover. The harness does not measure this case. It stays a residual of the §17 window.
 

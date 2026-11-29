@@ -68,21 +68,27 @@ main() {
         temp=$(mktemp -d "$physical_temp/rrx-o.XXXXXX") || return 2
         socket="$temp/s"
         cleanup_qualification() {
-            local probe tries=0
+            local probe status tries=0
             if [[ -n $tool && -f "$temp/tmux-owned" && -S $socket ]]; then
                 # kill-server's status is no evidence either way: it fails on
                 # a server that already stopped (the socket stays) and can
                 # succeed before the server is gone. Remove the directory only
-                # once a no-start client reports tmux's own no-server line for
-                # this socket; any other result keeps it.
+                # once a no-start client exits normally with a non-zero
+                # status and tmux's own no-server line for this socket; any
+                # other result, a signal exit included, keeps it.
                 /usr/bin/env -i PATH=/usr/bin:/bin HOME="$temp" LANG=en_US.UTF-8 \
                     "$tool" -N -S "$socket" kill-server >/dev/null 2>&1
-                while probe=$(/usr/bin/env -i PATH=/usr/bin:/bin HOME="$temp" \
-                    LANG=en_US.UTF-8 "$tool" -N -S "$socket" list-sessions 2>&1 >/dev/null); do
+                while :; do
+                    probe=$(/usr/bin/env -i PATH=/usr/bin:/bin HOME="$temp" \
+                        LANG=en_US.UTF-8 "$tool" -N -S "$socket" list-sessions 2>&1 >/dev/null)
+                    status=$?
+                    [ "$status" -eq 0 ] || break
                     tries=$((tries + 1))
                     [ "$tries" -lt 50 ] || return 1
                     /bin/sleep 0.1
                 done
+                # Bash reports a signal exit as 128 plus the signal number.
+                [ "$status" -le 128 ] || return 1
                 case "$probe" in
                     "no server running on $socket" | \
                         "error connecting to $socket (No such file or directory)") ;;

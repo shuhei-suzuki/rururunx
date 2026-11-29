@@ -99,19 +99,75 @@ mod tests {
         }
     }
 
-    /// Run the `focus.js` try block for a terminal list holding `matches`
-    /// terminals with the requested id, and return the number of focus calls
-    /// and the returned status. No JavaScript engine is available to the
-    /// tests, so this interprets the block's closed grammar (one statement
-    /// per line, two known count branches); any other statement, branch
+    const INVALID: &str = "return JSON.stringify({status: \"invalid\"});";
+
+    /// The index of the first statement of the `try` block that `run`
+    /// reaches with valid arguments. Before it, `run` may only bind `pid`
+    /// and hold argument guards whose whole body returns `invalid` (their
+    /// conditions are not evaluated). After the block, only its `catch`
+    /// follows, with no `ok` status and no focus call, and then the end of
+    /// `run`. Any other statement or nesting fails the test.
+    fn try_entry(lines: &[&str]) -> usize {
+        assert_eq!(lines.first(), Some(&"function run(argv) {"), "entry");
+        assert_eq!(lines.last(), Some(&"}"), "end of run");
+        let mut index = 1;
+        loop {
+            let line = lines[index];
+            index += 1;
+            match line {
+                "try {" => break,
+                "const pid = Number(argv[0]);" => {}
+                _ if line.starts_with("if (") => {
+                    let mut head = line;
+                    while !head.ends_with(") {") {
+                        assert!(!head.contains(';'), "guard condition: {head}");
+                        head = lines[index];
+                        index += 1;
+                    }
+                    assert_eq!(lines[index], INVALID, "guard body after {line}");
+                    assert_eq!(lines[index + 1], "}", "guard end after {line}");
+                    index += 2;
+                }
+                other => panic!("unexpected statement in run before try: {other}"),
+            }
+        }
+        let catch = index
+            + lines[index..]
+                .iter()
+                .position(|line| *line == "} catch (error) {")
+                .expect("catch block");
+        let mut depth = 1usize;
+        for (offset, line) in lines[catch + 1..].iter().enumerate() {
+            assert!(
+                !line.contains("status: \"ok\"") && !line.contains(".focus("),
+                "catch: {line}"
+            );
+            depth += line.matches('{').count();
+            depth = depth
+                .checked_sub(line.matches('}').count())
+                .expect("catch braces");
+            if depth == 0 {
+                assert_eq!(catch + 1 + offset, lines.len() - 2, "statement after catch");
+                return index;
+            }
+        }
+        panic!("unterminated catch block in focus.js");
+    }
+
+    /// Run `focus.js` from its `run` entry with valid arguments, for a
+    /// terminal list holding `matches` terminals with the requested id, and
+    /// return the number of focus calls and the returned status. No
+    /// JavaScript engine is available to the tests, so this interprets a
+    /// closed grammar (see `try_entry`, then one statement per line and two
+    /// known count branches in the try block); any other statement, branch
     /// condition or nesting fails the test.
     fn focus_calls(source: &str, matches: usize) -> (usize, &'static str) {
-        let lines: Vec<&str> = source.lines().map(str::trim).collect();
-        let start = lines
-            .iter()
-            .position(|line| *line == "try {")
-            .expect("try block")
-            + 1;
+        let lines: Vec<&str> = source
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .collect();
+        let start = try_entry(&lines);
         let end = start
             + lines[start..]
                 .iter()
@@ -239,8 +295,9 @@ mod tests {
         // and more than one match return before it, so it runs exactly once
         // and only on the single terminal whose id equals argv[1].
         // Mutations: drop the `return` in the zero or duplicate branch, widen
-        // either count test, focus a terminal other than matches[0], or move
-        // the guard into a branch that does not run.
+        // either count test, focus a terminal other than matches[0], move
+        // the guard into a branch that does not run, or wrap the whole
+        // try/catch in `if (false) { … }` and return `ok` after it.
         let focus = Script::Focus("TERM-1").source();
         for (matches, calls, status) in [(0, 0, "stale"), (1, 1, "ok"), (2, 0, "ambiguous")] {
             assert_eq!(

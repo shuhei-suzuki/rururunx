@@ -38,7 +38,7 @@ final class Observer {
     var activations = 0
     var focusEvents = 0
     // Every notification delivered to this process, inside an interval or
-    // not. The close waits until this stops changing.
+    // not. The collection window after the close mark watches this count.
     var deliveries = 0
     var unobservable = false
     var tokens: [NSObjectProtocol] = []
@@ -161,33 +161,33 @@ final class Observer {
         }?[kCGWindowNumber as String] as? Int
     }
 
-    // Each step yields the main queue, so queued workspace notifications and
-    // Accessibility run-loop sources are handled between steps. The close
-    // completes once five consecutive steps deliver nothing; a queue that
-    // does not go quiet before the deadline leaves the interval open.
+    // A collection window only: each step yields the main queue, so queued
+    // workspace notifications and Accessibility run-loop sources are handled
+    // between steps, and the window ends after five quiet steps or 2 s.
+    // macOS does not order notifications against replies, so a notification
+    // can still arrive later. The counts are evidence that something moved;
+    // their absence proves nothing, and the harness never passes a negative
+    // case on them alone.
     func settle(_ close: Close, deadline: DispatchTime, quiet: Int, seen: Int) {
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(20)) {
             let quiet = self.deliveries == seen ? quiet + 1 : 0
-            if quiet >= 5 {
-                self.finish(close, drained: true)
-            } else if DispatchTime.now() >= deadline {
-                self.finish(close, drained: false)
+            if quiet >= 5 || DispatchTime.now() >= deadline {
+                self.finish(close)
             } else {
                 self.settle(close, deadline: deadline, quiet: quiet, seen: self.deliveries)
             }
         }
     }
 
-    func finish(_ close: Close, drained: Bool) {
-        let own = ProcessInfo.processInfo.processIdentifier
+    // The reply always echoes the mark. `intact` is false when a watch of
+    // the interval went away or a watch could not be added during it.
+    func finish(_ close: Close) {
         let frontmost = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
-        let intact = !lost && interval.allSatisfy { watches[$0] != nil }
+        let intact = !lost && !unobservable && interval.allSatisfy { watches[$0] != nil }
         active = false
         reply(["mark": close.mark, "launches": launches, "activations": activations,
                "focus": focusEvents, "state_changed": close.changed, "intact": intact,
-               "responsive": close.responsive, "drained": drained, "frontmost": Int(frontmost),
-               "complete": !unobservable && intact && close.responsive && drained
-                   && frontmost > 0 && frontmost != own])
+               "responsive": close.responsive, "frontmost": Int(frontmost)])
     }
 
     func handle(_ line: String) {

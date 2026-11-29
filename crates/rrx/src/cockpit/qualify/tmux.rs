@@ -100,11 +100,40 @@ fn shows_fixture(payload: &[u8], tag: &str) -> bool {
         .any(|token| token == name.as_bytes())
 }
 
+/// The end of the escape sequence whose introducer follows the ESC at
+/// `start - 1`, or `None` when the sequence cannot be removed. A CSI ends at
+/// a final byte in 0x40..=0x7e, an OSC or other string sequence at BEL or
+/// ST, and an ESC followed by a byte in 0x30..=0x7e is two bytes long. An
+/// intermediate byte (as in `ESC ( B`), a control byte or a sequence cut off
+/// by the end of the payload has no known end.
+fn escape_end(payload: &[u8], start: usize) -> Option<usize> {
+    match *payload.get(start)? {
+        b'[' => {
+            let mut end = start + 1;
+            while payload.get(end).is_some_and(|b| (0x20..=0x3f).contains(b)) {
+                end += 1;
+            }
+            (0x40..=0x7e).contains(payload.get(end)?).then_some(end + 1)
+        }
+        b']' | b'P' | b'X' | b'^' | b'_' => {
+            let mut end = start + 1;
+            loop {
+                match *payload.get(end)? {
+                    0x07 => return Some(end + 1),
+                    0x1b => return (payload.get(end + 1) == Some(&b'\\')).then_some(end + 2),
+                    _ => end += 1,
+                }
+            }
+        }
+        0x30..=0x7e => Some(start + 1),
+        _ => None,
+    }
+}
+
 /// `payload` with every terminal escape sequence replaced by `fill`, or
-/// removed when `fill` is `None`. A CSI ends at its final byte, an OSC or
-/// other string sequence at BEL or ST, any other escape after one byte. An
-/// unterminated sequence runs to the end of the payload.
-fn without_escapes(payload: &[u8], fill: Option<u8>) -> Vec<u8> {
+/// removed when `fill` is `None`. `None` when any escape cannot be removed
+/// (see `escape_end`): such a view cannot be judged.
+fn without_escapes(payload: &[u8], fill: Option<u8>) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(payload.len());
     let mut index = 0;
     while index < payload.len() {
@@ -113,45 +142,24 @@ fn without_escapes(payload: &[u8], fill: Option<u8>) -> Vec<u8> {
             index += 1;
             continue;
         }
-        let mut end = index + 1;
-        match payload.get(end) {
-            Some(b'[') => {
-                end += 1;
-                while payload.get(end).is_some_and(|b| (0x20..=0x3f).contains(b)) {
-                    end += 1;
-                }
-                end += 1;
-            }
-            Some(b']' | b'P' | b'X' | b'^' | b'_') => {
-                end += 1;
-                while end < payload.len()
-                    && payload[end] != 0x07
-                    && !(payload[end] == 0x1b && payload.get(end + 1) == Some(&b'\\'))
-                {
-                    end += 1;
-                }
-                end += if payload.get(end) == Some(&0x07) {
-                    1
-                } else {
-                    2
-                };
-            }
-            Some(_) => end += 1,
-            None => {}
-        }
+        index = escape_end(payload, index + 1)?;
         out.extend(fill);
-        index = end.min(payload.len());
     }
-    out
+    Some(out)
 }
 
-/// A view isolated to `own`: its own fixture name is a whole token once
-/// escapes become separators, and no other fixture name occurs anywhere in
-/// the raw view or in the view with escapes removed. Decoration next to or
-/// inside another name therefore cannot hide it.
+/// A view isolated to `own`: every escape can be removed, its own fixture
+/// name is a whole token once escapes become separators, and no other
+/// fixture name occurs anywhere in the raw view or in the view with escapes
+/// removed. Decoration next to or inside another name therefore cannot hide
+/// it, and an escape the harness cannot parse fails the view.
 fn view_isolated(payload: &[u8], own: &str, others: &[&str]) -> bool {
-    let separated = without_escapes(payload, Some(b' '));
-    let joined = without_escapes(payload, None);
+    let (Some(separated), Some(joined)) = (
+        without_escapes(payload, Some(b' ')),
+        without_escapes(payload, None),
+    ) else {
+        return false;
+    };
     shows_fixture(&separated, own)
         && others.iter().all(|tag| {
             let name = format!("fixture-{tag}");
@@ -161,6 +169,44 @@ fn view_isolated(payload: &[u8], own: &str, others: &[&str]) -> bool {
                     .any(|window| window == name.as_bytes())
             })
         })
+}
+
+/// A drain read of a recorder that holds `sentinels` drain sentinels once
+/// the latest one is written: `None` while fewer are in the file (an earlier
+/// drain's sentinel at the end is not this one), the bytes without them once
+/// exactly `sentinels` are there and the last one ends the file. More
+/// sentinels, or bytes after the last one, mean the read is not that drain.
+fn drain_state(data: &[u8], sentinels: usize) -> Result<Option<Vec<u8>>> {
+    let count = data
+        .windows(FRAME_BYTES)
+        .filter(|window| *window == SENTINEL.as_slice())
+        .count();
+    if count < sentinels {
+        return Ok(None);
+    }
+    ensure!(count == sentinels, "recorder repeated a drain sentinel");
+    ensure!(
+        data.ends_with(SENTINEL),
+        "recorder holds bytes after the drain sentinel"
+    );
+    without_sentinels(data, sentinels)
+        .context("recorder repeated or lost a drain sentinel")
+        .map(Some)
+}
+
+/// A replaced recorder's file is complete only once its shell recorded that
+/// `cat` ended with status 0, at EOF after writing every byte it read. No
+/// record (the shell was killed) or another status (a read or write error)
+/// leaves the trial unobservable.
+fn recorder_finished(end: Option<&[u8]>) -> Result<()> {
+    match end {
+        Some(b"0") => Ok(()),
+        Some(status) => anyhow::bail!(
+            "unobservable: recorder ended with status {:?}",
+            String::from_utf8_lossy(status)
+        ),
+        None => anyhow::bail!("unobservable: recorder left no end record"),
+    }
 }
 
 /// A B1 trial's exit code. A trial cut off by the timeout or the output
@@ -312,13 +358,16 @@ impl Server<'_> {
         format!(
             // `stty` is /bin/stty on macOS and /usr/bin/stty on Linux; the
             // fixture PATH is fixed to /usr/bin:/bin, so the name resolves.
-            // The ignored HUP and TERM survive the exec, so a killed or
-            // respawned pane cannot stop `cat` between reading bytes and
+            // `cat` inherits the ignored HUP and TERM, so a killed or
+            // respawned pane cannot stop it between reading bytes and
             // writing them; it ends at EOF once the pane's terminal closes.
+            // The shell (the pane pid) waits for it and records its exit
+            // status in `<tag>.end`, which `settled` requires to be 0.
             "trap '' HUP TERM; \
              stty raw -echo || exit 1; \
              printf 'fixture-{tag}\\r\\n'; \
-             printf '%s' \"$$\" > {tag}.ready; exec /bin/cat >> {tag}.bytes",
+             printf '%s' \"$$\" > {tag}.ready; /bin/cat >> {tag}.bytes; \
+             printf '%s' \"$?\" > {tag}.end",
         )
     }
 
@@ -403,16 +452,16 @@ impl Server<'_> {
         self.drained_nth(recorder, 1)
     }
 
-    /// The same drain for a recorder drained before: the file must hold
-    /// exactly `sentinels` sentinels, the last one at its end.
+    /// The same drain for a recorder drained before: wait until the file
+    /// holds `sentinels` sentinels (see `drain_state`), so an earlier drain's
+    /// sentinel at the end of the file does not stand in for this one.
+    /// Mutation: return as soon as the file ends with a sentinel.
     fn drained_nth(&self, recorder: &Recorder, sentinels: usize) -> Result<Vec<u8>> {
         self.send_sentinel(recorder)?;
         let deadline = Instant::now() + TMUX_COMMAND_TIMEOUT;
         loop {
-            let data = self.data(&recorder.tag)?;
-            if data.ends_with(SENTINEL) {
-                return without_sentinels(&data, sentinels)
-                    .context("recorder repeated or lost a drain sentinel");
+            if let Some(rest) = drain_state(&self.data(&recorder.tag)?, sentinels)? {
+                return Ok(rest);
             }
             ensure!(
                 Instant::now() < deadline,
@@ -422,8 +471,10 @@ impl Server<'_> {
         }
     }
 
-    /// A recorder's file once its process has exited, so no write can follow
-    /// the read. Bytes left unread in a closed pane never reached the process.
+    /// A recorder's file once its process has exited with an end record of
+    /// status 0 (see `recorder_finished`), so no write can follow the read
+    /// and every byte `cat` read is in the file. Bytes left unread in a
+    /// closed pane never reached the process.
     fn settled(&self, recorder: &Recorder) -> Result<Vec<u8>> {
         let pid = recorder
             .pane
@@ -437,6 +488,17 @@ impl Server<'_> {
             ensure!(Instant::now() < deadline, "recorder process did not exit");
             thread::sleep(Duration::from_millis(2));
         }
+        let end = match File::open(self.dir.join(format!("{}.end", recorder.tag))) {
+            Ok(file) => {
+                let mut status = Vec::new();
+                file.take(16).read_to_end(&mut status)?;
+                Some(status)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        };
+        // Mutation: accept a missing end record or a non-zero status.
+        recorder_finished(end.as_deref())?;
         self.data(&recorder.tag)
     }
 }
@@ -1140,8 +1202,9 @@ fn stress_cohort(server: &Server<'_>, index: usize, mutation: Mutation) -> Resul
         result.and(mutation_result)
     })?;
     // Judge only complete files: a live recorder after its drain sentinel,
-    // a replaced one after its process exited. A late misrouted or repeated
-    // frame then lands before the read instead of after it.
+    // a replaced one after its process exited with an end record of status
+    // 0. A late misrouted or repeated frame then lands before the read
+    // instead of after it, and a recorder that failed makes the cohort fail.
     let mut matches = 0;
     let mut invalid = 0;
     for recorder in history {
@@ -1408,28 +1471,28 @@ fn partial_interruption(
             "interrupted delivery was not unknown"
         );
         if let Interruption::Client = interruption {
-            // A queued delivery is allowed to arrive at most once after
-            // client loss, before or after the fixture sentinel. Wait for the
-            // sentinel, kill the pane and read the file only after its
-            // recorder exited. The recorder ignores the pane's hangup, so it
-            // writes every byte it read before it ends at EOF; a late or
-            // repeated delivery cannot fall after the read.
-            // Mutation: read right after the other client's display-message.
-            server.fixture(&["display-message", "-p", "drain"])?;
-            server.send_sentinel(&target)?;
-            let deadline = Instant::now() + TMUX_COMMAND_TIMEOUT;
-            while without_sentinel(&server.data(&target.tag)?).is_none() {
-                ensure!(
-                    Instant::now() < deadline,
-                    "recorder did not write the drain sentinel"
-                );
-                thread::sleep(Duration::from_millis(2));
-            }
+            // The killed client's queue waited on the channel lock right
+            // after begin. The harness's unlock hands the lock to that queue,
+            // which keeps it until its own `wait-for -U`; the input is the
+            // next command of the same queue pass. Taking the lock again
+            // therefore succeeds only once the queue has passed its input,
+            // or once tmux dropped the waiting command. A lock that is still
+            // held when the fixture client times out leaves the attempt
+            // unobservable. Only then is the target drained and closed, so
+            // no queued command remains that could send it, or a
+            // neighbour, a byte after the reads below.
+            // Mutation: skip the re-lock and drain right after the unlock.
+            server
+                .fixture(&["wait-for", "-L", &channel])
+                .context("unobservable: the interrupted queue did not release its lock")?;
+            server.fixture(&["wait-for", "-U", &channel])?;
+            // The queued delivery may have arrived once, before the sentinel.
+            let drained = server.drained(&target)?;
             server.fixture(&["kill-pane", "-t", &target.pane.pane_id])?;
-            let bytes = without_sentinel(&server.settled(&target)?)
+            let settled = without_sentinel(&server.settled(&target)?)
                 .context("recorder repeated the drain sentinel")?;
             ensure!(
-                bytes.is_empty() || bytes == b"partial",
+                settled == drained && (drained.is_empty() || drained == b"partial"),
                 "unexpected bytes after client loss"
             );
         } else {
@@ -1438,10 +1501,10 @@ fn partial_interruption(
                 "bytes reached the killed pane"
             );
         }
-        // The target pane is gone in both cases, and pane IDs are not reused
-        // (P-T6), so a command still queued for it names no pane and cannot
-        // deliver anywhere. The neighbour drained now therefore holds every
-        // byte this attempt could send it.
+        // The attempt's queue is finished in both cases (the client exited
+        // by itself after pane loss, or the lock came back after client
+        // loss) and the target's file is complete. The neighbour drained now
+        // therefore holds every byte this attempt could send it.
         neighbour_clear(server, anchor, drains)?;
     }
     emit(
@@ -1525,16 +1588,21 @@ mod tests {
     #[test]
     fn t_tmux_qualify_view_isolation() {
         // Mutations: tokenize the raw view (no escape handling), match
-        // another fixture only as a whole token, or ignore a name split by
-        // decoration.
-        let own = b"\x1b[0m80\t24\n\x1b[31mfixture-view-a\x1b[0m\r\n";
+        // another fixture only as a whole token, ignore a name split by
+        // decoration, or treat an escape the harness cannot parse (`ESC ( B`,
+        // an unterminated sequence) as one byte or as the rest of the view.
+        let own = b"\x1b[0m80\t24\n\x1b[31mfixture-view-a\x1b[0m\x1b7\r\n";
         assert!(view_isolated(own, "view-a", &["view-b"]));
-        let leaks: [&[u8]; 5] = [
+        let leaks: [&[u8]; 9] = [
             b"fixture-view-a\x1b[31mfixture-view-b\r\n",
             b"\x1b[31mfixture-view-a\x1b[31mfixture-view-b\x1b[0m\r\n",
             b"fixture-view-a\r\nfix\x1b[1mture-view-b\r\n",
             b"fixture-view-a\r\n\x1b]0;fixture-view-b\x07\r\n",
             b"fixture-view-a fixture-view-bc\r\n",
+            b"fixture-view-a\r\nfix\x1b(Bture-view-b\r\n",
+            b"fixture-view-a\r\n\x1b[31",
+            b"fixture-view-a\r\n\x1b]0;title",
+            b"fixture-view-a\r\n\x1b",
         ];
         for leaked in leaks {
             assert!(!view_isolated(leaked, "view-a", &["view-b"]), "{leaked:?}");
@@ -1588,15 +1656,37 @@ mod tests {
     }
 
     #[test]
-    fn t_tmux_qualify_recorder_ignores_hangup() {
-        // Mutation: drop the signal disposition, so a pane's hangup can stop
-        // the recorder after it read bytes and before it wrote them.
-        let command = Server::recorder_command("c0-a1");
-        let ignore = command.find("trap '' HUP TERM;").expect("signals ignored");
-        let exec = command
-            .find("exec /bin/cat >> c0-a1.bytes")
-            .expect("recorder execs cat");
-        assert!(ignore < exec);
+    fn t_tmux_qualify_recorder_end() {
+        // Mutation: accept a missing end record or a non-zero status (in
+        // `recorder_finished` or by skipping it in `settled`).
+        assert!(recorder_finished(Some(b"0")).is_ok());
+        for end in [
+            None,
+            Some(b"1".as_slice()),
+            Some(b"".as_slice()),
+            Some(b"0\n".as_slice()),
+        ] {
+            assert!(recorder_finished(end).is_err(), "{end:?}");
+        }
+    }
+
+    #[test]
+    fn t_tmux_qualify_drain_wait() {
+        // Mutations: return as soon as the file ends with a sentinel, or
+        // accept extra sentinels or bytes after the last one.
+        let s = SENTINEL.as_slice();
+        let x = b"x".as_slice();
+        // The previous drain's sentinel ends the file: keep waiting.
+        assert_eq!(drain_state(s, 2).unwrap(), None);
+        assert_eq!(drain_state(&[s, x].concat(), 2).unwrap(), None);
+        assert_eq!(drain_state(b"", 1).unwrap(), None);
+        assert_eq!(
+            drain_state(&[s, x, s].concat(), 2).unwrap(),
+            Some(b"x".to_vec())
+        );
+        assert_eq!(drain_state(&[s, s].concat(), 2).unwrap(), Some(Vec::new()));
+        assert!(drain_state(&[s, s, s].concat(), 2).is_err());
+        assert!(drain_state(&[s, s, x].concat(), 2).is_err());
     }
 
     #[test]
