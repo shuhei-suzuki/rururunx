@@ -40,7 +40,29 @@ The carried conditions are R5-H2, R5-M9 and R5-M10 in
 | Keep the delivered bytes in a ring entry | `t_retain_ring_and_http_errors_do_not_carry_terminal_data_or_secrets` |
 | Answer overview only after the rrxd request ends | `t_overview_answers_published_rows_while_a_request_is_held` |
 
-The orchestrator records the observed results of these mutations under Results.
+Observed at `2f6a126368fc8b9b66a64265b8116be03a3db3d2` (2026-11-29, macOS, one
+mutation at a time, each named test run alone with `--exact`, files restored
+byte for byte, worktree clean afterwards): every unmutated test passed, and all
+12 mutations below were detected (the named test compiled, ran and failed).
+
+| Mutation | Named test | Result |
+| --- | --- | --- |
+| Keep the connection of a response without a valid token | `t_limits_tcp_responses_without_a_token_close_the_connection` | detected |
+| Wait forever instead of the deadline from the accept | `t_limits_tcp_preauth_deadline_counts_from_accept` | detected |
+| Evict the oldest connection regardless of the Origin shown | `t_limits_tcp_other_sites_cannot_hold_the_preauth_budget` | detected |
+| Refuse the new connection when the budget is full | `t_limits_tcp_other_sites_cannot_hold_the_preauth_budget` | detected |
+| Write response heads without the policy | `t_nocred_tcp_parser_errors_have_the_policy_or_no_response` | detected |
+| Mark the disconnect only in `close_view` | `t_commit_disconnect_is_marked_before_the_start_gate` | detected |
+| Remove the invalidation branch of the frame write | `t_frame_revoke_tcp_discards_the_incomplete_websocket_message` | detected |
+| Release the start gate before the spawn | `t_commit_revocation_cannot_enter_between_final_check_and_spawn` | detected |
+| Skip the grant ID comparison of a first outcome | `t_grant_race_late_outcome_keeps_a_newer_grant` | detected |
+| Drop `COCKPIT_WS_MESSAGE_BYTES` from the digest input | `limits_digest_covers_the_websocket_message_limit` | detected |
+| Decode HTTP bodies without the object check | `t_auth_session_body_is_an_exact_json_object` | detected |
+| Answer overview only after the rrxd request ends | `t_overview_answers_published_rows_while_a_request_is_held` | detected |
+
+Not run: the WebSocket half of the object check, the unit `revoke` variant and
+keeping delivered bytes in a ring entry (each needs a structural change rather
+than a one-line mutation).
 
 ## `cockpit-serve` selection
 
@@ -62,9 +84,11 @@ from the log, or when the passed count differs from the list.
 
 | Command or condition | SHA | Count | Result |
 | --- | --- | --- | --- |
-| `cargo fmt --all -- --check` | | | |
-| `cargo clippy --locked --workspace --all-targets -- -D warnings` | | | |
-| `cargo test --locked --workspace --no-fail-fast` | | | |
-| `/bin/bash scripts/test-outside.sh cockpit-serve` | | | |
+| `cargo fmt --all -- --check` | `2f6a1263` | | pass |
+| `cargo clippy --locked --workspace --all-targets -- -D warnings` | `2f6a1263` | | pass |
+| `cargo build --locked -p rrx --bins` | `2f6a1263` | | pass |
+| `cargo test --locked -p rrx --lib cockpit::` (subset, not the workspace run) | `2f6a1263` | 78 | pass |
+| `cargo test --locked --workspace --no-fail-fast` | | | not run yet (part of `scripts/local-ci.sh`) |
+| `/bin/bash scripts/test-outside.sh cockpit-serve` | `2f6a1263` | 9 | pass |
 | `scripts/local-ci.sh` | | | |
 | P-C1 and P-C2, headed Chrome | | | |
