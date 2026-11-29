@@ -293,8 +293,26 @@ impl State {
         self.lock().sessions.exchange(code, secrets, Instant::now())
     }
 
+    /// Authentication without a connection budget, for tests only: every
+    /// production request authenticates through `authenticate_admitted`.
+    #[cfg(test)]
     pub(super) fn authenticate(&self, token: &str) -> Result<Uuid, Refusal> {
         self.lock().sessions.authenticate(token, Instant::now())
+    }
+
+    /// Authenticate a request of a connection that may still hold a
+    /// pre-authentication slot. `admit` leaves the slot (see
+    /// `ConnectionBudget::authenticated`); only when it succeeds does the
+    /// session's idle clock move. The pool lock taken by `admit` never takes
+    /// the authority lock, so the nesting cannot deadlock.
+    pub(super) fn authenticate_admitted(
+        &self,
+        token: &str,
+        admit: impl FnOnce() -> bool,
+    ) -> Result<Uuid, Refusal> {
+        self.lock()
+            .sessions
+            .authenticate_if(token, Instant::now(), admit)
     }
 
     pub(super) fn permit_ghostty_request(&self, session: Uuid) -> Result<(), Refusal> {

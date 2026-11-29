@@ -195,12 +195,35 @@ impl Sessions {
         })
     }
 
+    #[cfg(test)]
     pub(super) fn authenticate(&mut self, token: &str, now: Instant) -> Result<Uuid, Refusal> {
+        self.authenticate_if(token, now, || true)
+    }
+
+    /// Authenticate `token` only when `admit` also allows it. `admit` runs
+    /// after the token is found live and before the idle clock moves, so a
+    /// refused request does not extend the session.
+    pub(super) fn authenticate_if(
+        &mut self,
+        token: &str,
+        now: Instant,
+        admit: impl FnOnce() -> bool,
+    ) -> Result<Uuid, Refusal> {
         let id = self
             .tokens
             .get(&digest(token)?)
             .copied()
             .ok_or(Refusal::Unauthorized)?;
+        if !self
+            .active
+            .get(&id)
+            .is_some_and(|session| session.live(now))
+        {
+            return Err(Refusal::Unauthorized);
+        }
+        if !admit() {
+            return Err(Refusal::Unauthorized);
+        }
         self.touch(id, now)?;
         Ok(id)
     }

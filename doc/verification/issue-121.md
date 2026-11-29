@@ -103,9 +103,19 @@ input authority away, keeps its order through the gate.
 ## Pre-auth deadline
 
 `ConnectionBudget::authenticated` succeeds only while the current time is
-before the deadline counted from the accept. Past it the entry stays in the
-budget, so the deadline timer still ends the connection, and the result does
-not depend on whether the request or the timer is processed first. The close
+before the deadline counted from the accept. The time is read under the same
+pool lock that removes the entry, so waiting for that lock cannot carry an
+earlier check past the deadline. Past it the entry stays in the budget, so the
+deadline timer still ends the connection, and the result does not depend on
+whether the request or the timer is processed first. HTTP and WebSocket
+requests authenticate through `State::authenticate_admitted`: the token is
+found live, the slot is left, and only then does the session's idle clock
+move, so a request refused by its deadline or eviction does not extend the
+session (`t_auth_refused_admission_does_not_extend_the_session`). At
+`543df91e` plus this change, fmt, clippy, the build, 88 cockpit tests and the
+10 `cockpit-serve` tests pass. Mutations checked on it: removing the deadline
+from the locked removal (detected by both deadline tests) and ignoring the
+admission result (detected by the idle test). The close
 frame of a refused or oversized first WebSocket message is attempted, but its
 send ends at that deadline or an eviction.
 

@@ -387,6 +387,17 @@ impl PreauthPool {
 
     fn take(&self, id: u64) -> bool {
         let mut pool = self.lock();
+        Self::remove(&mut pool, id)
+    }
+
+    /// Remove the entry only when the time, read under the lock, is before
+    /// `deadline`.
+    fn take_before(&self, id: u64, deadline: Instant) -> bool {
+        let mut pool = self.lock();
+        Instant::now() < deadline && Self::remove(&mut pool, id)
+    }
+
+    fn remove(pool: &mut PreauthEntries, id: u64) -> bool {
         let Some(index) = pool.entries.iter().position(|entry| entry.id == id) else {
             return false;
         };
@@ -439,12 +450,11 @@ impl ConnectionBudget {
         if self.authenticated.load(Ordering::SeqCst) {
             return true;
         }
-        // Past the deadline the entry stays in the pool, so the deadline
-        // timer still takes it and ends the connection.
-        if Instant::now() >= self.deadline {
-            return false;
-        }
-        let taken = self.pool.take(self.id);
+        // The deadline is checked under the pool lock that removes the
+        // entry, so waiting for the lock cannot carry a check made before
+        // the deadline past it. Past the deadline the entry stays, and the
+        // deadline timer still takes it and ends the connection.
+        let taken = self.pool.take_before(self.id, self.deadline);
         self.authenticated.store(taken, Ordering::SeqCst);
         taken
     }

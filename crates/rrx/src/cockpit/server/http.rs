@@ -229,9 +229,14 @@ where
     } else {
         let token =
             unique(headers, "authorization").and_then(|value| value.strip_prefix("Bearer "));
-        token
-            .and_then(|token| server.state.authenticate(token).ok())
-            .filter(|_| budget.authenticated())
+        // Leaving the slot is the admission: a request refused by its
+        // deadline or eviction does not extend the session.
+        token.and_then(|token| {
+            server
+                .state
+                .authenticate_admitted(token, || budget.authenticated())
+                .ok()
+        })
     };
     let bytes = match time::timeout(COCKPIT_HEADER_TIMEOUT, read_body(request.into_body())).await {
         Ok(Ok(bytes)) => bytes,

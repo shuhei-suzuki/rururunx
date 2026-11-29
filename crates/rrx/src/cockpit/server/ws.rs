@@ -243,7 +243,9 @@ pub(super) async fn run<S: AsyncRead + AsyncWrite + Unpin>(
     let session = match auth {
         Ok(Some(Ok(Message::Text(text)))) => http::object::<AuthMessage>(text.as_str().as_bytes())
             .and_then(|auth| match auth {
-                AuthMessage::Auth { token } => state.authenticate(&token).ok(),
+                AuthMessage::Auth { token } => state
+                    .authenticate_admitted(&token, || budget.authenticated())
+                    .ok(),
             }),
         Ok(Some(Err(Error::Capacity(_)))) => {
             let oversize = close(CloseCode::Size, "message_too_large");
@@ -254,7 +256,7 @@ pub(super) async fn run<S: AsyncRead + AsyncWrite + Unpin>(
     };
     // Fails at or past the deadline even when the message won the race
     // against the deadline timer.
-    let Some(session) = session.filter(|_| budget.authenticated()) else {
+    let Some(session) = session else {
         send_preauth(&mut ws, close(CloseCode::Policy, "auth_required"), budget).await;
         return;
     };

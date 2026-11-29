@@ -358,6 +358,32 @@ async fn t_auth_launch_idle_and_absolute_expiration() {
     assert_eq!(state.authenticate(&token), Err(Refusal::Unauthorized));
 }
 
+// Mutations: move the idle clock before the admission (authenticate, then
+// check the pre-authentication slot), or ignore the admission result.
+#[tokio::test(start_paused = true)]
+async fn t_auth_refused_admission_does_not_extend_the_session() {
+    let state = State::disabled();
+    let token = new_token(&state, false);
+    time::advance(SESSION_IDLE - Duration::from_secs(1)).await;
+    // A request refused by its connection's deadline or eviction.
+    assert_eq!(
+        state.authenticate_admitted(&token, || false),
+        Err(Refusal::Unauthorized)
+    );
+    time::advance(Duration::from_secs(1)).await;
+    // The refused request did not move the idle clock: the session expired.
+    assert_eq!(
+        state.authenticate_admitted(&token, || true),
+        Err(Refusal::Unauthorized)
+    );
+    // Positive control: an admitted request does move it.
+    let token = new_token(&state, false);
+    time::advance(SESSION_IDLE - Duration::from_secs(1)).await;
+    assert!(state.authenticate_admitted(&token, || true).is_ok());
+    time::advance(Duration::from_secs(1)).await;
+    assert!(state.authenticate(&token).is_ok());
+}
+
 fn new_token(state: &State, eligible: bool) -> String {
     state
         .exchange(&state.issue(eligible).unwrap().code)
