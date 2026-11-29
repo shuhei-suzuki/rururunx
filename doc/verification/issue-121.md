@@ -55,10 +55,10 @@ The carried conditions are R5-H2, R5-M9 and R5-M10 in
 | Leave unexchanged launch codes in the table during `revoke --all` | `t_revoke_all_cancels_a_pending_open` |
 | Bypass the interval in either Ghostty route, call the backend before checking it, track the interval globally or per route, or restart it on refusal | `t_ghostty_discover_and_focus_share_a_per_session_interval` |
 
-Observed at `2f6a126368fc8b9b66a64265b8116be03a3db3d2` (2026-11-29, macOS, one
-mutation at a time, each named test run alone with `--exact`, files restored
-byte for byte, worktree clean afterwards): every unmutated test passed, and all
-12 mutations below were detected (the named test compiled, ran and failed).
+Observed at `1c5ca16d` (2026-11-29, macOS, one mutation at a time, each
+named test run alone with `--exact`, files restored byte for byte, worktree
+clean afterwards). Every unmutated test passed. 19 of the 20 mutations were
+detected (the named test compiled, ran and failed); one survived.
 
 | Mutation | Named test | Result |
 | --- | --- | --- |
@@ -67,7 +67,15 @@ byte for byte, worktree clean afterwards): every unmutated test passed, and all
 | Evict the oldest connection regardless of the Origin shown | `t_limits_tcp_other_sites_cannot_hold_the_preauth_budget` | detected |
 | Refuse the new connection when the budget is full | `t_limits_tcp_other_sites_cannot_hold_the_preauth_budget` | detected |
 | Write response heads without the policy | `t_nocred_tcp_parser_errors_have_the_policy_or_no_response` | detected |
-| Mark the disconnect only in `close_view` | `t_commit_disconnect_is_marked_before_the_start_gate` | detected |
+| Record the disconnect only after the transport is dropped | `t_commit_disconnect_is_recorded_before_the_transport_drops` | detected |
+| Authenticate past the deadline (HTTP) | `t_limits_preauth_deadline_bounds_http_authentication` | detected |
+| Authenticate past the deadline (WebSocket) | `t_limits_preauth_deadline_bounds_websocket_authentication` | detected |
+| Let a pre-auth close wait only on the send timeout | `t_limits_preauth_close_does_not_wait_past_the_deadline` | detected |
+| Include `X-Rrx-Build` in a 421 response | `t_host_only_canonical_address` | detected |
+| Leave unexchanged launch codes in place on `revoke --all` | `t_revoke_all_cancels_a_pending_open` | detected |
+| Call the Ghostty discover backend without the interval check | `t_ghostty_discover_and_focus_share_a_per_session_interval` | detected |
+| Classify `ECONNABORTED` as fatal | `classifies_transient_and_fatal_accept_errors` | detected |
+| Revert the TCP listener to `accepted?` (no `recover`) | `t_host_origin_and_bind_net_over_tcp` | **survived**: no test reaches a failing `accept`; the wiring of `recover` is untested (follow-up issue) |
 | Remove the invalidation branch of the frame write | `t_frame_revoke_tcp_discards_the_incomplete_websocket_message` | detected |
 | Release the start gate before the spawn | `t_commit_revocation_cannot_enter_between_final_check_and_spawn` | detected |
 | Skip the grant ID comparison of a first outcome | `t_grant_race_late_outcome_keeps_a_newer_grant` | detected |
@@ -75,15 +83,9 @@ byte for byte, worktree clean afterwards): every unmutated test passed, and all
 | Decode HTTP bodies without the object check | `t_auth_session_body_is_an_exact_json_object` | detected |
 | Answer overview only after the rrxd request ends | `t_overview_answers_published_rows_while_a_request_is_held` | detected |
 
-Not run: the WebSocket half of the object check, the unit `revoke` variant and
-keeping delivered bytes in a ring entry (each needs a structural change rather
-than a one-line mutation).
-
-The table above is the observation at `2f6a1263`. A later revision replaced
-`t_commit_disconnect_is_marked_before_the_start_gate` with
-`t_commit_disconnect_is_recorded_before_the_transport_drops`. The mutations
-added to the first table for the delivery commit point, the pre-auth deadline,
-the first WebSocket message and the capture identity have not been run yet.
+Not run as one-line mutations: the WebSocket object check (first and later
+messages), the unit `revoke` variant, the capture identity comparison, and
+keeping delivered bytes in a ring entry.
 
 ## Delivery commit point
 
@@ -144,11 +146,11 @@ monotonic session deadlines.
 
 | Command or condition | SHA | Count | Result |
 | --- | --- | --- | --- |
-| `cargo fmt --all -- --check` | `2f6a1263` | | pass |
-| `cargo clippy --locked --workspace --all-targets -- -D warnings` | `2f6a1263` | | pass |
-| `cargo build --locked -p rrx --bins` | `2f6a1263` | | pass |
-| `cargo test --locked -p rrx --lib cockpit::` (subset, not the workspace run) | `2f6a1263` | 78 | pass |
+| `cargo fmt --all -- --check` | `1c5ca16d` | | pass |
+| `cargo clippy --locked --workspace --all-targets -- -D warnings` | `1c5ca16d` | | pass |
+| `cargo build --locked -p rrx --bins` | `1c5ca16d` | | pass |
+| `cargo test --locked -p rrx --lib cockpit::` (subset, not the workspace run) | `1c5ca16d` | 87 | pass |
 | `cargo test --locked --workspace --no-fail-fast` | | | not run yet (part of `scripts/local-ci.sh`) |
-| `/bin/bash scripts/test-outside.sh cockpit-serve` | `2f6a1263` | 9 | pass |
+| `/bin/bash scripts/test-outside.sh cockpit-serve` | `1c5ca16d` | 10 | pass |
 | `scripts/local-ci.sh` | | | |
 | P-C1 and P-C2, headed Chrome | | | |
