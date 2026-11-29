@@ -8,7 +8,7 @@ The carried conditions are R5-H2, R5-M9 and R5-M10 in
 
 | Condition | Test and property |
 | --- | --- |
-| T-HOST | `t_host_only_canonical_address` checks exact and unique Host and the fixed 421 body. |
+| T-HOST | `t_host_only_canonical_address` checks exact and unique Host, the fixed 421 body and the absence of the build identifier on 421. |
 | T-ORIGIN | `t_origin_checks_http_and_upgrade` checks POST, JSON, Origin, Fetch Metadata and the HTTP and WebSocket build identifiers. |
 | T-NOCRED | `t_nocred_and_security_headers_on_success_and_refusal` checks the response policy, against expected values written independently of the implementation, and absence of CORS and cookies across route outcomes. |
 | T-AUTH | `t_auth_one_atomic_exchange_and_process_local_token` races 32 exchanges and checks process-local tokens. `t_auth_launch_idle_and_absolute_expiration` checks monotonic expiry. `t_auth_websocket_first_message_deadline` checks the first-message deadline with an in-memory transport. `t_auth_session_body_is_an_exact_json_object` refuses an array or an extra field and leaves the launch code unused. |
@@ -21,6 +21,9 @@ The carried conditions are R5-H2, R5-M9 and R5-M10 in
 | T-RETAIN | `t_retain_ring_and_http_errors_do_not_carry_terminal_data_or_secrets` delivers through the fake terminal and checks that the ring entry has only the retained fields, and that records and error bodies carry no synthetic marker or credential. |
 | T-BIND-NET | `t_bind_net_exact_loopback_address_and_rrxd_unix_endpoint` checks the address allowlist and the rrxd listener source. |
 | R5-M10 | `limits_digest_covers_the_websocket_message_limit` checks that the digest input has `COCKPIT_WS_MESSAGE_BYTES` and that changing only that value changes the digest. |
+| Accept recovery | `classifies_transient_and_fatal_accept_errors` checks which errors end the listener and which retries back off. |
+| Revoke all | `t_revoke_all_cancels_a_pending_open` exercises the private CLI socket and checks that the prior code can no longer be exchanged and the waiting `open` receives `expired`. |
+| Ghostty interval | `t_ghostty_discover_and_focus_share_a_per_session_interval` checks that a second call in either order returns `rate_limited` before the backend is reached, that another session can call independently, and that the interval reopens. |
 | `cockpit-serve` | `t_host_origin_and_bind_net_over_tcp` checks the production listener, Host, Origin and subprotocol. `t_auth_query_ignored_over_tcp` checks the source of WS credentials. `t_limits_tcp_preauth_headers_body_and_fragmented_websocket` checks the limits on live connections, including a chunked body that passes the body limit with actual bytes. `t_limits_tcp_responses_without_a_token_close_the_connection` checks that 200, 421, 404, 405, 403 and 401 responses close their connection, also on an authenticated connection. `t_limits_tcp_other_sites_cannot_hold_the_preauth_budget` fills the unauthenticated budget with 16 other-site connections and two page loads while a user view waits for its first message: a new view and the waiting view both reach `ready`. `t_limits_tcp_preauth_deadline_counts_from_accept` checks the close at the deadline for a silent connection, a partial head and a WebSocket upgraded one second before it, and a request completed before it. `t_nocred_tcp_parser_errors_have_the_policy_or_no_response` sends requests the HTTP parser refuses. `t_frame_revoke_tcp_discards_the_incomplete_websocket_message` stops a TCP frame write after the locked re-check, before the first write and during a partial write, and checks that the invalidation ends it before the send timeout. `t_retain_local_socket_round_trip_leaves_no_session_data_on_disk` exercises the private CLI socket and checks disk retention. |
 
 ## Mutations
@@ -39,6 +42,10 @@ The carried conditions are R5-H2, R5-M9 and R5-M10 in
 | Decode JSON bodies or WebSocket messages without the object check, or make `revoke` a unit variant | `t_auth_session_body_is_an_exact_json_object`, `t_sep_websocket_messages_are_exact_json_objects` |
 | Keep the delivered bytes in a ring entry | `t_retain_ring_and_http_errors_do_not_carry_terminal_data_or_secrets` |
 | Answer overview only after the rrxd request ends | `t_overview_answers_published_rows_while_a_request_is_held` |
+| Classify a transient accept error as fatal, classify a fatal error as retryable, or assign a zero delay to resource exhaustion | `classifies_transient_and_fatal_accept_errors` |
+| Include `X-Rrx-Build` in a 421 response | `t_host_only_canonical_address` |
+| Leave unexchanged launch codes in the table during `revoke --all` | `t_revoke_all_cancels_a_pending_open` |
+| Bypass the interval in either Ghostty route, call the backend before checking it, track the interval globally or per route, or restart it on refusal | `t_ghostty_discover_and_focus_share_a_per_session_interval` |
 
 Observed at `2f6a126368fc8b9b66a64265b8116be03a3db3d2` (2026-11-29, macOS, one
 mutation at a time, each named test run alone with `--exact`, files restored
@@ -72,6 +79,23 @@ tests are not ignored: the host `cargo test` in `scripts/local-ci.sh` runs no
 ignored tests, and ignoring them would leave the listener tests out of the host
 run. The entry fails when `cargo test` fails, when any listed test is missing
 from the log, or when the passed count differs from the list.
+
+## Session idle expiry
+
+The frozen design §9.3 specifies idle and absolute expiry. It leaves the
+operations that reset the idle timer unspecified. The implementation measures
+idle time from session creation or the last live-session touch. Token
+authentication, opening a pane view and handling a grant request or input
+commit can touch the session. Passive receipt of frames, visibility messages
+and WebSocket pings do not, so a tab that only displays frames can expire
+after 30 minutes. The 12-hour absolute deadline still applies.
+
+The browser protocol has no dedicated expiration refusal. The periodic expiry
+sweep invalidates pane views with `revoked`. If a capture checks the session
+after the deadline and before the sweep removes it, the view can end with
+`unauthorized`. The local CLI's `expired` reply applies to pending launch
+codes. The existing `t_auth_launch_idle_and_absolute_expiration` checks the
+monotonic session deadlines.
 
 ## Residual risks
 

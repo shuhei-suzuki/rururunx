@@ -42,6 +42,7 @@ pub(super) struct Session {
     pub info: SessionInfo,
     created: Instant,
     last_used: Instant,
+    last_ghostty_request: Option<Instant>,
     token: SecretDigest,
 }
 
@@ -180,6 +181,7 @@ impl Sessions {
                 token: key,
                 created: now,
                 last_used: now,
+                last_ghostty_request: None,
             },
         );
         self.tokens.insert(key, id);
@@ -203,7 +205,7 @@ impl Sessions {
         Ok(id)
     }
 
-    pub(super) fn touch(&mut self, id: Uuid, now: Instant) -> Result<&Session, Refusal> {
+    pub(super) fn touch(&mut self, id: Uuid, now: Instant) -> Result<&mut Session, Refusal> {
         let session = self
             .active
             .get_mut(&id)
@@ -211,6 +213,18 @@ impl Sessions {
             .ok_or(Refusal::Unauthorized)?;
         session.last_used = now;
         Ok(session)
+    }
+
+    pub(super) fn permit_ghostty_request(&mut self, id: Uuid, now: Instant) -> Result<(), Refusal> {
+        let session = self.touch(id, now)?;
+        if session
+            .last_ghostty_request
+            .is_some_and(|last| now.duration_since(last) < GHOSTTY_FOCUS_MIN_INTERVAL)
+        {
+            return Err(Refusal::RateLimited);
+        }
+        session.last_ghostty_request = Some(now);
+        Ok(())
     }
 
     pub(super) fn remove(&mut self, id: Uuid) {
@@ -221,5 +235,9 @@ impl Sessions {
 
     pub(super) fn forget_expired_launches(&mut self, now: Instant) {
         self.launches.retain(|_, launch| now < launch.expires);
+    }
+
+    pub(super) fn revoke_launches(&mut self) {
+        self.launches.clear();
     }
 }

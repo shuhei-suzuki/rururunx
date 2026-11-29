@@ -1,5 +1,5 @@
 use super::{Server, State, http, limits::*};
-use crate::cockpit::projection::OverviewClient;
+use crate::cockpit::{accept, projection::OverviewClient};
 use hyper::{
     Request, StatusCode,
     body::{Body, Incoming},
@@ -61,7 +61,7 @@ impl Listener {
         loop {
             tokio::select! {
                 accepted = self.0.accept() => {
-                    let (stream, _) = accepted?;
+                    let Some((stream, _)) = accept::recover(accepted).await? else { continue };
                     let Ok(budget) = ConnectionBudget::reserve(&total, &preauth) else { continue };
                     connections.spawn(serve_connection(stream, server.clone(), budget));
                 }

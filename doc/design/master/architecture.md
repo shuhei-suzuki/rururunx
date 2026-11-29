@@ -138,8 +138,12 @@ starts the sweep at Projects.
 
 The cockpit runs in the foreground as a separate rrxd client and serves HTTP/1
 on `127.0.0.1` at a configured or OS-assigned port. The listener verifies its
-bound address. Browser requests use the exact loopback host and port. JSON
-APIs require POST, the canonical Origin and the current build identifier.
+bound address. The TCP and private Unix listeners retry interrupted and aborted
+accepts and back off briefly when descriptors, socket buffers or memory are
+exhausted. Other accept errors end the server. Browser requests use the exact
+loopback host and port. A Host refusal returns 421 with a fixed body and omits
+the build identifier. JSON APIs require POST, the canonical Origin and the
+current build identifier.
 Overview reads a page of the published in-memory snapshot while the sweep
 continues independently. Static assets are embedded and responses carry
 `Cache-Control: no-store` and a same-origin Content Security Policy.
@@ -148,7 +152,12 @@ The cockpit CLI uses a private Unix socket with same-UID peer checks. `open`
 issues a short-lived, single-use launch code in the canonical URL's fragment.
 Exchanging the code consumes it and fixes the new session's input eligibility
 in the same locked transition. In-memory digests represent launch codes and
-view tokens. Sessions expire on idle and absolute deadlines. WebSockets
+view tokens. `revoke --all` clears unexchanged launch codes in the same locked
+transition as session revocation. A pending `open` for a cleared code receives
+the expiration reply. Sessions expire after 30 minutes without a token
+authentication, view open, grant request or input commit attempt that reaches
+the live-session check, and after 12 hours regardless of activity. Passive
+frame delivery does not reset the idle deadline. WebSockets
 require the current build subprotocol and a view token in the first message
 within the authentication timeout. The listener caps all connections and
 unauthenticated connections separately and bounds header and message reads.
@@ -179,6 +188,9 @@ An uncertain delivery is recorded as `unknown` and input is never resent.
 Deliveries are kept in a bounded memory ring without input bytes. A view has
 one queued frame, and revocation aborts a frame write in progress. The active
 terminal backend returns a typed disabled state for terminal operations.
+Ghostty Discover and Focus share a one-second interval per session. Requests
+inside that interval receive HTTP 429 (`rate_limited`) before calling the
+backend. A call that returns a backend refusal still consumes the interval.
 
 ### Project Manager
 

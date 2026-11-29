@@ -1,5 +1,6 @@
 //! The same-UID CLI endpoint. Its descriptor carries no browser authority.
 use super::{
+    accept,
     limits::*,
     server::{BUILD_ID, DeliveryResult, Refusal, SessionInfo, State},
 };
@@ -173,7 +174,7 @@ impl LocalSocket {
         loop {
             tokio::select! {
                 accepted = self.listener.accept() => {
-                    let (stream, _) = accepted?;
+                    let Some((stream, _)) = accept::recover(accepted).await? else { continue };
                     if same_uid(&stream).is_err() {
                         continue;
                     }

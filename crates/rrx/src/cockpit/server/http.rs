@@ -30,10 +30,12 @@ pub(super) fn response(status: StatusCode, content_type: &'static str, bytes: By
         ("cross-origin-opener-policy", "same-origin"),
         ("cross-origin-resource-policy", "same-origin"),
         ("content-security-policy", CSP),
-        (X_BUILD, BUILD_ID),
         ("content-type", content_type),
     ] {
         headers.insert(name, HeaderValue::from_static(value));
+    }
+    if status != StatusCode::MISDIRECTED_REQUEST {
+        headers.insert(X_BUILD, HeaderValue::from_static(BUILD_ID));
     }
     reply
 }
@@ -53,6 +55,7 @@ fn refusal(reason: Refusal) -> Reply {
     let status = match reason {
         Refusal::Unauthorized => StatusCode::UNAUTHORIZED,
         Refusal::TargetStale => StatusCode::CONFLICT,
+        Refusal::RateLimited => StatusCode::TOO_MANY_REQUESTS,
         Refusal::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
         _ => StatusCode::SERVICE_UNAVAILABLE,
     };
@@ -331,6 +334,12 @@ async fn execute(
         }
         Api::Discover => {
             let Empty {} = parse(bytes)?;
+            if let Err(reason) = server
+                .state
+                .permit_ghostty_request(session.expect("authenticated route"))
+            {
+                return Ok(refusal(reason));
+            }
             match server.state.backend.ghostty_discover() {
                 Ok(()) => json(StatusCode::OK, &serde_json::json!({ "terminals": [] })),
                 Err(reason) => refusal(reason),
@@ -338,6 +347,12 @@ async fn execute(
         }
         Api::Focus => {
             let Focus { target_token } = parse(bytes)?;
+            if let Err(reason) = server
+                .state
+                .permit_ghostty_request(session.expect("authenticated route"))
+            {
+                return Ok(refusal(reason));
+            }
             match server.state.backend.ghostty_focus(target_token) {
                 Ok(()) => json(StatusCode::OK, &serde_json::json!({ "state": "focused" })),
                 Err(reason) => refusal(reason),

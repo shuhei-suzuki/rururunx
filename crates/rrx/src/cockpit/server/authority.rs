@@ -297,6 +297,12 @@ impl State {
         self.lock().sessions.authenticate(token, Instant::now())
     }
 
+    pub(super) fn permit_ghostty_request(&self, session: Uuid) -> Result<(), Refusal> {
+        self.lock()
+            .sessions
+            .permit_ghostty_request(session, Instant::now())
+    }
+
     pub(super) fn session_live(&self, id: Uuid) -> bool {
         let authority = self.lock();
         authority
@@ -335,6 +341,7 @@ impl State {
                 })
                 .collect();
             if label.is_none() {
+                authority.sessions.revoke_launches();
                 // Include views from another revocation already waiting for completion.
                 ids.extend(
                     authority

@@ -125,7 +125,7 @@ async fn body(reply: Reply) -> Bytes {
     reply.into_body().collect().await.unwrap().to_bytes()
 }
 
-// T-HOST mutation: accept a localhost alias or skip the exact port check.
+// T-HOST mutations: accept an alias or wrong port, or add X-Rrx-Build to a 421.
 #[tokio::test]
 async fn t_host_only_canonical_address() {
     let server = server(State::disabled());
@@ -147,6 +147,7 @@ async fn t_host_only_canonical_address() {
         }
         let reply = dispatch(&server, request).await;
         assert_eq!(reply.status(), StatusCode::MISDIRECTED_REQUEST);
+        assert!(!reply.headers().contains_key("x-rrx-build"));
         assert_eq!(body(reply).await.as_ref(), HOST_REFUSED);
     }
     let mut request = Request::builder()
@@ -157,16 +158,17 @@ async fn t_host_only_canonical_address() {
     request
         .headers_mut()
         .append(header::HOST, HOST.parse().unwrap());
-    assert_eq!(
-        dispatch(&server, request).await.status(),
-        StatusCode::MISDIRECTED_REQUEST
-    );
+    let reply = dispatch(&server, request).await;
+    assert_eq!(reply.status(), StatusCode::MISDIRECTED_REQUEST);
+    assert!(!reply.headers().contains_key("x-rrx-build"));
     let request = Request::builder()
         .uri("/")
         .header(header::HOST, HOST)
         .body(Full::<Bytes>::default())
         .unwrap();
-    assert_eq!(dispatch(&server, request).await.status(), StatusCode::OK);
+    let reply = dispatch(&server, request).await;
+    assert_eq!(reply.status(), StatusCode::OK);
+    assert_eq!(reply.headers()["x-rrx-build"], BUILD_ID);
 }
 
 // T-ORIGIN mutation: skip the API Origin check or WS build-specific subprotocol.
@@ -387,6 +389,7 @@ struct Fake {
     /// Started clients and the exact bytes each start received.
     count: AtomicUsize,
     received: Mutex<Vec<Vec<u8>>>,
+    ghostty_calls: AtomicUsize,
     /// Clients that handed their bytes to the terminal.
     submitted: Arc<AtomicUsize>,
     stops: Arc<AtomicUsize>,
@@ -434,9 +437,11 @@ impl TerminalBackend for Fake {
     }
 
     fn ghostty_discover(&self) -> Result<(), Refusal> {
+        self.ghostty_calls.fetch_add(1, Ordering::SeqCst);
         Err(Refusal::TerminalDisabled)
     }
     fn ghostty_focus(&self, _: TargetToken) -> Result<(), Refusal> {
+        self.ghostty_calls.fetch_add(1, Ordering::SeqCst);
         Err(Refusal::TerminalDisabled)
     }
 }
@@ -485,6 +490,7 @@ fn fixture() -> (Arc<State>, Arc<Fake>, mpsc::UnboundedReceiver<Spawned>) {
         spawned,
         count: AtomicUsize::new(0),
         received: Mutex::default(),
+        ghostty_calls: AtomicUsize::new(0),
         submitted: Arc::default(),
         stops: Arc::new(AtomicUsize::new(0)),
         before_spawn: Mutex::default(),
@@ -606,6 +612,54 @@ async fn t_noauto_admission_capture_and_reconnect_never_grant() {
         Err(Refusal::GrantRequired)
     ));
     assert_eq!(fake.count.load(Ordering::SeqCst), 0);
+}
+
+// L4 mutations: bypass the gate in either route, call the backend before the
+// gate, track the interval globally or per route, or restart it on refusal.
+#[tokio::test(start_paused = true)]
+async fn t_ghostty_discover_and_focus_share_a_per_session_interval() {
+    let (state, fake, _) = fixture();
+    let first = new_token(&state, false);
+    let second = new_token(&state, false);
+    let server = server(state);
+    let authenticated = |path, params, token: &str| {
+        let mut request = api(path, params);
+        request.headers_mut().insert(
+            header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        request
+    };
+    let discover = |token: &str| authenticated("/api/ghostty/discover", json!({}), token);
+    let focus = |token: &str| {
+        authenticated(
+            "/api/ghostty/focus",
+            json!({ "target_token": fake.target }),
+            token,
+        )
+    };
+
+    for request in [discover(&first), focus(&second)] {
+        let reply = dispatch(&server, request).await;
+        assert_eq!(reply.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            body(reply).await.as_ref(),
+            br#"{"error":"terminal_disabled"}"#
+        );
+    }
+    let half_interval = GHOSTTY_FOCUS_MIN_INTERVAL / 2;
+    time::advance(half_interval).await;
+    for request in [focus(&first), discover(&second)] {
+        let reply = dispatch(&server, request).await;
+        assert_eq!(reply.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(body(reply).await.as_ref(), br#"{"error":"rate_limited"}"#);
+    }
+    assert_eq!(fake.ghostty_calls.load(Ordering::SeqCst), 2);
+
+    time::advance(GHOSTTY_FOCUS_MIN_INTERVAL - half_interval).await;
+    let reply = dispatch(&server, focus(&first)).await;
+    assert_eq!(reply.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(fake.ghostty_calls.load(Ordering::SeqCst), 3);
 }
 
 // T-COMMIT mutation: return from revocation before the committed record resolves,
@@ -1254,7 +1308,11 @@ async fn t_limits_tcp_preauth_headers_body_and_fragmented_websocket() {
         "Content-Length: 2\r\n\r\n{}",
         "Transfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n",
     );
+    // Each Ghostty request of a session waits out the minimum interval, so the
+    // keep-alive checks below see the backend answer and not `rate_limited`.
+    time::sleep(GHOSTTY_FOCUS_MIN_INTERVAL).await;
     assert_terminal_disabled(&mut authenticated_http, &chunked_request).await;
+    time::sleep(GHOSTTY_FOCUS_MIN_INTERVAL).await;
     assert_terminal_disabled(&mut authenticated_http, &request).await;
     assert!(
         next_ws(&mut active)
@@ -1386,6 +1444,8 @@ async fn t_limits_tcp_responses_without_a_token_close_the_connection() {
     // An authenticated connection stays open only for requests with a token.
     let mut authenticated = BufReader::new(TcpStream::connect(live.address).await.unwrap());
     assert_terminal_disabled(&mut authenticated, &live.discover(&token)).await;
+    // Wait out the Ghostty minimum interval of the session (not under test here).
+    time::sleep(GHOSTTY_FOCUS_MIN_INTERVAL).await;
     assert_terminal_disabled(&mut authenticated, &live.discover(&token)).await;
     let page = format!("GET / HTTP/1.1\r\nHost: {}\r\n\r\n", live.host);
     authenticated.write_all(page.as_bytes()).await.unwrap();
@@ -1703,6 +1763,48 @@ async fn t_frame_revoke_tcp_discards_the_incomplete_websocket_message() {
             assert!(!matches!(received, Some(Ok(_))));
         }
     }
+}
+
+// L3 mutation: skip clearing the launch table during an all-session revoke.
+#[tokio::test]
+async fn t_revoke_all_cancels_a_pending_open() {
+    use crate::cockpit::local_socket::{self, LocalSocket, Reply, Request};
+
+    let root = tempfile::Builder::new()
+        .prefix("c")
+        .rand_bytes(3)
+        .tempdir()
+        .unwrap();
+    let store = root.path().join("r");
+    let state = State::disabled();
+    let socket = LocalSocket::bind(&store).await.unwrap();
+    let serve = tokio::spawn({
+        let state = state.clone();
+        async move { socket.run(34567, &state).await }
+    });
+    let mut open = local_socket::connect(&store, &Request::Open { allow_input: true })
+        .await
+        .unwrap();
+    let Reply::Launch { code, .. } = local_socket::receive(&mut open).await.unwrap() else {
+        panic!("launch response expected")
+    };
+    let mut revoke = local_socket::connect(&store, &Request::Revoke { session: None })
+        .await
+        .unwrap();
+    let Reply::Revoked { deliveries } = local_socket::receive(&mut revoke).await.unwrap() else {
+        panic!("revocation expected")
+    };
+    assert!(deliveries.is_empty());
+    assert!(matches!(state.exchange(&code), Err(Refusal::Unauthorized)));
+    assert!(matches!(
+        time::timeout(COCKPIT_HEADER_TIMEOUT, local_socket::receive(&mut open))
+            .await
+            .unwrap()
+            .unwrap(),
+        Reply::Expired
+    ));
+    serve.abort();
+    assert!(serve.await.unwrap_err().is_cancelled());
 }
 
 // T-RETAIN mutation: persist the temporary launch, session or screen data in

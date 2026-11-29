@@ -106,6 +106,7 @@ main() {
             cockpit::server::tests::t_limits_tcp_preauth_deadline_counts_from_accept
             cockpit::server::tests::t_nocred_tcp_parser_errors_have_the_policy_or_no_response
             cockpit::server::tests::t_frame_revoke_tcp_discards_the_incomplete_websocket_message
+            cockpit::server::tests::t_revoke_all_cancels_a_pending_open
             cockpit::server::tests::t_retain_local_socket_round_trip_leaves_no_session_data_on_disk
         )
         local log_root="$PWD/.rrx/test-outside"
