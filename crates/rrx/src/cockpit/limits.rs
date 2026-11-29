@@ -37,15 +37,196 @@ pub(crate) const COCKPIT_SNAPSHOT_BYTES: usize = 32 * 1024 * 1024;
 pub(crate) const COCKPIT_OVERVIEW_PAGE_BYTES: usize = 256 * 1024;
 pub(crate) const COCKPIT_SCOPE_RESTARTS_UNSTABLE: usize = 3;
 
-// Terminal adapters (tmux and Ghostty).
-pub(crate) const TMUX_COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+pub(crate) const TMUX_COMMAND_TIMEOUT: Duration = Duration::from_secs(2);
+pub(crate) const COCKPIT_OBSERVE_INTERVAL: Duration = Duration::from_secs(5);
+pub(crate) const COCKPIT_OBSERVATION_TTL: Duration = Duration::from_secs(15);
+pub(crate) const COCKPIT_ACTIVE_WINDOW: Duration = Duration::from_secs(60);
+pub(crate) const COCKPIT_ADMISSIONS: usize = 16;
 pub(crate) const COCKPIT_LIST_BYTES: usize = 1024 * 1024;
 pub(crate) const COCKPIT_FRAME_BYTES: usize = 1024 * 1024;
 pub(crate) const COCKPIT_TAIL_BYTES: usize = 64 * 1024;
+pub(crate) const COCKPIT_TAIL_PANES: usize = 16;
+pub(crate) const COCKPIT_TAIL_LINES: usize = 15;
+pub(crate) const COCKPIT_VIEW_INTERVAL: Duration = Duration::from_millis(300);
+pub(crate) const COCKPIT_VIEW_HIDDEN_INTERVAL: Duration = Duration::from_secs(2);
+pub(crate) const COCKPIT_MAX_VIEWS: usize = 4;
+pub(crate) const COCKPIT_INPUT_FRAME_MAX_AGE: Duration = Duration::from_secs(3);
 pub(crate) const COCKPIT_INPUT_FRAME_BYTES: usize = 1024;
 pub(crate) const COCKPIT_INPUT_FRAMES_PER_SECOND: usize = 32;
+pub(crate) const COCKPIT_PENDING_INPUT_BYTES: usize = 4096;
+pub(crate) const COCKPIT_CONNECTIONS: usize = 32;
+pub(crate) const COCKPIT_PREAUTH_CONNECTIONS: usize = 8;
+pub(crate) const COCKPIT_HEADER_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const COCKPIT_HEADER_BYTES: usize = 16 * 1024;
+pub(crate) const COCKPIT_WS_MESSAGE_BYTES: usize = 8 * 1024;
+pub(crate) const COCKPIT_GIT_TIMEOUT: Duration = Duration::from_secs(2);
+pub(crate) const COCKPIT_GIT_PROBES_PER_POLL: usize = 8;
+pub(crate) const LAUNCH_CODE_TTL: Duration = Duration::from_secs(30);
+pub(crate) const SESSION_ABSOLUTE: Duration = Duration::from_secs(12 * 60 * 60);
+pub(crate) const SESSION_IDLE: Duration = Duration::from_secs(30 * 60);
+pub(crate) const WS_AUTH_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const GRANT_IDLE: Duration = Duration::from_secs(30 * 60);
+pub(crate) const GRANT_ABSOLUTE: Duration = Duration::from_secs(2 * 60 * 60);
+pub(crate) const CANDIDATE_CODE_TTL: Duration = Duration::from_secs(10 * 60);
+pub(crate) const GHOSTTY_FOCUS_MIN_INTERVAL: Duration = Duration::from_secs(1);
+pub(crate) const COCKPIT_API_BODY_BYTES: usize = 16 * 1024;
+pub(crate) const DELIVERY_RING: usize = 1024;
 pub(crate) const TMUX_RESTRICTED_INPUT_BYTES: std::ops::RangeInclusive<u8> = 0..=0x7e;
 pub(crate) const TMUX_PROVEN_VERSIONS: &[super::tmux::ProvenVersion] = &[];
 pub(crate) const GHOSTTY_PROVEN_VERSIONS: &[&str] = &[];
-pub(crate) const GHOSTTY_FOCUS_MIN_INTERVAL: std::time::Duration =
-    std::time::Duration::from_secs(1);
+
+// CLI issuances and live sessions can outlast their TCP connection.
+pub(crate) const COCKPIT_LAUNCH_CODES: usize = 1024;
+pub(crate) const COCKPIT_SESSIONS: usize = 1024;
+pub(crate) const COCKPIT_FRAME_IDS: usize =
+    (COCKPIT_INPUT_FRAME_MAX_AGE.as_millis() / COCKPIT_VIEW_INTERVAL.as_millis()) as usize + 1;
+pub(crate) const COCKPIT_LOCAL_BYTES: usize = crate::cli::transport::REQUEST_BYTES;
+pub(crate) const COCKPIT_SOCKET_PATH_BYTES: usize = 104;
+
+/// The qualification harness and adapter use the same canonical name/value input.
+/// Keep this available even in builds with terminal operations disabled.
+#[allow(dead_code)]
+pub(crate) fn limits_digest(restricted_input: bool) -> String {
+    digest_of(&limits_inputs(restricted_input))
+}
+
+/// Hash `name=value` lines in order.
+#[allow(dead_code)]
+fn digest_of(inputs: &[(&'static str, String)]) -> String {
+    use sha2::{Digest, Sha256};
+
+    let mut digest = Sha256::new();
+    for (name, value) in inputs {
+        digest.update(format!("{name}={value}\n"));
+    }
+    format!("{:x}", digest.finalize())
+}
+
+/// The canonical name/value input of the limits digest.
+#[allow(dead_code)]
+fn limits_inputs(restricted_input: bool) -> Vec<(&'static str, String)> {
+    let mut inputs = Vec::new();
+    macro_rules! values {
+        ($($name:ident $(.$convert:ident())?),+ $(,)?) => {
+            $(inputs.push((stringify!($name), $name $(.$convert())?.to_string()));)+
+        };
+    }
+    values!(
+        COCKPIT_INPUT_FRAME_BYTES,
+        COCKPIT_INPUT_FRAMES_PER_SECOND,
+        COCKPIT_FRAME_BYTES,
+        COCKPIT_LIST_BYTES,
+        COCKPIT_TAIL_BYTES,
+        TMUX_COMMAND_TIMEOUT.as_nanos(),
+        COCKPIT_WS_MESSAGE_BYTES,
+        COCKPIT_VIEW_INTERVAL.as_nanos(),
+        COCKPIT_VIEW_HIDDEN_INTERVAL.as_nanos(),
+        COCKPIT_MAX_VIEWS,
+        COCKPIT_INPUT_FRAME_MAX_AGE.as_nanos(),
+        COCKPIT_PENDING_INPUT_BYTES,
+        COCKPIT_ADMISSIONS,
+        COCKPIT_TAIL_PANES,
+        COCKPIT_TAIL_LINES,
+        COCKPIT_OBSERVE_INTERVAL.as_nanos(),
+        COCKPIT_OBSERVATION_TTL.as_nanos(),
+        COCKPIT_ACTIVE_WINDOW.as_nanos(),
+        COCKPIT_CONNECTIONS,
+        COCKPIT_PREAUTH_CONNECTIONS,
+        COCKPIT_HEADER_TIMEOUT.as_nanos(),
+        COCKPIT_HEADER_BYTES,
+        COCKPIT_API_BODY_BYTES,
+        WS_AUTH_TIMEOUT.as_nanos(),
+        LAUNCH_CODE_TTL.as_nanos(),
+        SESSION_ABSOLUTE.as_nanos(),
+        SESSION_IDLE.as_nanos(),
+        GRANT_IDLE.as_nanos(),
+        GRANT_ABSOLUTE.as_nanos(),
+        DELIVERY_RING,
+        COCKPIT_LAUNCH_CODES,
+        COCKPIT_SESSIONS,
+        COCKPIT_FRAME_IDS,
+        COCKPIT_LOCAL_BYTES,
+        COCKPIT_SOCKET_PATH_BYTES,
+        COCKPIT_GIT_TIMEOUT.as_nanos(),
+        COCKPIT_GIT_PROBES_PER_POLL,
+        GHOSTTY_FOCUS_MIN_INTERVAL.as_nanos(),
+        CANDIDATE_CODE_TTL.as_nanos(),
+        COCKPIT_PAGE_MAXIMUM,
+        COCKPIT_KEY_BYTES,
+        COCKPIT_PAGE_DECODE_BYTES,
+        COCKPIT_PROJECT_BODY_BYTES,
+        COCKPIT_GOAL_BODY_BYTES,
+        COCKPIT_TASK_BODY_BYTES,
+        COCKPIT_GOAL_TASKS,
+        COCKPIT_PATH_BYTES,
+        COCKPIT_NAME_BYTES,
+        COCKPIT_BRANCH_BYTES,
+        COCKPIT_PHASE_BYTES,
+        COCKPIT_TITLE_BYTES,
+        COCKPIT_ROOT_COMMITS,
+        COCKPIT_DISCOVER_TIMEOUT.as_nanos(),
+        COCKPIT_REQUEST_TIMEOUT.as_nanos(),
+        COCKPIT_TIMEOUT_BACKOFF.as_nanos(),
+        COCKPIT_SWEEP_INTERVAL.as_nanos(),
+        COCKPIT_SWEEP_DEADLINE.as_nanos(),
+        COCKPIT_SWEEP_REQUESTS,
+        COCKPIT_SWEEP_BYTES,
+        COCKPIT_PROJECTS,
+        COCKPIT_GOALS_PER_PROJECT,
+        COCKPIT_CACHE_GOALS,
+        COCKPIT_CACHE_TASKS,
+        COCKPIT_GENERATIONS,
+        COCKPIT_HELD_PROJECTS,
+        COCKPIT_HELD_GOALS,
+        COCKPIT_HELD_TASKS,
+        COCKPIT_SNAPSHOT_BYTES,
+        COCKPIT_OVERVIEW_PAGE_BYTES,
+        COCKPIT_SCOPE_RESTARTS_UNSTABLE,
+    );
+    inputs.push(("READ_PAGE_BYTES", crate::state::READ_PAGE_BYTES.to_string()));
+    inputs.push((
+        "TMUX_RESTRICTED_INPUT_BYTES",
+        format!(
+            "{:02x}-{:02x}",
+            TMUX_RESTRICTED_INPUT_BYTES.start(),
+            TMUX_RESTRICTED_INPUT_BYTES.end()
+        ),
+    ));
+    inputs.push(("restricted_input", restricted_input.to_string()));
+    inputs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // R5-M10 mutations: drop COCKPIT_WS_MESSAGE_BYTES from the digest input,
+    // or reuse the digest of a build whose only change is that value.
+    #[test]
+    fn limits_digest_covers_the_websocket_message_limit() {
+        for restricted_input in [false, true] {
+            let inputs = limits_inputs(restricted_input);
+            let current = COCKPIT_WS_MESSAGE_BYTES.to_string();
+            let entries: Vec<_> = inputs
+                .iter()
+                .filter(|(name, _)| *name == "COCKPIT_WS_MESSAGE_BYTES")
+                .collect();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].1, current);
+            assert_eq!(limits_digest(restricted_input), digest_of(&inputs));
+            let changed: Vec<_> = inputs
+                .iter()
+                .map(|(name, value)| {
+                    let value = if *name == "COCKPIT_WS_MESSAGE_BYTES" {
+                        (COCKPIT_WS_MESSAGE_BYTES + 1).to_string()
+                    } else {
+                        value.clone()
+                    };
+                    (*name, value)
+                })
+                .collect();
+            assert_ne!(digest_of(&changed), limits_digest(restricted_input));
+        }
+        assert_ne!(limits_digest(false), limits_digest(true));
+    }
+}

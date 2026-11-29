@@ -2,7 +2,7 @@ use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand};
 use rrx::{
     cli::{
-        client,
+        client, cockpit,
         project::{self, ProjectRequest},
         read, service,
     },
@@ -54,6 +54,11 @@ enum Command {
     Daemon {
         #[command(subcommand)]
         command: DaemonCommand,
+    },
+    /// Serve and administer the loopback dashboard.
+    Cockpit {
+        #[command(subcommand)]
+        command: cockpit::Command,
     },
     /// Inspect current metadata (full hierarchy and native capacity remain unavailable).
     Status {
@@ -979,6 +984,14 @@ enum ProjectCommand {
 }
 fn run(cli: Cli) -> Result<ExitCode> {
     match cli.command {
+        Some(Command::Cockpit { command }) => {
+            let state = cli.state.map(Ok).unwrap_or_else(default_state_path)?;
+            let executor = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()?;
+            executor.block_on(cockpit::run(&state, command))?;
+        }
         Some(Command::Pipeline { command }) => {
             ensure!(
                 cli.project_config.is_none(),

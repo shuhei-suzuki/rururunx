@@ -1,0 +1,272 @@
+//! The same-UID CLI endpoint. Its descriptor carries no browser authority.
+use super::{
+    accept,
+    limits::*,
+    server::{BUILD_ID, DeliveryResult, Refusal, SessionInfo, State},
+};
+use crate::cli::{
+    endpoint::{owned_private_directory, private_file},
+    transport,
+};
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs::{self, File},
+    io::{ErrorKind, Read, Write},
+    os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt},
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+use tokio::{
+    io::BufReader,
+    net::{UnixListener, UnixStream},
+    sync::Semaphore,
+    task::JoinSet,
+    time,
+};
+
+const PROTOCOL: &str = "cockpit-local.1";
+const DESCRIPTOR: &str = "descriptor.json";
+const RESTART: &str = "restart rrx cockpit serve";
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Descriptor {
+    protocol: String,
+    build_id: String,
+}
+
+impl Descriptor {
+    fn current() -> Self {
+        Self {
+            protocol: PROTOCOL.into(),
+            build_id: BUILD_ID.into(),
+        }
+    }
+
+    fn check(&self) -> Result<()> {
+        ensure!(
+            self.protocol == PROTOCOL && self.build_id == BUILD_ID,
+            "{RESTART}"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum Request {
+    Open { allow_input: bool },
+    Sessions,
+    Revoke { session: Option<String> },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum Reply {
+    Launch { port: u16, code: String },
+    Exchanged { label: String },
+    Expired,
+    Sessions { sessions: Vec<SessionInfo> },
+    Revoked { deliveries: Vec<DeliveryResult> },
+    Refused { reason: Refusal },
+}
+
+fn paths(state: &Path) -> Result<PathBuf> {
+    let parent = state
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut name = state
+        .file_name()
+        .context("state file name required")?
+        .to_os_string();
+    name.push(".cockpit");
+    Ok(parent.join(name))
+}
+
+fn socket_path(directory: &Path) -> Result<PathBuf> {
+    let path = directory.canonicalize()?.join("s");
+    ensure!(
+        path.as_os_str().len() < COCKPIT_SOCKET_PATH_BYTES,
+        "cockpit socket path is too long"
+    );
+    Ok(path)
+}
+
+fn read_descriptor(directory: &Path) -> Result<Descriptor> {
+    let mut bytes = Vec::new();
+    private_file(&directory.join(DESCRIPTOR), false)?
+        .take(COCKPIT_HEADER_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() <= COCKPIT_HEADER_BYTES,
+        "invalid cockpit descriptor"
+    );
+    serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("invalid cockpit descriptor"))
+}
+
+fn same_uid(stream: &UnixStream) -> Result<()> {
+    ensure!(
+        stream.peer_cred()?.uid() == rustix::process::getuid().as_raw(),
+        "foreign cockpit peer UID"
+    );
+    Ok(())
+}
+
+pub(crate) struct LocalSocket {
+    listener: UnixListener,
+    path: PathBuf,
+    inode: (u64, u64),
+    _lock: File,
+}
+
+impl LocalSocket {
+    pub(crate) async fn bind(state: &Path) -> Result<Self> {
+        let directory = paths(state)?;
+        fs::create_dir_all(directory.parent().context("cockpit directory parent")?)?;
+        match fs::DirBuilder::new().mode(0o700).create(&directory) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error.into()),
+        }
+        owned_private_directory(&directory)?;
+        let lock = private_file(&directory.join("lock"), true)?;
+        rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+            .context("cockpit already running or lock unavailable")?;
+        let path = socket_path(&directory)?;
+        match path.symlink_metadata() {
+            Ok(metadata) => {
+                ensure!(
+                    metadata.file_type().is_socket()
+                        && metadata.uid() == rustix::process::getuid().as_raw()
+                        && metadata.nlink() == 1,
+                    "unexpected cockpit socket entry",
+                );
+                ensure!(
+                    UnixStream::connect(&path)
+                        .await
+                        .is_err_and(|error| error.kind() == ErrorKind::ConnectionRefused),
+                    "cockpit socket already in use or unavailable",
+                );
+                fs::remove_file(&path)?;
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        let listener = UnixListener::bind(&path)?;
+        let metadata = path.symlink_metadata()?;
+        let socket = Self {
+            listener,
+            path,
+            inode: (metadata.dev(), metadata.ino()),
+            _lock: lock,
+        };
+        let mut temporary = tempfile::NamedTempFile::new_in(&directory)?;
+        temporary.write_all(&serde_json::to_vec(&Descriptor::current())?)?;
+        temporary.persist(directory.join(DESCRIPTOR))?;
+        Ok(socket)
+    }
+
+    pub(crate) async fn run(&self, port: u16, state: &Arc<State>) -> Result<()> {
+        let permits = Arc::new(Semaphore::new(COCKPIT_CONNECTIONS));
+        let mut peers = JoinSet::new();
+        loop {
+            tokio::select! {
+                accepted = self.listener.accept() => {
+                    let Some((stream, _)) = accept::recover(accepted).await? else { continue };
+                    if same_uid(&stream).is_err() {
+                        continue;
+                    }
+                    let Ok(permit) = permits.clone().try_acquire_owned() else { continue };
+                    let state = state.clone();
+                    peers.spawn(async move {
+                        let _permit = permit;
+                        let _ = serve_peer(stream, port, &state).await;
+                    });
+                }
+                _ = peers.join_next(), if !peers.is_empty() => {}
+            }
+        }
+    }
+}
+
+impl Drop for LocalSocket {
+    fn drop(&mut self) {
+        if self
+            .path
+            .symlink_metadata()
+            .is_ok_and(|m| (m.dev(), m.ino()) == self.inode)
+        {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+async fn serve_peer(stream: UnixStream, port: u16, state: &State) -> Result<()> {
+    let mut peer = BufReader::new(stream);
+    send(&mut peer, &Descriptor::current()).await?;
+    let request = time::timeout(COCKPIT_HEADER_TIMEOUT, receive(&mut peer)).await??;
+    let reply = match request {
+        Request::Open { allow_input } => match state.issue(allow_input) {
+            Ok(issued) => {
+                send(
+                    &mut peer,
+                    &Reply::Launch {
+                        port,
+                        code: issued.code,
+                    },
+                )
+                .await?;
+                let mut exchanged = issued.exchanged;
+                let label = time::timeout_at(issued.expires, async {
+                    exchanged.wait_for(Option::is_some).await.ok()?.clone()
+                })
+                .await
+                .ok()
+                .flatten();
+                match label {
+                    Some(label) => Reply::Exchanged { label },
+                    None => Reply::Expired,
+                }
+            }
+            Err(reason) => Reply::Refused { reason },
+        },
+        Request::Sessions => Reply::Sessions {
+            sessions: state.sessions(),
+        },
+        Request::Revoke { session } => match state.revoke(session.as_deref()).await {
+            Ok(deliveries) => Reply::Revoked { deliveries },
+            Err(reason) => Reply::Refused { reason },
+        },
+    };
+    send(&mut peer, &reply).await
+}
+
+pub(crate) async fn connect(state: &Path, request: &Request) -> Result<BufReader<UnixStream>> {
+    let directory = paths(state)?;
+    owned_private_directory(&directory).context("cockpit not available")?;
+    read_descriptor(&directory)?.check()?;
+    let stream = time::timeout(
+        COCKPIT_HEADER_TIMEOUT,
+        UnixStream::connect(socket_path(&directory)?),
+    )
+    .await?
+    .context("cockpit not available")?;
+    same_uid(&stream)?;
+    let mut peer = BufReader::new(stream);
+    let hello: Descriptor = time::timeout(COCKPIT_HEADER_TIMEOUT, receive(&mut peer)).await??;
+    hello.check()?;
+    send(&mut peer, request).await?;
+    Ok(peer)
+}
+
+async fn send(peer: &mut BufReader<UnixStream>, value: &impl Serialize) -> Result<()> {
+    transport::send(peer, value, COCKPIT_LOCAL_BYTES).await
+}
+
+pub(crate) async fn receive<T: serde::de::DeserializeOwned>(
+    peer: &mut BufReader<UnixStream>,
+) -> Result<T> {
+    transport::receive(peer, COCKPIT_LOCAL_BYTES).await
+}

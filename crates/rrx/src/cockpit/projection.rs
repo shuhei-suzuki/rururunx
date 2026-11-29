@@ -14,6 +14,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, VecDeque},
+    future::Future,
     io::{self, Write},
     path::PathBuf,
 };
@@ -21,6 +22,7 @@ use tokio::{
     io::BufReader,
     net::UnixStream,
     runtime::Handle,
+    sync::{mpsc, oneshot},
     task::{self, JoinHandle},
     time::{self, Instant},
 };
@@ -939,6 +941,7 @@ impl Default for Sweep {
 }
 
 impl Sweep {
+    #[cfg(test)]
     pub(crate) fn set_focus(&mut self, project: Option<ProjectId>) {
         self.focus = project;
     }
@@ -1032,7 +1035,16 @@ impl Sweep {
     /// `COCKPIT_DISCOVER_TIMEOUT` and `COCKPIT_REQUEST_TIMEOUT`, so a slow
     /// rrxd still advances, and one sweep can outlast the deadline by the
     /// stage timeouts of its last turn.
+    #[cfg(test)]
     pub(crate) async fn run(&mut self, transport: &mut impl Transport) {
+        self.run_serving(transport, None).await;
+    }
+
+    async fn run_serving(
+        &mut self,
+        transport: &mut impl Transport,
+        mut requests: Option<&mut mpsc::Receiver<OverviewRequest>>,
+    ) {
         let start = Instant::now();
         if self.next_sweep.is_some_and(|next| start < next)
             || self.backoff_until.is_some_and(|until| start < until)
@@ -1048,7 +1060,12 @@ impl Sweep {
                 break;
             }
             let mut scope = self.next_scope();
-            let discovered = time::timeout(COCKPIT_DISCOVER_TIMEOUT, transport.discover()).await;
+            let discovered = self
+                .alongside_overviews(
+                    time::timeout(COCKPIT_DISCOVER_TIMEOUT, transport.discover()),
+                    &mut requests,
+                )
+                .await;
             let (identity, connection) = match discovered {
                 Ok(Discovery::Valid(identity, connection)) => (identity, connection),
                 Ok(Discovery::Absent) => {
@@ -1066,13 +1083,19 @@ impl Sweep {
                 self.reset_identity(identity.clone());
                 scope = Scope::Projects;
             }
-            let cursor = self.snapshot.cursor(scope);
+            // The cursor of this request; overview answers meanwhile do not
+            // change it, and the reply is checked against the cursor sent.
+            let cursor = self.snapshot.cursor(scope).cloned();
             let id = Uuid::new_v4();
-            let response = time::timeout(
-                COCKPIT_REQUEST_TIMEOUT,
-                transport.request(connection, &identity, id, scope.action(cursor)),
-            )
-            .await;
+            let response = self
+                .alongside_overviews(
+                    time::timeout(
+                        COCKPIT_REQUEST_TIMEOUT,
+                        transport.request(connection, &identity, id, scope.action(cursor.as_ref())),
+                    ),
+                    &mut requests,
+                )
+                .await;
             let response = match response {
                 Ok(Ok(response)) => response,
                 Ok(Err(_)) | Err(_) => {
@@ -1081,8 +1104,9 @@ impl Sweep {
                 }
             };
             let (response, size) = response;
-            let Some(reply) = Reply::from_response(response, scope, id, identity.epoch, cursor)
-                .filter(|_| size <= READ_PAGE_BYTES)
+            let Some(reply) =
+                Reply::from_response(response, scope, id, identity.epoch, cursor.as_ref())
+                    .filter(|_| size <= READ_PAGE_BYTES)
             else {
                 self.connection_failed(scope, Banner::Unreachable);
                 break;
@@ -1092,6 +1116,27 @@ impl Sweep {
             self.take_turn(scope);
             self.apply(scope, reply);
         }
+    }
+
+    async fn alongside_overviews<T>(
+        &mut self,
+        future: impl Future<Output = T>,
+        requests: &mut Option<&mut mpsc::Receiver<OverviewRequest>>,
+    ) -> T {
+        tokio::pin!(future);
+        if let Some(requests) = requests {
+            loop {
+                tokio::select! {
+                    biased;
+                    reply = &mut future => return reply,
+                    request = requests.recv() => match request {
+                        Some(request) => self.answer_overview(request),
+                        None => break,
+                    },
+                }
+            }
+        }
+        future.await
     }
 
     fn apply(&mut self, scope: Scope, reply: Reply) {
@@ -1557,7 +1602,67 @@ impl Sweep {
     ) -> anyhow::Result<OverviewPage<'_>> {
         self.snapshot.overview(cursor, Instant::now())
     }
+
+    fn answer_overview(&mut self, request: OverviewRequest) {
+        if request.reply.is_closed() {
+            return;
+        }
+        self.focus = request.focus;
+        let page = self
+            .overview(request.cursor.as_ref())
+            .and_then(|page| serde_json::to_vec(&page).map_err(Into::into));
+        let _ = request.reply.send(page);
+    }
+}
+
+struct OverviewRequest {
+    cursor: Option<OverviewCursor>,
+    focus: Option<ProjectId>,
+    reply: oneshot::Sender<anyhow::Result<Vec<u8>>>,
+}
+
+#[derive(Clone)]
+pub(crate) struct OverviewClient(mpsc::Sender<OverviewRequest>);
+
+impl OverviewClient {
+    pub(crate) fn channel() -> (Self, impl FnOnce(PathBuf) -> tokio::task::JoinHandle<()>) {
+        let (send, mut receive) = mpsc::channel(COCKPIT_CONNECTIONS);
+        let start = move |state| {
+            tokio::spawn(async move {
+                let mut sweep = Sweep::default();
+                let mut transport = RrxdTransport::new(state);
+                let mut interval = time::interval(COCKPIT_SWEEP_INTERVAL);
+                interval.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
+                loop {
+                    tokio::select! {
+                        _ = interval.tick() => sweep.run_serving(&mut transport, Some(&mut receive)).await,
+                        request = receive.recv() => match request {
+                            Some(request) => sweep.answer_overview(request),
+                            None => break,
+                        },
+                    }
+                }
+            })
+        };
+        (Self(send), start)
+    }
+
+    pub(crate) async fn page(
+        &self,
+        cursor: Option<OverviewCursor>,
+        focus: Option<ProjectId>,
+    ) -> anyhow::Result<Vec<u8>> {
+        let (reply, received) = oneshot::channel();
+        self.0
+            .try_send(OverviewRequest {
+                cursor,
+                focus,
+                reply,
+            })
+            .map_err(|_| anyhow::anyhow!("cockpit overview queue unavailable"))?;
+        received.await?
+    }
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -134,6 +134,145 @@ clears stale child statuses and human-wait counts until a later successful
 read restores them. A change of rrxd instance or epoch clears the snapshot and
 starts the sweep at Projects.
 
+### Cockpit listener and browser authority
+
+The cockpit runs in the foreground as a separate rrxd client and serves HTTP/1
+on `127.0.0.1` at a configured or OS-assigned port. The listener verifies its
+bound address. The TCP and private Unix listeners retry interrupted and aborted
+accepts and back off briefly when descriptors, socket buffers or memory are
+exhausted. Other accept errors end the server. Browser requests use the exact
+loopback host and port. A Host refusal returns 421 with a fixed body and omits
+the build identifier. JSON APIs require POST, the canonical Origin and the
+current build identifier.
+Overview reads a page of the published in-memory snapshot while the sweep
+continues independently. Static assets are embedded and responses carry
+`Cache-Control: no-store` and a same-origin Content Security Policy.
+
+The cockpit CLI uses a private Unix socket with same-UID peer checks. `open`
+issues a short-lived, single-use launch code in the canonical URL's fragment.
+Exchanging the code consumes it and fixes the new session's input eligibility
+in the same locked transition. In-memory digests represent launch codes and
+view tokens. `revoke --all` clears unexchanged launch codes in the same locked
+transition as session revocation. A pending `open` for a cleared code receives
+the expiration reply. Sessions expire after 30 minutes without a token
+authentication, view open, grant request or input commit attempt that reaches
+the live-session check, and after 12 hours regardless of activity. Passive
+frame delivery does not reset the idle deadline. WebSockets
+require the current build subprotocol and a view token in the first message
+within the authentication timeout. The listener caps all connections and
+unauthenticated connections separately and bounds header and message reads.
+
+A connection holds a slot of the unauthenticated budget from its accept until
+a request carries a valid view token or its WebSocket authenticates. It closes
+when that does not happen within the header timeout of the accept; the
+timeout covers the wait for the first byte, the wait between requests and the
+WebSocket upgrade. Authentication succeeds only before that deadline: a valid
+token checked at or after it fails, whether the request or the deadline timer
+is processed first. The close frame for a refused or oversized first
+WebSocket message is not awaited past the deadline. A response to a request without a valid view token closes
+its connection, also on a connection that authenticated before, and a
+WebSocket upgrade is accepted only on a connection that has not authenticated.
+When the unauthenticated budget is full, a new connection displaces the oldest
+unauthenticated connection that has not sent a request with the canonical
+Origin. Connections that have sent one are not displaced; when only such
+connections remain, the new connection is refused. The listener writes only
+response heads that carry the response policy, so a malformed request that the
+HTTP parser answers itself ends without a response.
+
+A pane connection binds one opaque target token. An input-eligible session
+can request a connection-specific grant against a fresh frame of that pane.
+One authority mutex orders grant changes, delivery commits and view
+invalidation. A separate start gate orders client spawn against invalidation.
+Revocation waits for committed delivery outcomes and in-progress frame writes.
+A delivery is started at its final check, which holds the start gate and is
+followed by the client spawn under the same gate. Revocation and other
+invalidations take the start gate, so they come either before the final check
+(no client starts) or after the spawn (the outcome is awaited). When the
+reading or writing side of a pane connection ends, the authority records the
+disconnect at once, without the start gate and before the transport is
+dropped. A disconnect is not a cancellation: a start whose final check follows
+it refuses, and a delivery whose final check preceded it is started; its
+client stops and the delivery resolves `unknown`, even when the terminal
+accepts the bytes afterwards.
+An uncertain delivery is recorded as `unknown` and input is never resent.
+Deliveries are kept in a bounded memory ring without input bytes. A view has
+one queued frame, and revocation aborts a frame write in progress. The active
+terminal backend returns a typed disabled state for terminal operations.
+Ghostty Discover and Focus share a one-second interval per session. Requests
+inside that interval receive HTTP 429 (`rate_limited`) before calling the
+backend. A call that returns a backend refusal still consumes the interval.
+
+### Cockpit page
+
+`GET /` returns the page with the build identifier in a `meta` element. The
+page loads only the closed asset list below; any other path under `/assets/`
+is not found and another method is not allowed. Assets need no token, pass the
+Host check first and close their connection.
+
+| Path | Content |
+| --- | --- |
+| `/assets/cockpit.js`, `/assets/cockpit.css` | The app |
+| `/assets/vendor/xterm-5.5.0/xterm.js`, `xterm.css`, `LICENSE` | xterm.js 5.5.0 (`@xterm/xterm`), unchanged, no addons |
+
+The page has no inline script, inline style or event attribute. The app
+inserts external UI strings as text. It shows every C0, DEL and C1 character
+as `\xNN` and every bidi and zero-width format character as `\u{NNNN}`
+(lower-case hex, at least four digits). Under `style-src 'self'`,
+the page carries the xterm.js DOM renderer rules in `cockpit.css`, builds the
+palette classes as a constructed stylesheet, and rewrites direct SGR colours
+to palette colours. xterm.js otherwise uses `<style>` elements and inline
+style attributes.
+
+The page reads the launch code from the URL fragment, removes the fragment
+before setting up the page or exchanging the code, and keeps the view token
+in memory only. `pagehide`, logout, `401` and `reload_required` forget the
+token and advance the session generation. Every HTTP reply and timer changes the
+page only while the generation it started in is current. `pagehide` ends the
+session on the server, also one whose exchange was still in flight. Logout
+copies the deliveries in flight in the tab at the click, sends the end
+request and holds the connected view (no drawing, no input) until the reply.
+It lists the union of the copied deliveries, those in `revoked` and those in
+the reply; each shows its confirmed outcome (`delivery` or `refused` on the
+view, `revoked` or the reply) or that it may still arrive. A delivery copied
+at the click is never shown as absent, in any order of arrival. After the
+reply the view ends; while a copied delivery has no outcome, its connection
+is kept for at most 10 seconds and its late results update only that list.
+A failed end request is shown as unconfirmed. The page polls the overview
+with one poll at a time, the next one starting an interval after the
+previous ended. Each poll reads one snapshot from its first page until the
+page without `next`, at most the pages of a full snapshot plus one
+(`COCKPIT_SNAPSHOT_BYTES / COCKPIT_OVERVIEW_PAGE_BYTES` rounded up, plus one);
+a larger snapshot is shown as partial. No cursor is kept between polls. A
+later page that begins with the Projects scope belongs to another revision:
+the poll's rows are dropped and the shown snapshot stays, so rows of two
+revisions are never combined. It shows Projects, Goals and Tasks grouped by known worktree with status,
+reason, observation time and age, read time, rrxd banners, scope issues,
+invalid rows and withheld reasons; Tasks without a known worktree are listed
+apart and are never `ambiguous`. A failed read keeps the last page with its
+age. Agent, model and PR are `unavailable`. Terminal entries appear when the
+overview lists them; the disabled terminal backend lists none.
+
+A pane view is one WebSocket with the build subprotocol and the token as its
+first message. Frames are drawn with xterm.js, with link activation disabled.
+Each view has a generation. `revoked`, the close, logout, `pagehide` and
+opening another view end it, drop the queued frame, dispose the terminal and
+clear the screen. Every WebSocket event, render and write-completion
+callback checks the generation. A frame is
+drawn only if its generation is current immediately before drawing, and
+counts as shown (for the grant button and `seen_frame_id`) only when
+xterm.js has parsed its write. Input needs an input-eligible session, a shown
+frame and a grant confirmed in a dialog that shows the target and focuses
+Cancel by default. Grants have their own generation, so a `grant` reply that
+arrives after Revoke or after the grant ended is ignored. A paste containing
+any C0 control other than tab, DEL or any C1 control needs an additional
+confirmation that identifies the presence of control characters. This
+includes CR and LF. Keystrokes use the grant without this paste confirmation.
+One delivery is in flight at a time. Bytes typed meanwhile wait in memory,
+tagged with their grant, up to the session's limit. The page drops them with
+a visible count when the grant changes or ends, also
+across a switch to another view. Ghostty Discover and Focus show their typed
+result.
+
 ### Project Manager
 
 Owns registered repository/workspace identity and project-scoped configuration.

@@ -376,6 +376,105 @@ async fn baseline() -> Sweep {
     sweep
 }
 
+/// `turn`, against an rrxd whose identity (its state path) holds `private`.
+async fn private_turn(
+    sweep: &mut Sweep,
+    scope: Scope,
+    private: &str,
+    reply: impl FnMut(&Call) -> ControlResponse,
+) {
+    let mut reply = reply;
+    queue_only_next(sweep, scope);
+    let mut fake = Fake::new(|call: &Call| {
+        assert_eq!(call.scope, scope);
+        Ok(reply(call))
+    });
+    fake.identity.state = PathBuf::from(format!("/synthetic/{private}/state.db"));
+    fake.delay = COCKPIT_SWEEP_DEADLINE;
+    tick().await;
+    sweep.run(&mut fake).await;
+    assert_eq!(fake.calls.len(), 1);
+}
+
+/// The overview client of the browser tests. It answers every page from a
+/// sweep that published one fully populated Project, its Goal, a Task with a
+/// stored phase, a Task with a pipeline phase and a withheld Task; `marker`
+/// is in each text field and `private` in the rrxd identity, which the
+/// overview never carries. Needs a paused clock.
+pub(crate) async fn populated_overview(marker: &str, private: &str) -> OverviewClient {
+    use crate::runtime::control::{CockpitPipelineStep, CockpitPipelineStepState};
+    let text = |name: &str| value(format!("{name} {marker}"));
+    let path = |name: &str| value(PathBuf::from(format!("/synthetic/{marker}/{name}")));
+    let project = CockpitProjectRow {
+        body: value(CockpitProjectFields {
+            name: text("Project"),
+            state: ProjectState::Registered,
+            blocked_reason: Some(format!("blocked {marker}")),
+            root: path("root"),
+            worktree_root: path("worktrees"),
+            base_branch: text("base"),
+            repository: value(CockpitRepositoryIdentity {
+                common_dir: PathBuf::from(format!("/synthetic/{marker}/root/.git")),
+                base_root_commits: vec!["a".repeat(40)],
+            }),
+            updated_at: 1,
+        }),
+        ..project_row(1, ProjectState::Registered)
+    };
+    let mut goal = goal_row(1, VERSION);
+    let Shown::Value { value: fields } = &mut goal.body else {
+        unreachable!("goal_row has a body")
+    };
+    fields.title = text("Goal");
+    let mut tasks = vec![task_row(1), task_row(2)];
+    let phases = [
+        CockpitPhase::Stored {
+            name: format!("phase {marker}"),
+        },
+        CockpitPhase::PipelineStep {
+            kind: CockpitPipelineStep::Implement,
+            state: CockpitPipelineStepState::Running,
+        },
+    ];
+    for (row, phase) in tasks.iter_mut().zip(phases) {
+        let Shown::Value { value: fields } = &mut row.body else {
+            unreachable!("task_row has a body")
+        };
+        fields.phase = value(phase);
+        fields.title = text("Task");
+        fields.issue = Some(121);
+        fields.worktree = path("worktrees/task");
+        fields.branch = text("branch");
+    }
+    tasks.push(CockpitTaskRow {
+        id: TaskId(uuid(3)),
+        version: VERSION,
+        body: Shown::Withheld {
+            reason: Withheld::TooLarge,
+        },
+    });
+    let mut sweep = Sweep::default();
+    private_turn(&mut sweep, Scope::Projects, private, |call| {
+        call.projects(vec![project.clone()], None)
+    })
+    .await;
+    private_turn(&mut sweep, p1_goals(), private, |call| {
+        call.goals(vec![goal.clone()], None)
+    })
+    .await;
+    private_turn(&mut sweep, p1_tasks(), private, |call| {
+        call.tasks(VERSION, WAIT, tasks.clone(), None)
+    })
+    .await;
+    let (send, mut receive) = mpsc::channel(COCKPIT_CONNECTIONS);
+    tokio::spawn(async move {
+        while let Some(request) = receive.recv().await {
+            sweep.answer_overview(request);
+        }
+    });
+    OverviewClient(send)
+}
+
 fn goal_display(sweep: &Sweep) -> (DisplayedStatus, Option<usize>) {
     sweep
         .snapshot
@@ -1837,4 +1936,84 @@ async fn t_sweep_refuses_rows_outside_the_cursor_range() {
         );
         task_unknown(&sweep, UnknownReason::ReadFailed);
     }
+}
+
+// Mutation: answer overview only after rrxd finishes, or project the unfinished reply.
+#[tokio::test(start_paused = true)]
+async fn t_overview_uses_published_snapshot_while_rrxd_is_waiting() {
+    let mut sweep = baseline().await;
+    let mut fake = Fake::new(baseline_reply);
+    fake.discover_delays = vec![COCKPIT_DISCOVER_TIMEOUT];
+    let open = fake.open.clone();
+    let (send, mut receive) = mpsc::channel(COCKPIT_CONNECTIONS);
+    let client = OverviewClient(send);
+    tick().await;
+    let request = async {
+        while !open.get() {
+            tokio::task::yield_now().await;
+        }
+        let page = time::timeout(
+            COCKPIT_SWEEP_INTERVAL / 2,
+            client.page(None, Some(project(1))),
+        )
+        .await
+        .expect("overview responds during discovery")
+        .unwrap();
+        assert!(open.get(), "the rrxd request is still in progress");
+        assert!(page.len() <= COCKPIT_OVERVIEW_PAGE_BYTES);
+        let page = std::str::from_utf8(&page).unwrap();
+        assert!(page.contains("Project 1"));
+        assert!(page.contains("Task 1"));
+        assert!(!page.contains("/fixture/state.db"));
+    };
+    tokio::join!(sweep.run_serving(&mut fake, Some(&mut receive)), request);
+}
+
+// Overview mutations: answer only after the rrxd request ends, project the
+// unpublished chain, send another request or restart the request timeout
+// while answering, or keep the published freshness after the timeout.
+#[tokio::test(start_paused = true)]
+async fn t_overview_answers_published_rows_while_a_request_is_held() {
+    let mut sweep = baseline().await;
+    // A new Tasks chain has read its first page and requests the continuation.
+    turn(&mut sweep, p1_tasks(), |call| {
+        call.tasks(VERSION, WAIT, vec![task_row(1), task_row(2)], Some(2))
+    })
+    .await;
+    queue_only_next(&mut sweep, p1_tasks());
+    let mut fake = Fake::new(|call: &Call| {
+        assert_eq!(call.after, Some(2));
+        Ok(call.tasks(VERSION, WAIT, vec![task_row(3)], None))
+    });
+    fake.request_delays = vec![COCKPIT_REQUEST_TIMEOUT * 2];
+    let open = fake.open.clone();
+    let (send, mut receive) = mpsc::channel(COCKPIT_CONNECTIONS);
+    let client = OverviewClient(send);
+    tick().await;
+    let start = Instant::now();
+    let request = async {
+        // Within the held continuation request, after discovery.
+        time::sleep(COCKPIT_REQUEST_TIMEOUT / 2).await;
+        let page = time::timeout(
+            COCKPIT_SWEEP_INTERVAL / 2,
+            client.page(None, Some(project(1))),
+        )
+        .await
+        .expect("overview responds during the request")
+        .unwrap();
+        assert!(open.get(), "the rrxd request is still in progress");
+        let page = std::str::from_utf8(&page).unwrap();
+        assert!(page.contains("Task 1"));
+        assert!(!page.contains("Task 2"), "row of the unpublished chain");
+        assert!(!page.contains("Task 3"), "row of the held reply");
+        assert!(!page.contains("rrxd_unreachable"));
+    };
+    tokio::join!(sweep.run_serving(&mut fake, Some(&mut receive)), request);
+    assert_eq!(start.elapsed(), COCKPIT_REQUEST_TIMEOUT);
+    assert_eq!(fake.discoveries, 1);
+    assert_eq!(fake.calls.len(), 1, "a single rrxd request");
+    assert!(!open.get());
+    let page = serde_json::to_value(sweep.overview(None).unwrap()).unwrap();
+    assert_eq!(page["banner"], "rrxd_unreachable");
+    task_unknown(&sweep, UnknownReason::ReadFailed);
 }

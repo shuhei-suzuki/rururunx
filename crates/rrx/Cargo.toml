@@ -21,11 +21,18 @@ sha1 = "0.11"
 tokio-tungstenite.workspace = true
 futures-util.workspace = true
 tempfile.workspace = true
+getrandom = { version = "=0.4.3", default-features = false }
+hyper = { version = "=1.9.0", default-features = false, features = ["server", "http1"] }
+hyper-util = { version = "=0.1.20", default-features = false, features = ["tokio"] }
+http-body-util = { version = "=0.1.3", default-features = false }
 rrx-process-tracker = { path = "../rrx-process-tracker", version = "0.1.0" }
 rrx-spawn-hygiene = { path = "../rrx-spawn-hygiene", version = "0.1.0" }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
+
+[build-dependencies]
+getrandom = { version = "=0.4.3", default-features = false }
 
 [lints]
 workspace = true
