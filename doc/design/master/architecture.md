@@ -215,8 +215,9 @@ Host check first and close their connection.
 | `/assets/vendor/xterm-5.5.0/xterm.js`, `xterm.css`, `LICENSE` | xterm.js 5.5.0 (`@xterm/xterm`), unchanged, no addons |
 
 The page has no inline script, inline style or event attribute. The app
-inserts external UI strings as text. It shows C0, DEL and C1 as `\xNN` and
-bidi and zero-width format characters as `\u{…}`. Under `style-src 'self'`,
+inserts external UI strings as text. It shows every C0, DEL and C1 character
+as `\xNN` and every bidi and zero-width format character as `\u{NNNN}`
+(lower-case hex, at least four digits). Under `style-src 'self'`,
 the page carries the xterm.js DOM renderer rules in `cockpit.css`, builds the
 palette classes as a constructed stylesheet, and rewrites direct SGR colours
 to palette colours. xterm.js otherwise uses `<style>` elements and inline
@@ -228,13 +229,23 @@ in memory only. `pagehide`, logout, `401` and `reload_required` forget the
 token and advance the session generation. Every HTTP reply and timer changes the
 page only while the generation it started in is current. `pagehide` ends the
 session on the server, also one whose exchange was still in flight. Logout
-sends the end request first and holds the connected view (no drawing, no
-input) until the reply, so the deliveries in flight are listed from `revoked`
-and from the reply; a failed request is shown as unconfirmed. The page polls
-the overview, reads up to 64 pages of one snapshot per poll and continues
-from the cursor on the next poll; a continuation page that begins with the
-Projects scope belongs to another revision and starts the rows over. It
-shows Projects, Goals and Tasks grouped by known worktree with status,
+copies the deliveries in flight in the tab at the click, sends the end
+request and holds the connected view (no drawing, no input) until the reply.
+It lists the union of the copied deliveries, those in `revoked` and those in
+the reply; each shows its confirmed outcome (`delivery` or `refused` on the
+view, `revoked` or the reply) or that it may still arrive. A delivery copied
+at the click is never shown as absent, in any order of arrival. After the
+reply the view ends; while a copied delivery has no outcome, its connection
+is kept for at most 10 seconds and its late results update only that list.
+A failed end request is shown as unconfirmed. The page polls the overview
+with one poll at a time, the next one starting an interval after the
+previous ended. Each poll reads one snapshot from its first page until the
+page without `next`, at most the pages of a full snapshot plus one
+(`COCKPIT_SNAPSHOT_BYTES / COCKPIT_OVERVIEW_PAGE_BYTES` rounded up, plus one);
+a larger snapshot is shown as partial. No cursor is kept between polls. A
+later page that begins with the Projects scope belongs to another revision:
+the poll's rows are dropped and the shown snapshot stays, so rows of two
+revisions are never combined. It shows Projects, Goals and Tasks grouped by known worktree with status,
 reason, observation time and age, read time, rrxd banners, scope issues,
 invalid rows and withheld reasons; Tasks without a known worktree are listed
 apart and are never `ambiguous`. A failed read keeps the last page with its

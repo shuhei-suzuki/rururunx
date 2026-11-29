@@ -1,7 +1,9 @@
 //! Browser assets and the browser boundary: asset serving, T-RENDER and
 //! T-PRIVATE-BROWSER.
 use super::*;
+use crate::cockpit::limits::{COCKPIT_OVERVIEW_PAGE_BYTES, COCKPIT_SNAPSHOT_BYTES};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 
 /// SHA-256 of `package/lib/xterm.js` and `package/css/xterm.css` of the npm
 /// package `@xterm/xterm` 5.5.0.
@@ -513,6 +515,33 @@ fn regex_literal<'a>(source: &'a str, name: &str) -> &'a str {
     panic!("unterminated {name}");
 }
 
+/// The flags written after the regular-expression literal of `const name`.
+fn regex_flags<'a>(source: &'a str, name: &str) -> &'a str {
+    let literal = regex_literal(source, name);
+    let end = literal.as_ptr() as usize - source.as_ptr() as usize + literal.len();
+    let rest = &source[end..];
+    &rest[..rest.find(|c: char| !is_word(c)).unwrap_or(rest.len())]
+}
+
+/// Whether a call argument is a function expression: `function …`,
+/// `async function …` or an arrow function (`(…) =>`, `name =>`, optionally
+/// `async`). A name is never accepted here, whatever it begins with.
+fn is_function_expression(argument: &str) -> bool {
+    let rest = argument
+        .strip_prefix("async")
+        .filter(|rest| rest.starts_with(char::is_whitespace))
+        .map_or(argument, str::trim_start);
+    if let Some(tail) = rest.strip_prefix("function") {
+        return tail.starts_with(|c: char| c.is_whitespace() || c == '(' || c == '*');
+    }
+    let parameters = if rest.starts_with('(') {
+        closing(rest, 0, '(', ')')
+    } else {
+        rest.find(|c: char| !is_word(c)).unwrap_or(rest.len())
+    };
+    parameters > 0 && rest[parameters..].trim_start().starts_with("=>")
+}
+
 type Tag = (String, Vec<(String, Option<String>)>);
 
 /// The opening tags of an HTML page: each name with its attributes, names in
@@ -572,14 +601,19 @@ fn tags(page: &str) -> Vec<Tag> {
     found
 }
 
-/// Every JSON key path of `value`; array elements share their array's path.
-fn key_paths(value: &Value, path: &str, seen: &mut std::collections::BTreeSet<String>) {
+/// A JSON key path as its keys, each kept whole.
+type KeyPath = Vec<String>;
+
+/// Every JSON key path of `value` below `path`; array elements share their
+/// array's path.
+fn key_paths(value: &Value, path: &mut KeyPath, seen: &mut BTreeSet<KeyPath>) {
     match value {
         Value::Object(fields) => {
             for (key, value) in fields {
-                let child = format!("{path}/{key}");
-                seen.insert(child.clone());
-                key_paths(value, &child, seen);
+                path.push(key.clone());
+                seen.insert(path.clone());
+                key_paths(value, path, seen);
+                path.pop();
             }
         }
         Value::Array(values) => {
@@ -589,6 +623,28 @@ fn key_paths(value: &Value, path: &str, seen: &mut std::collections::BTreeSet<St
         }
         _ => {}
     }
+}
+
+/// Every JSON key path of `value`.
+fn all_key_paths(value: &Value) -> BTreeSet<KeyPath> {
+    let mut seen = BTreeSet::new();
+    key_paths(value, &mut Vec::new(), &mut seen);
+    seen
+}
+
+/// An approved path written `/key/key`, as its keys. Approved keys have no
+/// `/`.
+fn approved_path(written: &str) -> KeyPath {
+    let path: KeyPath = written.split('/').skip(1).map(str::to_owned).collect();
+    assert!(path.iter().all(|key| !key.is_empty()), "{written}");
+    path
+}
+
+fn approved_overview_paths() -> BTreeSet<KeyPath> {
+    OVERVIEW_PATHS
+        .split_whitespace()
+        .map(approved_path)
+        .collect()
 }
 
 // Asset mutations: serve any path under `/assets/` (by prefix or from a
@@ -723,7 +779,8 @@ async fn t_render_index_names_the_build_and_loads_only_listed_assets() {
 // sink, also reached as `el["inner" + "HTML"]` or `document["write"](…)`;
 // call or assign any computed member (`el[name] = …`, `document[name](…)`);
 // pass a string, or a variable holding one, to `setTimeout` or
-// `setInterval`; assign `textContent` without `visible`; set text with
+// `setInterval`, also a variable named `asyncText`, `functionText` or
+// `arrowText`; assign `textContent` without `visible`; set text with
 // `innerText`; keep the token in browser storage.
 // Remove xterm.js's no-op link handler or add code to activate; use
 // window.open or assign to location, .href, .src or .action.
@@ -783,18 +840,16 @@ fn t_render_app_assets_have_no_markup_or_code_sinks() {
         options.contains("linkHandler:{activate(){}}"),
         "xterm.js must have a no-op link handler"
     );
-    // A timer runs only a function: an arrow, a function expression or a
-    // declared function, never a string.
+    // A timer runs only a function: a function expression, an arrow or the
+    // name of a declared function, never a string or a variable holding one,
+    // whatever its name.
     let functions = declared_functions(&code);
     for timer in ["setTimeout", "setInterval"] {
         for rest in after_word(&code, timer) {
             assert!(rest.starts_with('('), "{timer} is only called");
             let argument = first_argument(rest);
             assert!(
-                argument.contains("=>")
-                    || argument.starts_with("function")
-                    || argument.starts_with("async")
-                    || functions.contains(&argument),
+                is_function_expression(argument) || functions.contains(&argument),
                 "{timer}({argument})"
             );
         }
@@ -818,24 +873,38 @@ fn t_render_app_assets_have_no_markup_or_code_sinks() {
 // ones below) from `CONTROL`; let `CONTROL` match printable text.
 // Drop any tested bidi or zero-width format character from CONTROL or stop
 // escaping them as \u{...}.
+// Remove the `g` flag of `CONTROL` (only the first match would be escaped)
+// or add another flag; remove `.padStart(2, "0")` or `.padStart(4, "0")`, or
+// change a width, the `0xff` boundary, `charCodeAt` or the radix of
+// `toString`.
 #[test]
 fn t_render_visible_escapes_control_characters_and_keeps_text() {
     let script = std::str::from_utf8(served(APP_JS)).unwrap();
     let code = code_only(script);
-    // `visible` returns its argument with every `CONTROL` match replaced.
+    // Every match is replaced, not only the first.
+    assert_eq!(regex_flags(script, "CONTROL"), "g", "the flags of CONTROL");
+    // `visible` returns its argument with every `CONTROL` match replaced by
+    // this function. The tests cannot run JavaScript, so the replacement is
+    // checked as written here, and its output in a headed browser (#123).
     let body = function_body(&code, "visible");
-    let compact: String = body.chars().filter(|c| !c.is_whitespace()).collect();
-    assert!(
-        compact.starts_with("{returnString(value).replace(CONTROL,"),
-        "visible: {compact:.80}"
-    );
     // `code_only` keeps byte offsets, so the same range of the source is the
     // body as written, with its literals.
     let start = body.as_ptr() as usize - code.as_ptr() as usize;
-    let written = &script[start..start + body.len()];
-    assert!(written.contains(r#""\\x""#));
-    assert!(written.contains(r#""\\u{""#));
-    assert!(written.contains(".toString(16)"));
+    let written: String = script[start..start + body.len()]
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    assert_eq!(
+        written,
+        concat!(
+            r#"{returnString(value).replace(CONTROL,(c)=>{"#,
+            r#"constpoint=c.charCodeAt(0);"#,
+            r#"consthex=point.toString(16);"#,
+            r#"returnpoint<=0xff?"\\x"+hex.padStart(2,"0"):"\\u{"+hex.padStart(4,"0")+"}";"#,
+            r#"});}"#,
+        ),
+        "the replacement of visible"
+    );
     // The code points `CONTROL` matches, read from the pattern itself.
     let control = Pattern::parse(regex_literal(script, "CONTROL"));
     for point in [
@@ -850,27 +919,66 @@ fn t_render_visible_escapes_control_characters_and_keeps_text() {
     ] {
         assert!(!control.matches(c), "{c:?} is escaped");
     }
-    // A title with markup, controls and format characters as the page shows it.
-    let title = "<b onclick=\"x\">Title</b> \u{1b}[31mred\u{7}\u{7f}\u{9b}2J & é\u{202e}\u{200b}";
+    // A title with markup, controls and format characters as the replacement
+    // above shows it, applied to every match.
+    let title =
+        "<b onclick=\"x\">Title</b> \u{1b}[31mred\u{7}\u{7f}\u{9b}2J & é\u{202e}\u{200b}\u{61c}";
     let shown: String = title
         .chars()
         .map(|c| match (control.matches(c), c as u32) {
             (true, point @ 0..=0xff) => format!("\\x{point:02x}"),
-            (true, point) => format!("\\u{{{point:x}}}"),
+            (true, point) => format!("\\u{{{point:04x}}}"),
             (false, _) => c.to_string(),
         })
         .collect();
     assert_eq!(
         shown,
-        r#"<b onclick="x">Title</b> \x1b[31mred\x07\x7f\x9b2J & é\u{202e}\u{200b}"#
+        r#"<b onclick="x">Title</b> \x1b[31mred\x07\x7f\x9b2J & é\u{202e}\u{200b}\u{061c}"#
     );
+}
+
+// Mutations, each failing this test: keep the 64-page bound, or any bound
+// other than the pages of a full snapshot plus one; keep a cursor between
+// polls (`overview.… = cursor`) or start a poll from a saved cursor.
+#[test]
+fn t_overview_poll_reads_one_whole_snapshot() {
+    let script = std::str::from_utf8(served(APP_JS)).unwrap();
+    let code = code_only(script);
+    let declaration = "const OVERVIEW_PAGES = ";
+    let at = code.find(declaration).expect("const OVERVIEW_PAGES") + declaration.len();
+    let digits = &code[at..at + code[at..].find(';').unwrap()];
+    let pages: usize = digits.parse().unwrap();
+    assert_eq!(
+        pages,
+        COCKPIT_SNAPSHOT_BYTES.div_ceil(COCKPIT_OVERVIEW_PAGE_BYTES) + 1
+    );
+    // Each poll starts from the first page and keeps nothing for the next.
+    let body = function_body(&code, "readOverview");
+    let compact: String = body.chars().filter(|c| !c.is_whitespace()).collect();
+    assert!(
+        compact.contains("letcursor=null;"),
+        "readOverview: {compact:.80}"
+    );
+    for rest in after_word(body, "overview") {
+        let member = rest.strip_prefix('.').map(str::trim_start).unwrap_or("");
+        let name = &member[..member.find(|c: char| !is_word(c)).unwrap_or(member.len())];
+        let assigned = starts_assignment(member[name.len()..].trim_start());
+        assert!(!assigned, "readOverview keeps overview.{name}");
+    }
 }
 
 // Mutations: narrow PASTE_CONTROL to CR and LF, include tab, or bypass the
 // confirmation guard so dismissing it allows a delivery.
+// Add the `g` (or `y`) flag to PASTE_CONTROL: `.test()` would then keep
+// `lastIndex` and miss a control character before it in a later paste.
 #[test]
 fn t_paste_requires_confirmation_for_non_tab_controls() {
     let script = std::str::from_utf8(served(APP_JS)).unwrap();
+    assert_eq!(
+        regex_flags(script, "PASTE_CONTROL"),
+        "",
+        "the flags of PASTE_CONTROL"
+    );
     let controls = Pattern::parse(regex_literal(script, "PASTE_CONTROL"));
     for point in (0x00..=0x1f).chain(0x7f..=0x9f) {
         let c = char::from_u32(point).unwrap();
@@ -986,14 +1094,19 @@ async fn t_private_browser_http_credentials_only_in_their_carrying_messages() {
     }
 }
 
-// T-PRIVATE-BROWSER mutations, each failing this test: add a key at any depth
-// of an overview item (a Project's details or repository, a Goal's status, a
-// Task's phase or location), serialise a raw stored row into an item, or echo
-// the view token or the launch code into a page.
-#[tokio::test(start_paused = true)]
-async fn t_private_browser_http_overview_of_populated_rows_has_approved_key_paths() {
-    let marker = format!("synthetic-overview-{}", Uuid::new_v4());
-    let overview = crate::cockpit::projection::tests::populated_overview(&marker).await;
+/// The overview pages of the populated rows, read to the end, with the
+/// session's credentials.
+struct PopulatedPages {
+    texts: Vec<String>,
+    pages: Vec<Value>,
+    token: String,
+    code: String,
+}
+
+/// Reads every page of `populated_overview`, whose text fields hold
+/// `public` and whose rrxd identity (never shown) holds `private`.
+async fn populated_pages(public: &str, private: &str) -> PopulatedPages {
+    let overview = crate::cockpit::projection::tests::populated_overview(public, private).await;
     let server = Arc::new(Server {
         host: HOST.into(),
         origin: ORIGIN.into(),
@@ -1004,10 +1117,8 @@ async fn t_private_browser_http_overview_of_populated_rows_has_approved_key_path
     let reply = dispatch(&server, api("/api/session", json!({ "code": code }))).await;
     let session: Value = serde_json::from_slice(&body(reply).await).unwrap();
     let token = session["token"].as_str().unwrap().to_owned();
-
     let mut texts = Vec::new();
-    let mut items = Vec::new();
-    let mut paths = std::collections::BTreeSet::new();
+    let mut pages = Vec::new();
     let mut cursor = Value::Null;
     loop {
         let request = authorized("/api/overview", json!({ "cursor": cursor }), &token);
@@ -1015,18 +1126,64 @@ async fn t_private_browser_http_overview_of_populated_rows_has_approved_key_path
         assert_eq!(reply.status(), StatusCode::OK);
         let bytes = body(reply).await;
         let page: Value = serde_json::from_slice(&bytes).unwrap();
-        key_paths(&page, "", &mut paths);
-        items.extend(page["items"].as_array().unwrap().iter().cloned());
         texts.push(String::from_utf8(bytes.to_vec()).unwrap());
-        if page["next"].is_null() {
+        let next = page["next"].clone();
+        pages.push(page);
+        if next.is_null() {
             break;
         }
-        cursor = page["next"].clone();
+        cursor = next;
     }
+    PopulatedPages {
+        texts,
+        pages,
+        token,
+        code,
+    }
+}
+
+// Mutations, each failing this test: join the keys of a path into one
+// string (so a single key `details/name` reads as the approved `details`
+// then `name`), or approve a path by prefix.
+#[test]
+fn t_private_browser_key_paths_keep_key_boundaries() {
+    let allowed = approved_overview_paths();
+    let nested = json!({ "items": [{ "details": { "name": { "is": "absent" } } }] });
+    assert!(all_key_paths(&nested).is_subset(&allowed));
+    for joined in [
+        json!({ "items": [{ "details/name": { "is": "absent" } }] }),
+        json!({ "items": [{ "details": { "name/is": "absent" } }] }),
+        json!({ "items/details": [] }),
+    ] {
+        let paths = all_key_paths(&joined);
+        assert!(!paths.is_subset(&allowed), "{paths:?} is approved");
+    }
+}
+
+// T-PRIVATE-BROWSER mutations, each failing this test: add a key at any depth
+// of an overview item (a Project's details or repository, a Goal's status, a
+// Task's phase or location), also a single key that contains `/`; serialise
+// a raw stored row into an item; drop the public synthetic marker from a
+// Project's name or root, a Goal's title, or a Task's title or worktree.
+#[tokio::test(start_paused = true)]
+async fn t_private_browser_http_overview_of_populated_rows_has_approved_key_paths() {
+    let public = format!("synthetic-public-{}", Uuid::new_v4());
+    let private = format!("synthetic-private-{}", Uuid::new_v4());
+    let read = populated_pages(&public, &private).await;
+    let items: Vec<&Value> = read
+        .pages
+        .iter()
+        .flat_map(|page| page["items"].as_array().unwrap())
+        .collect();
 
     // The populated rows are there before their keys are checked.
-    let of =
-        |kind: &str| -> Vec<&Value> { items.iter().filter(|item| item["kind"] == kind).collect() };
+    let of = |kind: &str| -> Vec<&Value> {
+        items
+            .iter()
+            .copied()
+            .filter(|item| item["kind"] == kind)
+            .collect()
+    };
     assert_eq!(of("scope").len(), 3, "Projects, Goals and Tasks scopes");
     let projects = of("project");
     assert_eq!(projects.len(), 1);
@@ -1051,15 +1208,50 @@ async fn t_private_browser_http_overview_of_populated_rows_has_approved_key_path
     assert!(phases.iter().any(step));
     assert!(tasks.iter().any(located));
     assert!(tasks.iter().any(|task| task["withheld"] == "too_large"));
-    assert!(texts.iter().any(|text| text.contains(&marker)));
 
-    let allowed: std::collections::BTreeSet<&str> = OVERVIEW_PATHS.split_whitespace().collect();
-    for path in &paths {
-        assert!(allowed.contains(path.as_str()), "overview path {path}");
+    // The public synthetic marker reaches each public text field.
+    let carries = |field: &Value, expected: String| {
+        assert_eq!(field["value"].as_str(), Some(expected.as_str()), "{field}");
+    };
+    carries(&details["name"], format!("Project {public}"));
+    carries(&details["root"], format!("/synthetic/{public}/root"));
+    carries(&goals[0]["title"], format!("Goal {public}"));
+    let readable: Vec<&&Value> = tasks
+        .iter()
+        .filter(|task| task["details"].is_object())
+        .collect();
+    assert_eq!(readable.len(), 2);
+    for task in readable {
+        carries(&task["details"]["title"], format!("Task {public}"));
+        carries(
+            &task["details"]["worktree"],
+            format!("/synthetic/{public}/worktrees/task"),
+        );
     }
-    for text in &texts {
-        assert!(!text.contains(&token), "{text:.200}");
-        assert!(!text.contains(&code), "{text:.200}");
+
+    let allowed = approved_overview_paths();
+    for page in &read.pages {
+        for path in all_key_paths(page) {
+            assert!(allowed.contains(&path), "overview path {path:?}");
+        }
+    }
+}
+
+// T-PRIVATE-BROWSER mutations, each failing this test: put the rrxd identity
+// (its state path) into an overview page or its banner; echo the view token
+// or the launch code into a page, for example in its cursor.
+#[tokio::test(start_paused = true)]
+async fn t_private_browser_http_overview_carries_no_private_marker_or_credential() {
+    let public = format!("synthetic-public-{}", Uuid::new_v4());
+    let private = format!("synthetic-private-{}", Uuid::new_v4());
+    let read = populated_pages(&public, &private).await;
+    // The pages are the populated ones, so the absences below are not of an
+    // empty read.
+    assert!(read.texts.iter().any(|text| text.contains(&public)));
+    for text in &read.texts {
+        assert!(!text.contains(&private), "{text:.200}");
+        assert!(!text.contains(&read.token), "{text:.200}");
+        assert!(!text.contains(&read.code), "{text:.200}");
     }
 }
 
@@ -1239,11 +1431,13 @@ async fn t_private_browser_websocket_messages_carry_no_credentials() {
     }
     for text in &seen {
         let message: Value = serde_json::from_str(text).unwrap();
-        let allowed = allowed_paths(message["type"].as_str().unwrap());
-        let mut paths = std::collections::BTreeSet::new();
-        key_paths(&message, "", &mut paths);
-        for path in paths {
-            assert!(allowed.contains(&path), "{path} in {text:.200}");
+        let allowed: BTreeSet<KeyPath> = allowed_paths(message["type"].as_str().unwrap())
+            .iter()
+            .map(String::as_str)
+            .map(approved_path)
+            .collect();
+        for path in all_key_paths(&message) {
+            assert!(allowed.contains(&path), "{path:?} in {text:.200}");
         }
     }
 }

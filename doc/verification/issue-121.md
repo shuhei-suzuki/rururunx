@@ -165,8 +165,9 @@ supplies each without inline style:
 - Ghostty: Discover and Focus show the typed result as text, including
   `terminal_disabled` and HTTP 429 `rate_limited`.
 - Every external string is inserted with `textContent` through `visible`,
-  which shows C0, DEL and C1 as `\xNN` and bidi and zero-width format
-  characters as `\u{…}`. HTML is shown as text.
+  which shows every C0, DEL and C1 character as `\xNN` and every bidi and
+  zero-width format character as `\u{NNNN}` (at least four hex digits). HTML
+  is shown as text.
 
 Design §18.3 P-C1 still names `sessionStorage`. The page holds the view
 token in memory only. Reconcile the P-C1 checks with this behaviour during
@@ -177,9 +178,9 @@ the #123 acceptance.
 | Condition | Test and property |
 | --- | --- |
 | Assets | `t_assets_closed_list_with_fixed_types_after_the_host_check`: every served asset is in an approved list with its approved type, has the response policy and the build identifier, closes the connection and returns the embedded bytes; POST is `405`; a wrong Host is `421` with the fixed body; the required assets are served; prefixes, case variants, dot segments, maps and other files under `/assets/` are `404`. |
-| T-RENDER | `t_render_index_names_the_build_and_loads_only_listed_assets`: the page names the build; its tags, parsed with whitespace around `=`, either quote or none and any case, have no `<style>`, frame, object, base or form element, no `style`, `on…`, `srcdoc` or `formaction` attribute, no script without `src` or with a body, and every `src`/`href` is a served asset. `t_render_app_assets_have_no_markup_or_code_sinks`: the app assets use no HTML sink, `innerText`, `eval`, `Function`, `setAttribute`, `Reflect`, `defineProperty`, browser storage, `document.write`, `@import` or `url(`; in `cockpit.js` with comments and literals blanked, no computed member has a literal in its key or is called or assigned (so `el["inner" + "HTML"]` and `document["write"](…)` are found), every `setTimeout`/`setInterval` argument is an arrow, a function expression or a declared function (not a string or a variable holding one), and every `textContent` assignment goes through `visible`. `t_render_visible_escapes_control_characters_and_keeps_text`: `visible` returns `String(value).replace(CONTROL, …)` with a `\xNN` replacement; the code points `CONTROL` matches, read from its pattern, include representative C0, DEL and C1 characters and exclude printable text, and a title with HTML, ANSI, C0, DEL and C1 characters becomes the expected text. `t_render_vendored_xterm_matches_the_recorded_digests`: the vendored and served xterm.js and xterm.css match the recorded SHA-256. |
-| T-PRIVATE-BROWSER | `t_private_browser_http_credentials_only_in_their_carrying_messages`: with a running sweep against an absent rrxd, the session response carries the token and not the code; overview pages (also with the token as cursor), refusals, Ghostty replies, a second exchange, logout and the post-logout `401` carry neither; overview keys are `banner`, `items`, `next`. `t_private_browser_http_overview_of_populated_rows_has_approved_key_paths`: through HTTP, an overview of a fully populated Project, its Goal, a Task with a stored phase, a Task with a pipeline phase and a withheld Task (each element checked to be present first) has only approved JSON key paths at every depth, carries the rows' synthetic marker, and carries neither credential. `t_private_browser_websocket_messages_carry_no_credentials`: through the production WebSocket handler, with a second delivery in flight when the session ends through `/api/session/end`, `ready`, frames, `grant`, `refused`, `delivery`, `revoked` (with one delivery entry) and the logout reply (with the same entry) and the delivery ring carry neither credential, each message's key paths stay within an approved list per type, and each delivery entry has exactly the approved fields; every awaited message and delivery start has a deadline (`UNTIL`) and a missing one names itself. |
-| Paste confirmation | `t_paste_requires_confirmation_for_non_tab_controls` checks the paste control range and that cancellation returns before the handler sends bytes. |
+| T-RENDER | `t_render_index_names_the_build_and_loads_only_listed_assets`: the page names the build; its tags, parsed with whitespace around `=`, either quote or none and any case, have no `<style>`, frame, object, base or form element, no `style`, `on…`, `srcdoc` or `formaction` attribute, no script without `src` or with a body, and every `src`/`href` is a served asset. `t_render_app_assets_have_no_markup_or_code_sinks`: the app assets use no HTML sink, `innerText`, `eval`, `Function`, `setAttribute`, `Reflect`, `defineProperty`, browser storage, `document.write`, `@import` or `url(`; in `cockpit.js` with comments and literals blanked, no computed member has a literal in its key or is called or assigned (so `el["inner" + "HTML"]` and `document["write"](…)` are found), every `setTimeout`/`setInterval` argument is a function expression, an arrow or the name of a declared function (a name is never accepted by its prefix, so `asyncText` is refused), and every `textContent` assignment goes through `visible`. `t_render_visible_escapes_control_characters_and_keeps_text`: the flags of `CONTROL` are exactly `g`; the body of `visible`, as written with its literals, is `String(value).replace(CONTROL, …)` with the replacement `point <= 0xff ? "\\x" + hex.padStart(2, "0") : "\\u{" + hex.padStart(4, "0") + "}"` of `c.charCodeAt(0).toString(16)`; the code points `CONTROL` matches, read from its pattern, include representative C0, DEL and C1 characters and exclude printable text, and a title with HTML, ANSI, several C0, DEL, C1 and format characters becomes the expected text under that replacement. The tests do not run JavaScript, so the output of `visible` itself is checked in headed Chrome (#123, below). `t_overview_poll_reads_one_whole_snapshot`: `OVERVIEW_PAGES` equals `COCKPIT_SNAPSHOT_BYTES / COCKPIT_OVERVIEW_PAGE_BYTES` rounded up, plus one (129), and `readOverview` starts from a null cursor and assigns no `overview` state. `t_render_vendored_xterm_matches_the_recorded_digests`: the vendored and served xterm.js and xterm.css match the recorded SHA-256. |
+| T-PRIVATE-BROWSER | `t_private_browser_http_credentials_only_in_their_carrying_messages`: with a running sweep against an absent rrxd, the session response carries the token and not the code; overview pages (also with the token as cursor), refusals, Ghostty replies, a second exchange, logout and the post-logout `401` carry neither; overview keys are `banner`, `items`, `next`. `t_private_browser_http_overview_of_populated_rows_has_approved_key_paths`: through HTTP, an overview of a fully populated Project, its Goal, a Task with a stored phase, a Task with a pipeline phase and a withheld Task (each element checked to be present first) has only approved JSON key paths at every depth, compared as lists of whole keys (so a single key `details/name` is not the approved `details` then `name`), and carries the public synthetic marker in each public text field (Project name and root, Goal title, Task title and worktree). `t_private_browser_http_overview_carries_no_private_marker_or_credential`: the same pages carry neither the private synthetic marker, held in the rrxd identity (state path) that the overview never shows, nor the view token or the launch code. `t_private_browser_key_paths_keep_key_boundaries`: the path checker approves the nested `details`/`name` path and refuses `details/name`, `name/is` and `items/details` as single keys. `t_private_browser_websocket_messages_carry_no_credentials`: through the production WebSocket handler, with a second delivery in flight when the session ends through `/api/session/end`, `ready`, frames, `grant`, `refused`, `delivery`, `revoked` (with one delivery entry) and the logout reply (with the same entry) and the delivery ring carry neither credential, each message's key paths stay within an approved list per type, and each delivery entry has exactly the approved fields; every awaited message and delivery start has a deadline (`UNTIL`) and a missing one names itself. |
+| Paste confirmation | `t_paste_requires_confirmation_for_non_tab_controls` checks that `PASTE_CONTROL` has no flags (a `g` or `y` flag would make `.test()` keep `lastIndex`), the paste control range, and that cancellation returns before the handler sends bytes. |
 
 T-RENDER also checks that the grant buttons put autofocus on Cancel, that
 xterm.js gets a no-op link handler, that `visible` escapes representative
@@ -227,6 +228,16 @@ mutations are pending host verification.
 | Add a key to the delivery entries of `revoked` only (not to `delivery`), or to the logout reply entries | `t_private_browser_websocket_messages_carry_no_credentials` |
 | Carry the token in a delivery result (`revoked` or the logout reply) | `t_private_browser_websocket_messages_carry_no_credentials` |
 | Drop the `grant` reply (the test ends within `UNTIL` naming `grant`) | `t_private_browser_websocket_messages_carry_no_credentials` |
+| Remove the `g` flag of `CONTROL`, or add another flag | `t_render_visible_escapes_control_characters_and_keeps_text` |
+| Add the `g` flag (or `y`) to `PASTE_CONTROL` | `t_paste_requires_confirmation_for_non_tab_controls` |
+| Remove `.padStart(2, "0")` or `.padStart(4, "0")` from `visible`, or change a width or the `0xff` boundary | `t_render_visible_escapes_control_characters_and_keeps_text` |
+| Pass a string variable named `asyncText` (or `functionText`) to `setTimeout` | `t_render_app_assets_have_no_markup_or_code_sinks` |
+| Keep `OVERVIEW_PAGES` at 64, or any value other than 129 | `t_overview_poll_reads_one_whole_snapshot` |
+| Save the cursor for the next poll (`overview.resume = …`) | `t_overview_poll_reads_one_whole_snapshot` |
+| Join the keys of a path into one string in `key_paths` | `t_private_browser_key_paths_keep_key_boundaries` |
+| Add a single key `details/name` to an overview Project | `t_private_browser_http_overview_of_populated_rows_has_approved_key_paths` |
+| Drop the public marker from a public text field of an overview item | `t_private_browser_http_overview_of_populated_rows_has_approved_key_paths` |
+| Serialise the rrxd identity (state path) into an overview page | `t_private_browser_http_overview_carries_no_private_marker_or_credential` |
 
 ### Step B page fixes after the first review
 
@@ -256,6 +267,58 @@ ended state):
   are shown; Tasks without a known worktree are not `ambiguous`; the bytes a
   view dropped stay visible after a switch to another view.
 
+### Step B page fixes after the second review
+
+The same kinds of findings came twice (logout outcomes, overview paging,
+test loopholes), so the second fixes remove paths instead of patching them.
+They replace the "Logout order" and "Overview paging" items above.
+
+- Logout report (Sol Medium 3): at the click, the page copies the delivery
+  in flight in the tab (connection and delivery ID) into one logout report.
+  The report lists the union of the copied deliveries, the `revoked` entries
+  and the end reply's entries. Each shows its confirmed outcome (`delivery`
+  or `refused` on the view, an entry of `revoked` or of the reply) or "no
+  outcome reported: may still arrive". "No delivery was in flight at logout"
+  appears only when the reply succeeded and the union is empty, so a delivery
+  copied at the click is never shown as absent, whatever order the reply and
+  the WebSocket results arrive in. After the reply the view ends; while a
+  copied delivery has no outcome, its connection is kept (at most 10 s,
+  closed by `revoked`, by the last outcome, by `pagehide` or by the timer),
+  and its late `delivery`, `refused` and `revoked` change the report only.
+- Overview (Sol Medium 5): no cursor is kept between polls. Each poll reads
+  from the first page until a page has no `next`, at most 129 pages
+  (`COCKPIT_SNAPSHOT_BYTES / COCKPIT_OVERVIEW_PAGE_BYTES` rounded up, plus
+  one); a larger snapshot is shown as partial. When a later page begins with
+  the Projects scope (the revision changed during the read), the poll's rows
+  are dropped, the shown snapshot stays and the freshness line says the read
+  was dropped. Polls never overlap: the next starts an interval after the
+  previous ended. The master design's overview paragraph says the same.
+- T-RENDER and paste (Sol Medium 7, Opus Low-A): the tests read the flags of
+  the regex literals (`CONTROL` exactly `g`, `PASTE_CONTROL` none), check the
+  replacement function of `visible` as written, including both zero pads
+  (`\u{…}` now has at least four digits), and accept a timer argument only as
+  a function expression, an arrow or a declared function name.
+- T-PRIVATE-BROWSER (Sol Medium 8): key paths are collected and compared as
+  lists of keys, not joined strings. The public marker is checked in each
+  public text field, and a separate test checks that a private marker (in
+  the rrxd identity) and the credentials are absent.
+
+Tests added: `t_overview_poll_reads_one_whole_snapshot`,
+`t_private_browser_key_paths_keep_key_boundaries`,
+`t_private_browser_http_overview_carries_no_private_marker_or_credential`;
+tests changed: `t_render_app_assets_have_no_markup_or_code_sinks`,
+`t_render_visible_escapes_control_characters_and_keeps_text`,
+`t_paste_requires_confirmation_for_non_tab_controls`,
+`t_private_browser_http_overview_of_populated_rows_has_approved_key_paths`,
+`t_private_browser_websocket_messages_carry_no_credentials` (key paths as
+lists). `populated_overview` takes the private marker as a second argument.
+
+Residual: the sweep gives the snapshot a new revision at every applied page
+(one turn a second), so a read that takes longer than a turn is dropped. A
+snapshot near the byte bound (over 100 pages) may then not be shown until a
+read completes between two turns. The headed check below records whether a
+65-page snapshot is read to its end under the normal sweep.
+
 The repository has no browser JavaScript test harness and this step adds no
 dependency, so these page behaviours have no in-process test. They are
 carried over as conditions of the headed Chrome check below.
@@ -273,6 +336,26 @@ carried over as conditions of the headed Chrome check below.
   URL and opens no new tab. T-RENDER separately checks the xterm.js handler.
 - Verify that bidi and zero-width characters in synthetic pane identity
   text appear as escapes in the grant dialog.
+- `visible` at run time (the Rust tests read its source only): give a
+  synthetic Project, Goal or Task title, a path and a pane name each holding
+  several control and format characters, for example
+  `a\x01b\x1b[31m\x07\x7f\x80\x9fc؜​‮⁦﻿d`, and
+  verify the page shows every one of them escaped, in order:
+  `a\x01b\x1b[31m\x07\x7f\x80\x9fc\u{061c}\u{200b}\u{202e}\u{2066}\u{feff}d`
+  (two hex digits after `\x`, four inside `\u{…}`; none left unescaped after
+  the first).
+- Logout report: with a delivery in flight (a slow target), click End
+  session and verify the list names that delivery. Repeat with the delivery
+  finishing just before the click is processed (the server lists nothing in
+  the reply): the list shows the delivery with its `delivery` outcome, or
+  "may still arrive", never "No delivery was in flight at logout". With
+  `/api/session/end` blocked, the list says the deliveries could not be
+  confirmed and still names the copied delivery.
+- Overview: with a synthetic snapshot of more than 64 pages and the normal
+  sweep running, verify the page reaches the last rows (no "Partial"), keeps
+  them on screen across later polls, and never shows rows of two revisions
+  together. Record whether reads are dropped because the snapshot changed
+  during them (the freshness line says so).
 
 ### Carried over: R5-M9 in the browser (headed Chrome, #123)
 
@@ -454,5 +537,6 @@ monotonic session deadlines.
 | `rustfmt --check --edition 2024 crates/rrx/src/cockpit/server/tests/browser.rs` | `d6b69faa` + security fix diff | 1 | pass |
 | Security scan assertions isolated from `browser.rs` (`rustc --edition 2024 --test`), with the app assets embedded directly | `d6b69faa` + security fix diff | 4 assertion groups, 16 mutations, 1 read-only control | pass, each mutation tripped its expected assertion |
 | Cockpit JavaScript run in memory with stub DOM, WebSocket, xterm.js and fetch | `d6b69faa` + security fix diff | 6 groups | pass, including all 64 paste control characters and all 16 format characters |
+| `node --check crates/rrx/src/cockpit/assets/cockpit.js` | `bad751b9` + second-review fix diff | 1 | pass |
 | Step B page in headed Chrome (overview, empty terminals, Ghostty states, CSP console) | | | not run yet |
 | P-C1 and P-C2, headed Chrome | | | |

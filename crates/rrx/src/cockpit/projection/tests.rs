@@ -376,11 +376,32 @@ async fn baseline() -> Sweep {
     sweep
 }
 
+/// `turn`, against an rrxd whose identity (its state path) holds `private`.
+async fn private_turn(
+    sweep: &mut Sweep,
+    scope: Scope,
+    private: &str,
+    reply: impl FnMut(&Call) -> ControlResponse,
+) {
+    let mut reply = reply;
+    queue_only_next(sweep, scope);
+    let mut fake = Fake::new(|call: &Call| {
+        assert_eq!(call.scope, scope);
+        Ok(reply(call))
+    });
+    fake.identity.state = PathBuf::from(format!("/synthetic/{private}/state.db"));
+    fake.delay = COCKPIT_SWEEP_DEADLINE;
+    tick().await;
+    sweep.run(&mut fake).await;
+    assert_eq!(fake.calls.len(), 1);
+}
+
 /// The overview client of the browser tests. It answers every page from a
 /// sweep that published one fully populated Project, its Goal, a Task with a
 /// stored phase, a Task with a pipeline phase and a withheld Task; `marker`
-/// is in each text field. Needs a paused clock.
-pub(crate) async fn populated_overview(marker: &str) -> OverviewClient {
+/// is in each text field and `private` in the rrxd identity, which the
+/// overview never carries. Needs a paused clock.
+pub(crate) async fn populated_overview(marker: &str, private: &str) -> OverviewClient {
     use crate::runtime::control::{CockpitPipelineStep, CockpitPipelineStepState};
     let text = |name: &str| value(format!("{name} {marker}"));
     let path = |name: &str| value(PathBuf::from(format!("/synthetic/{marker}/{name}")));
@@ -433,15 +454,15 @@ pub(crate) async fn populated_overview(marker: &str) -> OverviewClient {
         },
     });
     let mut sweep = Sweep::default();
-    turn(&mut sweep, Scope::Projects, |call| {
+    private_turn(&mut sweep, Scope::Projects, private, |call| {
         call.projects(vec![project.clone()], None)
     })
     .await;
-    turn(&mut sweep, p1_goals(), |call| {
+    private_turn(&mut sweep, p1_goals(), private, |call| {
         call.goals(vec![goal.clone()], None)
     })
     .await;
-    turn(&mut sweep, p1_tasks(), |call| {
+    private_turn(&mut sweep, p1_tasks(), private, |call| {
         call.tasks(VERSION, WAIT, tasks.clone(), None)
     })
     .await;

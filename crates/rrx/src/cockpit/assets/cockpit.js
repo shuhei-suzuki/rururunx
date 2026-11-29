@@ -10,7 +10,13 @@
   const SUBPROTOCOL = "rrx-cockpit." + BUILD;
   const OVERVIEW_INTERVAL_MS = 2000;
   const OVERVIEW_HIDDEN_INTERVAL_MS = 10000;
-  const OVERVIEW_PAGES = 64;
+  // The most pages one snapshot can take: the server's snapshot bound
+  // (COCKPIT_SNAPSHOT_BYTES) divided by its page bound
+  // (COCKPIT_OVERVIEW_PAGE_BYTES), rounded up, plus one.
+  const OVERVIEW_PAGES = 129;
+  // How long a view kept after logout waits for the outcome of a delivery
+  // that was in flight at the click.
+  const LOGOUT_LATE_MS = 10000;
   const TARGET_TOKEN = /^[0-9a-f]{64}$/;
   const TERM_FONT = 'Menlo, Monaco, "Courier New", monospace';
   const encoder = new TextEncoder();
@@ -40,7 +46,7 @@
     return String(value).replace(CONTROL, (c) => {
       const point = c.charCodeAt(0);
       const hex = point.toString(16);
-      return point <= 0xff ? "\\x" + hex.padStart(2, "0") : "\\u{" + hex + "}";
+      return point <= 0xff ? "\\x" + hex.padStart(2, "0") : "\\u{" + hex.padStart(4, "0") + "}";
     });
   }
 
@@ -209,10 +215,12 @@
     session.token = null;
     session.label = "";
     session.inputEligible = false;
+    if (logoutReport) {
+      releaseLogoutSocket(logoutReport);
+    }
     clearTimeout(overview.timer);
     overview.timer = 0;
     overview.focus = null;
-    overview.resume = null;
     overview.last = null;
     $("overview").replaceChildren();
     $("terminals").replaceChildren();
@@ -244,15 +252,17 @@
   }
 
   // The session is retired locally at the click, so no view, poll or input
-  // starts after it. The connected view is held, not closed: it stops drawing
-  // and taking input, and its delivery in flight keeps its connection until
-  // the server reports the outcome, in `revoked` on the view and in the reply
-  // to the end request. The view is closed only after that reply.
+  // starts after it. The deliveries in flight in this tab at the click are
+  // copied into the logout report first. The connected view is held, not
+  // closed: it stops drawing and taking input, and its connection stays
+  // until the reply to the end request, so `delivery` and `revoked` on the
+  // view can still report outcomes. The view ends after that reply.
   async function logout() {
     if (!session.token) {
       return;
     }
     const token = session.token;
+    const report = startLogoutReport();
     retireSession();
     const generation = session.generation;
     holdPane("the session is ending");
@@ -262,25 +272,152 @@
     if (generation !== session.generation) {
       return;
     }
-    const open = pane.inFlight;
-    endPane("session ended");
     if (status === 200 && value && Array.isArray(value.deliveries)) {
+      reportResults(report, value.deliveries);
+      report.state = "ended";
       setStatus("status", "Session ended.");
-      showDeliveries(value.deliveries, "at logout");
+    } else {
+      report.state = "unconfirmed";
+      report.reason = reasonOf(value, status);
+      setStatus("status", "The end of the session could not be confirmed (" + report.reason + "). The token is forgotten; the server may keep the session until it expires or is revoked.");
+    }
+    keepLogoutSocket(report);
+    endPane("session ended");
+    renderLogoutReport(report);
+  }
+
+  // ---- Logout report ----
+  //
+  // The deliveries of a logout are the union of those in flight in this tab
+  // at the click, those `revoked` lists and those the end reply lists. Each
+  // shows its confirmed outcome (a `delivery` or `refused` on the view, an
+  // entry of `revoked` or of the reply) or, without one, that it may still
+  // arrive. Whatever order the results arrive in, a delivery in flight at the
+  // click is never shown as absent. After the view ends, its connection is
+  // kept only while such a delivery has no outcome, at most LOGOUT_LATE_MS,
+  // and its late results change this report and nothing else.
+  let logoutReport = null;
+
+  function startLogoutReport() {
+    const report = {
+      connection: pane.connectionId,
+      entries: new Map(),
+      // "waiting", "ended" (the end reply listed the deliveries) or
+      // "unconfirmed" (the end request failed, for `reason`).
+      state: "waiting",
+      reason: "",
+      socket: null,
+      timer: 0,
+      node: el("li"),
+    };
+    if (pane.inFlight && pane.connectionId !== null) {
+      reportEntry(report, pane.connectionId, pane.inFlight.id, null);
+    }
+    logoutReport = report;
+    $("pane-deliveries").append(report.node);
+    renderLogoutReport(report);
+    return report;
+  }
+
+  // Adds a delivery; a confirmed outcome replaces "no outcome yet" only.
+  function reportEntry(report, connection, id, outcome) {
+    if (typeof connection !== "string" || !Number.isInteger(id)) {
       return;
     }
-    const reason = reasonOf(value, status);
-    setStatus("status", "The end of the session could not be confirmed (" + reason + "). The token is forgotten; the server may keep the session until it expires or is revoked.");
-    const which = open ? "delivery " + open.id + " of this view" : "a delivery in flight, if any,";
-    $("pane-deliveries").append(el("li", "", "Deliveries at logout could not be confirmed (" + reason + "): " + which + " may still arrive."));
+    const key = connection + " " + id;
+    const entry = report.entries.get(key);
+    if (!entry) {
+      report.entries.set(key, { connection, id, outcome });
+    } else if (entry.outcome === null) {
+      entry.outcome = outcome;
+    }
+  }
+
+  function reportResults(report, results) {
+    for (const result of results) {
+      if (result && typeof result === "object") {
+        reportEntry(report, result.connection_id, result.delivery_id, outcomeText(result));
+      }
+    }
+  }
+
+  function renderLogoutReport(report) {
+    const lines = [];
+    for (const entry of report.entries.values()) {
+      const outcome = entry.outcome === null ? "no outcome reported: may still arrive" : entry.outcome;
+      lines.push(el("li", "", "delivery " + entry.id + " on connection " + entry.connection + ": " + outcome));
+    }
+    let head;
+    if (report.state === "waiting") {
+      head = "Deliveries at logout: waiting for the server.";
+    } else if (report.state === "ended") {
+      head = lines.length > 0 ? "Deliveries at logout:" : "No delivery was in flight at logout.";
+    } else {
+      const unknown = lines.length > 0 ? ":" : ": a delivery in flight, if any, may still arrive.";
+      head = "Deliveries at logout could not be confirmed (" + report.reason + ")" + unknown;
+    }
+    const list = el("ul");
+    list.append(...lines);
+    report.node.replaceChildren(el("div", lines.length > 0 ? "" : "muted", head), list);
+  }
+
+  // Keeps the held view's connection past the end of the view while a
+  // delivery of the report has no outcome.
+  function keepLogoutSocket(report) {
+    const open = pane.socket !== null && pane.socket.readyState === WebSocket.OPEN;
+    const unresolved = [...report.entries.values()].some((entry) => entry.outcome === null);
+    if (!open || !unresolved) {
+      return;
+    }
+    report.socket = pane.socket;
+    report.timer = setTimeout(() => releaseLogoutSocket(report), LOGOUT_LATE_MS);
+  }
+
+  function releaseLogoutSocket(report) {
+    clearTimeout(report.timer);
+    report.timer = 0;
+    const socket = report.socket;
+    report.socket = null;
+    if (socket && (socket.readyState === WebSocket.CONNECTING || socket.readyState === WebSocket.OPEN)) {
+      socket.close(1000);
+    }
+  }
+
+  // A message on the kept connection after its view ended. It changes only
+  // the report.
+  function lateMessage(report, data) {
+    let message;
+    try {
+      message = JSON.parse(data);
+    } catch (_) {
+      return;
+    }
+    if (!message || typeof message !== "object") {
+      return;
+    }
+    if (message.type === "delivery" && message.connection_id === report.connection) {
+      reportEntry(report, report.connection, message.delivery_id, outcomeText(message));
+    } else if (message.type === "refused" && Number.isInteger(message.delivery_id)) {
+      const reason = typeof message.reason === "string" ? message.reason : "unknown";
+      reportEntry(report, report.connection, message.delivery_id, "refused (" + reason + ")");
+    } else if (message.type === "revoked") {
+      reportResults(report, Array.isArray(message.deliveries) ? message.deliveries : []);
+      releaseLogoutSocket(report);
+    } else {
+      return;
+    }
+    if (![...report.entries.values()].some((entry) => entry.outcome === null)) {
+      releaseLogoutSocket(report);
+    }
+    renderLogoutReport(report);
   }
 
   // ---- Overview ----
 
-  // `resume` holds the rows and cursor of a snapshot not yet read to its
-  // end; `last` is the last page shown, kept to show it with its age when a
-  // later read fails.
-  const overview = { timer: 0, busy: false, focus: null, resume: null, last: null };
+  // `last` is the last snapshot shown, kept to show it with its age when a
+  // later read fails. A poll starts only after the previous one has ended
+  // (`busy`) and its interval has passed.
+  const overview = { timer: 0, busy: false, focus: null, last: null };
 
   function scheduleOverview() {
     clearTimeout(overview.timer);
@@ -298,7 +435,12 @@
       if (!current(at)) {
         return;
       }
-      if (result.ok) {
+      if (result.changed) {
+        // The snapshot changed during the read: the rows read are dropped
+        // and the shown snapshot stays until a later poll reads one whole.
+        const kept = overview.last ? freshness(overview.last, null) + " " : "";
+        setStatus("overview-freshness", kept + "The latest read was dropped: the snapshot changed while it was read.");
+      } else if (result.ok) {
         overview.last = result.page;
         renderOverview(result.page, null);
       } else if (!sessionRefused(result.status, result.value)) {
@@ -312,19 +454,18 @@
     }
   }
 
-  // Read the pages of one snapshot, at most OVERVIEW_PAGES in one poll. A
-  // snapshot with more pages is continued from its cursor by the next poll.
-  // The server answers a cursor of another revision from its first item, the
-  // Projects scope, so a page after a cursor that begins with that scope
-  // starts a new snapshot: the rows read so far are dropped and rows of two
-  // revisions are never combined. Each row keeps the time its page arrived.
+  // Read one snapshot in one poll, from its first page until a page has no
+  // `next`, at most OVERVIEW_PAGES pages; a snapshot with more is shown as
+  // partial. No cursor is kept between polls. The server answers a cursor of
+  // another revision from its first item, the Projects scope, so a later
+  // page that begins with that scope means the snapshot changed during the
+  // read: the read is dropped (`changed`) and rows of two revisions are never
+  // combined. Each row keeps the time its page arrived.
   async function readOverview(at) {
-    const resume = overview.resume;
-    let entries = resume ? resume.entries.slice() : [];
-    let cursor = resume ? resume.cursor : null;
-    let banner = resume ? resume.banner : null;
-    let pages = resume ? resume.pages : 0;
-    for (let page = 0; page < OVERVIEW_PAGES; page += 1) {
+    const entries = [];
+    let cursor = null;
+    let banner = null;
+    for (let pages = 1; pages <= OVERVIEW_PAGES; pages += 1) {
       const { status, value } = await api("/api/overview", { cursor, focus_project: overview.focus }, at.token);
       if (!current(at)) {
         return { ok: false, status: 0, value: null };
@@ -334,23 +475,19 @@
       }
       const first = value.items[0];
       if (cursor !== null && first && first.kind === "scope" && first.scope === "projects") {
-        entries = [];
-        pages = 0;
+        return { ok: true, changed: true };
       }
       const received = Date.now();
       for (const item of value.items) {
         entries.push({ item, received });
       }
-      pages += 1;
       banner = typeof value.banner === "string" ? value.banner : null;
       if (typeof value.next !== "string") {
-        overview.resume = null;
         return { ok: true, page: { banner, entries, complete: true, pages, received } };
       }
       cursor = value.next;
     }
-    overview.resume = { cursor, entries, banner, pages };
-    return { ok: true, page: { banner, entries, complete: false, pages, received: Date.now() } };
+    return { ok: true, page: { banner, entries, complete: false, pages: OVERVIEW_PAGES, received: Date.now() } };
   }
 
   const BANNERS = {
@@ -469,7 +606,7 @@
   }
 
   function freshness(page, failure) {
-    const partial = page.complete ? "" : " Partial: " + page.pages + " pages of a larger snapshot; the next read continues it.";
+    const partial = page.complete ? "" : " Partial: only the first " + page.pages + " pages of the snapshot were read; later rows are not shown.";
     const read = new Date(page.received).toLocaleTimeString();
     if (!failure) {
       return "Read at " + read + "." + partial;
@@ -949,14 +1086,21 @@
       sendVisibility();
     });
     socket.addEventListener("message", (event) => {
-      if (generation === pane.generation && typeof event.data === "string") {
+      if (typeof event.data !== "string") {
+        return;
+      }
+      if (generation === pane.generation) {
         paneMessage(generation, event.data);
+      } else if (logoutReport && logoutReport.socket === socket) {
+        lateMessage(logoutReport, event.data);
       }
     });
     socket.addEventListener("close", (event) => {
       if (generation === pane.generation) {
         const refusal = pane.note ? ", " + pane.note : "";
         endPane("closed" + (event.reason ? " (" + event.reason + ")" : "") + refusal);
+      } else if (logoutReport && logoutReport.socket === socket) {
+        releaseLogoutSocket(logoutReport);
       }
     });
     updatePaneControls();
@@ -993,7 +1137,9 @@
     pane.queued = null;
     const socket = pane.socket;
     pane.socket = null;
-    if (socket && (socket.readyState === WebSocket.CONNECTING || socket.readyState === WebSocket.OPEN)) {
+    // A connection the logout report keeps is closed by the report.
+    const kept = logoutReport !== null && logoutReport.socket === socket;
+    if (socket && !kept && (socket.readyState === WebSocket.CONNECTING || socket.readyState === WebSocket.OPEN)) {
       socket.close(1000);
     }
     if (pane.terminal) {
@@ -1082,10 +1228,17 @@
       case "delivery":
         delivered(message);
         break;
-      case "revoked":
-        showDeliveries(Array.isArray(message.deliveries) ? message.deliveries : [], "at revocation");
+      case "revoked": {
+        const results = Array.isArray(message.deliveries) ? message.deliveries : [];
+        if (logoutReport) {
+          reportResults(logoutReport, results);
+          renderLogoutReport(logoutReport);
+        } else {
+          showDeliveries(results, "at revocation");
+        }
         endPane("revoked (" + message.reason + ")");
         return;
+      }
       default:
         return;
     }
@@ -1199,7 +1352,7 @@
       if (pane.inFlight && pane.inFlight.id === message.delivery_id) {
         pane.inFlight = null;
       }
-      addDelivery(message.delivery_id, "refused (" + reason + ")");
+      noteDelivery(pane.connectionId, message.delivery_id, "refused (" + reason + ")");
       if (GRANT_KEPT.has(reason)) {
         flush();
       } else {
@@ -1223,7 +1376,7 @@
     if (pane.inFlight && pane.inFlight.id === message.delivery_id) {
       pane.inFlight = null;
     }
-    addDelivery(message.delivery_id, outcomeText(message));
+    noteDelivery(message.connection_id, message.delivery_id, outcomeText(message));
     if (message.outcome === "accepted_by_tmux") {
       flush();
     } else {
@@ -1243,6 +1396,17 @@
 
   function addDelivery(id, outcome) {
     $("pane-deliveries").append(el("li", "", "delivery " + id + ": " + outcome));
+  }
+
+  // An outcome on the view: in the logout report while a logout is in
+  // progress (the view is held), otherwise in the view's list.
+  function noteDelivery(connection, id, outcome) {
+    if (logoutReport) {
+      reportEntry(logoutReport, connection, id, outcome);
+      renderLogoutReport(logoutReport);
+    } else {
+      addDelivery(id, outcome);
+    }
   }
 
   function showDeliveries(results, when) {
