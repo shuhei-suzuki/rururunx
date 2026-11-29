@@ -376,6 +376,84 @@ async fn baseline() -> Sweep {
     sweep
 }
 
+/// The overview client of the browser tests. It answers every page from a
+/// sweep that published one fully populated Project, its Goal, a Task with a
+/// stored phase, a Task with a pipeline phase and a withheld Task; `marker`
+/// is in each text field. Needs a paused clock.
+pub(crate) async fn populated_overview(marker: &str) -> OverviewClient {
+    use crate::runtime::control::{CockpitPipelineStep, CockpitPipelineStepState};
+    let text = |name: &str| value(format!("{name} {marker}"));
+    let path = |name: &str| value(PathBuf::from(format!("/synthetic/{marker}/{name}")));
+    let project = CockpitProjectRow {
+        body: value(CockpitProjectFields {
+            name: text("Project"),
+            state: ProjectState::Registered,
+            blocked_reason: Some(format!("blocked {marker}")),
+            root: path("root"),
+            worktree_root: path("worktrees"),
+            base_branch: text("base"),
+            repository: value(CockpitRepositoryIdentity {
+                common_dir: PathBuf::from(format!("/synthetic/{marker}/root/.git")),
+                base_root_commits: vec!["a".repeat(40)],
+            }),
+            updated_at: 1,
+        }),
+        ..project_row(1, ProjectState::Registered)
+    };
+    let mut goal = goal_row(1, VERSION);
+    let Shown::Value { value: fields } = &mut goal.body else {
+        unreachable!("goal_row has a body")
+    };
+    fields.title = text("Goal");
+    let mut tasks = vec![task_row(1), task_row(2)];
+    let phases = [
+        CockpitPhase::Stored {
+            name: format!("phase {marker}"),
+        },
+        CockpitPhase::PipelineStep {
+            kind: CockpitPipelineStep::Implement,
+            state: CockpitPipelineStepState::Running,
+        },
+    ];
+    for (row, phase) in tasks.iter_mut().zip(phases) {
+        let Shown::Value { value: fields } = &mut row.body else {
+            unreachable!("task_row has a body")
+        };
+        fields.phase = value(phase);
+        fields.title = text("Task");
+        fields.issue = Some(121);
+        fields.worktree = path("worktrees/task");
+        fields.branch = text("branch");
+    }
+    tasks.push(CockpitTaskRow {
+        id: TaskId(uuid(3)),
+        version: VERSION,
+        body: Shown::Withheld {
+            reason: Withheld::TooLarge,
+        },
+    });
+    let mut sweep = Sweep::default();
+    turn(&mut sweep, Scope::Projects, |call| {
+        call.projects(vec![project.clone()], None)
+    })
+    .await;
+    turn(&mut sweep, p1_goals(), |call| {
+        call.goals(vec![goal.clone()], None)
+    })
+    .await;
+    turn(&mut sweep, p1_tasks(), |call| {
+        call.tasks(VERSION, WAIT, tasks.clone(), None)
+    })
+    .await;
+    let (send, mut receive) = mpsc::channel(COCKPIT_CONNECTIONS);
+    tokio::spawn(async move {
+        while let Some(request) = receive.recv().await {
+            sweep.answer_overview(request);
+        }
+    });
+    OverviewClient(send)
+}
+
 fn goal_display(sweep: &Sweep) -> (DisplayedStatus, Option<usize>) {
     sweep
         .snapshot

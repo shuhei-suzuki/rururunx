@@ -16,8 +16,15 @@
   const encoder = new TextEncoder();
 
   // The tab's authority. Nothing here is written to any storage.
+  //
+  // `generation` advances whenever the session ends locally (logout,
+  // `pagehide`, a refusal that ends it). Every asynchronous continuation
+  // (an HTTP reply, a timer) records the generation it started in and
+  // changes the page only while that generation is still current, so a late
+  // reply never brings back a token, a list or a poll.
   const session = {
     token: null,
+    generation: 0,
     label: "",
     inputEligible: false,
     pendingInputBytes: 0,
@@ -92,10 +99,12 @@
 
   // ---- HTTP ----
 
-  async function api(path, body) {
+  // A request with the token its caller started with, never the token of a
+  // later moment.
+  async function api(path, body, token, keepalive) {
     const headers = { "Content-Type": "application/json", "X-Rrx-Build": BUILD };
-    if (session.token) {
-      headers.Authorization = "Bearer " + session.token;
+    if (token) {
+      headers.Authorization = "Bearer " + token;
     }
     let response;
     try {
@@ -107,6 +116,7 @@
         credentials: "omit",
         redirect: "error",
         referrerPolicy: "no-referrer",
+        keepalive: keepalive === true,
       });
     } catch (_) {
       return { status: 0, value: { error: "cockpit_unreachable" } };
@@ -120,7 +130,17 @@
     return { status: response.status, value };
   }
 
-  // A refusal that ends the tab's session.
+  // The authority a continuation starts with.
+  function started() {
+    return { token: session.token, generation: session.generation };
+  }
+
+  // Whether the session a continuation started with is still the tab's.
+  function current(at) {
+    return at.generation === session.generation && session.token !== null;
+  }
+
+  // A refusal that ends the tab's session. Callers check `current` first.
   function sessionRefused(status, value) {
     if (status === 401) {
       clearSession("The session ended or was revoked (unauthorized). Run `rrx cockpit open` for a new launch code.");
@@ -147,8 +167,17 @@
       setStatus("status", "No launch code. Run `rrx cockpit open` to open a session.");
       return;
     }
+    const generation = session.generation;
     setStatus("status", "Exchanging the launch code.");
-    const { status, value } = await api("/api/session", { code });
+    const { status, value } = await api("/api/session", { code }, null);
+    if (generation !== session.generation) {
+      // The page was hidden during the exchange: the session it opened is
+      // ended unused and nothing of it is kept or shown.
+      if (status === 200 && value && typeof value.token === "string") {
+        endQuietly(value.token);
+      }
+      return;
+    }
     if (status !== 200 || !value || typeof value.token !== "string") {
       setStatus("status", "The launch code was refused (" + reasonOf(value, status) + "). Run `rrx cockpit open` again.");
       return;
@@ -172,38 +201,84 @@
     updatePaneControls();
   }
 
-  function clearSession(message) {
-    endPane("session ended");
+  // Ends the tab's authority at once: the token is forgotten, the generation
+  // advances, and the lists that open views or send requests are removed.
+  function retireSession() {
+    session.generation += 1;
     session.token = null;
     session.label = "";
     session.inputEligible = false;
     clearTimeout(overview.timer);
     overview.timer = 0;
     overview.focus = null;
+    overview.resume = null;
+    overview.last = null;
     $("overview").replaceChildren();
     $("terminals").replaceChildren();
     $("ghostty-list").replaceChildren();
     $("banner").hidden = true;
     setStatus("overview-freshness", "");
     setStatus("ghostty-status", "");
+  }
+
+  function clearSession(message) {
+    retireSession();
+    endPane("session ended");
     renderSession();
     setStatus("status", message);
   }
 
+  // Ends the session on the server without waiting, as on `pagehide`.
+  function endQuietly(token) {
+    fetch("/api/session/end", {
+      method: "POST",
+      keepalive: true,
+      headers: { "Content-Type": "application/json", "X-Rrx-Build": BUILD, Authorization: "Bearer " + token },
+      body: "{}",
+      cache: "no-store",
+      credentials: "omit",
+      referrerPolicy: "no-referrer",
+    }).catch(() => {});
+  }
+
+  // The session is retired locally at the click, so no view, poll or input
+  // starts after it. The connected view is held, not closed: it stops drawing
+  // and taking input, and its delivery in flight keeps its connection until
+  // the server reports the outcome, in `revoked` on the view and in the reply
+  // to the end request. The view is closed only after that reply.
   async function logout() {
     if (!session.token) {
       return;
     }
+    const token = session.token;
+    retireSession();
+    const generation = session.generation;
+    holdPane("the session is ending");
+    renderSession();
+    setStatus("status", "Ending the session; waiting for the deliveries in flight.");
+    const { status, value } = await api("/api/session/end", {}, token, true);
+    if (generation !== session.generation) {
+      return;
+    }
+    const open = pane.inFlight;
     endPane("session ended");
-    const { status, value } = await api("/api/session/end", {});
-    const deliveries = value && Array.isArray(value.deliveries) ? value.deliveries : [];
-    clearSession(status === 200 ? "Session ended." : "Session end returned " + reasonOf(value, status) + ".");
-    showDeliveries(deliveries, "at logout");
+    if (status === 200 && value && Array.isArray(value.deliveries)) {
+      setStatus("status", "Session ended.");
+      showDeliveries(value.deliveries, "at logout");
+      return;
+    }
+    const reason = reasonOf(value, status);
+    setStatus("status", "The end of the session could not be confirmed (" + reason + "). The token is forgotten; the server may keep the session until it expires or is revoked.");
+    const which = open ? "delivery " + open.id + " of this view" : "a delivery in flight, if any,";
+    $("pane-deliveries").append(el("li", "", "Deliveries at logout could not be confirmed (" + reason + "): " + which + " may still arrive."));
   }
 
   // ---- Overview ----
 
-  const overview = { timer: 0, busy: false, focus: null };
+  // `resume` holds the rows and cursor of a snapshot not yet read to its
+  // end; `last` is the last page shown, kept to show it with its age when a
+  // later read fails.
+  const overview = { timer: 0, busy: false, focus: null, resume: null, last: null };
 
   function scheduleOverview() {
     clearTimeout(overview.timer);
@@ -214,48 +289,66 @@
     if (!session.token || overview.busy) {
       return;
     }
+    const at = started();
     overview.busy = true;
     try {
-      const result = await readOverview();
-      if (!session.token) {
+      const result = await readOverview(at);
+      if (!current(at)) {
         return;
       }
       if (result.ok) {
-        renderOverview(result.page);
+        overview.last = result.page;
+        renderOverview(result.page, null);
       } else if (!sessionRefused(result.status, result.value)) {
         renderOverviewRefusal(reasonOf(result.value, result.status));
       }
     } finally {
       overview.busy = false;
-      if (session.token) {
+      if (current(at)) {
         scheduleOverview();
       }
     }
   }
 
-  // Read every page of one snapshot. A snapshot that changed between pages
-  // restarts at its first item, the Projects scope.
-  async function readOverview() {
-    let items = [];
-    let banner = null;
-    let cursor = null;
+  // Read the pages of one snapshot, at most OVERVIEW_PAGES in one poll. A
+  // snapshot with more pages is continued from its cursor by the next poll.
+  // The server answers a cursor of another revision from its first item, the
+  // Projects scope, so a page after a cursor that begins with that scope
+  // starts a new snapshot: the rows read so far are dropped and rows of two
+  // revisions are never combined. Each row keeps the time its page arrived.
+  async function readOverview(at) {
+    const resume = overview.resume;
+    let entries = resume ? resume.entries.slice() : [];
+    let cursor = resume ? resume.cursor : null;
+    let banner = resume ? resume.banner : null;
+    let pages = resume ? resume.pages : 0;
     for (let page = 0; page < OVERVIEW_PAGES; page += 1) {
-      const { status, value } = await api("/api/overview", { cursor, focus_project: overview.focus });
+      const { status, value } = await api("/api/overview", { cursor, focus_project: overview.focus }, at.token);
+      if (!current(at)) {
+        return { ok: false, status: 0, value: null };
+      }
       if (status !== 200 || !value || !Array.isArray(value.items)) {
         return { ok: false, status, value };
       }
       const first = value.items[0];
-      if (page > 0 && first && first.kind === "scope" && first.scope === "projects") {
-        items = [];
+      if (cursor !== null && first && first.kind === "scope" && first.scope === "projects") {
+        entries = [];
+        pages = 0;
       }
-      items = items.concat(value.items);
+      const received = Date.now();
+      for (const item of value.items) {
+        entries.push({ item, received });
+      }
+      pages += 1;
       banner = typeof value.banner === "string" ? value.banner : null;
       if (typeof value.next !== "string") {
-        return { ok: true, page: { banner, items, complete: true, received: Date.now() } };
+        overview.resume = null;
+        return { ok: true, page: { banner, entries, complete: true, pages, received } };
       }
       cursor = value.next;
     }
-    return { ok: true, page: { banner, items, complete: false, received: Date.now() } };
+    overview.resume = { cursor, entries, banner, pages };
+    return { ok: true, page: { banner, entries, complete: false, pages, received: Date.now() } };
   }
 
   const BANNERS = {
@@ -264,10 +357,18 @@
     rrxd_unreachable: "rrxd is unreachable (rrxd_unreachable): a request timed out or failed. Statuses are unknown until they are read again.",
   };
 
+  // A failed read keeps the last page on screen, drawn again so its ages
+  // are current, and says when that page was read.
   function renderOverviewRefusal(reason) {
+    const failure = { reason, at: Date.now() };
+    if (overview.last) {
+      renderOverview(overview.last, failure);
+      return;
+    }
     const banner = $("banner");
     banner.hidden = false;
     text(banner, "The overview is unavailable (" + reason + ").");
+    setStatus("overview-freshness", "No overview has been read. The latest read failed at " + new Date(failure.at).toLocaleTimeString() + ".");
   }
 
   function shown(value) {
@@ -321,7 +422,18 @@
     unknown: "status-unknown",
   };
 
-  // A status cell: the status, its reason and its age at the time shown.
+  // When rrxd observed a row (its clock time, and its age now, from the age
+  // the page carried and the time the page arrived). The time the page was
+  // read is shown separately, in the freshness line.
+  function observed(ageMs, observedAtMs, received) {
+    if (typeof ageMs !== "number") {
+      return "observed: unknown";
+    }
+    const at = typeof observedAtMs === "number" ? " (at " + clock(observedAtMs) + ")" : "";
+    return "observed " + duration(ageMs + Date.now() - received) + " ago" + at;
+  }
+
+  // A status cell: the status, its reason and when it was observed.
   function statusCell(status, received) {
     const cell = el("td");
     if (!status || typeof status !== "object") {
@@ -332,13 +444,13 @@
     cell.append(el("span", STATUS_CLASS[name] || "status-unknown", name));
     cell.append(el("div", "source", "runtime · " + status.reason));
     if (typeof status.age_ms === "number") {
-      cell.append(el("div", "source", "observed " + duration(status.age_ms + Date.now() - received) + " ago"));
+      cell.append(el("div", "source", observed(status.age_ms, status.observed_at_ms, received)));
     }
     return cell;
   }
 
   function scopeNote(item) {
-    if (!item || (!item.issue && !item.unknown)) {
+    if (!item) {
       return null;
     }
     const parts = [];
@@ -348,15 +460,27 @@
     if (item.unknown) {
       parts.push("unknown (" + item.unknown + ")");
     }
-    if (item.invalid_rows) {
-      parts.push(item.invalid_rows + " invalid rows");
+    if (typeof item.invalid_rows === "number" && item.invalid_rows > 0) {
+      parts.push(item.invalid_rows + " invalid rows not shown");
     }
-    return parts.join(" · ");
+    return parts.length > 0 ? parts.join(" · ") : null;
   }
 
-  function renderOverview(page) {
+  function freshness(page, failure) {
+    const partial = page.complete ? "" : " Partial: " + page.pages + " pages of a larger snapshot; the next read continues it.";
+    const read = new Date(page.received).toLocaleTimeString();
+    if (!failure) {
+      return "Read at " + read + "." + partial;
+    }
+    return "The latest read failed at " + new Date(failure.at).toLocaleTimeString() + " (" + failure.reason + "). Shown: the last successful read, at " + read + " (" + duration(Date.now() - page.received) + " ago)." + partial;
+  }
+
+  function renderOverview(page, failure) {
     const banner = $("banner");
-    if (page.banner) {
+    if (failure) {
+      banner.hidden = false;
+      text(banner, "The overview is unavailable (" + failure.reason + "). The rows below are from the last successful read.");
+    } else if (page.banner) {
       banner.hidden = false;
       text(banner, BANNERS[page.banner] || page.banner);
     } else {
@@ -367,10 +491,13 @@
     const goals = new Map();
     const tasks = [];
     const terminals = [];
-    for (const item of page.items) {
+    // The time each row's page arrived.
+    const when = new Map();
+    for (const { item, received } of page.entries) {
       if (!item || typeof item !== "object") {
         continue;
       }
+      when.set(item, received);
       if (item.kind === "scope") {
         scopes.set(scopeKey(item.scope), item);
       } else if (item.kind === "project") {
@@ -389,18 +516,17 @@
       nodes.push(el("p", "note", "Projects: " + projectsNote));
     }
     for (const project of projects.values()) {
-      nodes.push(renderProject(project, scopes, goals, tasks, page.received));
+      nodes.push(renderProject(project, scopes, goals, tasks, when));
     }
     if (projects.size === 0) {
       nodes.push(el("p", "muted", "No Projects have been read."));
     }
     $("overview").replaceChildren(...nodes);
-    const freshness = page.complete ? "" : " (partial: the snapshot has more pages)";
-    setStatus("overview-freshness", "Read " + new Date(page.received).toLocaleTimeString() + freshness);
+    setStatus("overview-freshness", freshness(page, failure));
     renderTerminals(terminals);
   }
 
-  function renderProject(project, scopes, goals, tasks, received) {
+  function renderProject(project, scopes, goals, tasks, when) {
     const box = el("section", "project");
     const details = project.details || {};
     const name = shown(details.name);
@@ -420,7 +546,7 @@
     head.append(focus);
     box.append(head);
     box.append(el("p", "meta", "root " + shown(details.root).text + " · base " + shown(details.base_branch).text));
-    box.append(el("p", "meta", "observed " + duration(project.age_ms + Date.now() - received) + " ago"));
+    box.append(el("p", "meta", observed(project.age_ms, project.observed_at_ms, when.get(project))));
     if (project.blocked_reason) {
       box.append(el("p", "note", "blocked: " + project.blocked_reason));
     }
@@ -442,8 +568,9 @@
       for (const goal of projectGoals) {
         const row = el("tr");
         const title = shown(goal.title);
-        row.append(el("td", "", title.ok ? title.text : goal.id + " (" + title.text + ")"));
-        row.append(statusCell(goal.status, received));
+        const missing = goal.withheld ? "withheld (" + goal.withheld + ")" : title.text;
+        row.append(el("td", "", title.ok ? title.text : "Goal " + goal.id + " (" + missing + ")"));
+        row.append(statusCell(goal.status, when.get(goal)));
         row.append(el("td", "", typeof goal.human_waits === "number" ? String(goal.human_waits) : "unknown"));
         table.append(row);
         const tasksNote = scopeNote(scopes.get("tasks:" + project.id + ":" + goal.id));
@@ -458,18 +585,26 @@
       box.append(table);
     }
 
-    // Tasks grouped by the worktree their location names.
+    // Tasks grouped by the worktree their location names. Tasks whose
+    // worktree is not known are listed apart, by the reason, and are never
+    // candidates for one worktree.
     const worktrees = new Map();
+    const unplaced = new Map();
     for (const task of tasks.filter((task) => task.project === project.id)) {
       const location = task.details ? shown(task.details.worktree) : shown(null);
-      const key = location.ok ? location.text : "(worktree " + location.text + ")";
-      if (!worktrees.has(key)) {
-        worktrees.set(key, []);
+      const groups = location.ok ? worktrees : unplaced;
+      const missing = !task.details && task.withheld ? "withheld (" + task.withheld + ")" : location.text;
+      const key = location.ok ? location.text : "Worktree " + missing;
+      if (!groups.has(key)) {
+        groups.set(key, []);
       }
-      worktrees.get(key).push(task);
+      groups.get(key).push(task);
     }
     for (const [path, members] of worktrees) {
-      box.append(renderWorktree(path, members, goals, received));
+      box.append(renderWorktree(path, members, goals, when, true));
+    }
+    for (const [label, members] of unplaced) {
+      box.append(renderWorktree(label, members, goals, when, false));
     }
     return box;
   }
@@ -482,10 +617,14 @@
     return row;
   }
 
-  function renderWorktree(path, members, goals, received) {
+  // `known` is whether `path` is a worktree the Tasks name. Only then are
+  // several Tasks candidates for the same worktree.
+  function renderWorktree(path, members, goals, when, known) {
     const box = el("div", "worktree");
     box.append(el("h4", "", path));
-    if (members.length > 1) {
+    if (!known) {
+      box.append(el("p", "note", "The worktree of these Tasks is not known; they are not attributed to a worktree."));
+    } else if (members.length > 1) {
       box.append(el("p", "note", "ambiguous: " + members.length + " Tasks name this worktree; all are listed"));
     }
     const table = el("table");
@@ -503,7 +642,7 @@
       row.append(el("td", "", details ? phaseText(details.phase) : "unknown"));
       row.append(el("td", "", details && typeof details.issue === "number" ? "#" + details.issue : "unknown"));
       row.append(el("td", "", details ? shown(details.branch).text : "unknown"));
-      row.append(statusCell(task.status, received));
+      row.append(statusCell(task.status, when.get(task)));
       row.append(el("td", "", "unavailable"));
       row.append(el("td", "", "unavailable"));
       row.append(el("td", "", "unavailable"));
@@ -684,13 +823,22 @@
   //
   // Each view has a generation. Ending a view (revoked, close, logout,
   // pagehide, another view) bumps it, cancels the scheduled render, drops the
-  // queued frame and disposes the terminal with its unparsed writes. A frame
-  // is drawn only when its generation is still current at the render, so no
-  // frame received before the end, however many were queued, is drawn after
-  // it.
+  // queued frame and disposes the terminal with its unparsed writes. Every
+  // continuation of a view (a WebSocket event, the scheduled render, the
+  // completion callback of a terminal write) checks that its generation is
+  // still current before it changes anything, so no frame received before
+  // the end, however many were queued, is drawn or counted as shown after it.
+  //
+  // Grants have their own generation. A revoke, a hold, an ended grant and
+  // the end of the view bump it; a `grant` reply is adopted only if the
+  // request it answers was sent in the current grant generation.
+  //
+  // A held view (logout) stays connected so the server can report the
+  // deliveries in flight, but it draws nothing and takes no input.
 
   const pane = {
     generation: 0,
+    grantGeneration: 0,
     socket: null,
     terminal: null,
     target: null,
@@ -701,7 +849,10 @@
     lastFrameId: null,
     shownFrameId: null,
     grant: null,
-    grantRequested: false,
+    // The grant generation of the outstanding `grant_request`, or null.
+    grantRequested: null,
+    holding: false,
+    revoking: false,
     nextDelivery: 1,
     inFlight: null,
     pending: [],
@@ -711,11 +862,20 @@
     note: "",
   };
 
+  // A connected view that is neither held nor being revoked.
+  function paneLive() {
+    return pane.socket !== null && pane.socket.readyState === WebSocket.OPEN && pane.connectionId !== null && !pane.holding && !pane.revoking;
+  }
+
+  function grantAllowed() {
+    return paneLive() && session.token !== null && session.inputEligible && pane.shownFrameId !== null && !pane.inFlight && pane.grantRequested === null;
+  }
+
   function updatePaneControls() {
-    const live = pane.socket !== null && pane.socket.readyState === WebSocket.OPEN && pane.connectionId !== null;
-    $("pane-grant").disabled = !(live && session.inputEligible && pane.shownFrameId !== null && !pane.inFlight && !pane.grantRequested);
+    const live = paneLive();
+    $("pane-grant").disabled = !grantAllowed();
     $("pane-revoke").disabled = !live;
-    $("pane-close").disabled = pane.socket === null;
+    $("pane-close").disabled = pane.socket === null || pane.holding;
     const input = $("pane-input");
     input.disabled = !(live && pane.grant !== null);
     if (input.disabled) {
@@ -724,6 +884,10 @@
     let note = "";
     if (pane.grant !== null) {
       note = "Input granted to this pane.";
+    } else if (pane.holding) {
+      note = "Input disabled: the session is ending.";
+    } else if (pane.revoking) {
+      note = "Input disabled: revoking.";
     } else if (pane.socket !== null) {
       note = session.inputEligible ? "Input disabled: no grant." : "Input disabled: this session is view only.";
     }
@@ -748,10 +912,16 @@
       return;
     }
     endPane("another view was opened");
+    // Bytes the ended view dropped stay visible after the switch.
+    const carried = pane.dropped;
     pane.dropped = 0;
     pane.refused = 0;
     $("pane-deliveries").replaceChildren();
+    if (carried > 0) {
+      $("pane-deliveries").append(el("li", "", "The previous view dropped " + carried + " unsent bytes."));
+    }
     const generation = pane.generation;
+    const sessionGeneration = session.generation;
     pane.target = target;
     pane.fields = fields;
     text($("pane-target"), "Target " + target.slice(0, 12) + "… " + fields.map(([name, value]) => name + "=" + value).join(" "));
@@ -769,7 +939,7 @@
       if (generation !== pane.generation) {
         return;
       }
-      if (!session.token) {
+      if (sessionGeneration !== session.generation || !session.token) {
         endPane("session ended");
         return;
       }
@@ -829,8 +999,11 @@
     }
     $("pane-screen").replaceChildren();
     dropPending();
+    pane.grantGeneration += 1;
     pane.grant = null;
-    pane.grantRequested = false;
+    pane.grantRequested = null;
+    pane.holding = false;
+    pane.revoking = false;
     pane.inFlight = null;
     pane.connectionId = null;
     pane.lastFrameId = null;
@@ -846,6 +1019,36 @@
       text($("pane-target"), "No pane is open.");
       setStatus("pane-status", "View ended: " + reason + ". The view was cleared.");
     }
+    updatePaneControls();
+  }
+
+  // The view stops drawing and taking input but stays connected, so the
+  // server can still report its deliveries in flight before it ends the
+  // view. A view that is not connected yet simply ends.
+  function holdPane(reason) {
+    if (pane.socket === null || pane.socket.readyState !== WebSocket.OPEN || pane.connectionId === null) {
+      endPane(reason);
+      return;
+    }
+    pane.holding = true;
+    if (pane.render) {
+      cancelAnimationFrame(pane.render);
+      pane.render = 0;
+    }
+    pane.queued = null;
+    if (pane.terminal) {
+      pane.terminal.dispose();
+      pane.terminal = null;
+    }
+    $("pane-screen").replaceChildren();
+    pane.grantGeneration += 1;
+    pane.grant = null;
+    pane.grantRequested = null;
+    dropPending();
+    if ($("grant-dialog").open) {
+      $("grant-dialog").close();
+    }
+    setStatus("pane-status", "View held: " + reason + ". The view was cleared; waiting for the server to report the deliveries in flight.");
     updatePaneControls();
   }
 
@@ -888,7 +1091,7 @@
 
   // Only the newest frame waits for the next animation frame.
   function queueFrame(generation, frame) {
-    if (frame.target_token !== pane.target || !Number.isInteger(frame.frame_id)) {
+    if (pane.holding || frame.target_token !== pane.target || !Number.isInteger(frame.frame_id)) {
       return;
     }
     pane.lastFrameId = frame.frame_id;
@@ -903,16 +1106,27 @@
     const queued = pane.queued;
     pane.queued = null;
     // Checked immediately before drawing: a frame of an ended view is dropped.
-    if (!queued || queued.generation !== pane.generation || pane.terminal === null) {
+    if (!queued || queued.generation !== pane.generation || pane.terminal === null || pane.holding) {
       return;
     }
-    drawFrame(pane.terminal, queued.frame);
-    pane.shownFrameId = queued.frame.frame_id;
-    setStatus("pane-status", "Showing frame " + queued.frame.frame_id + (queued.frame.alternate_on ? " (alternate screen)" : "") + (queued.frame.mode_on ? " (pane in a mode)" : "") + ".");
-    updatePaneControls();
+    const { generation, frame } = queued;
+    const terminal = pane.terminal;
+    // xterm.js parses a write later. The frame counts as shown, for the grant
+    // button and `seen_frame_id`, only once its write is parsed, and only for
+    // the view and terminal it was written to.
+    drawFrame(terminal, frame, () => {
+      if (generation !== pane.generation || terminal !== pane.terminal || pane.holding) {
+        return;
+      }
+      if (pane.shownFrameId === null || frame.frame_id > pane.shownFrameId) {
+        pane.shownFrameId = frame.frame_id;
+      }
+      setStatus("pane-status", "Showing frame " + frame.frame_id + (frame.alternate_on ? " (alternate screen)" : "") + (frame.mode_on ? " (pane in a mode)" : "") + ".");
+      updatePaneControls();
+    });
   }
 
-  function drawFrame(terminal, frame) {
+  function drawFrame(terminal, frame, parsed) {
     const cols = clampInt(frame.width, 2, 1000);
     const rows = clampInt(frame.height, 1, 500);
     if (terminal.cols !== cols || terminal.rows !== rows) {
@@ -925,7 +1139,7 @@
       const row = clampInt(frame.cursor[1], 0, rows - 1);
       cursor = "\x1b[" + (row + 1) + ";" + (column + 1) + "H\x1b[?25h";
     }
-    terminal.write("\x1b[0m\x1b[H\x1b[2J" + body + "\x1b[0m" + cursor);
+    terminal.write("\x1b[0m\x1b[H\x1b[2J" + body + "\x1b[0m" + cursor, parsed);
   }
 
   function sendVisibility() {
@@ -936,9 +1150,13 @@
 
   // ---- Grant and input ----
 
+  // A grant is adopted only as the reply to a request sent in the current
+  // grant generation; a reply that arrives after a revoke, a hold or the end
+  // of a grant is ignored and the input box stays disabled.
   function setGrant(grantId) {
-    pane.grantRequested = false;
-    if (typeof grantId !== "string") {
+    const requested = pane.grantRequested;
+    pane.grantRequested = null;
+    if (typeof grantId !== "string" || requested === null || requested !== pane.grantGeneration || !paneLive()) {
       return;
     }
     if (pane.grant !== grantId) {
@@ -946,8 +1164,10 @@
     }
     pane.grant = grantId;
     setStatus("pane-status", "Input granted for this view.");
-    $("pane-input").disabled = false;
-    $("pane-input").focus();
+    updatePaneControls();
+    if (!$("pane-input").disabled) {
+      $("pane-input").focus();
+    }
   }
 
   function dropPending() {
@@ -956,11 +1176,16 @@
     pane.pendingBytes = 0;
   }
 
-  // The grant ends, locally at once; pending bytes are dropped.
+  // The grant ends, locally at once; pending bytes are dropped and a grant
+  // reply still on its way is not adopted.
   function grantEnded(reason) {
+    pane.grantGeneration += 1;
     pane.grant = null;
+    pane.grantRequested = null;
     dropPending();
-    setStatus("pane-status", "Input disabled: " + reason + ". View a fresh frame and allow input again.");
+    if (!pane.holding) {
+      setStatus("pane-status", "Input disabled: " + reason + ". View a fresh frame and allow input again.");
+    }
   }
 
   const GRANT_KEPT = new Set(["frame_stale", "busy", "replayed", "too_large", "input_bytes_unsupported", "invalid_input", "rate_limited"]);
@@ -979,8 +1204,8 @@
       }
       return;
     }
-    if (pane.grantRequested) {
-      pane.grantRequested = false;
+    if (pane.grantRequested !== null) {
+      pane.grantRequested = null;
       setStatus("pane-status", "Input was not allowed (" + reason + ").");
       return;
     }
@@ -1029,7 +1254,7 @@
   }
 
   function inputOpen() {
-    return pane.grant !== null && pane.socket !== null && pane.socket.readyState === WebSocket.OPEN;
+    return pane.grant !== null && paneLive();
   }
 
   // Bytes go out one delivery at a time. While one is in flight, typed bytes
@@ -1176,11 +1401,13 @@
 
   function bindPaneControls() {
     let dialogGeneration = -1;
+    let dialogGrantGeneration = -1;
     $("pane-grant").addEventListener("click", (event) => {
-      if (!event.isTrusted || $("pane-grant").disabled) {
+      if (!event.isTrusted || !grantAllowed()) {
         return;
       }
       dialogGeneration = pane.generation;
+      dialogGrantGeneration = pane.grantGeneration;
       const identity = $("grant-identity");
       identity.replaceChildren();
       identity.append(el("dt", "", "target"), el("dd", "", pane.target));
@@ -1192,19 +1419,21 @@
     });
     $("grant-confirm").addEventListener("click", (event) => {
       $("grant-dialog").close();
-      if (!event.isTrusted || dialogGeneration !== pane.generation || !pane.socket || pane.socket.readyState !== WebSocket.OPEN) {
+      if (!event.isTrusted || dialogGeneration !== pane.generation || dialogGrantGeneration !== pane.grantGeneration || !grantAllowed()) {
         return;
       }
-      pane.grantRequested = true;
+      pane.grantRequested = pane.grantGeneration;
       pane.socket.send(JSON.stringify({ type: "grant_request", target_token: pane.target }));
       updatePaneControls();
     });
     $("grant-cancel").addEventListener("click", () => $("grant-dialog").close());
     $("pane-revoke").addEventListener("click", (event) => {
-      if (!event.isTrusted || !pane.socket || pane.socket.readyState !== WebSocket.OPEN) {
+      if (!event.isTrusted || !paneLive()) {
         return;
       }
-      // Input stops here, before the server reports completion.
+      // Input stops here, before the server reports completion, and no grant
+      // reply that arrives before `revoked` is adopted.
+      pane.revoking = true;
       grantEnded("revoked locally");
       pane.socket.send(JSON.stringify({ type: "revoke" }));
       setStatus("pane-status", "Revoking: waiting for the deliveries in flight.");
@@ -1234,9 +1463,13 @@
 
   async function discoverGhostty() {
     const button = $("ghostty-discover");
+    const at = started();
     button.disabled = true;
     try {
-      const { status, value } = await api("/api/ghostty/discover", {});
+      const { status, value } = await api("/api/ghostty/discover", {}, at.token);
+      if (!current(at)) {
+        return;
+      }
       if (status !== 200 || !value || !Array.isArray(value.terminals)) {
         ghosttyRefusal(status, value);
         return;
@@ -1271,7 +1504,14 @@
   }
 
   async function focusGhostty(target) {
-    const { status, value } = await api("/api/ghostty/focus", { target_token: target });
+    const at = started();
+    if (!at.token) {
+      return;
+    }
+    const { status, value } = await api("/api/ghostty/focus", { target_token: target }, at.token);
+    if (!current(at)) {
+      return;
+    }
     if (status === 200 && value && value.state === "focused") {
       setStatus("ghostty-status", "Focused.");
       return;
@@ -1303,15 +1543,7 @@
       const token = session.token;
       clearSession("The page was hidden; the session ended.");
       if (token) {
-        fetch("/api/session/end", {
-          method: "POST",
-          keepalive: true,
-          headers: { "Content-Type": "application/json", "X-Rrx-Build": BUILD, Authorization: "Bearer " + token },
-          body: "{}",
-          cache: "no-store",
-          credentials: "omit",
-          referrerPolicy: "no-referrer",
-        }).catch(() => {});
+        endQuietly(token);
       }
     });
     bindInput();

@@ -92,14 +92,36 @@ supplies each without inline style:
   IndexedDB or cookies; the design's `sessionStorage` is not used). It is
   forgotten on `pagehide` (which also sends `/api/session/end` with
   `keepalive`), on logout, and on any `401` or `reload_required`.
-- The overview polls `POST /api/overview` every 2 s (10 s while hidden), reads
-  all pages of one snapshot, and starts again when a later page begins with the
-  Projects scope (the snapshot changed). It groups Tasks by Project and by the
-  worktree their location names; several Tasks naming one worktree are listed
-  together with an `ambiguous` note. Agent, model and PR show `unavailable`.
-  Status, reason and observation age come from the page; banners
-  `rrxd_absent`, `rrxd_unavailable` and `rrxd_unreachable` and per-scope
-  issues are shown as text. "Read first" sets `focus_project`.
+- The session has a generation. Forgetting the token advances it; every HTTP
+  reply (exchange, overview, Ghostty, logout) and the overview timer change
+  the page only while the generation they started in is current, and requests
+  carry the token their caller started with. A `pagehide` during the exchange
+  ends the session the late reply opened, unused.
+- Logout retires the session locally at the click (no new view, poll or
+  request starts), holds the connected view (screen cleared, no frame drawn,
+  input off, socket kept), sends `/api/session/end`, and closes the view only
+  after the reply. The deliveries in flight are listed from `revoked` ("at
+  revocation") and from the reply ("at logout"); if the request fails the page
+  says the deliveries could not be confirmed and may still arrive, naming the
+  local delivery in flight.
+- The overview polls `POST /api/overview` every 2 s (10 s while hidden) and
+  reads up to 64 pages per poll. A snapshot with more pages is continued from
+  its cursor by the next poll; the rows read so far are shown as partial. A
+  page after a cursor that begins with the Projects scope (the server answers
+  a cursor of another revision from its first item) drops the rows read so far
+  and starts over from that page, so rows of two revisions are never shown
+  together. It groups Tasks by Project and by the worktree their location
+  names; several Tasks naming one known worktree are listed together with an
+  `ambiguous` note, and Tasks whose worktree is absent, withheld or unknown
+  are listed apart by the reason, without that note. Agent, model and PR show
+  `unavailable`. Status, reason, observation time (`observed_at_ms`) and age
+  come from the page, each row's age counted from the arrival of its page;
+  the freshness line shows the read time. Banners `rrxd_absent`,
+  `rrxd_unavailable` and `rrxd_unreachable`, per-scope issues, invalid rows
+  and withheld reasons of Projects, Goals and Tasks are shown as text. A
+  failed read keeps the last page, drawn again with current ages, and says
+  when it was read and when the read failed. "Read first" sets
+  `focus_project`.
 - Terminal entries are listed when the overview carries `kind: "terminal"`
   items with a 64-hex `target_token`; the current backend lists none, and the
   page says so. The display fields read from such an item are a provisional
@@ -110,23 +132,32 @@ supplies each without inline style:
   removes again anything other than printable text, `\n` and SGR before
   drawing. `cursor` is read as `[column, row]`, zero-based.
 - Input: the grant button is enabled only for an input-eligible session with a
-  drawn frame and no delivery in flight. It opens a dialog that shows the
+  shown frame and no delivery in flight. It opens a dialog that shows the
   target; only a trusted click on its confirm button sends `grant_request`.
-  The input box is enabled only with a grant. Trusted `keydown`, `paste` (a
-  line break needs a confirmation) and `compositionend` events become bytes;
-  one delivery is in flight at a time, with `seen_frame_id` of the drawn frame;
-  bytes typed meanwhile wait in memory, tagged with their grant, up to
-  `pending_input_bytes`, and further bytes are refused with a visible count.
-  A grant change, a refusal that ends the grant, an `unknown` outcome,
-  `revoked` and the close drop waiting bytes and show the count. Outcomes are
-  listed as "arrived", "unknown: may still arrive" or "refused (…)".
+  Grants have a generation: Revoke, a hold, an ended grant and the end of the
+  view advance it, and a `grant` reply is adopted only for a request sent in
+  the current one, so a reply that arrives after Revoke and before `revoked`
+  leaves the input box disabled. The input box is enabled only with a grant
+  on a live view that is not being revoked or held. Trusted `keydown`,
+  `paste` (a line break needs a confirmation) and `compositionend` events
+  become bytes; one delivery is in flight at a time, with `seen_frame_id` of
+  the shown frame; bytes typed meanwhile wait in memory, tagged with their
+  grant, up to `pending_input_bytes`, and further bytes are refused with a
+  visible count. A grant change, a refusal that ends the grant, an `unknown`
+  outcome, `revoked` and the close drop waiting bytes and show the count;
+  after a switch to another view the count of the ended view stays in the
+  delivery list. Outcomes are listed as "arrived", "unknown: may still
+  arrive" or "refused (…)".
 - R5-M9: each view has a generation. `revoked`, the close, logout, `pagehide`
   and opening another view bump it, cancel the scheduled render, drop the one
   queued frame and dispose the xterm.js instance with its unparsed writes, and
   clear the screen. A frame is drawn only if its generation is still current
   immediately before drawing, so no frame received before the end is drawn
-  after it, however many were queued. Messages of an ended connection are
-  ignored.
+  after it, however many were queued. A frame counts as shown only in the
+  completion callback of its xterm.js write, which also checks the view
+  generation and the terminal, so `seen_frame_id` and the grant button never
+  run ahead of the screen and a late callback of an ended view changes
+  nothing. Messages of an ended connection are ignored.
 - Ghostty: Discover and Focus show the typed result as text, including
   `terminal_disabled` and HTTP 429 `rate_limited`.
 - Every external string is inserted with `textContent` through `visible`,
@@ -137,8 +168,8 @@ supplies each without inline style:
 | Condition | Test and property |
 | --- | --- |
 | Assets | `t_assets_closed_list_with_fixed_types_after_the_host_check`: every served asset is in an approved list with its approved type, has the response policy and the build identifier, closes the connection and returns the embedded bytes; POST is `405`; a wrong Host is `421` with the fixed body; the required assets are served; prefixes, case variants, dot segments, maps and other files under `/assets/` are `404`. |
-| T-RENDER | `t_render_index_names_the_build_and_loads_only_listed_assets`: the page names the build, has no inline script, style or event attribute, and every `src`/`href` is a served asset. `t_render_app_assets_have_no_markup_or_code_sinks`: the app assets use no HTML sink, `eval`, `Function`, `setAttribute`, browser storage, `document.write`, string timers, `@import` or `url(`; every `textContent` assignment goes through `visible`, which escapes C0, DEL and C1. `t_render_vendored_xterm_matches_the_recorded_digests`: the vendored and served xterm.js and xterm.css match the recorded SHA-256. |
-| T-PRIVATE-BROWSER | `t_private_browser_http_credentials_only_in_their_carrying_messages`: with a running sweep against an absent rrxd, the session response carries the token and not the code; overview pages (also with the token as cursor), refusals, Ghostty replies, a second exchange, logout and the post-logout `401` carry neither; overview keys are `banner`, `items`, `next`. `t_private_browser_websocket_messages_carry_no_credentials`: through the production WebSocket handler, `ready`, frames, `grant`, `refused`, `delivery`, `revoked` and the delivery ring carry neither credential, and each message's fields stay within an approved list per type. |
+| T-RENDER | `t_render_index_names_the_build_and_loads_only_listed_assets`: the page names the build; its tags, parsed with whitespace around `=`, either quote or none and any case, have no `<style>`, frame, object, base or form element, no `style`, `on…`, `srcdoc` or `formaction` attribute, no script without `src` or with a body, and every `src`/`href` is a served asset. `t_render_app_assets_have_no_markup_or_code_sinks`: the app assets use no HTML sink, `innerText`, `eval`, `Function`, `setAttribute`, `Reflect`, `defineProperty`, browser storage, `document.write`, `@import` or `url(`; in `cockpit.js` with comments and literals blanked, no computed member has a literal in its key or is called or assigned (so `el["inner" + "HTML"]` and `document["write"](…)` are found), every `setTimeout`/`setInterval` argument is an arrow, a function expression or a declared function (not a string or a variable holding one), and every `textContent` assignment goes through `visible`. `t_render_visible_escapes_control_characters_and_keeps_text`: `visible` returns `String(value).replace(CONTROL, …)` with a `\xNN` replacement; the code points `CONTROL` matches, read from its pattern, include representative C0, DEL and C1 characters and exclude printable text, and a title with HTML, ANSI, C0, DEL and C1 characters becomes the expected text. `t_render_vendored_xterm_matches_the_recorded_digests`: the vendored and served xterm.js and xterm.css match the recorded SHA-256. |
+| T-PRIVATE-BROWSER | `t_private_browser_http_credentials_only_in_their_carrying_messages`: with a running sweep against an absent rrxd, the session response carries the token and not the code; overview pages (also with the token as cursor), refusals, Ghostty replies, a second exchange, logout and the post-logout `401` carry neither; overview keys are `banner`, `items`, `next`. `t_private_browser_http_overview_of_populated_rows_has_approved_key_paths`: through HTTP, an overview of a fully populated Project, its Goal, a Task with a stored phase, a Task with a pipeline phase and a withheld Task (each element checked to be present first) has only approved JSON key paths at every depth, carries the rows' synthetic marker, and carries neither credential. `t_private_browser_websocket_messages_carry_no_credentials`: through the production WebSocket handler, with a second delivery in flight when the session ends through `/api/session/end`, `ready`, frames, `grant`, `refused`, `delivery`, `revoked` (with one delivery entry) and the logout reply (with the same entry) and the delivery ring carry neither credential, each message's key paths stay within an approved list per type, and each delivery entry has exactly the approved fields; every awaited message and delivery start has a deadline (`UNTIL`) and a missing one names itself. |
 
 ### Step B mutations (named, not yet run)
 
@@ -157,9 +188,90 @@ supplies each without inline style:
 | Echo the overview cursor into the page | `t_private_browser_http_credentials_only_in_their_carrying_messages` |
 | Return the launch code in the session response | `t_private_browser_http_credentials_only_in_their_carrying_messages` |
 | Add the token to `ready`, or a field to frames | `t_private_browser_websocket_messages_carry_no_credentials` |
+| Add `style = "…"` (spaces around `=`), `STYLE=…` or `onclick = …` to a tag of `index.html` | `t_render_index_names_the_build_and_loads_only_listed_assets` |
+| Load `src='/x.js'` (single quotes) or `src=/x.js` (unquoted) | `t_render_index_names_the_build_and_loads_only_listed_assets` |
+| Write a title with `node["inner" + "HTML"] = …` or call `document["write"](…)` | `t_render_app_assets_have_no_markup_or_code_sinks` |
+| Call or assign a computed member with a variable name (`node[name] = …`) | `t_render_app_assets_have_no_markup_or_code_sinks` |
+| Pass a variable holding a string to `setTimeout` (`const s = "…"; setTimeout(s, 0)`) | `t_render_app_assets_have_no_markup_or_code_sinks` |
+| Set text with `innerText` | `t_render_app_assets_have_no_markup_or_code_sinks` |
+| Make the body of `visible` `return String(value);`, keeping `CONTROL` | `t_render_visible_escapes_control_characters_and_keeps_text` |
+| Narrow `CONTROL` to `[\u0000-\u001f]` (DEL and C1 pass) | `t_render_visible_escapes_control_characters_and_keeps_text` |
+| Replace with the character itself instead of `\xNN` | `t_render_visible_escapes_control_characters_and_keeps_text` |
+| Add a key to `details` of an overview Project, to `status` of a Goal or to `phase` of a Task (for example `ProjectDetails::updated_at` renamed, or a raw `CockpitProjectFields` serialised) | `t_private_browser_http_overview_of_populated_rows_has_approved_key_paths` |
+| Add a key to the delivery entries of `revoked` only (not to `delivery`), or to the logout reply entries | `t_private_browser_websocket_messages_carry_no_credentials` |
+| Carry the token in a delivery result (`revoked` or the logout reply) | `t_private_browser_websocket_messages_carry_no_credentials` |
+| Drop the `grant` reply (the test ends within `UNTIL` naming `grant`) | `t_private_browser_websocket_messages_carry_no_credentials` |
 
-The page's runtime behaviour (R5-M9, input, the CSP points above) has no
-in-process test; it is checked in headed Chrome.
+### Step B page fixes after the first review
+
+The page's asynchronous continuations are cancelled by generations, one
+mechanism for the four races found (late replies and completions reviving an
+ended state):
+
+- Session generation: logout, `pagehide`, `401` and `reload_required`
+  advance it at once. A late reply of the launch-code exchange, the overview,
+  Ghostty or logout, and the overview timer, change nothing after that; the
+  terminal list and the View buttons are removed at the logout click.
+- Grant generation: Revoke, a hold, an ended grant and the end of the view
+  advance it; a `grant` reply is adopted only for a request of the current
+  generation, so a reply between the Revoke click and `revoked` leaves input
+  disabled and sends nothing.
+- Logout order: the end request goes first while the connected view is held;
+  the view is closed after the reply, and both the `revoked` list and the
+  reply's list are shown. A failed request is shown as unconfirmed ("may
+  still arrive"), not as "no delivery in flight".
+- Shown frame: `shownFrameId` moves only in the completion callback of the
+  xterm.js write, which checks the view generation and the terminal.
+- Overview paging: up to 64 pages per poll, continued from the cursor by the
+  next poll while the revision holds; a continuation that restarts at the
+  Projects scope drops the rows read so far.
+- Observation time and read time are shown apart; a failed read keeps the
+  last page with its age; invalid rows of a scope and withheld Goal reasons
+  are shown; Tasks without a known worktree are not `ambiguous`; the bytes a
+  view dropped stay visible after a switch to another view.
+
+The repository has no browser JavaScript test harness and this step adds no
+dependency, so these page behaviours have no in-process test. They are
+carried over as conditions of the headed Chrome check below.
+
+### Carried over: R5-M9 in the browser (headed Chrome, #123)
+
+R5-M9 on the page is confirmed after the tmux adapter (#120) lists panes, in
+the headed Chrome check of #123 (design §18.4, steps 5 and 9). Frames are
+delayed without stopping the page (a breakpoint would also stop the action
+under test): DevTools CPU throttling at its highest setting and a pane that
+redraws a full screen of colored output continuously (for example a loop
+printing 24-bit SGR lines), so several frames arrive while an xterm.js write
+is still being parsed and a render is pending. "Hold" below means acting
+while frames keep arriving under that load. For each case the view must show
+nothing of the ended view after the action, the `pane-status` must name the
+end, and the WebSocket frames panel must show no `input` sent after the
+action.
+
+1. Control: under the same load and before any end, frames are drawn and the
+   status shows "Showing frame N"; the grant button enables only after the
+   first write completes.
+2. `revoked`: under load, run `rrx cockpit revoke` for the session: no frame
+   is drawn afterwards and the status keeps "View ended", not "Showing frame
+   N" of a frame received before.
+3. Close: under load, click Close view: the screen stays empty.
+4. Logout: under load with a delivery in flight (a slow target), click End
+   session: the screen clears at once, the View buttons disappear, no frame
+   is drawn afterwards, and the delivery list shows the delivery from
+   `revoked` and from the reply; with `/api/session/end` blocked in the
+   DevTools network panel, the list says the deliveries could not be
+   confirmed.
+5. `pagehide`: under load, navigate away and back (bfcache): nothing of the
+   old view is drawn and the page shows no session.
+6. Another view: under load on view A with typed bytes waiting, click View
+   on B: only B's frames are drawn, and the dropped byte count of A stays in
+   the delivery list.
+7. Revoke race: click Allow input, confirm, and click Revoke before the
+   `grant` reply arrives (widen the window with DevTools CPU throttling at
+   its highest setting; a breakpoint would also stop the click). If the
+   `grant` frame appears in the WebSocket panel after the Revoke click, the
+   input box must stay disabled and no `input` is sent. If the window cannot
+   be produced, record the case as not reproduced.
 
 ## Mutations
 

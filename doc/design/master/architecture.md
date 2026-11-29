@@ -222,24 +222,39 @@ stylesheet, and rewrites direct SGR colours to palette colours, because
 xterm.js would otherwise use `<style>` elements and inline style attributes.
 
 The page reads the launch code from the URL fragment, removes the fragment
-before exchanging the code, and keeps the view token in memory only. It
-forgets the token on `pagehide`, logout, `401` and `reload_required`, and ends
-the session on `pagehide`. It polls the overview, reads every page of one
-snapshot, and shows Projects, Goals and Tasks grouped by worktree with
-status, reason, observation age, rrxd banners and scope issues. Agent, model
-and PR are `unavailable`. Terminal entries appear when the overview lists
-them; the disabled terminal backend lists none.
+before exchanging the code, and keeps the view token in memory only. The
+session has a generation: `pagehide`, logout, `401` and `reload_required`
+forget the token and advance it, and every HTTP reply and timer changes the
+page only while the generation it started in is current. `pagehide` ends the
+session on the server, also one whose exchange was still in flight. Logout
+sends the end request first and holds the connected view (no drawing, no
+input) until the reply, so the deliveries in flight are listed from `revoked`
+and from the reply; a failed request is shown as unconfirmed. The page polls
+the overview, reads up to 64 pages of one snapshot per poll and continues
+from the cursor on the next poll; a continuation page that begins with the
+Projects scope belongs to another revision and starts the rows over. It
+shows Projects, Goals and Tasks grouped by known worktree with status,
+reason, observation time and age, read time, rrxd banners, scope issues,
+invalid rows and withheld reasons; Tasks without a known worktree are listed
+apart and are never `ambiguous`. A failed read keeps the last page with its
+age. Agent, model and PR are `unavailable`. Terminal entries appear when the
+overview lists them; the disabled terminal backend lists none.
 
 A pane view is one WebSocket with the build subprotocol and the token as its
 first message. Frames are drawn with xterm.js. Each view has a generation:
 `revoked`, the close, logout, `pagehide` and opening another view end it,
-drop the queued frame, dispose the terminal and clear the screen, and a frame
-is drawn only if its generation is current immediately before drawing. Input
-needs an input-eligible session, a drawn frame and a grant confirmed in a
-dialog that shows the target. One delivery is in flight at a time; bytes typed
+drop the queued frame, dispose the terminal and clear the screen, and every
+WebSocket event, render and write-completion callback checks it. A frame is
+drawn only if its generation is current immediately before drawing, and
+counts as shown (for the grant button and `seen_frame_id`) only when
+xterm.js has parsed its write. Input needs an input-eligible session, a shown
+frame and a grant confirmed in a dialog that shows the target; grants have
+their own generation, so a `grant` reply that arrives after Revoke or after
+the grant ended is ignored. One delivery is in flight at a time; bytes typed
 meanwhile wait in memory, tagged with their grant, up to the session's limit,
-and are dropped with a visible count when the grant changes or ends. Ghostty
-Discover and Focus show their typed result.
+and are dropped with a visible count when the grant changes or ends, also
+across a switch to another view. Ghostty Discover and Focus show their typed
+result.
 
 ### Project Manager
 
