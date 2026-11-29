@@ -350,6 +350,9 @@
     let head;
     if (report.state === "waiting") {
       head = "Deliveries at logout: waiting for the server.";
+    } else if (report.state === "ended" && report.socket !== null) {
+      // The view's final list (`revoked`) has not arrived yet.
+      head = lines.length > 0 ? "Deliveries at logout (waiting for the view's final list):" : "Deliveries at logout: waiting for the view's final list.";
     } else if (report.state === "ended") {
       head = lines.length > 0 ? "Deliveries at logout:" : "No delivery was in flight at logout.";
     } else {
@@ -372,7 +375,10 @@
       return;
     }
     report.socket = pane.socket;
-    report.timer = setTimeout(() => releaseLogoutSocket(report), LOGOUT_LATE_MS);
+    report.timer = setTimeout(() => {
+      releaseLogoutSocket(report);
+      renderLogoutReport(report);
+    }, LOGOUT_LATE_MS);
   }
 
   function releaseLogoutSocket(report) {
@@ -403,13 +409,12 @@
       const reason = typeof message.reason === "string" ? message.reason : "unknown";
       reportEntry(report, report.connection, message.delivery_id, "refused (" + reason + ")");
     } else if (message.type === "revoked") {
+      // Only `revoked` (or LOGOUT_LATE_MS) releases the connection: it may
+      // list a delivery that no earlier message named.
       reportResults(report, Array.isArray(message.deliveries) ? message.deliveries : []);
       releaseLogoutSocket(report);
     } else {
       return;
-    }
-    if (![...report.entries.values()].some((entry) => entry.outcome === null)) {
-      releaseLogoutSocket(report);
     }
     renderLogoutReport(report);
   }
@@ -1104,6 +1109,7 @@
         endPane("closed" + (event.reason ? " (" + event.reason + ")" : "") + refusal);
       } else if (logoutReport && logoutReport.socket === socket) {
         releaseLogoutSocket(logoutReport);
+        renderLogoutReport(logoutReport);
       }
     });
     updatePaneControls();

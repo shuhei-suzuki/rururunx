@@ -278,7 +278,10 @@ Lows were recorded in #126.
   (at most `LOGOUT_LATE_MS`) whether or not the report still has an
   unresolved delivery, so a delivery the server settled before the end request
   and listed only in `revoked` is shown whichever of the end reply and
-  `revoked` arrives first.
+  `revoked` arrives first. Only `revoked`, the end of the connection or
+  `LOGOUT_LATE_MS` releases it; a late `delivery` or `refused` that settles
+  the last open entry no longer does. Until then an empty report reads
+  "waiting for the view's final list", not "No delivery was in flight".
 - Observation times are shown as clock times (`observed at …`, or the age
   before the read with the read's time) instead of a relative "ago" fixed at
   render time, so a run of polls discarded by revision changes cannot leave a
