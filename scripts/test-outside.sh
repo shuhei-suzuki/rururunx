@@ -68,22 +68,26 @@ main() {
         temp=$(mktemp -d "$physical_temp/rrx-o.XXXXXX") || return 2
         socket="$temp/s"
         cleanup_qualification() {
-            local probe
+            local probe tries=0
             if [[ -n $tool && -f "$temp/tmux-owned" && -S $socket ]]; then
-                if ! /usr/bin/env -i PATH=/usr/bin:/bin HOME="$temp" LANG=en_US.UTF-8 \
-                    "$tool" -N -S "$socket" kill-server >/dev/null 2>&1; then
-                    # A stopped server leaves its socket and kill-server fails.
-                    # Remove the directory only when a no-start client reports
-                    # no server for this socket; any other failure keeps it.
-                    if probe=$(/usr/bin/env -i PATH=/usr/bin:/bin HOME="$temp" \
-                        LANG=en_US.UTF-8 "$tool" -N -S "$socket" list-sessions 2>&1 >/dev/null); then
-                        return 1
-                    fi
-                    case "$probe" in
-                        "no server running on $socket") ;;
-                        *) return 1 ;;
-                    esac
-                fi
+                # kill-server's status is no evidence either way: it fails on
+                # a server that already stopped (the socket stays) and can
+                # succeed before the server is gone. Remove the directory only
+                # once a no-start client reports tmux's own no-server line for
+                # this socket; any other result keeps it.
+                /usr/bin/env -i PATH=/usr/bin:/bin HOME="$temp" LANG=en_US.UTF-8 \
+                    "$tool" -N -S "$socket" kill-server >/dev/null 2>&1
+                while probe=$(/usr/bin/env -i PATH=/usr/bin:/bin HOME="$temp" \
+                    LANG=en_US.UTF-8 "$tool" -N -S "$socket" list-sessions 2>&1 >/dev/null); do
+                    tries=$((tries + 1))
+                    [ "$tries" -lt 50 ] || return 1
+                    /bin/sleep 0.1
+                done
+                case "$probe" in
+                    "no server running on $socket" | \
+                        "error connecting to $socket (No such file or directory)") ;;
+                    *) return 1 ;;
+                esac
             fi
             rm -rf -- "$temp"
         }

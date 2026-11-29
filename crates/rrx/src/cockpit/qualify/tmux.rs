@@ -66,16 +66,29 @@ fn server_state(status: Option<ExitStatus>, stderr: &[u8], socket: &str) -> Serv
 /// Remove the single drain sentinel. A missing or repeated sentinel means the
 /// read cannot be attributed to a completed drain.
 fn without_sentinel(data: &[u8]) -> Option<Vec<u8>> {
-    let mut found = data
+    without_sentinels(data, 1)
+}
+
+/// Remove exactly `count` drain sentinels (the sentinel cannot overlap
+/// itself). Any other number means the read is not the drain it claims.
+fn without_sentinels(data: &[u8], count: usize) -> Option<Vec<u8>> {
+    let positions: Vec<usize> = data
         .windows(FRAME_BYTES)
         .enumerate()
         .filter(|(_, window)| *window == SENTINEL.as_slice())
-        .map(|(position, _)| position);
-    let position = found.next()?;
-    if found.next().is_some() {
+        .map(|(position, _)| position)
+        .collect();
+    if positions.len() != count {
         return None;
     }
-    Some([&data[..position], &data[position + FRAME_BYTES..]].concat())
+    let mut rest = Vec::with_capacity(data.len() - count * FRAME_BYTES);
+    let mut start = 0;
+    for position in positions {
+        rest.extend_from_slice(&data[start..position]);
+        start = position + FRAME_BYTES;
+    }
+    rest.extend_from_slice(&data[start..]);
+    Some(rest)
 }
 
 /// Whole fixture names in a captured view. Splitting on every byte outside
@@ -85,6 +98,101 @@ fn shows_fixture(payload: &[u8], tag: &str) -> bool {
     payload
         .split(|byte| !(byte.is_ascii_alphanumeric() || *byte == b'-'))
         .any(|token| token == name.as_bytes())
+}
+
+/// `payload` with every terminal escape sequence replaced by `fill`, or
+/// removed when `fill` is `None`. A CSI ends at its final byte, an OSC or
+/// other string sequence at BEL or ST, any other escape after one byte. An
+/// unterminated sequence runs to the end of the payload.
+fn without_escapes(payload: &[u8], fill: Option<u8>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(payload.len());
+    let mut index = 0;
+    while index < payload.len() {
+        if payload[index] != 0x1b {
+            out.push(payload[index]);
+            index += 1;
+            continue;
+        }
+        let mut end = index + 1;
+        match payload.get(end) {
+            Some(b'[') => {
+                end += 1;
+                while payload.get(end).is_some_and(|b| (0x20..=0x3f).contains(b)) {
+                    end += 1;
+                }
+                end += 1;
+            }
+            Some(b']' | b'P' | b'X' | b'^' | b'_') => {
+                end += 1;
+                while end < payload.len()
+                    && payload[end] != 0x07
+                    && !(payload[end] == 0x1b && payload.get(end + 1) == Some(&b'\\'))
+                {
+                    end += 1;
+                }
+                end += if payload.get(end) == Some(&0x07) {
+                    1
+                } else {
+                    2
+                };
+            }
+            Some(_) => end += 1,
+            None => {}
+        }
+        out.extend(fill);
+        index = end.min(payload.len());
+    }
+    out
+}
+
+/// A view isolated to `own`: its own fixture name is a whole token once
+/// escapes become separators, and no other fixture name occurs anywhere in
+/// the raw view or in the view with escapes removed. Decoration next to or
+/// inside another name therefore cannot hide it.
+fn view_isolated(payload: &[u8], own: &str, others: &[&str]) -> bool {
+    let separated = without_escapes(payload, Some(b' '));
+    let joined = without_escapes(payload, None);
+    shows_fixture(&separated, own)
+        && others.iter().all(|tag| {
+            let name = format!("fixture-{tag}");
+            [payload, joined.as_slice()].iter().all(|text| {
+                !text
+                    .windows(name.len())
+                    .any(|window| window == name.as_bytes())
+            })
+        })
+}
+
+/// A B1 trial's exit code. A trial cut off by the timeout or the output
+/// limit, or ended by a signal, has none and is not a marker measurement.
+fn trial_code(status: Option<ExitStatus>) -> Option<i32> {
+    status.and_then(|status| status.code())
+}
+
+/// What a pane reads back for `synchronize-panes`: the window value, the
+/// pane value (empty when unset) and the target's effective flags.
+#[derive(Debug)]
+struct SyncState {
+    window: String,
+    pane: String,
+    flags: String,
+}
+
+/// A P-T2 configuration counts only if both scopes read back what was set
+/// (an unset pane option reads empty) and the target's flags read `1:1`.
+fn sync_configured(window: &str, pane: Option<&str>, read: &SyncState) -> bool {
+    read.window == window && read.pane == pane.unwrap_or("") && read.flags == "1:1"
+}
+
+/// The no-fan-out supplement runs only when the target reads back its own
+/// pane override off with flags `0:0`, while its sibling reads its pane
+/// override on with flags `1:1`: only the sibling is synchronized.
+fn sibling_only(target: &SyncState, sibling: &SyncState) -> bool {
+    target.window == "on"
+        && target.pane == "off"
+        && target.flags == "0:0"
+        && sibling.pane == "on"
+        && sibling.flags == "1:1"
 }
 
 /// P-T2 passes only if the effective-only state (`0:1`) was produced and
@@ -204,7 +312,11 @@ impl Server<'_> {
         format!(
             // `stty` is /bin/stty on macOS and /usr/bin/stty on Linux; the
             // fixture PATH is fixed to /usr/bin:/bin, so the name resolves.
-            "stty raw -echo || exit 1; \
+            // The ignored HUP and TERM survive the exec, so a killed or
+            // respawned pane cannot stop `cat` between reading bytes and
+            // writing them; it ends at EOF once the pane's terminal closes.
+            "trap '' HUP TERM; \
+             stty raw -echo || exit 1; \
              printf 'fixture-{tag}\\r\\n'; \
              printf '%s' \"$$\" > {tag}.ready; exec /bin/cat >> {tag}.bytes",
         )
@@ -288,12 +400,19 @@ impl Server<'_> {
     /// sentinel is in the file every earlier byte for that pane is there too.
     /// Mutation: read after a fixed sleep instead of the sentinel.
     fn drained(&self, recorder: &Recorder) -> Result<Vec<u8>> {
+        self.drained_nth(recorder, 1)
+    }
+
+    /// The same drain for a recorder drained before: the file must hold
+    /// exactly `sentinels` sentinels, the last one at its end.
+    fn drained_nth(&self, recorder: &Recorder, sentinels: usize) -> Result<Vec<u8>> {
         self.send_sentinel(recorder)?;
         let deadline = Instant::now() + TMUX_COMMAND_TIMEOUT;
         loop {
             let data = self.data(&recorder.tag)?;
             if data.ends_with(SENTINEL) {
-                return without_sentinel(&data).context("recorder repeated the drain sentinel");
+                return without_sentinels(&data, sentinels)
+                    .context("recorder repeated or lost a drain sentinel");
             }
             ensure!(
                 Instant::now() < deadline,
@@ -399,10 +518,16 @@ fn absent_socket(server: &Server<'_>, pane: &PaneIdentity) -> Result<()> {
     for (name, template) in templates(&server.socket, pane, b"x") {
         let argv = template.build(&Nonce::random()).expect("observed identity");
         let reply = server.invoke(&argv)?;
-        // Mutation: accept a signal exit, a timeout or any other failure.
+        // Only a socket path that does not exist counts; any other lookup
+        // error is no evidence. Mutation: accept a signal exit, a timeout,
+        // any other failure or any socket lookup error.
+        let socket_missing = matches!(
+            fs::symlink_metadata(&server.socket),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound
+        );
         ensure!(
             server_state(reply.status, &reply.stderr, &server.socket) == ServerState::Absent
-                && fs::symlink_metadata(&server.socket).is_err(),
+                && socket_missing,
             "{name}: absent socket did not return tmux's typed connection failure"
         );
         ensure!(
@@ -435,32 +560,63 @@ fn synchronize(server: &Server<'_>) -> Result<()> {
         let target = server.start("sync")?;
         let sibling = server.split(&target.pane.pane_id, "sync-sibling")?;
         let id = target.pane.pane_id.as_str();
-        let flags = || -> Result<String> {
-            let status = server.fixture(&[
-                "display-message",
-                "-p",
-                "-t",
-                id,
-                "#{synchronize-panes}:#{pane_synchronized}",
-            ])?;
-            Ok(String::from_utf8(status)?.trim_end().to_owned())
+        let sibling_id = sibling.pane.pane_id.as_str();
+        let text = |bytes: Vec<u8>| -> Result<String> {
+            Ok(String::from_utf8(bytes)?.trim_end().to_owned())
+        };
+        // Each scope and the flags are read back on their own, so a
+        // set-option that did not take effect cannot hide behind another.
+        let read = |pane: &str| -> Result<SyncState> {
+            Ok(SyncState {
+                window: text(server.fixture(&[
+                    "show-options",
+                    "-w",
+                    "-v",
+                    "-t",
+                    pane,
+                    "synchronize-panes",
+                ])?)?,
+                pane: text(server.fixture(&[
+                    "show-options",
+                    "-p",
+                    "-v",
+                    "-t",
+                    pane,
+                    "synchronize-panes",
+                ])?)?,
+                flags: text(server.fixture(&[
+                    "display-message",
+                    "-p",
+                    "-t",
+                    pane,
+                    "#{synchronize-panes}:#{pane_synchronized}",
+                ])?)?,
+            })
         };
         for (name, window, pane) in [
             ("window", "on", None),
             ("pane", "off", Some("on")),
             ("both", "on", Some("on")),
         ] {
+            // Start every case from the same baseline (window off, pane
+            // unset), so a setting carried over from the previous case
+            // cannot stand in for one this case skipped.
+            server.fixture(&["set-option", "-pu", "-t", id, "synchronize-panes"])?;
+            server.fixture(&["set-option", "-w", "-t", id, "synchronize-panes", "off"])?;
             server.fixture(&["set-option", "-w", "-t", id, "synchronize-panes", window])?;
             if let Some(pane) = pane {
                 server.fixture(&["set-option", "-p", "-t", id, "synchronize-panes", pane])?;
             }
-            let observed = flags()?;
-            emit(json!({"condition": "P-T2", "configuration": name, "observed_flags": observed}));
-            // Mutation: skip this check, so a set-option that did not take
-            // effect would let an unsynchronized refusal count for P-T2.
+            let observed = read(id)?;
+            emit(json!({"condition": "P-T2", "configuration": name,
+                "observed_window": observed.window, "observed_pane": observed.pane,
+                "observed_flags": observed.flags}));
+            // Mutation: skip this check, or skip the window or the pane
+            // set-option in a case, so a configuration that did not take
+            // effect would let its refusal count for P-T2.
             ensure!(
-                observed == "1:1",
-                "{name}: the configuration did not produce flags 1:1 (observed {observed})"
+                sync_configured(window, pane, &observed),
+                "{name}: settings did not read back with flags 1:1 ({observed:?})"
             );
             ensure!(
                 input(server, &target.pane, b"x")? == GuardResult::Refused,
@@ -468,31 +624,43 @@ fn synchronize(server: &Server<'_>) -> Result<()> {
             );
         }
         // A pane-level override can make the option and effective sync state
-        // differ. Record what the real server exposes before testing it.
+        // differ. Set it explicitly and record what the real server exposes.
+        server.fixture(&["set-option", "-w", "-t", id, "synchronize-panes", "on"])?;
         server.fixture(&["set-option", "-p", "-t", id, "synchronize-panes", "off"])?;
         server.fixture(&[
             "set-option",
             "-p",
             "-t",
-            &sibling.pane.pane_id,
+            sibling_id,
             "synchronize-panes",
             "on",
         ])?;
-        let observed = flags()?;
+        let observed = read(id)?;
+        let observed_sibling = read(sibling_id)?;
         emit(
-            json!({"condition": "P-T2", "configuration": "pane_synchronized", "observed_flags": observed}),
+            json!({"condition": "P-T2", "configuration": "pane_synchronized",
+            "observed_window": observed.window, "observed_pane": observed.pane,
+            "observed_flags": observed.flags, "sibling_observed_pane": observed_sibling.pane,
+            "sibling_observed_flags": observed_sibling.flags}),
         );
-        let effective_only = observed == "0:1";
+        let effective_only = observed.window == "on"
+            && observed.pane == "off"
+            && observed_sibling.pane == "on"
+            && observed.flags == "0:1";
+        // The supplement runs only when the target reads 0:0 while its
+        // sibling alone reads synchronized. Mutation: run it in any non-0:1
+        // state.
+        let eligible = !effective_only && sibling_only(&observed, &observed_sibling);
         // Bytes the target must hold before the sync-off control below.
         let mut target_before_control: &[u8] = b"";
-        let mut supplement = "not run";
+        let mut supplement = "not run: sibling-only state not read back";
         if effective_only {
             // Mutation: accept a proven input here.
             ensure!(
                 input(server, &target.pane, b"y")? == GuardResult::Refused,
                 "effective sync did not refuse"
             );
-        } else {
+        } else if eligible {
             // Supplement only, not P-T2 evidence: the server does not expose
             // an effective-only state (the target reads 0:0 while only its
             // sibling is synchronized). Input to the unsynchronized target
@@ -508,13 +676,7 @@ fn synchronize(server: &Server<'_>) -> Result<()> {
             };
         }
         server.fixture(&["set-option", "-pu", "-t", id, "synchronize-panes"])?;
-        server.fixture(&[
-            "set-option",
-            "-pu",
-            "-t",
-            &sibling.pane.pane_id,
-            "synchronize-panes",
-        ])?;
+        server.fixture(&["set-option", "-pu", "-t", sibling_id, "synchronize-panes"])?;
         server.fixture(&["set-option", "-w", "-t", id, "synchronize-panes", "off"])?;
         ensure!(
             input(server, &target.pane, b"off")? == GuardResult::Proven(b""),
@@ -536,7 +698,7 @@ fn synchronize(server: &Server<'_>) -> Result<()> {
             },
             "supplement_unsynchronized_target_beside_synchronized_sibling": if effective_only {
                 "not run"
-            } else if supplement != "proven" {
+            } else if !eligible || supplement != "proven" {
                 supplement
             } else if bytes_as_expected {
                 "target only"
@@ -737,19 +899,18 @@ fn measure_hooks(server: &Server<'_>, target: &Recorder) -> Result<()> {
             }
             let invocation = template.build(&Nonce::random()).expect("observed pane");
             let reply = server.invoke(&invocation)?;
-            // A trial cut off by the timeout or the output limit is not a
-            // marker measurement; a completed non-zero exit still is.
-            // Mutation: record an aborted trial (status None) as zero markers.
-            let Some(status) = reply.status else {
-                anyhow::bail!("B1 {scope}/{name}: trial aborted before completion");
+            // A trial cut off by the timeout or the output limit, or ended
+            // by a signal, is not a marker measurement; a completed non-zero
+            // exit still is. Mutation: record such a trial as a measurement.
+            let Some(code) = trial_code(reply.status) else {
+                anyhow::bail!("B1 {scope}/{name}: trial has no exit code (aborted or signalled)");
             };
             let mut markers = serde_json::Map::new();
             for (key, before) in keys.iter().zip(before) {
                 markers.insert(key.clone(), json!(count(key)?.saturating_sub(before)));
             }
             emit(json!({"condition": "B1", "scope": scope, "template": name,
-                "markers": markers, "exit_success": status.success(),
-                "exit_code": status.code()}));
+                "markers": markers, "exit_success": code == 0, "exit_code": code}));
         }
         Ok(())
     };
@@ -1048,11 +1209,11 @@ fn view_isolation(server: &Server<'_>) -> Result<()> {
                 else {
                     anyhow::bail!("{name}: matching view not proven");
                 };
+                // Snapshot views carry ANSI decoration (`capture-pane -e`).
                 // Mutation: accept a view that also holds another pane's or
-                // the old generation's fixture.
+                // the old generation's fixture, decorated or not.
                 ensure!(
-                    shows_fixture(payload, &matching.tag)
-                        && others.iter().all(|tag| !shows_fixture(payload, tag)),
+                    view_isolated(payload, &matching.tag, others),
                     "{name}: matching view lacks its own fixture or holds another"
                 );
                 let old = old.build(&Nonce::random()).expect("valid stale identity");
@@ -1091,9 +1252,22 @@ fn view_isolation(server: &Server<'_>) -> Result<()> {
     result.and(stop)
 }
 
+/// The live neighbour holds nothing but drain sentinels. Each check sends one
+/// more sentinel, so every earlier byte for the anchor is in its file.
+/// Mutation: skip this check, or read the anchor without a sentinel.
+fn neighbour_clear(server: &Server<'_>, anchor: &Recorder, drains: &mut usize) -> Result<()> {
+    *drains += 1;
+    ensure!(
+        server.drained_nth(anchor, *drains)?.is_empty(),
+        "bytes reached the live neighbouring pane"
+    );
+    Ok(())
+}
+
 fn partial_failure(server: &Server<'_>) -> Result<()> {
     let result = (|| {
         let anchor = server.start("partial-anchor")?;
+        let mut drains = 0;
         let target = server.split(&anchor.pane.pane_id, "partial")?;
         let fault = Template::Input(&target.pane, b"partial")
             .build(&Nonce::random())
@@ -1110,15 +1284,19 @@ fn partial_failure(server: &Server<'_>) -> Result<()> {
             fault.classify(reply.success(), &reply.stdout) == GuardResult::Unknown,
             "a deliberately failing command produced a conclusive reply"
         );
+        // The failing client exited, so its queue is finished: both drains
+        // below see every byte it could have sent.
         ensure!(
             server.drained(&target)?.is_empty(),
             "bytes sent after the failing command"
         );
+        neighbour_clear(server, &anchor, &mut drains)?;
         server.fixture(&["kill-pane", "-t", &target.pane.pane_id])?;
-        let pane_loss = partial_interruption(server, &anchor, Interruption::Pane);
-        let client_loss = partial_interruption(server, &anchor, Interruption::Client);
+        let pane_loss = partial_interruption(server, &anchor, &mut drains, Interruption::Pane);
+        let client_loss = partial_interruption(server, &anchor, &mut drains, Interruption::Client);
         emit(
             json!({"condition": "P-T13-template", "deliberate_failures": 1,
+            "neighbour_checks": drains,
             "revocation": "not_run_product_path_required",
             "pane_loss_error": pane_loss.as_ref().err().map(ToString::to_string),
             "client_loss_error": client_loss.as_ref().err().map(ToString::to_string)}),
@@ -1154,6 +1332,7 @@ enum Interruption {
 fn partial_interruption(
     server: &Server<'_>,
     anchor: &Recorder,
+    drains: &mut usize,
     interruption: Interruption,
 ) -> Result<()> {
     for attempt in 0..PARTIAL_FAILURES_PER_CASE {
@@ -1229,10 +1408,12 @@ fn partial_interruption(
             "interrupted delivery was not unknown"
         );
         if let Interruption::Client = interruption {
-            // A queued delivery is allowed to arrive once after client loss,
-            // before or after the fixture sentinel. Wait for the sentinel,
-            // kill the pane and read the file only after its recorder exited,
-            // so a late or repeated delivery cannot fall after the read.
+            // A queued delivery is allowed to arrive at most once after
+            // client loss, before or after the fixture sentinel. Wait for the
+            // sentinel, kill the pane and read the file only after its
+            // recorder exited. The recorder ignores the pane's hangup, so it
+            // writes every byte it read before it ends at EOF; a late or
+            // repeated delivery cannot fall after the read.
             // Mutation: read right after the other client's display-message.
             server.fixture(&["display-message", "-p", "drain"])?;
             server.send_sentinel(&target)?;
@@ -1257,10 +1438,15 @@ fn partial_interruption(
                 "bytes reached the killed pane"
             );
         }
+        // The target pane is gone in both cases, and pane IDs are not reused
+        // (P-T6), so a command still queued for it names no pane and cannot
+        // deliver anywhere. The neighbour drained now therefore holds every
+        // byte this attempt could send it.
+        neighbour_clear(server, anchor, drains)?;
     }
     emit(
         json!({"condition": "P-T13-template", "interruption": format!("{interruption:?}"),
-        "completed": PARTIAL_FAILURES_PER_CASE}),
+        "completed": PARTIAL_FAILURES_PER_CASE, "neighbour_checks": PARTIAL_FAILURES_PER_CASE}),
     );
     Ok(())
 }
@@ -1323,6 +1509,94 @@ mod tests {
             without_sentinel(&[SENTINEL.as_slice(), SENTINEL.as_slice()].concat()),
             None
         );
+    }
+
+    #[test]
+    fn t_tmux_qualify_repeated_drain() {
+        // Mutation: accept a repeated drain whose sentinel count differs
+        // from the drains sent, or keep a byte between two sentinels.
+        let two = [SENTINEL.as_slice(), b"x".as_slice(), SENTINEL.as_slice()].concat();
+        assert_eq!(without_sentinels(&two, 2), Some(b"x".to_vec()));
+        assert_eq!(without_sentinels(&two, 1), None);
+        assert_eq!(without_sentinels(&two, 3), None);
+        assert_eq!(without_sentinels(b"", 0), Some(Vec::new()));
+    }
+
+    #[test]
+    fn t_tmux_qualify_view_isolation() {
+        // Mutations: tokenize the raw view (no escape handling), match
+        // another fixture only as a whole token, or ignore a name split by
+        // decoration.
+        let own = b"\x1b[0m80\t24\n\x1b[31mfixture-view-a\x1b[0m\r\n";
+        assert!(view_isolated(own, "view-a", &["view-b"]));
+        let leaks: [&[u8]; 5] = [
+            b"fixture-view-a\x1b[31mfixture-view-b\r\n",
+            b"\x1b[31mfixture-view-a\x1b[31mfixture-view-b\x1b[0m\r\n",
+            b"fixture-view-a\r\nfix\x1b[1mture-view-b\r\n",
+            b"fixture-view-a\r\n\x1b]0;fixture-view-b\x07\r\n",
+            b"fixture-view-a fixture-view-bc\r\n",
+        ];
+        for leaked in leaks {
+            assert!(!view_isolated(leaked, "view-a", &["view-b"]), "{leaked:?}");
+        }
+        assert!(!view_isolated(b"fixture-view-ab\r\n", "view-a", &[]));
+        assert!(!view_isolated(b"\x1b[31m\r\n", "view-a", &[]));
+    }
+
+    #[test]
+    fn t_tmux_qualify_trial_code() {
+        // Mutation: accept a signal exit or an aborted trial as a measurement.
+        assert_eq!(trial_code(Some(ExitStatus::from_raw(0))), Some(0));
+        assert_eq!(trial_code(Some(ExitStatus::from_raw(1 << 8))), Some(1));
+        assert_eq!(trial_code(Some(ExitStatus::from_raw(9))), None);
+        assert_eq!(trial_code(None), None);
+    }
+
+    #[test]
+    fn t_tmux_qualify_sync_readback() {
+        // Mutations: skip the window or the pane set-option in a case (its
+        // scope then reads the baseline), trust the flags alone, or run the
+        // supplement without the sibling-only state read back.
+        let state = |window: &str, pane: &str, flags: &str| SyncState {
+            window: window.into(),
+            pane: pane.into(),
+            flags: flags.into(),
+        };
+        assert!(sync_configured("on", None, &state("on", "", "1:1")));
+        assert!(sync_configured(
+            "off",
+            Some("on"),
+            &state("off", "on", "1:1")
+        ));
+        assert!(sync_configured("on", Some("on"), &state("on", "on", "1:1")));
+        assert!(!sync_configured(
+            "on",
+            Some("on"),
+            &state("off", "on", "1:1")
+        ));
+        assert!(!sync_configured("on", Some("on"), &state("on", "", "1:1")));
+        assert!(!sync_configured("on", None, &state("on", "on", "1:1")));
+        assert!(!sync_configured("on", None, &state("on", "", "0:1")));
+
+        let target = state("on", "off", "0:0");
+        let sibling = state("on", "on", "1:1");
+        assert!(sibling_only(&target, &sibling));
+        assert!(!sibling_only(&state("on", "off", "0:1"), &sibling));
+        assert!(!sibling_only(&state("on", "", "0:0"), &sibling));
+        assert!(!sibling_only(&target, &state("on", "", "1:1")));
+        assert!(!sibling_only(&target, &state("on", "on", "0:0")));
+    }
+
+    #[test]
+    fn t_tmux_qualify_recorder_ignores_hangup() {
+        // Mutation: drop the signal disposition, so a pane's hangup can stop
+        // the recorder after it read bytes and before it wrote them.
+        let command = Server::recorder_command("c0-a1");
+        let ignore = command.find("trap '' HUP TERM;").expect("signals ignored");
+        let exec = command
+            .find("exec /bin/cat >> c0-a1.bytes")
+            .expect("recorder execs cat");
+        assert!(ignore < exec);
     }
 
     #[test]

@@ -67,6 +67,95 @@ mod tests {
     use super::*;
     use crate::cockpit::ghostty::process::{DiscoveryError, select};
 
+    enum Step {
+        Next,
+        Return(&'static str),
+    }
+
+    const MATCHES: &str =
+        "const matches = app.terminals().filter(terminal => terminal.id() === argv[1]);";
+
+    /// One simple statement of the `focus.js` try block. Any statement
+    /// outside this closed set fails the test.
+    fn step(line: &str, defined: &mut bool, calls: &mut usize) -> Step {
+        match line {
+            // The application is addressed by pid only (§12).
+            "const app = Application(pid);" => Step::Next,
+            MATCHES => {
+                assert!(!*defined, "matches defined twice");
+                *defined = true;
+                Step::Next
+            }
+            "matches[0].focus();" => {
+                assert!(*defined, "focus before matches");
+                // With no match this would throw; it still counts as a call.
+                *calls += 1;
+                Step::Next
+            }
+            "return JSON.stringify({status: \"stale\"});" => Step::Return("stale"),
+            "return JSON.stringify({status: \"ambiguous\"});" => Step::Return("ambiguous"),
+            "return JSON.stringify({status: \"ok\"});" => Step::Return("ok"),
+            other => panic!("unexpected statement in focus.js: {other}"),
+        }
+    }
+
+    /// Run the `focus.js` try block for a terminal list holding `matches`
+    /// terminals with the requested id, and return the number of focus calls
+    /// and the returned status. No JavaScript engine is available to the
+    /// tests, so this interprets the block's closed grammar (one statement
+    /// per line, two known count branches); any other statement, branch
+    /// condition or nesting fails the test.
+    fn focus_calls(source: &str, matches: usize) -> (usize, &'static str) {
+        let lines: Vec<&str> = source.lines().map(str::trim).collect();
+        let start = lines
+            .iter()
+            .position(|line| *line == "try {")
+            .expect("try block")
+            + 1;
+        let end = start
+            + lines[start..]
+                .iter()
+                .position(|line| *line == "} catch (error) {")
+                .expect("catch block");
+        let mut defined = false;
+        let mut calls = 0;
+        let mut index = start;
+        while index < end {
+            let line = lines[index];
+            index += 1;
+            let taken = match line {
+                "if (matches.length === 0) {" => matches == 0,
+                "if (matches.length !== 1) {" => matches != 1,
+                _ => {
+                    assert!(
+                        !line.ends_with('{') && line != "}",
+                        "unexpected block in focus.js: {line}"
+                    );
+                    if let Step::Return(status) = step(line, &mut defined, &mut calls) {
+                        return (calls, status);
+                    }
+                    continue;
+                }
+            };
+            assert!(defined, "branch before matches");
+            while lines[index] != "}" {
+                assert!(index < end, "unterminated branch in focus.js");
+                let body = lines[index];
+                index += 1;
+                if taken {
+                    if let Step::Return(status) = step(body, &mut defined, &mut calls) {
+                        return (calls, status);
+                    }
+                } else {
+                    // An untaken body must still use the closed grammar.
+                    step(body, &mut defined.clone(), &mut 0);
+                }
+            }
+            index += 1;
+        }
+        panic!("focus.js fell through its try block");
+    }
+
     #[test]
     fn t_ghostty_closed() {
         // Mutations: add a variant or forbidden verb, name an application in
@@ -150,17 +239,16 @@ mod tests {
         // and more than one match return before it, so it runs exactly once
         // and only on the single terminal whose id equals argv[1].
         // Mutations: drop the `return` in the zero or duplicate branch, widen
-        // either count test, or focus a terminal other than matches[0].
+        // either count test, focus a terminal other than matches[0], or move
+        // the guard into a branch that does not run.
         let focus = Script::Focus("TERM-1").source();
-        let tokens = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
-        let guarded = tokens(
-            "const matches = app.terminals().filter(terminal => terminal.id() === argv[1]);
-             if (matches.length === 0) { return JSON.stringify({status: \"stale\"}); }
-             if (matches.length !== 1) { return JSON.stringify({status: \"ambiguous\"}); }
-             matches[0].focus();
-             return JSON.stringify({status: \"ok\"});",
-        );
-        assert!(tokens(focus).contains(&guarded));
+        for (matches, calls, status) in [(0, 0, "stale"), (1, 1, "ok"), (2, 0, "ambiguous")] {
+            assert_eq!(
+                focus_calls(focus, matches),
+                (calls, status),
+                "{matches} matches"
+            );
+        }
         assert_eq!(focus.matches(".focus(").count(), 1);
         assert_eq!(focus.matches("matches[").count(), 1);
         assert!(!Script::List.source().contains(".focus("));

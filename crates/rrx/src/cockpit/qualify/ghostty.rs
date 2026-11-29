@@ -49,6 +49,9 @@ struct Observer {
     stdin: ChildStdin,
     replies: Receiver<Value>,
     reader: Option<thread::JoinHandle<()>>,
+    // The last close mark sent; each interval gets a fresh one, so a late
+    // reply for an earlier interval cannot close this one.
+    marks: u64,
 }
 
 struct OwnedFixture(Child);
@@ -105,6 +108,7 @@ impl Observer {
             stdin,
             replies,
             reader: Some(reader),
+            marks: 0,
         };
         ensure!(
             observer.replies.recv_timeout(OBSERVER_TIMEOUT)?["started"] == true,
@@ -177,21 +181,49 @@ fn begin_request(required: &[u32]) -> String {
     line
 }
 
+fn watched_pids(reply: &Value) -> Option<Vec<u64>> {
+    reply["watched"]
+        .as_array()
+        .map(|watched| watched.iter().filter_map(Value::as_u64).collect())
+}
+
 /// The observer confirmed, before the script starts, a watch on every
-/// required pid and on the frontmost application (unless that is the
-/// observer itself, whose window does not take focus).
+/// required pid and on the frontmost application. The observer's own focus
+/// is not watched, so the observer being frontmost is unobservable.
 fn registered(reply: &Value, required: &[u32], observer_pid: u32) -> bool {
-    let Some(watched) = reply["watched"].as_array() else {
+    let Some(watched) = watched_pids(reply) else {
         return false;
     };
-    let watched: Vec<u64> = watched.iter().filter_map(Value::as_u64).collect();
     let frontmost = reply["frontmost"].as_u64().unwrap_or(0);
     reply["ready"] == true
         && required
             .iter()
             .all(|pid| watched.contains(&u64::from(*pid)))
         && frontmost != 0
-        && (frontmost == u64::from(observer_pid) || watched.contains(&frontmost))
+        && frontmost != u64::from(observer_pid)
+        && watched.contains(&frontmost)
+}
+
+fn end_request(mark: u64) -> String {
+    format!("end {mark:016x}")
+}
+
+/// The observer closed the interval opened for this mark: every watch stayed
+/// on, every watched application answered a round trip after the script
+/// exited, the notification queue went quiet before the deadline, and the
+/// frontmost application at the close is a watched one other than the
+/// observer. Anything else leaves the case unobservable and stops B3.
+fn closed(reply: &Value, mark: u64, watched: &[u64], observer_pid: u32) -> bool {
+    let frontmost = reply["frontmost"].as_u64().unwrap_or(0);
+    reply["mark"].as_str() == Some(format!("{mark:016x}").as_str())
+        && reply["complete"] == true
+        && reply["intact"] == true
+        && reply["responsive"] == true
+        && reply["drained"] == true
+        && reply["state_changed"].is_boolean()
+        && frontmost != 0
+        && frontmost != u64::from(observer_pid)
+        && watched.contains(&frontmost)
 }
 
 fn frontmost_fixture(list: Option<&ScriptReply>) -> Option<&str> {
@@ -344,7 +376,12 @@ impl Harness {
         if product_result.is_none() {
             script_result = Some(self.script(script, pid));
         }
-        let events = self.observer.request("end")?;
+        // The script child has exited. Close the interval with a fresh mark;
+        // only a reply that closed it counts (see `closed`).
+        // Mutation: count notifications up to a fixed delay instead.
+        self.observer.marks += 1;
+        let mark = self.observer.marks;
+        let events = self.observer.request(&end_request(mark))?;
         let processes_after = process_ids()?;
         let candidates_after =
             candidates().map_err(|_| anyhow::anyhow!("unobservable process list"))?;
@@ -361,6 +398,9 @@ impl Harness {
         let focus_count = events["focus"]
             .as_u64()
             .context("missing focus notifications")?;
+        let state_changed = events["state_changed"]
+            .as_bool()
+            .context("missing focus state comparison")?;
         let front_before = before_list
             .as_ref()
             .and_then(|list| list.frontmost_id.as_deref());
@@ -383,10 +423,14 @@ impl Harness {
             "process_list_before_sha256": process_list_digest(processes_before),
             "process_list_after_sha256": process_list_digest(processes_after),
             "watched_pids": registration["watched"], "required_pids": required,
+            "focus_state_changed": state_changed, "close_mark": events["mark"],
+            "watches_intact": events["intact"], "round_trips_answered": events["responsive"],
+            "notifications_drained": events["drained"], "frontmost_at_close": events["frontmost"],
             "complete": events["complete"], "screenshots": self.screenshots}));
+        let watched = watched_pids(&registration).unwrap_or_default();
         ensure!(
-            events["complete"] == true,
-            "unobservable: {case} observation was incomplete; B3 stops"
+            closed(&events, mark, &watched, self.observer.child.id()),
+            "unobservable: {case} interval was not closed with every watch observed; B3 stops"
         );
         ensure!(
             launch_count == 0 && candidates_before == candidates_after,
@@ -408,6 +452,7 @@ impl Harness {
             ensure!(
                 activation_count == 0
                     && focus_count == 0
+                    && !state_changed
                     && before == after
                     && front_before == front_after,
                 "negative case changed activation or focus"
@@ -909,7 +954,7 @@ fn ghostty_reuse(harness: &mut Harness) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     #[test]
     fn t_ghostty_qualify_registration() {
@@ -917,14 +962,61 @@ mod tests {
         // frontmost application's watch.
         assert_eq!(begin_request(&[]), "begin");
         assert_eq!(begin_request(&[42, 7]), "begin 42 7");
+        // Mutation: exempt the observer itself as the frontmost application.
         let reply = |ready: bool, watched: &[u32], frontmost: u32| json!({"ready": ready, "watched": watched, "frontmost": frontmost});
         assert!(registered(&reply(true, &[42, 9], 9), &[42], 100));
-        assert!(registered(&reply(true, &[42], 100), &[42], 100));
         assert!(registered(&reply(true, &[9], 9), &[], 100));
+        assert!(!registered(&reply(true, &[42], 100), &[42], 100));
+        assert!(!registered(&reply(true, &[42, 100], 100), &[42], 100));
         assert!(!registered(&reply(false, &[42, 9], 9), &[42], 100));
         assert!(!registered(&reply(true, &[9], 9), &[42], 100));
         assert!(!registered(&reply(true, &[42], 9), &[42], 100));
         assert!(!registered(&reply(true, &[42], 0), &[42], 100));
         assert!(!registered(&json!({"ready": true}), &[], 100));
+    }
+
+    #[test]
+    fn t_ghostty_qualify_close() {
+        // Mutations: trust `complete` alone, accept a reply for another
+        // mark, drop the intact, round-trip, drain or state-comparison
+        // check, or accept the observer or an unwatched application as
+        // frontmost at the close.
+        assert_eq!(end_request(26), "end 000000000000001a");
+        let watched = [42, 9];
+        let close = |field: &str, value: Value| {
+            let mut reply = json!({"mark": "000000000000001a", "complete": true,
+                "intact": true, "responsive": true, "drained": true,
+                "state_changed": false, "frontmost": 9});
+            if !field.is_empty() {
+                reply[field] = value;
+            }
+            reply
+        };
+        assert!(closed(&close("", Value::Null), 26, &watched, 100));
+        assert!(closed(
+            &close("state_changed", json!(true)),
+            26,
+            &watched,
+            100
+        ));
+        assert!(!closed(&close("", Value::Null), 27, &watched, 100));
+        for (field, value) in [
+            ("mark", json!("000000000000001b")),
+            ("mark", Value::Null),
+            ("complete", json!(false)),
+            ("intact", json!(false)),
+            ("responsive", json!(false)),
+            ("drained", json!(false)),
+            ("drained", Value::Null),
+            ("state_changed", Value::Null),
+            ("frontmost", json!(0)),
+            ("frontmost", json!(100)),
+            ("frontmost", json!(7)),
+        ] {
+            assert!(
+                !closed(&close(field, value.clone()), 26, &watched, 100),
+                "{field}: {value}"
+            );
+        }
     }
 }

@@ -10,7 +10,7 @@ Run the entry in the foreground with Bash 3.2 or later, an absolute `TMPDIR` and
 - `/bin/bash <worktree>/scripts/test-outside.sh cockpit-ghostty-qualify`. Requires a dedicated macOS GUI session, a controlling terminal, Ghostty with two separate visible synthetic windows named `rrx-118-a` and `rrx-118-b`, Apple Swift compiler tools, Accessibility permission for the observer, Screen Recording permission for window capture, and the operator's Automation consent action. Start with consent unset so Discover can prompt, then deny and explicitly enable it. Follow the fixture prompts for the two directory changes, relaunch and the second bundle copy. The same-PID cases use bounded cycling of owned children. A missing fixture, permission, PID reuse, or independent observation fails B3. Run from a terminal separate from the two Ghostty fixture windows.
 - `/bin/bash <worktree>/scripts/test-outside.sh rrxd-endpoint`. Runs the #119 endpoint selection after its endpoint tests are integrated. Requires local Unix sockets.
 
-The entry prints each log path under `.rrx/test-outside/<name>/`. Copy the `RRX_QUALIFY` fields and counts into this record. The Ghostty observer records workspace launch and activation events. It also records Accessibility focus events (focused window, main window, focused element) from before the script child starts through its exit and the notification drain. Every focus event counts, so a change that reverts before the call ends still shows. The harness names every Ghostty generation that libproc shows. Before each script starts, the observer must confirm a watch on each of them and on the frontmost application. Otherwise the case is unobservable and B3 stops (R5-M3). The observer binary's SHA-256 is emitted with the provenance. Keep raw script status, generation-checked status, and observations distinct. Screenshots capture only the named synthetic windows or the observer's neutral window. Keep these local and record a relative evidence path. Remove the fixture bundle copy and close operator-created fixture windows when the run ends.
+The entry prints each log path under `.rrx/test-outside/<name>/`. Copy the `RRX_QUALIFY` fields and counts into this record. The Ghostty observer records workspace launch and activation events. It also records Accessibility focus events (focused window, main window, focused element) from before the script child starts until the observer closes the interval. Every focus event counts, so a change that reverts before the call ends still shows. The harness names every Ghostty generation that libproc shows. Before each script starts, the observer must confirm a watch on each of them and on the frontmost application, which must not be the observer itself. Otherwise the case is unobservable and B3 stops (R5-M3). After the script child exits, the harness sends a fresh close mark. The observer then needs an Accessibility round trip answered by every watched application. It compares each application's focus state with the state at the opening, and waits until no notification has arrived for five consecutive 20 ms steps (2 s at most). It echoes the mark only with every watch still on and a watched application other than itself frontmost. A missing round trip, a lost watch, a queue that does not go quiet, another mark or the observer being frontmost makes the case unobservable and stops B3. A changed focus state counts as a focus change even when its notification never arrived. The observer binary's SHA-256 is emitted with the provenance. Keep raw script status, generation-checked status, and observations distinct. Screenshots capture only the named synthetic windows or the observer's neutral window. Keep these local and record a relative evidence path. Remove the fixture bundle copy and close operator-created fixture windows when the run ends.
 
 | Group | Command | UTC / OS | rrx SHA / clean | Harness SHA-256 | Tool and version | Binary SHA-256 | Limits SHA-256 / restriction flag | Evidence |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -54,6 +54,8 @@ B1 marker counts are measurements. A valid B1 requires its positive controls, an
 | P-T13 template | Deliberate command failure, pane loss, and client loss after begin give `unknown` | 1,000 pane interruptions, 1,000 client interruptions, deliberate failure case | pass |
 | P-T13 handed-then-lost | Product grant revocation and arrival-time correlation require the later Authority integration | Not run here (product path, #121) | not run |
 
+Owner decision (2026-11-29): the unproven `0:1` case of P-T2 on tmux 3.8 is accepted as a residual risk. tmux 3.8 does not expose that state, and the input guard always requires `#{pane_synchronized}` to be 0 on the server side, so input would still be refused if the state appeared. With this acceptance, tmux 3.8 may enter the proven-version list in #120 once the remaining B4 steps pass. P-T2 itself stays recorded as not proven.
+
 Observed on this host: tmux 3.8 leaves the socket file in place after `kill-server`. Discovery on the product path must treat such a file as an unconnectable socket (#120).
 
 Two earlier runs (6c48ac12, 1773dd59) stopped on harness defects, not on tmux behaviour: a hard-coded `/usr/bin/stty` (it is `/bin/stty` on macOS) and waiting for the socket file to disappear after `kill-server`. A run at fad89baf passed every condition except P-T2, whose effective-only case could not be produced; de5eaa32 added the fan-out check above. Per design §18.3 that check is a supplement only: P-T2, and with it B2, stay unproven for tmux 3.8, and the harness now reports P-T2 as failed when `0:1` cannot be produced.
@@ -66,6 +68,15 @@ The rows above are from the 1bfbc386 harness run, which replaced the de5eaa32 ru
 - P-T13 pane loss counts only a client that exits by itself with a non-zero code. A deadline kill by the harness is "not produced".
 - P-T1 and the fixture shutdown accept only tmux's own no-server line for the socket (a completed non-zero exit). They do not accept a timeout, a signal or another failure.
 - B1 stops on a trial cut off by the timeout or output limit, or on an unreadable marker file, instead of recording zero markers.
+
+The second implementation review changed the harness again. The rows above come from the run before these changes, and the next host run replaces them:
+
+- P-T2 resets each case to window off and pane unset. It then reads back the window value, the pane value and the target's flags independently. The supplement runs only after the target reads `0:0` and the sibling alone reads synchronized.
+- B2 / P-T5: each recorder ignores HUP and TERM before it execs `cat`, so a pane that goes away cannot stop it between reading bytes and writing them. A replaced recorder is still read only after its process exited.
+- P-T13: after the deliberate failure and after every pane-loss and client-loss attempt, the live neighbouring pane is drained with a sentinel and must hold nothing. This happens once the target pane is gone. The target may still receive at most one delivery after client loss.
+- The shell cleanup probes for a stopped server after `kill-server` whatever its exit status, and accepts both tmux no-server lines. P-T1 requires the socket path to be `NotFound`.
+- B1 counts only trials with a normal exit code; a signal exit is unobservable.
+- B2 view: escape sequences become separators for the own-name check. Another fixture's name fails the view anywhere in the raw text or in the text with escapes removed.
 
 ## Ghostty conditions
 
@@ -84,6 +95,12 @@ The rows above are from the 1bfbc386 harness run, which replaced the de5eaa32 ru
 | B3 | All required cases produced and independently observed for this version | | | | |
 
 Proven version entries require the later qualification and acceptance evidence in B4.
+
+The second implementation review changed the Ghostty harness: the observer closes each interval with the close mark described under Runs instead of counting for a fixed 150 ms, and no longer exempts itself as the frontmost application.
+
+Residual risk (B3 close): macOS gives no ordering between an application's Accessibility reply and the notifications it posted earlier. The close relies on each application sending those notifications before it answers a later request, and on the quiet window. A reverting focus change whose notification arrives after the close would be missed. A non-reverting change is still caught by the state comparison. Neither assumption is measured here.
+
+Limit (T-GHOSTTY-CLOSED): the unit tests have no JavaScript engine. They interpret the `focus.js` try block over a closed statement grammar for 0, 1 and 2 matches. Any statement, branch condition or nesting outside that grammar fails the test, but the real JXA evaluation is not executed.
 
 Residual risk (P-G6): the foreign PID occupant is the non-GUI `/bin/sleep`. A GUI app that takes over the old PID would receive the Apple Event itself. macOS could then show an Automation prompt for that other app outside Discover. The harness does not measure this case. It stays a residual of the §17 window.
 

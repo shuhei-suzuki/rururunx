@@ -11,23 +11,45 @@ func reply(_ value: [String: Any]) {
     fflush(stdout)
 }
 
+// The neutral window never becomes key or main, and clicking it does not
+// activate this process. The harness still treats this process being
+// frontmost as unobservable, since its own focus is not watched.
+final class InertPanel: NSPanel {
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+}
+
+struct Close {
+    let mark: String
+    let responsive: Bool
+    let changed: Bool
+}
+
 final class Observer {
     let identifier = "com.mitchellh.ghostty"
     var watches: [pid_t: AXObserver] = [:]
     var active = false
+    // The applications watched when the interval opened, with the focus
+    // state each one reported then.
+    var interval: Set<pid_t> = []
+    var baseline: [pid_t: [CFTypeRef?]] = [:]
+    var lost = false
     var launches = 0
     var activations = 0
     var focusEvents = 0
+    // Every notification delivered to this process, inside an interval or
+    // not. The close waits until this stops changing.
+    var deliveries = 0
     var unobservable = false
     var tokens: [NSObjectProtocol] = []
     let app = NSApplication.shared
-    let fixture: NSWindow
+    let fixture: NSPanel
 
     init() {
         app.setActivationPolicy(.accessory)
-        fixture = NSWindow(
+        fixture = InertPanel(
             contentRect: NSRect(x: 40, y: 40, width: 160, height: 90),
-            styleMask: [.titled], backing: .buffered, defer: false
+            styleMask: [.titled, .nonactivatingPanel], backing: .buffered, defer: false
         )
         fixture.title = "RRX observation fixture"
         fixture.isReleasedWhenClosed = false
@@ -37,6 +59,7 @@ final class Observer {
                                          object: nil, queue: .main) { [weak self] note in
             guard let self, let launched = note.userInfo?[NSWorkspace.applicationUserInfoKey]
                 as? NSRunningApplication else { return }
+            self.deliveries += 1
             if self.active { self.launches += 1 }
             if launched.bundleIdentifier == self.identifier && self.active {
                 self.watch(launched.processIdentifier)
@@ -44,13 +67,15 @@ final class Observer {
         })
         tokens.append(center.addObserver(forName: NSWorkspace.didActivateApplicationNotification,
                                          object: nil, queue: .main) { [weak self] _ in
-            guard let self, self.active else { return }
-            self.activations += 1
+            guard let self else { return }
+            self.deliveries += 1
+            if self.active { self.activations += 1 }
         })
         tokens.append(center.addObserver(forName: NSWorkspace.didTerminateApplicationNotification,
                                          object: nil, queue: .main) { [weak self] note in
             guard let self, let terminated = note.userInfo?[NSWorkspace.applicationUserInfoKey]
                 as? NSRunningApplication else { return }
+            self.deliveries += 1
             if self.active && terminated.bundleIdentifier == self.identifier {
                 self.unobservable = true
             }
@@ -67,6 +92,7 @@ final class Observer {
         let callback: AXObserverCallback = { _, _, _, context in
             guard let context else { return }
             let observer = Unmanaged<Observer>.fromOpaque(context).takeUnretainedValue()
+            observer.deliveries += 1
             if observer.active { observer.focusEvents += 1 }
         }
         guard AXObserverCreate(pid, callback, &value) == .success,
@@ -88,9 +114,40 @@ final class Observer {
         return true
     }
 
+    // A watch of the open interval that goes away (its application quit, or
+    // anything else removed it) leaves the rest of the interval unobserved.
     func removeWatch(_ pid: pid_t) {
         if let observer = watches.removeValue(forKey: pid) {
+            if active && interval.contains(pid) { lost = true }
             CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
+        }
+    }
+
+    // A synchronous Accessibility round trip to the application. It answers
+    // on its main thread, after the events it handled before this request,
+    // so a reply both proves the channel is live and serves as the close
+    // mark for that application. Any failure other than "no value" is nil.
+    func focusState(_ pid: pid_t) -> [CFTypeRef?]? {
+        let element = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(element, 1.0)
+        var state: [CFTypeRef?] = []
+        for attribute in [kAXFocusedWindowAttribute, kAXMainWindowAttribute,
+                          kAXFocusedUIElementAttribute] {
+            var value: CFTypeRef?
+            let error = AXUIElementCopyAttributeValue(element, attribute as CFString, &value)
+            guard error == .success || error == .noValue else { return nil }
+            state.append(error == .success ? value : nil)
+        }
+        return state
+    }
+
+    func same(_ left: [CFTypeRef?], _ right: [CFTypeRef?]) -> Bool {
+        left.count == right.count && zip(left, right).allSatisfy { pair in
+            switch pair {
+            case (nil, nil): return true
+            case let (first?, second?): return CFEqual(first, second)
+            default: return false
+            }
         }
     }
 
@@ -104,12 +161,43 @@ final class Observer {
         }?[kCGWindowNumber as String] as? Int
     }
 
+    // Each step yields the main queue, so queued workspace notifications and
+    // Accessibility run-loop sources are handled between steps. The close
+    // completes once five consecutive steps deliver nothing; a queue that
+    // does not go quiet before the deadline leaves the interval open.
+    func settle(_ close: Close, deadline: DispatchTime, quiet: Int, seen: Int) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(20)) {
+            let quiet = self.deliveries == seen ? quiet + 1 : 0
+            if quiet >= 5 {
+                self.finish(close, drained: true)
+            } else if DispatchTime.now() >= deadline {
+                self.finish(close, drained: false)
+            } else {
+                self.settle(close, deadline: deadline, quiet: quiet, seen: self.deliveries)
+            }
+        }
+    }
+
+    func finish(_ close: Close, drained: Bool) {
+        let own = ProcessInfo.processInfo.processIdentifier
+        let frontmost = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+        let intact = !lost && interval.allSatisfy { watches[$0] != nil }
+        active = false
+        reply(["mark": close.mark, "launches": launches, "activations": activations,
+               "focus": focusEvents, "state_changed": close.changed, "intact": intact,
+               "responsive": close.responsive, "drained": drained, "frontmost": Int(frontmost),
+               "complete": !unobservable && intact && close.responsive && drained
+                   && frontmost > 0 && frontmost != own])
+    }
+
     func handle(_ line: String) {
         let args = line.split(separator: " ")
         switch args.first {
         case "begin":
+            active = false
             Array(watches.keys).forEach(removeWatch)
             unobservable = !AXIsProcessTrusted()
+            lost = false
             launches = 0
             activations = 0
             focusEvents = 0
@@ -124,23 +212,49 @@ final class Observer {
                 .map { $0.processIdentifier }
             // A focus change inside the frontmost application that reverts
             // before the call ends raises no activation, so watch it as well.
+            // This process's own focus is not watched, so it being frontmost
+            // makes the case unobservable.
             let own = ProcessInfo.processInfo.processIdentifier
             let frontmost = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
             if frontmost > 0 && frontmost != own {
                 required.append(frontmost)
+            } else {
+                unobservable = true
             }
             let missing = required.filter { !watch($0) }
+            interval = Set(watches.keys)
+            baseline = [:]
+            for pid in interval {
+                if let state = focusState(pid) {
+                    baseline[pid] = state
+                } else {
+                    unobservable = true
+                }
+            }
             active = true
             reply(["ready": !unobservable && missing.isEmpty,
                    "watched": watches.keys.map { Int($0) }.sorted(),
                    "frontmost": Int(frontmost)])
         case "end":
-            // Drain notifications already queued by the observed call.
-            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(150)) {
-                self.active = false
-                reply(["launches": self.launches, "activations": self.activations,
-                       "focus": self.focusEvents, "complete": !self.unobservable])
+            // The harness sends the close mark after the script child has
+            // exited. Every watched application must answer a round trip and
+            // report its focus state; a state that differs from the opening
+            // one counts even if its notification never arrived.
+            guard args.count == 2, !args[1].isEmpty, args[1].allSatisfy({ $0.isHexDigit }) else {
+                exit(2)
             }
+            var responsive = true
+            var changed = false
+            for pid in interval {
+                guard watches[pid] != nil, let before = baseline[pid],
+                      let after = focusState(pid) else {
+                    responsive = false
+                    continue
+                }
+                if !same(before, after) { changed = true }
+            }
+            settle(Close(mark: String(args[1]), responsive: responsive, changed: changed),
+                   deadline: .now() + .seconds(2), quiet: 0, seen: deliveries)
         case "state":
             guard args.count == 2, let pid = Int32(args[1]), let win = window(pid) else {
                 reply(["available": false])
