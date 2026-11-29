@@ -150,6 +150,17 @@ fn after_word<'a>(source: &'a str, word: &'a str) -> impl Iterator<Item = &'a st
     })
 }
 
+fn starts_assignment(code: &str) -> bool {
+    code.strip_prefix('=')
+        .is_some_and(|rest| !rest.starts_with(['=', '>']))
+        || [
+            "+=", "-=", "*=", "/=", "%=", "**=", "<<=", ">>=", ">>>=", "&=", "|=", "^=", "&&=",
+            "||=", "??=",
+        ]
+        .iter()
+        .any(|&operator| code.starts_with(operator))
+}
+
 /// The word that ends at the end of `code`, if it ends with one.
 fn last_word(code: &str) -> &str {
     let start = code
@@ -645,6 +656,7 @@ async fn t_assets_closed_list_with_fixed_types_after_the_host_check() {
 // unquoted); add an inline script, a `<style>` element, a `style` attribute
 // (also written `style = "…"` or in upper case) or an event attribute (also
 // `onclick = …`); add a `javascript:` URL.
+// Move autofocus from the grant's Cancel button to Allow input.
 #[tokio::test]
 async fn t_render_index_names_the_build_and_loads_only_listed_assets() {
     let server = server(State::disabled());
@@ -658,6 +670,22 @@ async fn t_render_index_names_the_build_and_loads_only_listed_assets() {
     assert!(!lower.contains("javascript:"));
     let tags = tags(&page);
     assert!(tags.iter().any(|(name, _)| name == "script"));
+    for (id, autofocus) in [("grant-cancel", true), ("grant-confirm", false)] {
+        let (_, attributes) = tags
+            .iter()
+            .find(|(name, attributes)| {
+                name == "button"
+                    && attributes
+                        .iter()
+                        .any(|(key, value)| key == "id" && value.as_deref() == Some(id))
+            })
+            .unwrap_or_else(|| panic!("missing button {id}"));
+        assert_eq!(
+            attributes.iter().any(|(key, _)| key == "autofocus"),
+            autofocus,
+            "unexpected autofocus on {id}"
+        );
+    }
     let mut references = Vec::new();
     for (name, attributes) in &tags {
         let forbidden = [
@@ -697,6 +725,8 @@ async fn t_render_index_names_the_build_and_loads_only_listed_assets() {
 // pass a string, or a variable holding one, to `setTimeout` or
 // `setInterval`; assign `textContent` without `visible`; set text with
 // `innerText`; keep the token in browser storage.
+// Remove xterm.js's no-op link handler or add code to activate; use
+// window.open or assign to location, .href, .src or .action.
 #[test]
 fn t_render_app_assets_have_no_markup_or_code_sinks() {
     let sources = app_sources();
@@ -724,6 +754,35 @@ fn t_render_app_assets_have_no_markup_or_code_sinks() {
     // A computed member never names its property with a literal and is
     // never called or assigned, so no sink is reached by a built name.
     assert_eq!(computed_member_misuse(&code), Vec::<String>::new());
+    // The page uses history.replaceState to strip the launch fragment from
+    // the current history entry.
+    for rest in after_word(&code, "window") {
+        let opened = rest
+            .strip_prefix("?.")
+            .or_else(|| rest.strip_prefix('.'))
+            .and_then(|member| member.trim_start().strip_prefix("open"))
+            .is_some_and(|tail| !tail.starts_with(is_word));
+        assert!(!opened, "the app uses window.open");
+    }
+    assert!(
+        !after_word(&code, "location").any(starts_assignment),
+        "the app assigns to location"
+    );
+    for member in code.split('.').skip(1).map(str::trim_start) {
+        for property in ["href", "src", "action"] {
+            let assigned = member
+                .strip_prefix(property)
+                .is_some_and(|tail| starts_assignment(tail.trim_start()));
+            assert!(!assigned, "the app assigns to .{property}");
+        }
+    }
+    let terminal = function_body(&code, "newTerminal");
+    let options = first_argument(after_word(terminal, "Terminal").next().unwrap());
+    let options: String = options.chars().filter(|c| !c.is_whitespace()).collect();
+    assert!(
+        options.contains("linkHandler:{activate(){}}"),
+        "xterm.js must have a no-op link handler"
+    );
     // A timer runs only a function: an arrow, a function expression or a
     // declared function, never a string.
     let functions = declared_functions(&code);
@@ -757,6 +816,8 @@ fn t_render_app_assets_have_no_markup_or_code_sinks() {
 // `return String(value);` (keeping `CONTROL`), replace with something other
 // than `\xNN`, or drop C0, DEL or C1 code points (any of the representative
 // ones below) from `CONTROL`; let `CONTROL` match printable text.
+// Drop any tested bidi or zero-width format character from CONTROL or stop
+// escaping them as \u{...}.
 #[test]
 fn t_render_visible_escapes_control_characters_and_keeps_text() {
     let script = std::str::from_utf8(served(APP_JS)).unwrap();
@@ -773,11 +834,13 @@ fn t_render_visible_escapes_control_characters_and_keeps_text() {
     let start = body.as_ptr() as usize - code.as_ptr() as usize;
     let written = &script[start..start + body.len()];
     assert!(written.contains(r#""\\x""#));
+    assert!(written.contains(r#""\\u{""#));
     assert!(written.contains(".toString(16)"));
     // The code points `CONTROL` matches, read from the pattern itself.
     let control = Pattern::parse(regex_literal(script, "CONTROL"));
     for point in [
         0x00, 0x01, 0x07, 0x08, 0x09, 0x0a, 0x0d, 0x1b, 0x1f, 0x7f, 0x80, 0x85, 0x9b, 0x9d, 0x9f,
+        0x061c, 0x200b, 0x200d, 0x200f, 0x202a, 0x202e, 0x2066, 0x2069, 0xfeff,
     ] {
         let c = char::from_u32(point).unwrap();
         assert!(control.matches(c), "U+{point:04X} is not escaped");
@@ -787,21 +850,42 @@ fn t_render_visible_escapes_control_characters_and_keeps_text() {
     ] {
         assert!(!control.matches(c), "{c:?} is escaped");
     }
-    // A title with HTML, ANSI, C0, DEL and C1 characters as the page shows it.
-    let title = "<b onclick=\"x\">Title</b> \u{1b}[31mred\u{7}\u{7f}\u{9b}2J & é";
+    // A title with markup, controls and format characters as the page shows it.
+    let title = "<b onclick=\"x\">Title</b> \u{1b}[31mred\u{7}\u{7f}\u{9b}2J & é\u{202e}\u{200b}";
     let shown: String = title
         .chars()
-        .map(|c| {
-            if control.matches(c) {
-                format!("\\x{:02x}", c as u32)
-            } else {
-                c.to_string()
-            }
+        .map(|c| match (control.matches(c), c as u32) {
+            (true, point @ 0..=0xff) => format!("\\x{point:02x}"),
+            (true, point) => format!("\\u{{{point:x}}}"),
+            (false, _) => c.to_string(),
         })
         .collect();
     assert_eq!(
         shown,
-        r#"<b onclick="x">Title</b> \x1b[31mred\x07\x7f\x9b2J & é"#
+        r#"<b onclick="x">Title</b> \x1b[31mred\x07\x7f\x9b2J & é\u{202e}\u{200b}"#
+    );
+}
+
+// Mutations: narrow PASTE_CONTROL to CR and LF, include tab, or bypass the
+// confirmation guard so dismissing it allows a delivery.
+#[test]
+fn t_paste_requires_confirmation_for_non_tab_controls() {
+    let script = std::str::from_utf8(served(APP_JS)).unwrap();
+    let controls = Pattern::parse(regex_literal(script, "PASTE_CONTROL"));
+    for point in (0x00..=0x1f).chain(0x7f..=0x9f) {
+        let c = char::from_u32(point).unwrap();
+        assert_eq!(controls.matches(c), c != '\t', "paste of U+{point:04X}");
+    }
+    for c in [' ', '~', 'é', '日'] {
+        assert!(!controls.matches(c), "paste of {c:?}");
+    }
+    let code = code_only(script);
+    let body = function_body(&code, "bindInput");
+    let compact: String = body.chars().filter(|c| !c.is_whitespace()).collect();
+    assert!(
+        compact
+            .contains(r#"if(PASTE_CONTROL.test(pasted)&&!window.confirm("")){return;}sendBytes("#),
+        "the paste handler must stop on cancellation before sending"
     );
 }
 

@@ -33,15 +33,15 @@
 
   const $ = (id) => document.getElementById(id);
 
-  // C0, DEL and C1 characters are shown as `\xNN`, so they neither act on
-  // the page nor hide the text around them. HTML is never parsed.
-  const CONTROL = /[\u0000-\u001f\u007f-\u009f]/g;
+  // Show control and format characters as escapes so their effect is visible.
+  const CONTROL = /[\u0000-\u001f\u007f-\u009f\u061c\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g;
 
   function visible(value) {
-    return String(value).replace(
-      CONTROL,
-      (c) => "\\x" + c.charCodeAt(0).toString(16).padStart(2, "0"),
-    );
+    return String(value).replace(CONTROL, (c) => {
+      const point = c.charCodeAt(0);
+      const hex = point.toString(16);
+      return point <= 0xff ? "\\x" + hex.padStart(2, "0") : "\\u{" + hex + "}";
+    });
   }
 
   function text(node, value) {
@@ -156,13 +156,14 @@
   // ---- Session ----
 
   async function start() {
-    installPalette();
     // The code is taken from the fragment and the fragment is removed before
-    // anything else runs. The code is never stored.
+    // page setup runs. The code is never stored.
     const code = location.hash.length > 1 ? location.hash.slice(1) : "";
     if (location.hash) {
       history.replaceState(null, "", location.pathname + location.search);
     }
+    installPalette();
+    bindPage();
     if (!code) {
       setStatus("status", "No launch code. Run `rrx cockpit open` to open a session.");
       return;
@@ -237,6 +238,7 @@
       body: "{}",
       cache: "no-store",
       credentials: "omit",
+      redirect: "error",
       referrerPolicy: "no-referrer",
     }).catch(() => {});
   }
@@ -441,7 +443,7 @@
       return cell;
     }
     const name = typeof status.status === "string" ? status.status : "unknown";
-    cell.append(el("span", STATUS_CLASS[name] || "status-unknown", name));
+    cell.append(el("span", Object.hasOwn(STATUS_CLASS, name) ? STATUS_CLASS[name] : "status-unknown", name));
     cell.append(el("div", "source", "runtime · " + status.reason));
     if (typeof status.age_ms === "number") {
       cell.append(el("div", "source", observed(status.age_ms, status.observed_at_ms, received)));
@@ -482,7 +484,7 @@
       text(banner, "The overview is unavailable (" + failure.reason + "). The rows below are from the last successful read.");
     } else if (page.banner) {
       banner.hidden = false;
-      text(banner, BANNERS[page.banner] || page.banner);
+      text(banner, Object.hasOwn(BANNERS, page.banner) ? BANNERS[page.banner] : page.banner);
     } else {
       banner.hidden = true;
     }
@@ -591,10 +593,10 @@
     const worktrees = new Map();
     const unplaced = new Map();
     for (const task of tasks.filter((task) => task.project === project.id)) {
-      const location = task.details ? shown(task.details.worktree) : shown(null);
-      const groups = location.ok ? worktrees : unplaced;
-      const missing = !task.details && task.withheld ? "withheld (" + task.withheld + ")" : location.text;
-      const key = location.ok ? location.text : "Worktree " + missing;
+      const worktree = task.details ? shown(task.details.worktree) : shown(null);
+      const groups = worktree.ok ? worktrees : unplaced;
+      const missing = !task.details && task.withheld ? "withheld (" + task.withheld + ")" : worktree.text;
+      const key = worktree.ok ? worktree.text : "Worktree " + missing;
       if (!groups.has(key)) {
         groups.set(key, []);
       }
@@ -975,6 +977,7 @@
       fontSize: 13,
       minimumContrastRatio: 1,
       allowProposedApi: false,
+      linkHandler: { activate() {} },
     });
     terminal.open(screen);
     return terminal;
@@ -1334,6 +1337,7 @@
   };
 
   const CONTROL_KEYS = { "@": 0, " ": 0, "[": 27, "\\": 28, "]": 29, "^": 30, "_": 31 };
+  const PASTE_CONTROL = /[\u0000-\u0008\u000a-\u001f\u007f-\u009f]/;
 
   function keyBytes(event) {
     if (event.ctrlKey && !event.altKey) {
@@ -1380,7 +1384,7 @@
       if (!pasted) {
         return;
       }
-      if (/[\r\n]/.test(pasted) && !window.confirm("The pasted text has a line break, which the pane may run as a command. Send it?")) {
+      if (PASTE_CONTROL.test(pasted) && !window.confirm("The pasted text contains control characters. The pane may treat them as keystrokes or run a command. Send it?")) {
         return;
       }
       sendBytes(encoder.encode(pasted.replace(/\r\n|\r|\n/g, "\r")));
@@ -1458,7 +1462,8 @@
       return;
     }
     const reason = reasonOf(value, status);
-    setStatus("ghostty-status", GHOSTTY_STATES[reason] || "Ghostty request refused (" + reason + ").");
+    const message = Object.hasOwn(GHOSTTY_STATES, reason) ? GHOSTTY_STATES[reason] : "Ghostty request refused (" + reason + ").";
+    setStatus("ghostty-status", message);
   }
 
   async function discoverGhostty() {
@@ -1550,6 +1555,5 @@
     bindPaneControls();
   }
 
-  bindPage();
   start();
 })();

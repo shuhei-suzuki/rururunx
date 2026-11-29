@@ -128,21 +128,25 @@ supplies each without inline style:
   contract to be fixed with the tmux adapter.
 - A pane view opens `/ws/pane?target_token=…` with the subprotocol
   `rrx-cockpit.<build>` and sends `{type:"auth", token}` first. Frames are drawn
-  with xterm.js (`disableStdin`, no scrollback, no link handling). The page
+  with xterm.js (`disableStdin`, no scrollback, no-op link activation). The page
   removes again anything other than printable text, `\n` and SGR before
   drawing. `cursor` is read as `[column, row]`, zero-based.
 - Input: the grant button is enabled only for an input-eligible session with a
   shown frame and no delivery in flight. It opens a dialog that shows the
-  target; only a trusted click on its confirm button sends `grant_request`.
+  target and focuses Cancel by default. Only a trusted click on its confirm
+  button sends `grant_request`.
   Grants have a generation: Revoke, a hold, an ended grant and the end of the
   view advance it, and a `grant` reply is adopted only for a request sent in
   the current one, so a reply that arrives after Revoke and before `revoked`
   leaves the input box disabled. The input box is enabled only with a grant
   on a live view that is not being revoked or held. Trusted `keydown`,
-  `paste` (a line break needs a confirmation) and `compositionend` events
-  become bytes; one delivery is in flight at a time, with `seen_frame_id` of
-  the shown frame; bytes typed meanwhile wait in memory, tagged with their
-  grant, up to `pending_input_bytes`, and further bytes are refused with a
+  `paste` and `compositionend` events become bytes. The newline rule in the
+  frozen design (§9.5) is extended to require an additional confirmation
+  for any pasted C0 control other than tab, DEL or any C1 control. The
+  dialog identifies the presence of control characters. One delivery is in
+  flight at a time, with `seen_frame_id` of the shown frame. Bytes typed
+  meanwhile wait in memory, tagged with their grant, up to
+  `pending_input_bytes`, and further bytes are refused with a
   visible count. A grant change, a refusal that ends the grant, an `unknown`
   outcome, `revoked` and the close drop waiting bytes and show the count;
   after a switch to another view the count of the ended view stays in the
@@ -161,7 +165,12 @@ supplies each without inline style:
 - Ghostty: Discover and Focus show the typed result as text, including
   `terminal_disabled` and HTTP 429 `rate_limited`.
 - Every external string is inserted with `textContent` through `visible`,
-  which shows C0, DEL and C1 characters as `\xNN`; HTML is shown as text.
+  which shows C0, DEL and C1 as `\xNN` and bidi and zero-width format
+  characters as `\u{…}`. HTML is shown as text.
+
+Design §18.3 P-C1 still names `sessionStorage`. The page holds the view
+token in memory only. Reconcile the P-C1 checks with this behaviour during
+the #123 acceptance.
 
 ### Step B tests
 
@@ -170,8 +179,20 @@ supplies each without inline style:
 | Assets | `t_assets_closed_list_with_fixed_types_after_the_host_check`: every served asset is in an approved list with its approved type, has the response policy and the build identifier, closes the connection and returns the embedded bytes; POST is `405`; a wrong Host is `421` with the fixed body; the required assets are served; prefixes, case variants, dot segments, maps and other files under `/assets/` are `404`. |
 | T-RENDER | `t_render_index_names_the_build_and_loads_only_listed_assets`: the page names the build; its tags, parsed with whitespace around `=`, either quote or none and any case, have no `<style>`, frame, object, base or form element, no `style`, `on…`, `srcdoc` or `formaction` attribute, no script without `src` or with a body, and every `src`/`href` is a served asset. `t_render_app_assets_have_no_markup_or_code_sinks`: the app assets use no HTML sink, `innerText`, `eval`, `Function`, `setAttribute`, `Reflect`, `defineProperty`, browser storage, `document.write`, `@import` or `url(`; in `cockpit.js` with comments and literals blanked, no computed member has a literal in its key or is called or assigned (so `el["inner" + "HTML"]` and `document["write"](…)` are found), every `setTimeout`/`setInterval` argument is an arrow, a function expression or a declared function (not a string or a variable holding one), and every `textContent` assignment goes through `visible`. `t_render_visible_escapes_control_characters_and_keeps_text`: `visible` returns `String(value).replace(CONTROL, …)` with a `\xNN` replacement; the code points `CONTROL` matches, read from its pattern, include representative C0, DEL and C1 characters and exclude printable text, and a title with HTML, ANSI, C0, DEL and C1 characters becomes the expected text. `t_render_vendored_xterm_matches_the_recorded_digests`: the vendored and served xterm.js and xterm.css match the recorded SHA-256. |
 | T-PRIVATE-BROWSER | `t_private_browser_http_credentials_only_in_their_carrying_messages`: with a running sweep against an absent rrxd, the session response carries the token and not the code; overview pages (also with the token as cursor), refusals, Ghostty replies, a second exchange, logout and the post-logout `401` carry neither; overview keys are `banner`, `items`, `next`. `t_private_browser_http_overview_of_populated_rows_has_approved_key_paths`: through HTTP, an overview of a fully populated Project, its Goal, a Task with a stored phase, a Task with a pipeline phase and a withheld Task (each element checked to be present first) has only approved JSON key paths at every depth, carries the rows' synthetic marker, and carries neither credential. `t_private_browser_websocket_messages_carry_no_credentials`: through the production WebSocket handler, with a second delivery in flight when the session ends through `/api/session/end`, `ready`, frames, `grant`, `refused`, `delivery`, `revoked` (with one delivery entry) and the logout reply (with the same entry) and the delivery ring carry neither credential, each message's key paths stay within an approved list per type, and each delivery entry has exactly the approved fields; every awaited message and delivery start has a deadline (`UNTIL`) and a missing one names itself. |
+| Paste confirmation | `t_paste_requires_confirmation_for_non_tab_controls` checks the paste control range and that cancellation returns before the handler sends bytes. |
 
-### Step B mutations (named, not yet run)
+T-RENDER also checks that the grant buttons put autofocus on Cancel, that
+xterm.js gets a no-op link handler, that `visible` escapes representative
+bidi and zero-width format characters, and that the app script has no direct
+`window.open` or assignments to `location`, `location.href`, `.href`, `.src`
+or `.action`. The page uses `history.replaceState` to strip the launch fragment
+from the current history entry. Static HTML asset references are checked
+against the served assets.
+
+### Step B mutations
+
+The Results table records the isolated security scan checks. The other
+mutations are pending host verification.
 
 | Mutation | Test expected to fail |
 | --- | --- |
@@ -197,6 +218,11 @@ supplies each without inline style:
 | Make the body of `visible` `return String(value);`, keeping `CONTROL` | `t_render_visible_escapes_control_characters_and_keeps_text` |
 | Narrow `CONTROL` to `[\u0000-\u001f]` (DEL and C1 pass) | `t_render_visible_escapes_control_characters_and_keeps_text` |
 | Replace with the character itself instead of `\xNN` | `t_render_visible_escapes_control_characters_and_keeps_text` |
+| Restrict the paste guard to CR and LF, include tab, or let cancellation reach the send | `t_paste_requires_confirmation_for_non_tab_controls` |
+| Remove Cancel's autofocus or put autofocus on Allow input | `t_render_index_names_the_build_and_loads_only_listed_assets` |
+| Remove the no-op xterm.js link handler or add an activation body | `t_render_app_assets_have_no_markup_or_code_sinks` |
+| Add `window.open` or assign to `location`, `location.href`, `.href`, `.src` or `.action` | `t_render_app_assets_have_no_markup_or_code_sinks` |
+| Omit a tested bidi or zero-width character from `CONTROL` or stop showing it as `\u{…}` | `t_render_visible_escapes_control_characters_and_keeps_text` |
 | Add a key to `details` of an overview Project, to `status` of a Goal or to `phase` of a Task (for example `ProjectDetails::updated_at` renamed, or a raw `CockpitProjectFields` serialised) | `t_private_browser_http_overview_of_populated_rows_has_approved_key_paths` |
 | Add a key to the delivery entries of `revoked` only (not to `delivery`), or to the logout reply entries | `t_private_browser_websocket_messages_carry_no_credentials` |
 | Carry the token in a delivery result (`revoked` or the logout reply) | `t_private_browser_websocket_messages_carry_no_credentials` |
@@ -233,6 +259,20 @@ ended state):
 The repository has no browser JavaScript test harness and this step adds no
 dependency, so these page behaviours have no in-process test. They are
 carried over as conditions of the headed Chrome check below.
+
+### Headed Chrome checks for the security fixes (#123)
+
+- Open the grant dialog on a synthetic pane. Verify that focus starts on
+  Cancel and pressing Enter closes the dialog without sending `grant_request`.
+- With a grant on a synthetic pane, paste printable text with a tab and verify
+  there is no confirmation. Test pastes with a line break, a non-newline C0
+  control, DEL and C1. Verify the prompt describes control characters and
+  Cancel sends no `input`. With a line break, accepting the prompt sends the
+  normalised line break. A key pressed directly follows the usual input path.
+- Verify a synthetic pane frame containing an OSC 8 link gives no clickable
+  URL and opens no new tab. T-RENDER separately checks the xterm.js handler.
+- Verify that bidi and zero-width characters in synthetic pane identity
+  text appear as escapes in the grant dialog.
 
 ### Carried over: R5-M9 in the browser (headed Chrome, #123)
 
@@ -410,5 +450,9 @@ monotonic session deadlines.
 | `/bin/bash scripts/test-outside.sh cockpit-serve` | `1c5ca16d` | 10 | pass |
 | `scripts/local-ci.sh` | | | |
 | Step B tests (`cargo test --locked -p rrx --lib cockpit::server::tests::browser`) | | | not run yet |
+| `node --check crates/rrx/src/cockpit/assets/cockpit.js` | `d6b69faa` + security fix diff | 1 | pass |
+| `rustfmt --check --edition 2024 crates/rrx/src/cockpit/server/tests/browser.rs` | `d6b69faa` + security fix diff | 1 | pass |
+| Security scan assertions isolated from `browser.rs` (`rustc --edition 2024 --test`), with the app assets embedded directly | `d6b69faa` + security fix diff | 4 assertion groups, 16 mutations, 1 read-only control | pass, each mutation tripped its expected assertion |
+| Cockpit JavaScript run in memory with stub DOM, WebSocket, xterm.js and fetch | `d6b69faa` + security fix diff | 6 groups | pass, including all 64 paste control characters and all 16 format characters |
 | Step B page in headed Chrome (overview, empty terminals, Ghostty states, CSP console) | | | not run yet |
 | P-C1 and P-C2, headed Chrome | | | |

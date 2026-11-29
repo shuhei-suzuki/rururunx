@@ -215,16 +215,17 @@ Host check first and close their connection.
 | `/assets/vendor/xterm-5.5.0/xterm.js`, `xterm.css`, `LICENSE` | xterm.js 5.5.0 (`@xterm/xterm`), unchanged, no addons |
 
 The page has no inline script, inline style or event attribute. The app
-inserts every external string as text and shows control characters as
-escapes. The CSP stays `style-src 'self'`: the page carries the xterm.js DOM
-renderer rules in `cockpit.css`, builds the palette classes as a constructed
-stylesheet, and rewrites direct SGR colours to palette colours, because
-xterm.js would otherwise use `<style>` elements and inline style attributes.
+inserts external UI strings as text. It shows C0, DEL and C1 as `\xNN` and
+bidi and zero-width format characters as `\u{…}`. Under `style-src 'self'`,
+the page carries the xterm.js DOM renderer rules in `cockpit.css`, builds the
+palette classes as a constructed stylesheet, and rewrites direct SGR colours
+to palette colours. xterm.js otherwise uses `<style>` elements and inline
+style attributes.
 
 The page reads the launch code from the URL fragment, removes the fragment
-before exchanging the code, and keeps the view token in memory only. The
-session has a generation: `pagehide`, logout, `401` and `reload_required`
-forget the token and advance it, and every HTTP reply and timer changes the
+before setting up the page or exchanging the code, and keeps the view token
+in memory only. `pagehide`, logout, `401` and `reload_required` forget the
+token and advance the session generation. Every HTTP reply and timer changes the
 page only while the generation it started in is current. `pagehide` ends the
 session on the server, also one whose exchange was still in flight. Logout
 sends the end request first and holds the connected view (no drawing, no
@@ -241,18 +242,23 @@ age. Agent, model and PR are `unavailable`. Terminal entries appear when the
 overview lists them; the disabled terminal backend lists none.
 
 A pane view is one WebSocket with the build subprotocol and the token as its
-first message. Frames are drawn with xterm.js. Each view has a generation:
-`revoked`, the close, logout, `pagehide` and opening another view end it,
-drop the queued frame, dispose the terminal and clear the screen, and every
-WebSocket event, render and write-completion callback checks it. A frame is
+first message. Frames are drawn with xterm.js, with link activation disabled.
+Each view has a generation. `revoked`, the close, logout, `pagehide` and
+opening another view end it, drop the queued frame, dispose the terminal and
+clear the screen. Every WebSocket event, render and write-completion
+callback checks the generation. A frame is
 drawn only if its generation is current immediately before drawing, and
 counts as shown (for the grant button and `seen_frame_id`) only when
 xterm.js has parsed its write. Input needs an input-eligible session, a shown
-frame and a grant confirmed in a dialog that shows the target; grants have
-their own generation, so a `grant` reply that arrives after Revoke or after
-the grant ended is ignored. One delivery is in flight at a time; bytes typed
-meanwhile wait in memory, tagged with their grant, up to the session's limit,
-and are dropped with a visible count when the grant changes or ends, also
+frame and a grant confirmed in a dialog that shows the target and focuses
+Cancel by default. Grants have their own generation, so a `grant` reply that
+arrives after Revoke or after the grant ended is ignored. A paste containing
+any C0 control other than tab, DEL or any C1 control needs an additional
+confirmation that identifies the presence of control characters. This
+includes CR and LF. Keystrokes use the grant without this paste confirmation.
+One delivery is in flight at a time. Bytes typed meanwhile wait in memory,
+tagged with their grant, up to the session's limit. The page drops them with
+a visible count when the grant changes or ends, also
 across a switch to another view. Ghostty Discover and Focus show their typed
 result.
 
