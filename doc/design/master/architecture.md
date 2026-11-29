@@ -134,6 +134,35 @@ clears stale child statuses and human-wait counts until a later successful
 read restores them. A change of rrxd instance or epoch clears the snapshot and
 starts the sweep at Projects.
 
+### Cockpit listener and browser authority
+
+The cockpit runs in the foreground as a separate rrxd client and serves HTTP/1
+on `127.0.0.1` at a configured or OS-assigned port. The listener verifies its
+bound address. Browser requests use the exact loopback host and port. JSON
+APIs require POST, the canonical Origin and the current build identifier.
+Overview reads a page of the published in-memory snapshot while the sweep
+continues independently. Static assets are embedded and responses carry
+`Cache-Control: no-store` and a same-origin Content Security Policy.
+
+The cockpit CLI uses a private Unix socket with same-UID peer checks. `open`
+issues a short-lived, single-use launch code in the canonical URL's fragment.
+Exchanging the code consumes it and fixes the new session's input eligibility
+in the same locked transition. In-memory digests represent launch codes and
+view tokens. Sessions expire on idle and absolute deadlines. WebSockets
+require the current build subprotocol and a view token in the first message
+within the authentication timeout. The listener caps all connections and
+unauthenticated connections separately and bounds header and message reads.
+
+A pane connection binds one opaque target token. An input-eligible session
+can request a connection-specific grant against a fresh frame of that pane.
+One authority mutex orders grant changes, delivery commits and view
+invalidation. A separate start gate orders client spawn against invalidation.
+Revocation waits for committed delivery outcomes and in-progress frame writes.
+An uncertain delivery is recorded as `unknown` and input is never resent.
+Deliveries are kept in a bounded memory ring without input bytes. A view has
+one queued frame, and revocation aborts a frame write in progress. The active
+terminal backend returns a typed disabled state for terminal operations.
+
 ### Project Manager
 
 Owns registered repository/workspace identity and project-scoped configuration.

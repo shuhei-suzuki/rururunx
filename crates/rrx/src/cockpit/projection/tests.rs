@@ -1838,3 +1838,34 @@ async fn t_sweep_refuses_rows_outside_the_cursor_range() {
         task_unknown(&sweep, UnknownReason::ReadFailed);
     }
 }
+
+// Mutation: answer overview only after rrxd finishes, or project the unfinished reply.
+#[tokio::test(start_paused = true)]
+async fn t_overview_uses_published_snapshot_while_rrxd_is_waiting() {
+    let mut sweep = baseline().await;
+    let mut fake = Fake::new(baseline_reply);
+    fake.discover_delays = vec![COCKPIT_DISCOVER_TIMEOUT];
+    let open = fake.open.clone();
+    let (send, mut receive) = mpsc::channel(COCKPIT_CONNECTIONS);
+    let client = OverviewClient(send);
+    tick().await;
+    let request = async {
+        while !open.get() {
+            tokio::task::yield_now().await;
+        }
+        let page = time::timeout(
+            COCKPIT_SWEEP_INTERVAL / 2,
+            client.page(None, Some(project(1))),
+        )
+        .await
+        .expect("overview responds during discovery")
+        .unwrap();
+        assert!(open.get(), "the rrxd request is still in progress");
+        assert!(page.len() <= COCKPIT_OVERVIEW_PAGE_BYTES);
+        let page = std::str::from_utf8(&page).unwrap();
+        assert!(page.contains("Project 1"));
+        assert!(page.contains("Task 1"));
+        assert!(!page.contains("/fixture/state.db"));
+    };
+    tokio::join!(sweep.run_serving(&mut fake, Some(&mut receive)), request);
+}
