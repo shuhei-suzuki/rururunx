@@ -1869,3 +1869,52 @@ async fn t_overview_uses_published_snapshot_while_rrxd_is_waiting() {
     };
     tokio::join!(sweep.run_serving(&mut fake, Some(&mut receive)), request);
 }
+
+// Overview mutations: answer only after the rrxd request ends, project the
+// unpublished chain, send another request or restart the request timeout
+// while answering, or keep the published freshness after the timeout.
+#[tokio::test(start_paused = true)]
+async fn t_overview_answers_published_rows_while_a_request_is_held() {
+    let mut sweep = baseline().await;
+    // A new Tasks chain has read its first page and requests the continuation.
+    turn(&mut sweep, p1_tasks(), |call| {
+        call.tasks(VERSION, WAIT, vec![task_row(1), task_row(2)], Some(2))
+    })
+    .await;
+    queue_only_next(&mut sweep, p1_tasks());
+    let mut fake = Fake::new(|call: &Call| {
+        assert_eq!(call.after, Some(2));
+        Ok(call.tasks(VERSION, WAIT, vec![task_row(3)], None))
+    });
+    fake.request_delays = vec![COCKPIT_REQUEST_TIMEOUT * 2];
+    let open = fake.open.clone();
+    let (send, mut receive) = mpsc::channel(COCKPIT_CONNECTIONS);
+    let client = OverviewClient(send);
+    tick().await;
+    let start = Instant::now();
+    let request = async {
+        // Within the held continuation request, after discovery.
+        time::sleep(COCKPIT_REQUEST_TIMEOUT / 2).await;
+        let page = time::timeout(
+            COCKPIT_SWEEP_INTERVAL / 2,
+            client.page(None, Some(project(1))),
+        )
+        .await
+        .expect("overview responds during the request")
+        .unwrap();
+        assert!(open.get(), "the rrxd request is still in progress");
+        let page = std::str::from_utf8(&page).unwrap();
+        assert!(page.contains("Task 1"));
+        assert!(!page.contains("Task 2"), "row of the unpublished chain");
+        assert!(!page.contains("Task 3"), "row of the held reply");
+        assert!(!page.contains("rrxd_unreachable"));
+    };
+    tokio::join!(sweep.run_serving(&mut fake, Some(&mut receive)), request);
+    assert_eq!(start.elapsed(), COCKPIT_REQUEST_TIMEOUT);
+    assert_eq!(fake.discoveries, 1);
+    assert_eq!(fake.calls.len(), 1, "a single rrxd request");
+    assert!(!open.get());
+    let page = serde_json::to_value(sweep.overview(None).unwrap()).unwrap();
+    assert_eq!(page["banner"], "rrxd_unreachable");
+    task_unknown(&sweep, UnknownReason::ReadFailed);
+}

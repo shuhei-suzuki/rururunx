@@ -84,7 +84,12 @@ pub(super) fn upgrade<B>(
     let server = server.clone();
     let budget = budget.clone();
     tokio::spawn(async move {
-        if let Ok(Ok(stream)) = time::timeout(COCKPIT_HEADER_TIMEOUT, upgraded).await {
+        let upgraded = tokio::select! {
+            biased;
+            upgraded = time::timeout(COCKPIT_HEADER_TIMEOUT, upgraded) => upgraded,
+            () = budget.ended() => return,
+        };
+        if let Ok(Ok(stream)) = upgraded {
             let ws = WebSocketStream::from_raw_socket(
                 TokioIo::new(stream),
                 Role::Server,
@@ -138,10 +143,15 @@ enum ClientMessage {
         seen_frame_id: u64,
         bytes: Vec<u8>,
     },
-    Revoke,
+    // A struct variant, so that unknown fields are refused.
+    Revoke {},
     Visibility {
         hidden: bool,
     },
+}
+
+fn client_message(text: &str) -> Option<ClientMessage> {
+    http::object(text.as_bytes())
 }
 
 #[derive(Serialize)]
@@ -202,10 +212,14 @@ pub(super) async fn run<S: AsyncRead + AsyncWrite + Unpin>(
     budget: &ConnectionBudget,
     target: Option<TargetToken>,
 ) {
-    let auth = time::timeout(WS_AUTH_TIMEOUT, ws.next()).await;
+    let auth = tokio::select! {
+        biased;
+        auth = time::timeout(WS_AUTH_TIMEOUT, ws.next()) => auth,
+        // Evicted, or past the deadline counted from the TCP accept.
+        () = budget.ended() => return,
+    };
     let session = match auth {
-        Ok(Some(Ok(Message::Text(text)))) => serde_json::from_str::<AuthMessage>(text.as_str())
-            .ok()
+        Ok(Some(Ok(Message::Text(text)))) => http::object::<AuthMessage>(text.as_str().as_bytes())
             .and_then(|auth| match auth {
                 AuthMessage::Auth { token } => state.authenticate(&token).ok(),
             }),
@@ -215,11 +229,10 @@ pub(super) async fn run<S: AsyncRead + AsyncWrite + Unpin>(
         }
         _ => None,
     };
-    let Some(session) = session else {
+    let Some(session) = session.filter(|_| budget.authenticated()) else {
         let _ = send(&mut ws, close(CloseCode::Policy, "auth_required")).await;
         return;
     };
-    budget.authenticated();
     let opened = target.ok_or(Refusal::TargetStale).and_then(|token| {
         state
             .backend
@@ -254,6 +267,9 @@ pub(super) async fn run<S: AsyncRead + AsyncWrite + Unpin>(
             _ = capture_loop(state, view, hidden) => {}
         }
     }
+    // The transport has ended. Stop new client starts and mark started ones
+    // unknown now, before the close waits for the start gate.
+    state.disconnect(view);
     state.close_view(view).await;
 }
 
@@ -266,18 +282,18 @@ async fn read_loop(
 ) {
     while let Some(result) = stream.next().await {
         let event = match result {
-            Ok(Message::Text(text)) => match serde_json::from_str::<ClientMessage>(text.as_str()) {
-                Ok(ClientMessage::Visibility { hidden }) => {
+            Ok(Message::Text(text)) => match client_message(text.as_str()) {
+                Some(ClientMessage::Visibility { hidden }) => {
                     visibility.send_replace(hidden);
                     continue;
                 }
-                Ok(ClientMessage::Revoke) => {
+                Some(ClientMessage::Revoke {}) => {
                     state.invalidate_view(view, Refusal::Revoked).await;
                     // Keep observing the transport while the writer reports
                     // completion. An intervening disconnect still means unknown.
                     continue;
                 }
-                Ok(ClientMessage::GrantRequest { target_token }) => {
+                Some(ClientMessage::GrantRequest { target_token }) => {
                     let message = match state.grant(view, target_token) {
                         Ok(grant_id) => ServerMessage::Grant { grant_id },
                         Err(reason) => ServerMessage::Refused {
@@ -287,7 +303,7 @@ async fn read_loop(
                     };
                     Event::Message(message)
                 }
-                Ok(ClientMessage::Input {
+                Some(ClientMessage::Input {
                     grant_id,
                     delivery_id,
                     seen_frame_id,
@@ -312,7 +328,7 @@ async fn read_loop(
                         }),
                     }
                 }
-                Err(_) => Event::Message(ServerMessage::Refused {
+                None => Event::Message(ServerMessage::Refused {
                     reason: Refusal::InvalidInput,
                     delivery_id: None,
                 }),
@@ -388,6 +404,8 @@ async fn write_loop(
     }
     let invalidation = loop {
         if let Some((frame, mut mark)) = state.begin_frame(view) {
+            #[cfg(test)]
+            state.frame_marked_fixture().await;
             let outbound = message(&ServerMessage::Frame(frame));
             // Drop the write future and the entire transport if it may have
             // written any part of the now invalidated message.

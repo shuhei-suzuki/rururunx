@@ -85,12 +85,28 @@ pub(crate) const COCKPIT_SOCKET_PATH_BYTES: usize = 104;
 /// Keep this available even in builds with terminal operations disabled.
 #[allow(dead_code)]
 pub(crate) fn limits_digest(restricted_input: bool) -> String {
+    digest_of(&limits_inputs(restricted_input))
+}
+
+/// Hash `name=value` lines in order.
+#[allow(dead_code)]
+fn digest_of(inputs: &[(&'static str, String)]) -> String {
     use sha2::{Digest, Sha256};
 
     let mut digest = Sha256::new();
+    for (name, value) in inputs {
+        digest.update(format!("{name}={value}\n"));
+    }
+    format!("{:x}", digest.finalize())
+}
+
+/// The canonical name/value input of the limits digest.
+#[allow(dead_code)]
+fn limits_inputs(restricted_input: bool) -> Vec<(&'static str, String)> {
+    let mut inputs = Vec::new();
     macro_rules! values {
         ($($name:ident $(.$convert:ident())?),+ $(,)?) => {
-            $(digest.update(format!(concat!(stringify!($name), "={}\n"), $name $(.$convert())?));)+
+            $(inputs.push((stringify!($name), $name $(.$convert())?.to_string()));)+
         };
     }
     values!(
@@ -165,11 +181,50 @@ pub(crate) fn limits_digest(restricted_input: bool) -> String {
         COCKPIT_OVERVIEW_PAGE_BYTES,
         COCKPIT_SCOPE_RESTARTS_UNSTABLE,
     );
-    digest.update(format!(
-        "READ_PAGE_BYTES={}\nTMUX_RESTRICTED_INPUT_BYTES={:02x}-{:02x}\nrestricted_input={restricted_input}\n",
-        crate::state::READ_PAGE_BYTES,
-        TMUX_RESTRICTED_INPUT_BYTES.start(),
-        TMUX_RESTRICTED_INPUT_BYTES.end(),
+    inputs.push(("READ_PAGE_BYTES", crate::state::READ_PAGE_BYTES.to_string()));
+    inputs.push((
+        "TMUX_RESTRICTED_INPUT_BYTES",
+        format!(
+            "{:02x}-{:02x}",
+            TMUX_RESTRICTED_INPUT_BYTES.start(),
+            TMUX_RESTRICTED_INPUT_BYTES.end()
+        ),
     ));
-    format!("{:x}", digest.finalize())
+    inputs.push(("restricted_input", restricted_input.to_string()));
+    inputs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // R5-M10 mutations: drop COCKPIT_WS_MESSAGE_BYTES from the digest input,
+    // or reuse the digest of a build whose only change is that value.
+    #[test]
+    fn limits_digest_covers_the_websocket_message_limit() {
+        for restricted_input in [false, true] {
+            let inputs = limits_inputs(restricted_input);
+            let current = COCKPIT_WS_MESSAGE_BYTES.to_string();
+            let entries: Vec<_> = inputs
+                .iter()
+                .filter(|(name, _)| *name == "COCKPIT_WS_MESSAGE_BYTES")
+                .collect();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].1, current);
+            assert_eq!(limits_digest(restricted_input), digest_of(&inputs));
+            let changed: Vec<_> = inputs
+                .iter()
+                .map(|(name, value)| {
+                    let value = if *name == "COCKPIT_WS_MESSAGE_BYTES" {
+                        (COCKPIT_WS_MESSAGE_BYTES + 1).to_string()
+                    } else {
+                        value.clone()
+                    };
+                    (*name, value)
+                })
+                .collect();
+            assert_ne!(digest_of(&changed), limits_digest(restricted_input));
+        }
+        assert_ne!(limits_digest(false), limits_digest(true));
+    }
 }

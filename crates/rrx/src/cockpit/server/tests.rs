@@ -1,8 +1,8 @@
 use super::{
-    authority::{ConnectionEvents, Input, View},
-    http::{self, CSP, HOST_REFUSED, Reply},
+    authority::{ConnectionEvents, FrameHook, Input, View},
+    http::{self, HOST_REFUSED, Reply},
     limits::*,
-    listener::{ConnectionBudget, loopback},
+    listener::{ConnectionBudget, PreauthPool, loopback},
     *,
 };
 use futures_util::{SinkExt, StreamExt};
@@ -13,11 +13,18 @@ use std::{
     io,
     net::{Ipv4Addr, SocketAddr},
     pin::Pin,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     task::{Context, Poll},
+    time::Duration,
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf},
+    io::{
+        AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
+        DuplexStream, ReadBuf,
+    },
     net::{TcpListener, TcpStream},
     sync::{Semaphore, mpsc, oneshot},
     task::JoinHandle,
@@ -42,6 +49,29 @@ const HOST: &str = "127.0.0.1:34567";
 const ORIGIN: &str = "http://127.0.0.1:34567";
 const MARKER: &str = "synthetic terminal output 659649";
 
+/// The response policy of §9.1, written independently of the implementation.
+const POLICY: [(&str, &str); 6] = [
+    ("cache-control", "no-store"),
+    (
+        "content-security-policy",
+        "default-src 'self'; connect-src 'self'; script-src 'self'; style-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+    ),
+    ("x-content-type-options", "nosniff"),
+    ("referrer-policy", "no-referrer"),
+    ("cross-origin-opener-policy", "same-origin"),
+    ("cross-origin-resource-policy", "same-origin"),
+];
+
+/// Every policy header appears in the head of a response read from the wire.
+fn assert_policy_on_wire(response: &[u8]) {
+    let response = std::str::from_utf8(response).unwrap();
+    let head = response.split("\r\n\r\n").next().unwrap();
+    for (name, value) in POLICY {
+        let line = format!("{name}: {value}");
+        assert!(head.split("\r\n").any(|header| header == line), "{name}");
+    }
+}
+
 fn server(state: Arc<State>) -> Arc<Server> {
     let (overview, _) = OverviewClient::channel();
     Arc::new(Server {
@@ -55,7 +85,7 @@ fn server(state: Arc<State>) -> Arc<Server> {
 fn budget() -> Arc<ConnectionBudget> {
     ConnectionBudget::reserve(
         &Arc::new(Semaphore::new(COCKPIT_CONNECTIONS)),
-        &Arc::new(Semaphore::new(COCKPIT_PREAUTH_CONNECTIONS)),
+        &Arc::new(PreauthPool::default()),
     )
     .unwrap()
 }
@@ -88,7 +118,7 @@ fn ws_request() -> Request<Full<Bytes>> {
 }
 
 async fn dispatch(server: &Arc<Server>, request: Request<Full<Bytes>>) -> Reply {
-    http::handle(server, request, &budget()).await.unwrap()
+    http::handle(server, request, &budget()).await
 }
 
 async fn body(reply: Reply) -> Bytes {
@@ -209,7 +239,8 @@ async fn t_origin_checks_http_and_upgrade() {
     );
 }
 
-// T-NOCRED mutation: add a Set-Cookie or any Access-Control header.
+// T-NOCRED mutation: add a Set-Cookie or any Access-Control header, or relax
+// a policy header (the expected values are independent of the implementation).
 #[tokio::test]
 async fn t_nocred_and_security_headers_on_success_and_refusal() {
     let server = server(State::disabled());
@@ -235,17 +266,30 @@ async fn t_nocred_and_security_headers_on_success_and_refusal() {
                 .keys()
                 .all(|name| !name.as_str().starts_with("access-control-"))
         );
-        for (name, value) in [
-            ("cache-control", "no-store"),
-            ("content-security-policy", CSP),
-            ("x-content-type-options", "nosniff"),
-            ("referrer-policy", "no-referrer"),
-            ("cross-origin-opener-policy", "same-origin"),
-            ("cross-origin-resource-policy", "same-origin"),
-        ] {
+        for (name, value) in POLICY {
             assert_eq!(headers[name], value);
         }
     }
+}
+
+// T-AUTH mutation: decode the session body from an array, or ignore an
+// unknown field, so a refused body could consume the launch code.
+#[tokio::test]
+async fn t_auth_session_body_is_an_exact_json_object() {
+    let server = server(State::disabled());
+    let issued = server.state.issue(false).unwrap();
+    for body in [
+        json!([issued.code]),
+        json!([{ "code": issued.code }]),
+        json!({ "code": issued.code, "extra": true }),
+    ] {
+        let reply = dispatch(&server, api("/api/session", body)).await;
+        assert_eq!(reply.status(), StatusCode::BAD_REQUEST);
+    }
+    // The refused bodies left the code unused.
+    let body = json!({ "code": issued.code });
+    let reply = dispatch(&server, api("/api/session", body)).await;
+    assert_eq!(reply.status(), StatusCode::OK);
 }
 
 // T-AUTH mutation: consume the launch code in a second lock section, or omit expiry.
@@ -319,17 +363,41 @@ fn new_token(state: &State, eligible: bool) -> String {
         .token
 }
 
+/// A started client. The test decides separately when it hands its bytes to
+/// the terminal (`submit`) and which outcome it then observes (`result`).
 struct Spawned {
     identity: Uuid,
+    submit: oneshot::Sender<()>,
     result: oneshot::Sender<Outcome>,
 }
+
+impl Spawned {
+    fn finish(self, outcome: Outcome) {
+        let _ = self.submit.send(());
+        let _ = self.result.send(outcome);
+    }
+}
+
+type SpawnHook = Box<dyn FnOnce() + Send>;
 
 struct Fake {
     target: TargetToken,
     pane: Pane,
     spawned: mpsc::UnboundedSender<Spawned>,
+    /// Started clients and the exact bytes each start received.
     count: AtomicUsize,
+    received: Mutex<Vec<Vec<u8>>>,
+    /// Clients that handed their bytes to the terminal.
+    submitted: Arc<AtomicUsize>,
     stops: Arc<AtomicUsize>,
+    /// Runs inside the synchronous start, after the final check.
+    before_spawn: Mutex<Option<SpawnHook>>,
+}
+
+impl Fake {
+    fn received(&self) -> Vec<Vec<u8>> {
+        self.received.lock().unwrap().clone()
+    }
 }
 
 impl TerminalBackend for Fake {
@@ -343,22 +411,24 @@ impl TerminalBackend for Fake {
         Box::pin(async move { Ok(capture(pane)) })
     }
 
-    fn spawn_delivery(
-        &self,
-        pane: Pane,
-        _bytes: &[u8],
-    ) -> Result<Box<dyn DeliveryClient>, Refusal> {
+    fn spawn_delivery(&self, pane: Pane, bytes: &[u8]) -> Result<Box<dyn DeliveryClient>, Refusal> {
+        let hook = self.before_spawn.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook();
+        }
         self.count.fetch_add(1, Ordering::SeqCst);
+        self.received.lock().unwrap().push(bytes.to_vec());
+        let (submit, submitted) = oneshot::channel();
         let (result, receiver) = oneshot::channel();
-        // The fake has handed off the command when this event is recorded.
-        self.spawned
-            .send(Spawned {
-                identity: pane.identity,
-                result,
-            })
-            .unwrap();
+        let _ = self.spawned.send(Spawned {
+            identity: pane.identity,
+            submit,
+            result,
+        });
         Ok(Box::new(FakeClient {
+            submit: Some(submitted),
             receiver,
+            submitted: self.submitted.clone(),
             stops: self.stops.clone(),
         }))
     }
@@ -372,13 +442,24 @@ impl TerminalBackend for Fake {
 }
 
 struct FakeClient {
+    submit: Option<oneshot::Receiver<()>>,
     receiver: oneshot::Receiver<Outcome>,
+    submitted: Arc<AtomicUsize>,
     stops: Arc<AtomicUsize>,
 }
 
 impl DeliveryClient for FakeClient {
     fn wait(&mut self) -> BackendFuture<'_, Outcome> {
-        Box::pin(async { (&mut self.receiver).await.unwrap_or(Outcome::Unknown) })
+        Box::pin(async {
+            if let Some(submit) = self.submit.take() {
+                // A client that never handed over its bytes has no outcome.
+                if submit.await.is_err() {
+                    return Outcome::Unknown;
+                }
+                self.submitted.fetch_add(1, Ordering::SeqCst);
+            }
+            (&mut self.receiver).await.unwrap_or(Outcome::Unknown)
+        })
     }
 
     fn stop(self: Box<Self>) -> BackendFuture<'static, ()> {
@@ -403,7 +484,10 @@ fn fixture() -> (Arc<State>, Arc<Fake>, mpsc::UnboundedReceiver<Spawned>) {
         pane: pane(),
         spawned,
         count: AtomicUsize::new(0),
+        received: Mutex::default(),
+        submitted: Arc::default(),
         stops: Arc::new(AtomicUsize::new(0)),
+        before_spawn: Mutex::default(),
     });
     let state = State::new(fake.clone());
     state.admit_fixture(fake.pane);
@@ -581,8 +665,14 @@ async fn t_commit_handed_then_lost_and_timeout_are_final_unknown() {
     for (_, _, _, events, _, _) in &mut attempts {
         drop(events.invalidated.wait_for(Option::is_some).await.unwrap());
     }
+    // The first client hands its bytes to the terminal; then its pipe is lost.
     let (_, _, lost, _, _, _) = attempts.swap_remove(0);
-    drop(lost);
+    let Spawned { submit, result, .. } = lost;
+    submit.send(()).unwrap();
+    while fake.submitted.load(Ordering::SeqCst) == 0 {
+        tokio::task::yield_now().await;
+    }
+    drop(result);
     assert!(!revoke.is_finished());
     time::advance(TMUX_COMMAND_TIMEOUT).await;
     let results = revoke.await.unwrap();
@@ -600,6 +690,9 @@ async fn t_commit_handed_then_lost_and_timeout_are_final_unknown() {
         Err(Refusal::Revoked)
     ));
     assert_eq!(fake.count.load(Ordering::SeqCst), 2);
+    assert_eq!(fake.received(), vec![MARKER.as_bytes().to_vec(); 2]);
+    // The timed-out client never handed over its bytes and was stopped.
+    assert_eq!(fake.submitted.load(Ordering::SeqCst), 1);
     assert_eq!(fake.stops.load(Ordering::SeqCst), 1);
 }
 
@@ -716,18 +809,52 @@ async fn t_frame_revoke_aborts_the_marked_write_and_rejects_old_capture() {
     }
 }
 
-// T-RETAIN mutation: store the delivered bytes or screen text in the ring or errors.
+// T-RETAIN mutation: store the delivered bytes (in any encoding), screen text
+// or a credential in the ring or errors.
 #[tokio::test]
 async fn t_retain_ring_and_http_errors_do_not_carry_terminal_data_or_secrets() {
-    let (state, fake, _) = fixture();
-    let (view, _, _) = view(&state, fake.pane, true);
+    let (state, fake, mut spawned) = fixture();
+    let (view, _, label) = view(&state, fake.pane, true);
     let frame = show(&state, view);
     let grant = state.grant(view, view.target_token).unwrap();
-    let record = state.commit(view, &input(grant, 1, frame)).unwrap();
-    state.finish_delivery(&record, Outcome::Unknown);
+    let given = input(grant, 1, frame);
+    let bytes = given.bytes.clone();
+    let record = state.commit(view, &given).unwrap();
+    let worker = state.clone();
+    let pending = record.clone();
+    let delivery = tokio::spawn(async move { worker.deliver(view, pending, given).await });
+    spawned
+        .recv()
+        .await
+        .unwrap()
+        .finish(Outcome::AcceptedByTmux);
+    delivery.await.unwrap();
+    assert_eq!(record.result().await.outcome, Outcome::AcceptedByTmux);
+    assert_eq!(fake.received(), vec![bytes.clone()]);
     state.close_view(view).await;
     let code = state.issue(false).unwrap().code;
     let token = state.exchange(&code).unwrap().token;
+    let ring: Vec<Value> = serde_json::from_str(&state.ring_fixture()).unwrap();
+    assert_eq!(ring.len(), 1);
+    let entry = ring[0].as_object().unwrap();
+    let mut fields: Vec<_> = entry.keys().map(String::as_str).collect();
+    fields.sort_unstable();
+    assert_eq!(
+        fields,
+        [
+            "byte_count",
+            "connection_id",
+            "delivery_id",
+            "grant_id",
+            "outcome",
+            "session_label",
+            "time_ms",
+        ]
+    );
+    assert_eq!(entry["byte_count"], bytes.len());
+    assert_eq!(entry["delivery_id"], 1);
+    assert_eq!(entry["outcome"], "accepted_by_tmux");
+    assert_eq!(entry["session_label"], label.as_str());
     let ring = state.ring_fixture();
     for marker in [MARKER, &code, &token] {
         assert!(!ring.contains(marker));
@@ -830,7 +957,7 @@ async fn t_grant_race_ten_thousand_interleavings() {
                 } else {
                     Outcome::Unknown
                 };
-                child.result.send(outcome).unwrap();
+                child.finish(outcome);
             }
         };
         let (left_result, right_result, completion, ()) = tokio::join!(
@@ -850,6 +977,72 @@ async fn t_grant_race_ten_thousand_interleavings() {
                 .count()
         );
     }
+}
+
+// T-COMMIT mutation: release the start gate before the synchronous spawn, or
+// let revocation invalidate without the gate, so that it enters between the
+// final check and the spawn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn t_commit_revocation_cannot_enter_between_final_check_and_spawn() {
+    let (state, fake, mut spawned) = fixture();
+    let (view, mut events, label) = view(&state, fake.pane, true);
+    let frame = show(&state, view);
+    let grant = state.grant(view, view.target_token).unwrap();
+    let given = input(grant, 1, frame);
+    let record = state.commit(view, &given).unwrap();
+    let (reached, at_spawn) = oneshot::channel();
+    let (resume, resumed) = std::sync::mpsc::channel::<()>();
+    *fake.before_spawn.lock().unwrap() = Some(Box::new(move || {
+        reached.send(()).unwrap();
+        resumed.recv().unwrap();
+    }));
+    let worker = state.clone();
+    let pending = record.clone();
+    let delivery = tokio::spawn(async move { worker.deliver(view, pending, given).await });
+    // The start passed its final check and is inside the spawn.
+    at_spawn.await.unwrap();
+    let revoker = state.clone();
+    let revoke = tokio::spawn(async move { revoker.revoke(Some(&label)).await.unwrap() });
+    time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        events.invalidated.borrow().is_none(),
+        "revocation entered before the spawn"
+    );
+    assert!(!revoke.is_finished());
+    resume.send(()).unwrap();
+    let child = spawned.recv().await.unwrap();
+    // The boundary follows the spawn, so revocation waits for its outcome.
+    drop(events.invalidated.wait_for(Option::is_some).await.unwrap());
+    assert!(!revoke.is_finished());
+    child.finish(Outcome::AcceptedByTmux);
+    delivery.await.unwrap();
+    let results = revoke.await.unwrap();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].outcome, Outcome::AcceptedByTmux);
+    assert_eq!(fake.count.load(Ordering::SeqCst), 1);
+    assert_eq!(fake.received(), vec![MARKER.as_bytes().to_vec()]);
+    assert_eq!(fake.submitted.load(Ordering::SeqCst), 1);
+}
+
+// T-GRANT-RACE mutation: let the first, non-accepted outcome of a record of an
+// old grant clear the connection's newer grant (skip the grant ID check).
+#[tokio::test]
+async fn t_grant_race_late_outcome_keeps_a_newer_grant() {
+    let (state, fake, _spawned) = fixture();
+    let (view, _, _) = view(&state, fake.pane, true);
+    let frame = show(&state, view);
+    let old = state.grant(view, view.target_token).unwrap();
+    let record = state.commit(view, &input(old, 1, frame)).unwrap();
+    let newer = state.replace_grant_fixture(view);
+    state.finish_delivery(&record, Outcome::Unknown);
+    assert_eq!(record.result().await.outcome, Outcome::Unknown);
+    let current = state.commit(view, &input(newer, 2, frame)).unwrap();
+    // Control: the outcome of the current grant's record still clears it.
+    state.finish_delivery(&current, Outcome::Unknown);
+    assert!(matches!(
+        state.commit(view, &input(newer, 3, frame)),
+        Err(Refusal::GrantRequired)
+    ));
 }
 
 type Client = WebSocketStream<TcpStream>;
@@ -903,6 +1096,16 @@ impl LiveServer {
         client_async(request, TcpStream::connect(self.address).await.unwrap())
             .await
             .map(|(client, _)| client)
+    }
+}
+
+impl LiveServer {
+    /// An authenticated, keep-alive request that the disabled backend refuses.
+    fn discover(&self, token: &str) -> String {
+        format!(
+            "POST /api/ghostty/discover HTTP/1.1\r\nHost: {}\r\nOrigin: {}\r\nContent-Type: application/json\r\nX-Rrx-Build: {BUILD_ID}\r\nAuthorization: Bearer {token}\r\nContent-Length: 2\r\n\r\n{{}}",
+            self.host, self.origin,
+        )
     }
 }
 
@@ -1031,10 +1234,7 @@ async fn t_limits_tcp_preauth_headers_body_and_fragmented_websocket() {
             .unwrap()
             .contains(r#""type":"ready""#)
     );
-    let request = format!(
-        "POST /api/ghostty/discover HTTP/1.1\r\nHost: {}\r\nOrigin: {}\r\nContent-Type: application/json\r\nX-Rrx-Build: {BUILD_ID}\r\nAuthorization: Bearer {token}\r\nContent-Length: 2\r\n\r\n{{}}",
-        live.host, live.origin,
-    );
+    let request = live.discover(&token);
     let mut authenticated_http = BufReader::new(TcpStream::connect(live.address).await.unwrap());
     assert_terminal_disabled(&mut authenticated_http, &request).await;
     let mut unauthenticated = Vec::new();
@@ -1111,14 +1311,218 @@ async fn t_limits_tcp_preauth_headers_body_and_fragmented_websocket() {
         live.host, live.origin, COCKPIT_API_BODY_BYTES + 1,
     )).await;
     assert!(bytes.starts_with(b"HTTP/1.1 413"));
-    let mut slow = TcpStream::connect(live.address).await.unwrap();
-    slow.write_all(b"GET / HTTP/1.1\r\n").await.unwrap();
-    let mut bytes = Vec::new();
-    time::timeout(COCKPIT_HEADER_TIMEOUT * 2, slow.read_to_end(&mut bytes))
+    // A chunked body whose bytes pass the limit as they arrive. The rest of
+    // the request is never sent, so no unread bytes reset the connection.
+    let mut body = TcpStream::connect(live.address).await.unwrap();
+    let head = format!(
+        "POST /api/session HTTP/1.1\r\nHost: {}\r\nOrigin: {}\r\nContent-Type: application/json\r\nX-Rrx-Build: {BUILD_ID}\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n",
+        live.host,
+        live.origin,
+        COCKPIT_API_BODY_BYTES + 1,
+    );
+    body.write_all(head.as_bytes()).await.unwrap();
+    body.write_all(&vec![b' '; COCKPIT_API_BODY_BYTES + 1])
         .await
-        .unwrap()
         .unwrap();
-    assert!(bytes.is_empty() || bytes.ends_with(b"\r\n\r\n"));
+    let bytes = read_until_closed(&mut body, COCKPIT_HEADER_TIMEOUT).await;
+    assert!(bytes.starts_with(b"HTTP/1.1 413"));
+}
+
+/// Read until the server closes the connection, which must happen in time.
+async fn read_until_closed(stream: &mut (impl AsyncRead + Unpin), limit: Duration) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    // A reset after the response also ends the connection.
+    let _ = time::timeout(limit, stream.read_to_end(&mut bytes))
+        .await
+        .expect("the server closed the connection in time");
+    bytes
+}
+
+// T-LIMITS mutation: keep a connection open after a response to a request
+// without a valid view token, including on an authenticated connection.
+#[tokio::test]
+async fn t_limits_tcp_responses_without_a_token_close_the_connection() {
+    let state = State::disabled();
+    let token = new_token(&state, false);
+    let live = LiveServer::start(state).await;
+    let post = |path: &str, origin: &str, body: &str| {
+        format!(
+            "POST {path} HTTP/1.1\r\nHost: {}\r\nOrigin: {origin}\r\nContent-Type: application/json\r\nX-Rrx-Build: {BUILD_ID}\r\nContent-Length: {}\r\n\r\n{body}",
+            live.host,
+            body.len(),
+        )
+    };
+    // Well before the pre-authentication deadline.
+    let quick = COCKPIT_HEADER_TIMEOUT / 5;
+    let alias = format!("localhost:{}", live.address.port());
+    for (request, status) in [
+        (
+            format!("GET / HTTP/1.1\r\nHost: {}\r\n\r\n", live.host),
+            200,
+        ),
+        (format!("GET / HTTP/1.1\r\nHost: {alias}\r\n\r\n"), 421),
+        (
+            format!("GET /none HTTP/1.1\r\nHost: {}\r\n\r\n", live.host),
+            404,
+        ),
+        (
+            format!("DELETE / HTTP/1.1\r\nHost: {}\r\n\r\n", live.host),
+            405,
+        ),
+        (post("/api/session", "https://other.example", "{}"), 403),
+        (
+            post("/api/session", &live.origin, r#"{"code":"none"}"#),
+            401,
+        ),
+        (post("/api/overview", &live.origin, "{}"), 401),
+    ] {
+        let mut stream = TcpStream::connect(live.address).await.unwrap();
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let response = read_until_closed(&mut stream, quick).await;
+        let line = format!("HTTP/1.1 {status} ");
+        assert!(response.starts_with(line.as_bytes()), "{status}");
+        assert_policy_on_wire(&response);
+    }
+    // An authenticated connection stays open only for requests with a token.
+    let mut authenticated = BufReader::new(TcpStream::connect(live.address).await.unwrap());
+    assert_terminal_disabled(&mut authenticated, &live.discover(&token)).await;
+    assert_terminal_disabled(&mut authenticated, &live.discover(&token)).await;
+    let page = format!("GET / HTTP/1.1\r\nHost: {}\r\n\r\n", live.host);
+    authenticated.write_all(page.as_bytes()).await.unwrap();
+    let response = read_until_closed(&mut authenticated, quick).await;
+    assert!(response.starts_with(b"HTTP/1.1 200 "));
+}
+
+// T-LIMITS mutations: refuse a new connection while the pre-authentication
+// budget is full, evict regardless of the Origin shown, or keep an other-site
+// connection open after its response.
+#[tokio::test]
+async fn t_limits_tcp_other_sites_cannot_hold_the_preauth_budget() {
+    let (state, fake, _spawned) = fixture();
+    let token = new_token(&state, false);
+    let live = LiveServer::start(state).await;
+    let query = format!("?target_token={}", fake.target);
+    // The user's view has upgraded and not yet sent its token.
+    let mut waiting = live
+        .websocket(&query, &live.origin, &ws::subprotocol())
+        .await
+        .unwrap();
+    // Other sites: the correct Host, and a wrong or no Origin.
+    let partial = [
+        String::new(),
+        format!("GET / HTTP/1.1\r\nHost: {}\r\n", live.host),
+        format!(
+            "POST /api/session HTTP/1.1\r\nHost: {}\r\nOrigin: https://other.example\r\n",
+            live.host
+        ),
+        format!("GET /ws/pane HTTP/1.1\r\nHost: {}\r\n", live.host),
+    ];
+    let mut held = Vec::new();
+    for index in 0..2 * COCKPIT_PREAUTH_CONNECTIONS {
+        let mut stream = TcpStream::connect(live.address).await.unwrap();
+        let request = &partial[index % partial.len()];
+        stream.write_all(request.as_bytes()).await.unwrap();
+        held.push(stream);
+    }
+    // Let the listener accept them before the next connections.
+    time::sleep(Duration::from_millis(200)).await;
+    for _ in 0..2 {
+        // A keep-alive page load of another site.
+        let mut page = TcpStream::connect(live.address).await.unwrap();
+        let request = format!("GET / HTTP/1.1\r\nHost: {}\r\n\r\n", live.host);
+        page.write_all(request.as_bytes()).await.unwrap();
+        let response = read_until_closed(&mut page, COCKPIT_HEADER_TIMEOUT / 5).await;
+        assert!(response.starts_with(b"HTTP/1.1 200 "));
+    }
+    let mut fresh = live
+        .websocket(&query, &live.origin, &ws::subprotocol())
+        .await
+        .expect("a new view connection is admitted");
+    for view in [&mut fresh, &mut waiting] {
+        send_ws_json(&mut *view, json!({ "type": "auth", "token": token })).await;
+        assert_eq!(ws_json(&mut *view).await["type"], "ready");
+    }
+    drop(held);
+}
+
+// T-LIMITS mutations: remove the product deadline of an unauthenticated
+// connection, restart it after the WebSocket upgrade, or close earlier.
+#[tokio::test]
+async fn t_limits_tcp_preauth_deadline_counts_from_accept() {
+    let live = LiveServer::start(State::disabled()).await;
+    let before = COCKPIT_HEADER_TIMEOUT - Duration::from_secs(1);
+    // The first-message timeout after a late upgrade ends past this window.
+    let window = COCKPIT_HEADER_TIMEOUT..COCKPIT_HEADER_TIMEOUT + COCKPIT_HEADER_TIMEOUT / 2;
+    let silent = async {
+        let start = Instant::now();
+        let mut stream = TcpStream::connect(live.address).await.unwrap();
+        let bytes = read_until_closed(&mut stream, COCKPIT_HEADER_TIMEOUT * 2).await;
+        (start.elapsed(), bytes)
+    };
+    let partial = async {
+        let start = Instant::now();
+        let mut stream = TcpStream::connect(live.address).await.unwrap();
+        stream.write_all(b"GET / HTTP/1.1\r\n").await.unwrap();
+        let bytes = read_until_closed(&mut stream, COCKPIT_HEADER_TIMEOUT * 2).await;
+        (start.elapsed(), bytes)
+    };
+    let completed = async {
+        let start = Instant::now();
+        let mut stream = TcpStream::connect(live.address).await.unwrap();
+        stream.write_all(b"GET / HTTP/1.1\r\n").await.unwrap();
+        time::sleep_until(start + before).await;
+        let rest = format!("Host: {}\r\n\r\n", live.host);
+        stream.write_all(rest.as_bytes()).await.unwrap();
+        read_until_closed(&mut stream, COCKPIT_HEADER_TIMEOUT).await
+    };
+    let upgraded = async {
+        let start = Instant::now();
+        let stream = TcpStream::connect(live.address).await.unwrap();
+        time::sleep_until(start + before).await;
+        let mut request = format!("ws://{}/ws/pane", live.host)
+            .into_client_request()
+            .unwrap();
+        let headers = request.headers_mut();
+        headers.insert(header::ORIGIN, live.origin.parse().unwrap());
+        headers.insert("sec-websocket-protocol", ws::subprotocol().parse().unwrap());
+        let (mut client, _) = client_async(request, stream).await.unwrap();
+        let ended = time::timeout(COCKPIT_HEADER_TIMEOUT * 2, client.next())
+            .await
+            .unwrap();
+        let close_frame = matches!(ended, Some(Ok(Message::Close(_))));
+        (start.elapsed(), close_frame)
+    };
+    let (silent, partial, completed, upgraded) = tokio::join!(silent, partial, completed, upgraded);
+    assert!(window.contains(&silent.0), "{:?}", silent.0);
+    assert!(silent.1.is_empty());
+    assert!(window.contains(&partial.0), "{:?}", partial.0);
+    assert!(partial.1.is_empty());
+    assert!(completed.starts_with(b"HTTP/1.1 200 "));
+    // Closed at the deadline from the accept, not by the first-message
+    // timeout, whose policy close would follow the upgrade.
+    assert!(window.contains(&upgraded.0), "{:?}", upgraded.0);
+    assert!(!upgraded.1);
+}
+
+// T-NOCRED mutation: let a response that Hyper builds for a malformed request
+// reach the client without the response policy.
+#[tokio::test]
+async fn t_nocred_tcp_parser_errors_have_the_policy_or_no_response() {
+    let live = LiveServer::start(State::disabled()).await;
+    let host = &live.host;
+    for request in [
+        format!("GET / HTTP/1.1\r\nHost: {host}\r\nnot a header\r\n\r\n"),
+        format!("GET / HTTP/1.1\r\nHost: {host}\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n"),
+        "GET / HTTP/9.9\r\n\r\n".to_owned(),
+        "\u{1}\r\n\r\n".to_owned(),
+    ] {
+        let mut stream = TcpStream::connect(live.address).await.unwrap();
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let response = read_until_closed(&mut stream, COCKPIT_HEADER_TIMEOUT / 2).await;
+        if !response.is_empty() {
+            assert_policy_on_wire(&response);
+        }
+    }
 }
 
 async fn assert_terminal_disabled(client: &mut BufReader<TcpStream>, request: &str) {
@@ -1146,10 +1550,22 @@ async fn assert_terminal_disabled(client: &mut BufReader<TcpStream>, request: &s
     .unwrap();
 }
 
+/// Where the frame write stops (§18.1 T-FRAME-REVOKE).
+#[derive(Clone, Copy, PartialEq)]
+enum Pause {
+    /// Just after the writer's locked re-check, before the write starts.
+    AfterRecheck,
+    /// At the first write of the frame, with nothing written.
+    BeforeWrite,
+    /// After the first half of the frame bytes.
+    PartialWrite,
+}
+
 struct HeldWrite {
     socket: TcpStream,
+    pause: Pause,
     reached: Option<oneshot::Sender<()>>,
-    partial: bool,
+    held: bool,
 }
 
 impl AsyncRead for HeldWrite {
@@ -1168,24 +1584,27 @@ impl AsyncWrite for HeldWrite {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if self.reached.is_none() {
+        // A held write never completes; only the writer's abort ends it.
+        if self.held {
             return Poll::Pending;
         }
-        if !buf
+        let frame = buf
             .windows(MARKER.len())
-            .any(|window| window == MARKER.as_bytes())
-        {
+            .any(|window| window == MARKER.as_bytes());
+        if self.pause == Pause::AfterRecheck || !frame {
             return Pin::new(&mut self.socket).poll_write(cx, buf);
         }
-        if self.partial {
-            let result =
-                std::task::ready!(Pin::new(&mut self.socket).poll_write(cx, &buf[..buf.len() / 2]));
-            self.reached.take().unwrap().send(()).unwrap();
-            Poll::Ready(result)
+        let written = if self.pause == Pause::PartialWrite {
+            let half = &buf[..buf.len() / 2];
+            Some(std::task::ready!(
+                Pin::new(&mut self.socket).poll_write(cx, half)
+            ))
         } else {
-            self.reached.take().unwrap().send(()).unwrap();
-            Poll::Pending
-        }
+            None
+        };
+        self.held = true;
+        self.reached.take().unwrap().send(()).unwrap();
+        written.map_or(Poll::Pending, Poll::Ready)
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -1197,11 +1616,13 @@ impl AsyncWrite for HeldWrite {
     }
 }
 
-// T-FRAME-REVOKE mutation: permit a marked but unstarted or partial write
-// to finish after session revocation or a change of pane identity.
+// T-FRAME-REVOKE mutation: drop the writer's invalidation branch, so a frame
+// marked before the boundary is written after it, or a held or partial write
+// ends only at the send timeout, after session revocation or a change of pane
+// identity.
 #[tokio::test]
 async fn t_frame_revoke_tcp_discards_the_incomplete_websocket_message() {
-    for partial in [false, true] {
+    for pause in [Pause::AfterRecheck, Pause::BeforeWrite, Pause::PartialWrite] {
         for reason in [Refusal::Revoked, Refusal::TargetStale] {
             let (state, fake, _) = fixture();
             let token = new_token(&state, true);
@@ -1213,10 +1634,21 @@ async fn t_frame_revoke_tcp_discards_the_incomplete_websocket_message() {
                 .unwrap();
             let (socket, _) = listener.accept().await.unwrap();
             let (reached, paused) = oneshot::channel();
+            let (resume, resumed) = oneshot::channel();
+            let held = if pause == Pause::AfterRecheck {
+                state.pause_frame_fixture(FrameHook {
+                    reached,
+                    resume: resumed,
+                });
+                None
+            } else {
+                Some(reached)
+            };
             let transport = HeldWrite {
                 socket,
-                reached: Some(reached),
-                partial,
+                pause,
+                reached: held,
+                held: false,
             };
             let state_for_server = state.clone();
             let target = fake.target;
@@ -1243,12 +1675,28 @@ async fn t_frame_revoke_tcp_discards_the_incomplete_websocket_message() {
                 .await
                 .unwrap()
                 .unwrap();
-            if reason == Refusal::Revoked {
-                assert!(state.revoke(None).await.unwrap().is_empty());
-            } else {
-                state.invalidate_view(view, reason).await;
+            let invalidation = tokio::spawn({
+                let state = state.clone();
+                async move {
+                    if reason == Refusal::Revoked {
+                        assert!(state.revoke(None).await.unwrap().is_empty());
+                    } else {
+                        state.invalidate_view(view, reason).await;
+                    }
+                }
+            });
+            while !state.invalidated_fixture(id) {
+                tokio::task::yield_now().await;
             }
-            worker.await.unwrap();
+            // The writer resumes after the boundary (AfterRecheck only).
+            let _ = resume.send(());
+            // Well before the send timeout, which also ends a held write.
+            time::timeout(COCKPIT_HEADER_TIMEOUT / 2, async {
+                invalidation.await.unwrap();
+                worker.await.unwrap();
+            })
+            .await
+            .expect("the invalidation aborted the frame write");
             let received = time::timeout(COCKPIT_HEADER_TIMEOUT, client.next())
                 .await
                 .unwrap();
@@ -1411,13 +1859,153 @@ async fn t_retain_local_socket_round_trip_leaves_no_session_data_on_disk() {
     }
 }
 
-async fn ws_json(ws: &mut Client) -> Value {
+async fn ws_json<S: AsyncRead + AsyncWrite + Unpin>(ws: &mut WebSocketStream<S>) -> Value {
     let text = next_ws(ws).await.into_text().unwrap();
     serde_json::from_str(text.as_str()).unwrap()
 }
 
-async fn send_ws_json(ws: &mut Client, value: Value) {
+async fn send_ws_json<S: AsyncRead + AsyncWrite + Unpin>(
+    ws: &mut WebSocketStream<S>,
+    value: Value,
+) {
     ws.send(Message::Text(value.to_string().into()))
         .await
         .unwrap();
+}
+
+/// The next message other than a frame, which must have this type.
+async fn reply_of<S: AsyncRead + AsyncWrite + Unpin>(
+    ws: &mut WebSocketStream<S>,
+    kind: &str,
+) -> Value {
+    loop {
+        let message = ws_json(ws).await;
+        if message["type"] != "frame" {
+            assert_eq!(message["type"], kind);
+            return message;
+        }
+    }
+}
+
+type Memory = WebSocketStream<DuplexStream>;
+
+/// Run the production WebSocket handler on an in-memory transport. Returns
+/// the client after `ready` and the first frame, the handler task, the view
+/// ID and that frame.
+async fn memory_view(
+    state: &Arc<State>,
+    target: TargetToken,
+    token: &str,
+) -> (Memory, JoinHandle<()>, Uuid, Value) {
+    let (client, server) = tokio::io::duplex(1 << 20);
+    let worker = tokio::spawn({
+        let state = state.clone();
+        async move {
+            let server =
+                WebSocketStream::from_raw_socket(server, Role::Server, Some(ws::config())).await;
+            ws::run(server, &state, &budget(), Some(target)).await;
+        }
+    });
+    let mut client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+    send_ws_json(&mut client, json!({ "type": "auth", "token": token })).await;
+    let ready = ws_json(&mut client).await;
+    assert_eq!(ready["type"], "ready");
+    let id = serde_json::from_value(ready["connection_id"].clone()).unwrap();
+    let frame = ws_json(&mut client).await;
+    assert_eq!(frame["type"], "frame");
+    (client, worker, id, frame)
+}
+
+async fn send_input<S: AsyncRead + AsyncWrite + Unpin>(
+    ws: &mut WebSocketStream<S>,
+    grant: &Value,
+    frame: &Value,
+) {
+    let input = json!({
+        "type": "input", "grant_id": grant["grant_id"], "delivery_id": 1,
+        "seen_frame_id": frame["frame_id"], "bytes": MARKER.as_bytes(),
+    });
+    send_ws_json(ws, input).await;
+}
+
+// T-COMMIT / R5-H2 mutation: mark a disconnect only when the close obtains the
+// start gate. A start queued at the gate then spawns for a client that is
+// gone, or a started client resolves accepted after its transport ended.
+#[tokio::test]
+async fn t_commit_disconnect_is_marked_before_the_start_gate() {
+    for started in [false, true] {
+        let (state, fake, mut spawned) = fixture();
+        let token = new_token(&state, true);
+        let (mut client, worker, id, frame) = memory_view(&state, fake.target, &token).await;
+        let request = json!({ "type": "grant_request", "target_token": fake.target });
+        send_ws_json(&mut client, request).await;
+        let grant = reply_of(&mut client, "grant").await;
+        // Unstarted: the start queues behind another holder of the gate.
+        let gate = if started {
+            None
+        } else {
+            Some(state.start_gate_fixture().await)
+        };
+        send_input(&mut client, &grant, &frame).await;
+        let child = if started {
+            Some(spawned.recv().await.unwrap())
+        } else {
+            while !state.in_flight_fixture(id) {
+                tokio::task::yield_now().await;
+            }
+            yield_turns(16).await;
+            None
+        };
+        let gate = match gate {
+            Some(gate) => gate,
+            None => state.start_gate_fixture().await,
+        };
+        // The transport ends while another start holds the gate.
+        drop(client);
+        for _ in 0..1_000 {
+            if state.disconnected_fixture(id) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        let marked = state.disconnected_fixture(id);
+        assert!(marked, "the disconnect waited for the gate");
+        if let Some(child) = child {
+            // The terminal accepts the bytes only after the transport ended.
+            child.finish(Outcome::AcceptedByTmux);
+        }
+        drop(gate);
+        worker.await.unwrap();
+        let ring: Vec<Value> = serde_json::from_str(&state.ring_fixture()).unwrap();
+        assert_eq!(ring.len(), 1);
+        assert_eq!(ring[0]["outcome"], "unknown");
+        assert_eq!(fake.count.load(Ordering::SeqCst), usize::from(started));
+        assert_eq!(fake.stops.load(Ordering::SeqCst), usize::from(started));
+    }
+}
+
+// T-SEP mutation: accept a WebSocket message as an array or with an unknown
+// field (a unit-like revoke variant ignores them), changing the view.
+#[tokio::test]
+async fn t_sep_websocket_messages_are_exact_json_objects() {
+    let (state, fake, _spawned) = fixture();
+    let token = new_token(&state, true);
+    let (mut client, worker, _, _) = memory_view(&state, fake.target, &token).await;
+    for refused in [
+        json!(["revoke"]),
+        json!({ "type": "revoke", "all": true }),
+        json!(["grant_request", fake.target]),
+    ] {
+        send_ws_json(&mut client, refused).await;
+        let reply = reply_of(&mut client, "refused").await;
+        assert_eq!(reply["reason"], "invalid_input");
+    }
+    // The view is unchanged: it grants, then revokes on an exact request.
+    let request = json!({ "type": "grant_request", "target_token": fake.target });
+    send_ws_json(&mut client, request).await;
+    reply_of(&mut client, "grant").await;
+    send_ws_json(&mut client, json!({ "type": "revoke" })).await;
+    reply_of(&mut client, "revoked").await;
+    drop(client);
+    worker.await.unwrap();
 }

@@ -244,6 +244,15 @@ pub(crate) struct State {
     // authority state and is never held while waiting for a child to exit.
     start_gate: Semaphore,
     pub(super) backend: Arc<dyn TerminalBackend>,
+    #[cfg(test)]
+    frame_hook: Mutex<Option<FrameHook>>,
+}
+
+/// Pauses the writer once, just after its locked frame re-check.
+#[cfg(test)]
+pub(super) struct FrameHook {
+    pub reached: tokio::sync::oneshot::Sender<()>,
+    pub resume: tokio::sync::oneshot::Receiver<()>,
 }
 
 impl State {
@@ -256,6 +265,8 @@ impl State {
             authority: Mutex::new(Authority::default()),
             start_gate: Semaphore::new(1),
             backend,
+            #[cfg(test)]
+            frame_hook: Mutex::new(None),
         })
     }
 
@@ -426,6 +437,15 @@ impl State {
         let _gate = self.order_start().await;
         self.lock()
             .invalidate_view(view.id, reason, false, &mut Invalidation::new(reason));
+    }
+
+    /// Record that the transport of a view has ended. It takes only the
+    /// authority lock: a start waiting at the gate then refuses, and a
+    /// started delivery stops and resolves `unknown`.
+    pub(super) fn disconnect(&self, view: View) {
+        if let Some(connection) = self.lock().connections.get(&view.id) {
+            connection.disconnected.send_replace(true);
+        }
     }
 
     pub(super) async fn close_view(&self, view: View) {
@@ -703,6 +723,58 @@ impl State {
 
     pub(super) fn live_fixture_view(&self, id: Uuid) -> View {
         self.lock().connections[&id].view
+    }
+
+    pub(super) fn disconnected_fixture(&self, id: Uuid) -> bool {
+        self.lock()
+            .connections
+            .get(&id)
+            .is_some_and(|connection| *connection.disconnected.borrow())
+    }
+
+    pub(super) fn invalidated_fixture(&self, id: Uuid) -> bool {
+        self.lock()
+            .connections
+            .get(&id)
+            .is_none_or(|connection| !connection.live())
+    }
+
+    pub(super) fn in_flight_fixture(&self, id: Uuid) -> bool {
+        self.lock()
+            .connections
+            .get(&id)
+            .is_some_and(|connection| connection.in_flight.is_some())
+    }
+
+    pub(super) async fn start_gate_fixture(&self) -> tokio::sync::SemaphorePermit<'_> {
+        self.order_start().await
+    }
+
+    /// Install a newer grant while a record of the old grant is unresolved,
+    /// which the public transitions refuse as busy.
+    pub(super) fn replace_grant_fixture(&self, view: View) -> Uuid {
+        let id = Uuid::new_v4();
+        let now = Instant::now();
+        let mut authority = self.lock();
+        authority.connections.get_mut(&view.id).unwrap().grant = Some(Grant {
+            id,
+            created: now,
+            last_used: now,
+            recent_input: VecDeque::new(),
+        });
+        id
+    }
+
+    pub(super) fn pause_frame_fixture(&self, hook: FrameHook) {
+        *self.frame_hook.lock().unwrap() = Some(hook);
+    }
+
+    pub(super) async fn frame_marked_fixture(&self) {
+        let hook = self.frame_hook.lock().unwrap().take();
+        if let Some(FrameHook { reached, resume }) = hook {
+            let _ = reached.send(());
+            let _ = resume.await;
+        }
     }
 }
 

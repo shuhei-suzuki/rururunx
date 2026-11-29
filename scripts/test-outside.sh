@@ -93,10 +93,18 @@ main() {
     )
 
     run_cockpit_serve() (
+        # Every cockpit test that binds 127.0.0.1 or the private CLI socket.
+        # Like rrxd-endpoint, the tests are not ignored, so the host
+        # `cargo test` also runs them; this entry selects them by exact name
+        # and fails unless each listed test ran and passed.
         local -a cockpit_tests=(
             cockpit::server::tests::t_host_origin_and_bind_net_over_tcp
             cockpit::server::tests::t_auth_query_ignored_over_tcp
             cockpit::server::tests::t_limits_tcp_preauth_headers_body_and_fragmented_websocket
+            cockpit::server::tests::t_limits_tcp_responses_without_a_token_close_the_connection
+            cockpit::server::tests::t_limits_tcp_other_sites_cannot_hold_the_preauth_budget
+            cockpit::server::tests::t_limits_tcp_preauth_deadline_counts_from_accept
+            cockpit::server::tests::t_nocred_tcp_parser_errors_have_the_policy_or_no_response
             cockpit::server::tests::t_frame_revoke_tcp_discards_the_incomplete_websocket_message
             cockpit::server::tests::t_retain_local_socket_round_trip_leaves_no_session_data_on_disk
         )

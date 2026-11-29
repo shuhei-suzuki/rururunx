@@ -118,19 +118,40 @@ enum Api {
 
 pub(super) async fn handle<B>(
     server: &Arc<Server>,
+    request: Request<B>,
+    budget: &Arc<ConnectionBudget>,
+) -> Reply
+where
+    B: Body + Unpin,
+{
+    let (reply, keep_alive) = route(server, request, budget).await;
+    // Only a request with a valid view token keeps its connection. Any other
+    // response ends the connection, so it cannot hold a pre-authentication
+    // slot or reuse an authenticated connection without a token.
+    if keep_alive || reply.status() == StatusCode::SWITCHING_PROTOCOLS {
+        reply
+    } else {
+        closing(reply)
+    }
+}
+
+/// The reply and whether it answered a request with a valid view token.
+async fn route<B>(
+    server: &Arc<Server>,
     mut request: Request<B>,
     budget: &Arc<ConnectionBudget>,
-) -> Result<Reply, std::io::Error>
+) -> (Reply, bool)
 where
     B: Body + Unpin,
 {
     let headers = request.headers();
     if unique(headers, "host") != Some(server.host.as_str()) {
-        return Ok(response(
+        let reply = response(
             StatusCode::MISDIRECTED_REQUEST,
             "text/plain; charset=utf-8",
             Bytes::from_static(HOST_REFUSED),
-        ));
+        );
+        return (reply, false);
     }
     // A browser sends origin-form and HTTP/1.1. Reject proxy/authority-form
     // requests and avoid the HTTP/1.0 interpretation of connection headers.
@@ -138,19 +159,23 @@ where
         || request.uri().scheme().is_some()
         || request.uri().authority().is_some()
     {
-        return Ok(closing(error(StatusCode::BAD_REQUEST, "invalid_request")));
+        return (error(StatusCode::BAD_REQUEST, "invalid_request"), false);
     }
     let same_origin = unique(headers, "origin") == Some(server.origin.as_str());
+    if same_origin {
+        budget.show_origin();
+    }
 
     let api = match request.uri().path() {
         "/" if request.method() == Method::GET => {
-            return Ok(response(
+            let reply = response(
                 StatusCode::OK,
                 "text/html; charset=utf-8",
                 Bytes::from_static(INDEX),
-            ));
+            );
+            return (reply, false);
         }
-        "/" => return Ok(method("GET")),
+        "/" => return (method("GET"), false),
         "/api/session" => Api::Session,
         "/api/session/end" => Api::End,
         "/api/overview" => Api::Overview,
@@ -158,57 +183,52 @@ where
         "/api/ghostty/focus" => Api::Focus,
         "/ws/pane" => {
             if request.method() != Method::GET {
-                return Ok(method("GET"));
+                return (method("GET"), false);
             }
             if !same_origin {
-                return Ok(error(StatusCode::FORBIDDEN, "origin_refused"));
+                return (error(StatusCode::FORBIDDEN, "origin_refused"), false);
             }
-            budget.unauthenticated()?;
-            return Ok(ws::upgrade(server, &mut request, budget));
+            // A browser opens each WebSocket on a new connection. A view
+            // authenticates within the pre-authentication budget.
+            if budget.was_authenticated() {
+                return (error(StatusCode::BAD_REQUEST, "invalid_upgrade"), false);
+            }
+            return (ws::upgrade(server, &mut request, budget), false);
         }
-        _ => return Ok(error(StatusCode::NOT_FOUND, "not_found")),
+        _ => return (error(StatusCode::NOT_FOUND, "not_found"), false),
     };
     if request.method() != Method::POST {
-        return Ok(method("POST"));
+        return (method("POST"), false);
     }
     if !same_origin
         || (headers.contains_key("sec-fetch-site")
             && unique(headers, "sec-fetch-site") != Some("same-origin"))
     {
-        return Ok(error(StatusCode::FORBIDDEN, "origin_refused"));
+        return (error(StatusCode::FORBIDDEN, "origin_refused"), false);
     }
     if unique(headers, "content-type") != Some(JSON) {
-        return Ok(error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "json_required"));
+        let reply = error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "json_required");
+        return (reply, false);
     }
     if unique(headers, X_BUILD) != Some(BUILD_ID) {
-        return Ok(error(StatusCode::CONFLICT, "reload_required"));
+        return (error(StatusCode::CONFLICT, "reload_required"), false);
     }
     if headers.contains_key(header::EXPECT) {
-        return Ok(closing(error(
-            StatusCode::EXPECTATION_FAILED,
-            "invalid_request",
-        )));
+        let reply = error(StatusCode::EXPECTATION_FAILED, "invalid_request");
+        return (reply, false);
     }
     if request.body().size_hint().lower() > COCKPIT_API_BODY_BYTES as u64 {
-        return Ok(closing(error(StatusCode::PAYLOAD_TOO_LARGE, "too_large")));
+        return (error(StatusCode::PAYLOAD_TOO_LARGE, "too_large"), false);
     }
 
     let session = if matches!(api, Api::Session) {
-        budget.unauthenticated()?;
         None
     } else {
         let token =
             unique(headers, "authorization").and_then(|value| value.strip_prefix("Bearer "));
-        match token.and_then(|token| server.state.authenticate(token).ok()) {
-            Some(session) => {
-                budget.authenticated();
-                Some(session)
-            }
-            None => {
-                budget.unauthenticated()?;
-                None
-            }
-        }
+        token
+            .and_then(|token| server.state.authenticate(token).ok())
+            .filter(|_| budget.authenticated())
     };
     let bytes = match time::timeout(COCKPIT_HEADER_TIMEOUT, read_body(request.into_body())).await {
         Ok(Ok(bytes)) => bytes,
@@ -218,17 +238,19 @@ where
             } else {
                 "invalid_request"
             };
-            return Ok(closing(error(status, code)));
+            return (error(status, code), false);
         }
-        Err(_) => return Ok(closing(error(StatusCode::REQUEST_TIMEOUT, "body_timeout"))),
+        Err(_) => return (error(StatusCode::REQUEST_TIMEOUT, "body_timeout"), false),
     };
     if !matches!(api, Api::Session) && !session.is_some_and(|id| server.state.session_live(id)) {
-        return Ok(refusal(Refusal::Unauthorized));
+        return (refusal(Refusal::Unauthorized), false);
     }
-    Ok(match execute(server, api, session, &bytes).await {
+    let reply = match execute(server, api, session, &bytes).await {
         Ok(reply) => reply,
         Err(reply) => *reply,
-    })
+    };
+    let keep_alive = session.is_some_and(|id| server.state.session_live(id));
+    (reply, keep_alive)
 }
 
 async fn read_body<B: Body + Unpin>(mut body: B) -> Result<Vec<u8>, StatusCode> {
@@ -252,9 +274,20 @@ async fn read_body<B: Body + Unpin>(mut body: B) -> Result<Vec<u8>, StatusCode> 
     Ok(bytes)
 }
 
+/// Decode a JSON object. Serde also accepts a struct or a tagged enum as an
+/// array, which the browser contract does not allow.
+pub(super) fn object<T: DeserializeOwned>(bytes: &[u8]) -> Option<T> {
+    let first = bytes
+        .iter()
+        .find(|byte| !matches!(byte, b' ' | b'\t' | b'\n' | b'\r'));
+    if first != Some(&b'{') {
+        return None;
+    }
+    serde_json::from_slice(bytes).ok()
+}
+
 fn parse<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, Box<Reply>> {
-    serde_json::from_slice(bytes)
-        .map_err(|_| Box::new(error(StatusCode::BAD_REQUEST, "invalid_request")))
+    object(bytes).ok_or_else(|| Box::new(error(StatusCode::BAD_REQUEST, "invalid_request")))
 }
 
 async fn execute(

@@ -153,11 +153,28 @@ require the current build subprotocol and a view token in the first message
 within the authentication timeout. The listener caps all connections and
 unauthenticated connections separately and bounds header and message reads.
 
+A connection holds a slot of the unauthenticated budget from its accept until
+a request carries a valid view token or its WebSocket authenticates. It closes
+when that does not happen within the header timeout of the accept; the
+timeout covers the wait for the first byte, the wait between requests and the
+WebSocket upgrade. A response to a request without a valid view token closes
+its connection, also on a connection that authenticated before, and a
+WebSocket upgrade is accepted only on a connection that has not authenticated.
+When the unauthenticated budget is full, a new connection displaces the oldest
+unauthenticated connection that has not sent a request with the canonical
+Origin. Connections that have sent one are not displaced; when only such
+connections remain, the new connection is refused. The listener writes only
+response heads that carry the response policy, so a malformed request that the
+HTTP parser answers itself ends without a response.
+
 A pane connection binds one opaque target token. An input-eligible session
 can request a connection-specific grant against a fresh frame of that pane.
 One authority mutex orders grant changes, delivery commits and view
 invalidation. A separate start gate orders client spawn against invalidation.
 Revocation waits for committed delivery outcomes and in-progress frame writes.
+When the transport of a pane connection ends, the authority records it at once,
+without the start gate: a start of that connection then refuses, and a started
+client stops and resolves `unknown`.
 An uncertain delivery is recorded as `unknown` and input is never resent.
 Deliveries are kept in a bounded memory ring without input bytes. A view has
 one queued frame, and revocation aborts a frame write in progress. The active

@@ -8,17 +8,25 @@ use hyper::{
 };
 use hyper_util::rt::{TokioIo, TokioTimer};
 use std::{
-    io,
+    collections::VecDeque,
+    future, io,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+    },
     task::{Context, Poll, ready},
 };
 use tokio::{
-    io::{self as tokio_io, AsyncBufRead, AsyncRead, BufReader, ReadBuf},
-    net::{TcpListener, TcpStream, tcp::OwnedReadHalf},
-    sync::{OwnedSemaphorePermit, Semaphore},
+    io::{self as tokio_io, AsyncBufRead, AsyncRead, AsyncWrite, BufReader, ReadBuf},
+    net::{
+        TcpListener, TcpStream,
+        tcp::{OwnedReadHalf, OwnedWriteHalf},
+    },
+    sync::{OwnedSemaphorePermit, Semaphore, watch},
     task::JoinSet,
+    time::{self, Instant},
 };
 
 pub(crate) struct Listener(TcpListener);
@@ -48,7 +56,7 @@ impl Listener {
             overview,
         });
         let total = Arc::new(Semaphore::new(COCKPIT_CONNECTIONS));
-        let preauth = Arc::new(Semaphore::new(COCKPIT_PREAUTH_CONNECTIONS));
+        let preauth = Arc::new(PreauthPool::default());
         let mut connections = JoinSet::new();
         loop {
             tokio::select! {
@@ -70,6 +78,13 @@ async fn serve_connection(stream: TcpStream, server: Arc<Server>, budget: Arc<Co
         reader: BufReader::new(reader),
         mode: mode.clone(),
     };
+    let writer = ResponseWriter {
+        writer,
+        mode: WriteMode::Head(Vec::new()),
+        pending: Vec::new(),
+        sent: 0,
+    };
+    let connection_budget = budget.clone();
     let service = service_fn(move |request: Request<Incoming>| {
         *mode.lock().expect("request read mode") = match request.body().size_hint().exact() {
             Some(0) => ReadMode::Head(RequestHead::default()),
@@ -77,25 +92,29 @@ async fn serve_connection(stream: TcpStream, server: Arc<Server>, budget: Arc<Co
             None => ReadMode::Bytewise,
         };
         let server = server.clone();
-        let budget = budget.clone();
+        let budget = connection_budget.clone();
         let mode = mode.clone();
         async move {
-            let reply = http::handle(&server, request, &budget).await?;
+            let reply = http::handle(&server, request, &budget).await;
             if reply.status() == StatusCode::SWITCHING_PROTOCOLS {
                 *mode.lock().expect("request read mode") = ReadMode::Upgraded;
             }
             Ok::<_, io::Error>(reply)
         }
     });
-    let _ = http1::Builder::new()
+    let connection = http1::Builder::new()
         .timer(TokioTimer::new())
         .header_read_timeout(COCKPIT_HEADER_TIMEOUT)
         .max_buf_size(COCKPIT_HEADER_BYTES)
         .max_headers(COCKPIT_HEADER_BYTES / 4)
         .auto_date_header(false)
         .serve_connection(TokioIo::new(tokio_io::join(reader, writer)), service)
-        .with_upgrades()
-        .await;
+        .with_upgrades();
+    // The upgraded WebSocket task watches the same budget until it authenticates.
+    tokio::select! {
+        _ = connection => {}
+        () = budget.ended() => {}
+    }
 }
 
 enum ReadMode {
@@ -193,6 +212,127 @@ impl AsyncRead for RequestReader {
     }
 }
 
+enum WriteMode {
+    Head(Vec<u8>),
+    Body(u64),
+    Upgraded,
+}
+
+// Hyper answers some malformed requests itself, before the service runs and
+// without the response policy. Write only response heads that carry the
+// policy; any other head closes the connection without a response.
+struct ResponseWriter {
+    writer: OwnedWriteHalf,
+    mode: WriteMode,
+    pending: Vec<u8>,
+    sent: usize,
+}
+
+impl ResponseWriter {
+    fn poll_pending(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        while self.sent < self.pending.len() {
+            let writer = Pin::new(&mut self.writer);
+            let count = ready!(writer.poll_write(cx, &self.pending[self.sent..]))?;
+            if count == 0 {
+                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+            }
+            self.sent += count;
+        }
+        self.pending.clear();
+        self.sent = 0;
+        Poll::Ready(Ok(()))
+    }
+}
+
+/// The mode after a complete response head, or None without the policy.
+fn checked_head(head: &[u8]) -> Option<WriteMode> {
+    let text = std::str::from_utf8(head).ok()?;
+    let mut lines = text.split("\r\n");
+    let status = lines.next()?;
+    let mut policy = false;
+    let mut length = None;
+    for (name, value) in lines.filter_map(|line| line.split_once(": ")) {
+        if name.eq_ignore_ascii_case("content-security-policy") {
+            policy = value == http::CSP;
+        } else if name.eq_ignore_ascii_case("content-length") {
+            length = value.parse().ok();
+        }
+    }
+    if !policy {
+        return None;
+    }
+    if status.starts_with("HTTP/1.1 101 ") {
+        return Some(WriteMode::Upgraded);
+    }
+    length.map(WriteMode::Body)
+}
+
+impl AsyncWrite for ResponseWriter {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        loop {
+            ready!(this.poll_pending(cx))?;
+            match &mut this.mode {
+                WriteMode::Upgraded => return Pin::new(&mut this.writer).poll_write(cx, bytes),
+                WriteMode::Body(0) => this.mode = WriteMode::Head(Vec::new()),
+                WriteMode::Body(remaining) => {
+                    let limit = (bytes.len() as u64).min(*remaining) as usize;
+                    let writer = Pin::new(&mut this.writer);
+                    let count = ready!(writer.poll_write(cx, &bytes[..limit]))?;
+                    *remaining -= count as u64;
+                    return Poll::Ready(Ok(count));
+                }
+                WriteMode::Head(head) => {
+                    let mut taken = 0;
+                    let mut complete = false;
+                    for byte in bytes {
+                        head.push(*byte);
+                        taken += 1;
+                        if head.ends_with(b"\r\n\r\n") {
+                            complete = true;
+                            break;
+                        }
+                    }
+                    if head.len() > COCKPIT_HEADER_BYTES {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "cockpit response head exceeds byte limit",
+                        )));
+                    }
+                    if complete {
+                        let head = std::mem::take(head);
+                        let Some(mode) = checked_head(&head) else {
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "cockpit response without the response policy",
+                            )));
+                        };
+                        this.mode = mode;
+                        this.pending = head;
+                    }
+                    return Poll::Ready(Ok(taken));
+                }
+            }
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        ready!(this.poll_pending(cx))?;
+        Pin::new(&mut this.writer).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        ready!(this.poll_pending(cx))?;
+        Pin::new(&mut this.writer).poll_shutdown(cx)
+    }
+}
+
 pub(super) fn loopback(address: SocketAddr) -> io::Result<()> {
     if address.ip() == IpAddr::V4(Ipv4Addr::LOCALHOST) {
         Ok(())
@@ -204,46 +344,139 @@ pub(super) fn loopback(address: SocketAddr) -> io::Result<()> {
     }
 }
 
+/// Connections that have not yet presented a valid view token, oldest first.
+#[derive(Default)]
+pub(super) struct PreauthPool(Mutex<PreauthEntries>);
+
+#[derive(Default)]
+struct PreauthEntries {
+    next: u64,
+    entries: VecDeque<PreauthEntry>,
+}
+
+struct PreauthEntry {
+    id: u64,
+    origin_shown: bool,
+    evict: watch::Sender<bool>,
+}
+
+impl PreauthPool {
+    fn lock(&self) -> MutexGuard<'_, PreauthEntries> {
+        self.0.lock().expect("pre-authentication pool mutex")
+    }
+
+    fn admit(&self) -> Option<(u64, watch::Receiver<bool>)> {
+        let mut pool = self.lock();
+        if pool.entries.len() >= COCKPIT_PREAUTH_CONNECTIONS {
+            // A page of another site cannot send the canonical Origin, so it
+            // displaces only connections that have not shown it either.
+            let oldest = pool.entries.iter().position(|entry| !entry.origin_shown)?;
+            let evicted = pool.entries.remove(oldest).expect("position in range");
+            evicted.evict.send_replace(true);
+        }
+        let id = pool.next;
+        pool.next += 1;
+        let (evict, evicted) = watch::channel(false);
+        pool.entries.push_back(PreauthEntry {
+            id,
+            origin_shown: false,
+            evict,
+        });
+        Some((id, evicted))
+    }
+
+    fn take(&self, id: u64) -> bool {
+        let mut pool = self.lock();
+        let Some(index) = pool.entries.iter().position(|entry| entry.id == id) else {
+            return false;
+        };
+        pool.entries.remove(index);
+        true
+    }
+
+    fn show_origin(&self, id: u64) {
+        if let Some(entry) = self.lock().entries.iter_mut().find(|entry| entry.id == id) {
+            entry.origin_shown = true;
+        }
+    }
+}
+
 pub(super) struct ConnectionBudget {
     _total: OwnedSemaphorePermit,
-    preauth_pool: Arc<Semaphore>,
-    preauth: Mutex<Option<OwnedSemaphorePermit>>,
+    pool: Arc<PreauthPool>,
+    id: u64,
+    evicted: watch::Receiver<bool>,
+    deadline: Instant,
+    authenticated: AtomicBool,
 }
 
 impl ConnectionBudget {
     pub(super) fn reserve(
         total: &Arc<Semaphore>,
-        preauth: &Arc<Semaphore>,
+        pool: &Arc<PreauthPool>,
     ) -> io::Result<Arc<Self>> {
         let total = total
             .clone()
             .try_acquire_owned()
             .map_err(io::Error::other)?;
-        let permit = preauth
-            .clone()
-            .try_acquire_owned()
-            .map_err(io::Error::other)?;
+        let (id, evicted) = pool
+            .admit()
+            .ok_or_else(|| io::Error::other("cockpit connections busy"))?;
         Ok(Arc::new(Self {
             _total: total,
-            preauth_pool: preauth.clone(),
-            preauth: Mutex::new(Some(permit)),
+            pool: pool.clone(),
+            id,
+            evicted,
+            deadline: Instant::now() + COCKPIT_HEADER_TIMEOUT,
+            authenticated: AtomicBool::new(false),
         }))
     }
 
-    pub(super) fn authenticated(&self) {
-        self.preauth.lock().expect("connection budget mutex").take();
+    /// Leave the pre-authentication budget for a valid view token. False
+    /// when the connection was evicted or passed its deadline first.
+    pub(super) fn authenticated(&self) -> bool {
+        if self.authenticated.load(Ordering::SeqCst) {
+            return true;
+        }
+        let taken = self.pool.take(self.id);
+        self.authenticated.store(taken, Ordering::SeqCst);
+        taken
     }
 
-    pub(super) fn unauthenticated(&self) -> io::Result<()> {
-        let mut permit = self.preauth.lock().expect("connection budget mutex");
-        if permit.is_none() {
-            *permit = Some(
-                self.preauth_pool
-                    .clone()
-                    .try_acquire_owned()
-                    .map_err(io::Error::other)?,
-            );
+    pub(super) fn was_authenticated(&self) -> bool {
+        self.authenticated.load(Ordering::SeqCst)
+    }
+
+    /// Exempt the connection from eviction once it sent the canonical Origin.
+    pub(super) fn show_origin(&self) {
+        self.pool.show_origin(self.id);
+    }
+
+    /// Resolve when the connection must close: it was evicted, or it did not
+    /// authenticate within `COCKPIT_HEADER_TIMEOUT` of being accepted. This
+    /// covers the wait for the first byte and the WebSocket upgrade.
+    pub(super) async fn ended(&self) {
+        let mut signal = self.evicted.clone();
+        let evicted = async move { signal.wait_for(|evicted| *evicted).await.is_ok() };
+        tokio::select! {
+            evicted = evicted => {
+                if evicted {
+                    return;
+                }
+            }
+            () = time::sleep_until(self.deadline) => {
+                if self.pool.take(self.id) || *self.evicted.borrow() {
+                    return;
+                }
+            }
         }
-        Ok(())
+        // The entry left the pool through authentication.
+        future::pending().await
+    }
+}
+
+impl Drop for ConnectionBudget {
+    fn drop(&mut self) {
+        self.pool.take(self.id);
     }
 }
