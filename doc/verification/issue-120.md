@@ -388,3 +388,37 @@ Static checks for the Opus follow-up passed with Rust 1.91.1 `rustfmt --check`
 on the seven changed Rust sources, `node --check` on `cockpit.js` and
 `git diff --check`.
 
+
+## Step B mutations observed at `4e862266`
+
+2026-11-30, macOS 27.2.1, Rust 1.91.1. One mutation at a time in the product part
+of the file (before `#[cfg(test)]` `mod tests`), then the named test alone with
+`cargo test --locked -p <crate> --lib -- --exact <name> --test-threads=1`. Each
+file was restored byte for byte and the worktree was clean afterwards. Every
+unmutated test passed. All 16 mutations were detected, with no survivors and
+no anchor mismatches. Each failure was at the assertion or timeout the test
+names for that mutation.
+
+| Mutation | Named test (`rrx` unless noted) | Result |
+| --- | --- | --- |
+| Drop the session recheck after the blocking Discover | `cockpit::server::tests::t_ghostty_http_revoked_session_gets_no_terminal_data` | Detected (200 instead of 401) |
+| Drop the session recheck after the blocking Focus | `cockpit::server::tests::t_ghostty_http_revoked_session_gets_no_terminal_data` | Detected (200 instead of 401) |
+| Drop the `live` check just before the Focus child | `cockpit::server::tests::t_ghostty_http_revoked_session_gets_no_terminal_data` | Detected (a fifth child started) |
+| Ignore a missing consent before Focus | `cockpit::ghostty::adapter::tests::t_ghostty_consent_only_discover_may_run_without_consent` | Detected |
+| Wait for the consent query without a deadline | `cockpit::ghostty::adapter::tests::t_ghostty_stalled_consent_leaves_discover_available` | Detected (guard timeout) |
+| Hold the inventory lock during the consent query | `cockpit::ghostty::adapter::tests::t_ghostty_stalled_consent_leaves_discover_available` | Detected (Discover `busy`) |
+| Omit the session from the target token | `cockpit::server::tests::t_ghostty_http_target_token_belongs_to_the_issuing_session` | Detected |
+| Let Focus through while the last Discover skipped a candidate | `cockpit::ghostty::adapter::tests::t_ghostty_focus_requires_a_complete_discover` | Detected |
+| Count an EPERM identity as unreadable | `cockpit::ghostty::process::tests::t_ghostty_scan_omits_eperm_only` | Detected |
+| Suppress every identity error (ESRCH, EACCES) like EPERM | `cockpit::ghostty::process::tests::t_ghostty_scan_omits_eperm_only` | Detected |
+| Drop the generation recheck after the script | `cockpit::ghostty::adapter::tests::t_ghostty_gen_adapter_discards_unstable_list` | Detected |
+| Drop the proven-version check in `select` | `cockpit::ghostty::adapter::tests::t_ghostty_gen_adapter_refuses_unproven_and_ambiguous` | Detected |
+| Map `-1744` to denied | `macos::automation::tests::automation_permission_status_mapping` (`rrx-process-tracker`) | Detected |
+| Map an unknown status to granted | `macos::automation::tests::automation_permission_status_mapping` (`rrx-process-tracker`) | Detected |
+| Record a negative verdict for an unclosed interval | `cockpit::qualify::ghostty::tests::t_ghostty_qualify_verdict_needs_a_closed_interval` | Detected |
+| Give the script child `Stdio::null()` in `confined` | `cockpit::ghostty::scripts::tests::t_ghostty_l3_child_reads_the_whole_script_on_stdin` | Detected (empty stdin) |
+
+Not covered by these unit mutations: overriding stdin only inside the
+product `command()` (Low 120-B-L1), the `serve` entry wiring (120-B-L2), and
+caller regressions of the qualification verdict (120-B-L3). The real-machine
+Ghostty run stays **not proven**.
