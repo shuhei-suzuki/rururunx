@@ -565,6 +565,38 @@
     return "unknown";
   }
 
+  function runtimeText(field) {
+    return field.ok ? field.text + " (runtime)" : field.text === "unknown" ? "unknown" : "unknown (" + field.text + ")";
+  }
+
+  function sourceText(field, format = String) {
+    if (!field) {
+      return "unknown";
+    }
+    switch (field.is) {
+      case "runtime":
+      case "operator_confirmed":
+        return format(field.value) + " (" + field.is + ")";
+      case "inferred": {
+        const time = Number.isFinite(field.observed_at_ms) ? " · " + clock(field.observed_at_ms) : "";
+        return format(field.value) + " (inferred · " + field.rule_id + time + ")";
+      }
+      case "ambiguous":
+        return "ambiguous · " + field.candidates.map(format).join(", ");
+      case "unregistered":
+        return "unregistered";
+      case "unknown":
+      case "unavailable":
+        return field.is + (field.reason ? " (" + field.reason + ")" : "");
+      default:
+        return "unknown";
+    }
+  }
+
+  function inferredText(value, rule) {
+    return sourceText({ is: "inferred", value, rule_id: rule });
+  }
+
   function scopeKey(scope) {
     if (scope === "projects") {
       return "projects";
@@ -608,7 +640,9 @@
     }
     const name = typeof status.status === "string" ? status.status : "unknown";
     cell.append(el("span", Object.hasOwn(STATUS_CLASS, name) ? STATUS_CLASS[name] : "status-unknown", name));
-    cell.append(el("div", "source", "runtime · " + status.reason));
+    const source = ["not_read", "unreadable", "changed_since_observed", "read_failed"].includes(status.reason)
+      ? "unknown" : "runtime";
+    cell.append(el("div", "source", source + " · " + status.reason));
     if (typeof status.age_ms === "number") {
       cell.append(el("div", "source", observed(status.age_ms, status.observed_at_ms, received)));
     }
@@ -697,8 +731,8 @@
     const details = project.details || {};
     const name = shown(details.name);
     const head = el("div", "project-head");
-    head.append(el("h3", "", name.ok ? name.text : "Project " + project.id + " (" + name.text + ")"));
-    head.append(el("span", "source", "state " + (project.state || "unknown")));
+    head.append(el("h3", "", name.ok ? runtimeText(name) : "Project " + project.id + " · " + runtimeText(name)));
+    head.append(el("span", "source", "state " + (project.state ? project.state + " (runtime)" : "unknown")));
     const focus = el("button", "", overview.focus === project.id ? "Reading first" : "Read first");
     focus.type = "button";
     focus.addEventListener("click", (event) => {
@@ -711,10 +745,10 @@
     });
     head.append(focus);
     box.append(head);
-    box.append(el("p", "meta", "root " + shown(details.root).text + " · base " + shown(details.base_branch).text));
+    box.append(el("p", "meta", "root " + runtimeText(shown(details.root)) + " · base " + runtimeText(shown(details.base_branch))));
     box.append(el("p", "meta", observed(project.age_ms, project.observed_at_ms, when.get(project))));
     if (project.blocked_reason) {
-      box.append(el("p", "note", "blocked: " + project.blocked_reason));
+      box.append(el("p", "note", "blocked (runtime) · " + project.blocked_reason));
     }
     if (project.withheld) {
       box.append(el("p", "note", "withheld (" + project.withheld + ")"));
@@ -734,10 +768,10 @@
       for (const goal of projectGoals) {
         const row = el("tr");
         const title = shown(goal.title);
-        const missing = goal.withheld ? "withheld (" + goal.withheld + ")" : title.text;
-        row.append(el("td", "", title.ok ? title.text : "Goal " + goal.id + " (" + missing + ")"));
+        const missing = goal.withheld ? "unknown (withheld " + goal.withheld + ")" : runtimeText(title);
+        row.append(el("td", "", title.ok ? runtimeText(title) : "Goal " + goal.id + " · " + missing));
         row.append(statusCell(goal.status, when.get(goal)));
-        row.append(el("td", "", typeof goal.human_waits === "number" ? String(goal.human_waits) : "unknown"));
+        row.append(el("td", "", typeof goal.human_waits === "number" ? goal.human_waits + " (runtime)" : "unknown"));
         table.append(row);
         const tasksNote = scopeNote(scopes.get("tasks:" + project.id + ":" + goal.id));
         if (tasksNote) {
@@ -787,7 +821,7 @@
   // several Tasks candidates for the same worktree.
   function renderWorktree(path, members, goals, when, known) {
     const box = el("div", "worktree");
-    box.append(el("h4", "", path));
+    box.append(el("h4", "", known ? path + " (runtime)" : path));
     if (!known) {
       box.append(el("p", "note", "The worktree of these Tasks is not known; they are not attributed to a worktree."));
     } else if (members.length > 1) {
@@ -801,25 +835,27 @@
       const goalTitle = goal ? shown(goal.title) : shown(null);
       const row = el("tr");
       const name = el("td");
-      name.append(el("div", "", goalTitle.ok ? goalTitle.text : "Goal " + task.goal + " (" + goalTitle.text + ")"));
+      name.append(el("div", "", goalTitle.ok ? runtimeText(goalTitle) : "Goal " + task.goal + " (runtime)"));
       const title = details ? shown(details.title) : shown(null);
-      name.append(el("div", "source", title.ok ? title.text : "Task " + task.id + " (" + (task.withheld ? "withheld (" + task.withheld + ")" : title.text) + ")"));
+      const missing = task.withheld ? "withheld " + task.withheld : title.text;
+      name.append(el("div", "source", title.ok ? runtimeText(title) : "Task " + task.id + " · unknown (" + missing + ")"));
       row.append(name);
-      row.append(el("td", "", details ? phaseText(details.phase) : "unknown"));
-      row.append(el("td", "", details && typeof details.issue === "number" ? "#" + details.issue : "unknown"));
-      row.append(el("td", "", details ? shown(details.branch).text : "unknown"));
+      const phase = details ? phaseText(details.phase) : "unknown";
+      row.append(el("td", "", runtimeText({ ok: shown(details && details.phase).ok, text: phase })));
+      row.append(el("td", "", details && typeof details.issue === "number" ? "#" + details.issue + " (runtime)" : "unknown"));
+      row.append(el("td", "", runtimeText(shown(details && details.branch))));
       row.append(statusCell(task.status, when.get(task)));
       row.append(el("td", "", "unavailable"));
       row.append(el("td", "", "unavailable"));
       row.append(el("td", "", "unavailable"));
       const updated = el("td");
       if (details && typeof details.updated_at === "number") {
-        updated.append(el("div", "", clock(details.updated_at)));
+        updated.append(el("div", "", clock(details.updated_at) + " (runtime)"));
       } else {
         updated.append(el("div", "", "unknown"));
       }
       if (details) {
-        updated.append(el("div", "source", "source runtime (" + details.location_source + ")"));
+        updated.append(el("div", "source", "location (runtime) · " + details.location_source));
       }
       row.append(updated);
       table.append(row);
@@ -828,28 +864,70 @@
     return box;
   }
 
-  const TERMINAL_FIELDS = ["server", "session", "window", "title", "cwd", "project", "worktree", "branch", "agent", "state", "last_activity", "elapsed_seconds"];
+  function associatedFields(association) {
+    const value = association || {};
+    const phase = sourceText(value.phase, (candidate) => {
+      const name = phaseText(candidate.value ? { is: "value", value: candidate.value } : null);
+      return value.phase.is === "ambiguous" ? "Task " + candidate.task + " · " + name : name;
+    });
+    return [
+      ["project", sourceText(value.project)],
+      ["worktree", sourceText(value.worktree)],
+      ["goal", sourceText(value.goal)],
+      ["task", sourceText(value.task)],
+      ["phase", phase],
+      ["issue", sourceText(value.issue, (issue) => "#" + issue)],
+      ["branch", sourceText(value.branch)],
+    ];
+  }
 
   function terminalFields(item) {
-    const fields = [];
-    for (const name of TERMINAL_FIELDS) {
-      const value = item[name];
-      if (typeof value === "string" || typeof value === "number") {
-        const reason = name === "state" && item.kind === "tmux_server" && item.reason
-          ? " (" + item.reason + ")" : "";
-        fields.push([name, String(value) + reason]);
-      } else if (value && typeof value === "object" && value.is === "inferred") {
-        const rule = value.rule_id ? " · " + value.rule_id : "";
-        const observed = Number.isFinite(value.observed_at_ms)
-          ? " · " + new Date(value.observed_at_ms).toLocaleTimeString() : "";
-        fields.push([name, String(value.value) + " (inferred" + rule + observed + ")"]);
-      } else if (value && typeof value === "object" && value.is === "unknown") {
-        fields.push([name, "unknown (" + value.reason + ")"]);
-      } else if (value && typeof value === "object" && value.is) {
-        fields.push([name, shown(value).text]);
-      }
+    if (item.kind === "tmux_server") {
+      const state = inferredText(item.state, "tmux_socket_inventory");
+      return [
+        ["server", inferredText(item.server, "tmux_socket_inventory")],
+        ["state", item.reason ? state + " · " + item.reason : state],
+      ];
     }
-    return fields;
+    return [
+      ["server", inferredText(item.server, "tmux_socket_inventory")],
+      ...["session", "window", "title", "cwd"].map((name) => [name, inferredText(item[name], "tmux_list_panes")]),
+      ...associatedFields(item.association),
+      ...["agent", "state", "last_activity", "elapsed_seconds"].map((name) => [name, sourceText(item[name])]),
+      ["model", "unavailable"],
+      ["PR", "unavailable"],
+    ];
+  }
+
+  function associationGroup(groups, association, tag) {
+    const { project, worktree, worktree_task: tasks } = association || {};
+    const key = JSON.stringify([project, worktree]);
+    if (groups.has(key)) {
+      return groups.get(key);
+    }
+    const box = el(tag, "worktree");
+    box.append(el("h4", "", "Project " + sourceText(project) + " · Worktree " + sourceText(worktree)));
+    if (tasks && (tasks.is === "runtime" || tasks.is === "ambiguous")) {
+      const candidates = tasks.is === "runtime" ? [tasks.value] : tasks.candidates;
+      if (tasks.is === "ambiguous") {
+        box.append(el("p", "note", "Worktree attribution · ambiguous"));
+      }
+      const list = el("ul", "plain");
+      for (const task of candidates) {
+        const phase = sourceText(task.phase, (value) => phaseText({ is: "value", value }));
+        list.append(el("li", "meta", "Task " + task.id + " (runtime) · Goal " + task.goal +
+          " (runtime) · Phase " + phase + " · Issue " + sourceText(task.issue, (issue) => "#" + issue) +
+          " · Branch " + sourceText(task.branch) + " · Location " + task.location_source + " (runtime)"));
+      }
+      box.append(list);
+    } else {
+      box.append(el("p", "meta", "Worktree attribution · " + sourceText(tasks)));
+    }
+    const items = el(tag === "li" ? "ul" : "div", tag === "li" ? "plain" : "");
+    box.append(items);
+    const group = { box, items };
+    groups.set(key, group);
+    return group;
   }
 
   // A terminal row is an observation: once its observation TTL has passed
@@ -863,9 +941,11 @@
       return item;
     }
     return Object.assign({}, item, {
+      association: null,
+      agent: { is: "unknown", reason: "observation_stale" },
       state: { is: "unknown", reason: "observation_stale" },
-      last_activity: "unavailable",
-      elapsed_seconds: null,
+      last_activity: { is: "unavailable", reason: "observation_stale" },
+      elapsed_seconds: { is: "unknown", reason: "observation_stale" },
       target_token: null,
     });
   }
@@ -896,6 +976,7 @@
 
   function renderTerminals(items) {
     const nodes = [];
+    const groups = new Map();
     const now = Date.now();
     overview.terminals = items;
     overview.live = liveTerminals(items, now);
@@ -906,18 +987,18 @@
         continue;
       }
       const item = entry.kind === "terminal" ? currentTerminal(entry, now) : entry;
-      const box = el("div", "terminal");
       const fields = terminalFields(item);
+      const box = el("div", "terminal");
       for (const [name, value] of fields) {
-        box.append(el("div", "meta", name + ": " + value));
+        if (name !== "project" && name !== "worktree") {
+          box.append(el("div", "meta", name + " · " + value));
+        }
       }
-      nodes.push(box);
       if (item.kind !== "terminal") {
+        nodes.push(box);
         continue;
       }
-      const source = typeof item.source === "string" ? item.source : "unknown";
-      const inferred = item.inferred === true ? " · inferred" : "";
-      box.append(el("div", "source", "association " + source + inferred));
+      associationGroup(groups, item.association, "div").items.append(box);
       if (typeof item.target_token !== "string" || !TARGET_TOKEN.test(item.target_token)) {
         continue;
       }
@@ -932,6 +1013,7 @@
       });
       box.append(open);
     }
+    nodes.push(...[...groups.values()].map((group) => group.box));
     if (nodes.length === 0) {
       nodes.push(el("p", "muted", "No tmux sockets or panes found."));
     }
@@ -1745,17 +1827,27 @@
         ghosttyRefusal(status, value);
         return;
       }
-      const nodes = [];
+      const groups = new Map();
+      let count = 0;
       for (const terminal of value.terminals) {
         if (!terminal || typeof terminal.target_token !== "string" || !TARGET_TOKEN.test(terminal.target_token)) {
           continue;
         }
         const item = el("li");
-        item.append(el("div", "", typeof terminal.title === "string" ? terminal.title : "(no title)"));
-        if (typeof terminal.working_directory === "string") {
-          item.append(el("div", "meta", terminal.working_directory));
+        const title = typeof terminal.title === "string" ? inferredText(terminal.title, "ghostty_discover") : "unknown";
+        const cwd = typeof terminal.working_directory === "string"
+          ? inferredText(terminal.working_directory, "ghostty_discover") : "unknown";
+        item.append(el("div", "", title));
+        item.append(el("div", "meta", "cwd · " + cwd));
+        for (const [name, field] of associatedFields(terminal.association)) {
+          if (name !== "project" && name !== "worktree") {
+            item.append(el("div", "meta", name + " · " + field));
+          }
         }
-        item.append(el("div", "source", "inferred"));
+        item.append(el("div", "meta", "state · unknown"));
+        for (const name of ["agent", "model", "PR", "last_activity", "elapsed_seconds"]) {
+          item.append(el("div", "meta", name + " · unavailable"));
+        }
         const focus = el("button", "", "Focus");
         focus.type = "button";
         const target = terminal.target_token;
@@ -1765,10 +1857,11 @@
           }
         });
         item.append(focus);
-        nodes.push(item);
+        associationGroup(groups, terminal.association, "li").items.append(item);
+        count += 1;
       }
-      $("ghostty-list").replaceChildren(...nodes);
-      setStatus("ghostty-status", nodes.length + " Ghostty terminals." + ghosttySkipped(value));
+      $("ghostty-list").replaceChildren(...[...groups.values()].map((group) => group.box));
+      setStatus("ghostty-status", count + " Ghostty terminals." + ghosttySkipped(value));
     } finally {
       button.disabled = session.token === null;
     }

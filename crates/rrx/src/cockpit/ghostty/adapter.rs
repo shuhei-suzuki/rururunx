@@ -3,7 +3,9 @@ use super::{
     scripts::{Invocation, Script, checked_call, valid_id},
 };
 use crate::cockpit::{
+    assoc::{self, TerminalKind},
     limits::{COCKPIT_LIST_BYTES, GHOSTTY_PROVEN_VERSIONS, GHOSTTY_SCRIPT_TIMEOUT},
+    projection::OverviewClient,
     server::{Refusal, TargetToken},
     tmux::{BoundedChild, ChildFailure},
 };
@@ -76,6 +78,31 @@ pub(in crate::cockpit) struct Discovery {
     skipped: Option<Skipped>,
 }
 
+impl Discovery {
+    pub(in crate::cockpit) async fn associate(&mut self, overview: &OverviewClient) {
+        let targets = self
+            .terminals
+            .iter()
+            .filter_map(|terminal| {
+                let cwd = terminal.working_directory.as_deref()?;
+                Some((terminal.identity, cwd.into()))
+            })
+            .collect();
+        let associations = overview.associate(TerminalKind::Ghostty, targets).await;
+        let mut remaining = crate::cockpit::limits::COCKPIT_OVERVIEW_PAGE_BYTES;
+        for terminal in &mut self.terminals {
+            if let Some(observation) = associations.get(&terminal.identity) {
+                let association = assoc::browser_attribution(Some(observation), remaining);
+                let bytes = association.to_string().len();
+                if let Some(left) = remaining.checked_sub(bytes) {
+                    remaining = left;
+                    terminal.association = Some(association);
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub(in crate::cockpit) struct DiscoverRefusal {
     pub(in crate::cockpit) error: Refusal,
@@ -100,9 +127,13 @@ struct Skipped {
 
 #[derive(Debug, Serialize)]
 struct Terminal {
+    #[serde(skip)]
+    identity: TargetToken,
     target_token: TargetToken,
     title: Option<String>,
     working_directory: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    association: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -340,9 +371,11 @@ impl<'v> Adapter<'v> {
             };
             entry.insert(seed);
             terminals.push(Terminal {
+                identity: TargetToken(seed),
                 target_token: session_token(session, &seed),
                 title: row.title,
                 working_directory: row.cwd,
+                association: None,
             });
         }
         inventory.listing = Some(Listing { generation, seeds });

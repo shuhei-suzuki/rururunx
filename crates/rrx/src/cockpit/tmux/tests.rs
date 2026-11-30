@@ -1010,22 +1010,28 @@ async fn t_stale_tokens_and_inflight_snapshot() {
     assert_eq!(capture.await.err(), Some(Refusal::TargetStale));
 }
 
-// T-INFER mutation: keep a prior match after the next successful observation
-// finds no rule or use terminal text older than the last non-empty lines.
+// T-INFER mutations: retain screen text, keep a prior match after a new
+// observation finds no rule, or use text older than the last non-empty lines.
 #[tokio::test]
 async fn t_infer_replaces_the_previous_visible_match() {
     let fixture = Fixture::normal(false);
     fixture.admit().await;
     let prompt = "Would you like to run the following command?";
-    fixture.observe(ROW, Some(prompt)).await;
+    let marker = "synthetic visible-only text";
+    fixture
+        .observe(ROW, Some(&format!("{marker}\n{prompt}")))
+        .await;
     let overview = fixture.adapter.overview();
     let pane = overview
         .iter()
         .find(|item| item["kind"] == "terminal")
         .unwrap();
     assert_eq!(pane["state"]["is"], "inferred");
+    assert_eq!(pane["state"]["value"], "waiting_for_human");
     assert_eq!(pane["state"]["rule_id"], "codex_command_confirmation");
     assert!(pane["state"]["observed_at_ms"].is_number());
+    assert!(!pane.to_string().contains(marker));
+    assert!(!pane.to_string().contains(prompt));
     let answered = format!("{prompt}\nanswer recorded");
     fixture.observe(ROW, Some(&answered)).await;
     assert!(

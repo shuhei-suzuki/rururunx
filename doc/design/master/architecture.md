@@ -354,6 +354,48 @@ An unproven instance reports `unsupported_version` from process detection.
 Terminal listing and focus require a proven version. Other platforms return
 `terminal_disabled`.
 
+### Cockpit worktree association and terminal state
+
+Association uses the pane working directories from the admitted tmux
+inventory and the working directories from each explicit Ghostty Discover.
+Each poll probes distinct working directories with fixed `/usr/bin/git`
+argv. The Git child has a cleared environment, the private cockpit directory
+as HOME, and explicit settings for PATH, optional locks, config, prompts and
+network protocols. The existing bounded child collector owns, kills on
+timeout and reaps each Git child. An association worker shares the poll
+deadline and invocation budget across the directories and base refs in the
+poll. A later poll starts at the next directory. A newer pane observation
+requires its own association result.
+
+A worktree observation records its canonical root, root device and inode,
+Git directory, common Git directory and the sorted root-commit set for each
+checked base branch. A Registered Project matches when its projected common
+directory and root-commit set both agree. A completed lookup with zero
+matches shows `unregistered`. Several matches show `ambiguous` with their
+Project IDs. An incomplete lookup shows `unknown`. Changes to the common
+directory or a checked base history yield `mismatch`. A change to the
+worktree root, its device and inode, or its Git directory yields `moved`.
+
+Worktree attribution reads current published Task locations from the rrxd
+projection. A scope-equal pipeline run supplies its Task's location, branch
+and phase. A projected directory matches an observed root by device and
+inode, including paths that resolve through a symlink. One matching Task
+provides the worktree's runtime Goal, Phase, Issue and branch. Several Tasks
+produce an ambiguous set of candidates. If that set exceeds the terminal
+overview's remaining byte budget, its attribution shows
+`unavailable (overview_byte_limit)`. Terminal Goal, Issue, Task and Phase show
+`unknown`. The terminal branch is inferred from Git's symbolic HEAD.
+
+Background tmux observation uses the guarded pane list and the guarded
+visible-screen template even when no pane view is open. Only the latest
+matching rule ID and observation time are kept. A later screen without a
+match clears that wait. A proven dead pane with an exit code is `stopped`
+or `failed`. A qualified recent output timestamp supports `active`. The
+page labels these terminal states and their rules as `inferred`. A missing,
+failed or expired observation yields `unknown`. Runtime waits stay in the
+rrxd projection and are counted there. Ghostty provides a working directory
+for association. Its agent, activity and elapsed time are `unavailable`.
+
 ### Cockpit page
 
 `GET /` returns the page with the build identifier in a `meta` element. The

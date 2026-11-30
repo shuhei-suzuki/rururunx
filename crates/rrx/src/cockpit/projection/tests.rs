@@ -376,6 +376,38 @@ async fn baseline() -> Sweep {
     sweep
 }
 
+// T-ATTR wiring mutations: take locations only from stored Task records, or
+// use unpublished or invalidated Task rows.
+#[tokio::test(start_paused = true)]
+async fn t_attr_projection_uses_current_published_pipeline_locations() {
+    let mut sweep = baseline().await;
+    let mut pipeline_row = task_row(1);
+    let Shown::Value { value: fields } = &mut pipeline_row.body else {
+        unreachable!();
+    };
+    fields.worktree = value(PathBuf::from("/synthetic/pipeline/worktree"));
+    fields.branch = value("pipeline-branch".to_owned());
+    fields.location_source = CockpitLocationSource::PipelineRun;
+    turn(&mut sweep, p1_tasks(), |call| {
+        call.tasks(VERSION, WAIT, vec![pipeline_row.clone()], None)
+    })
+    .await;
+    let published = sweep.snapshot.association_projection();
+    let [task] = published.tasks.as_slice() else {
+        panic!("one eligible Task");
+    };
+    assert_eq!(task.path, PathBuf::from("/synthetic/pipeline/worktree"));
+    assert_eq!(task.location_source, CockpitLocationSource::PipelineRun);
+    assert_eq!(task.branch, value("pipeline-branch".to_owned()));
+
+    pipeline_row.version += 1;
+    turn(&mut sweep, p1_tasks(), |call| {
+        call.tasks(VERSION, WAIT, vec![pipeline_row.clone()], Some(1))
+    })
+    .await;
+    assert!(sweep.snapshot.association_projection().tasks.is_empty());
+}
+
 /// `turn`, against an rrxd whose identity (its state path) holds `private`.
 async fn private_turn(
     sweep: &mut Sweep,
@@ -472,7 +504,7 @@ pub(crate) async fn populated_overview(marker: &str, private: &str) -> OverviewC
             sweep.answer_overview(request);
         }
     });
-    OverviewClient(send)
+    OverviewClient::new(send)
 }
 
 fn goal_display(sweep: &Sweep) -> (DisplayedStatus, Option<usize>) {
@@ -1946,7 +1978,7 @@ async fn t_overview_uses_published_snapshot_while_rrxd_is_waiting() {
     fake.discover_delays = vec![COCKPIT_DISCOVER_TIMEOUT];
     let open = fake.open.clone();
     let (send, mut receive) = mpsc::channel(COCKPIT_CONNECTIONS);
-    let client = OverviewClient(send);
+    let client = OverviewClient::new(send);
     tick().await;
     let request = async {
         while !open.get() {
@@ -1988,7 +2020,7 @@ async fn t_overview_answers_published_rows_while_a_request_is_held() {
     fake.request_delays = vec![COCKPIT_REQUEST_TIMEOUT * 2];
     let open = fake.open.clone();
     let (send, mut receive) = mpsc::channel(COCKPIT_CONNECTIONS);
-    let client = OverviewClient(send);
+    let client = OverviewClient::new(send);
     tick().await;
     let start = Instant::now();
     let request = async {

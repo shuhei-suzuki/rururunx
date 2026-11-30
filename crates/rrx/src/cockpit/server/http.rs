@@ -423,7 +423,13 @@ async fn execute(
                 return Ok(refusal(Refusal::Unauthorized));
             }
             match result {
-                Ok(Ok(discovery)) => json(StatusCode::OK, &discovery),
+                Ok(Ok(mut discovery)) => {
+                    discovery.associate(&server.overview).await;
+                    if !server.state.session_live(session) {
+                        return Ok(refusal(Refusal::Unauthorized));
+                    }
+                    json(StatusCode::OK, &discovery)
+                }
                 Ok(Err(failure)) => json(refusal_status(failure.error), &failure),
                 Err(_) => refusal(Refusal::Unavailable),
             }

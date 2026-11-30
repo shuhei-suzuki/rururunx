@@ -1,5 +1,5 @@
 //! The same-UID cockpit's read-only rrxd projection.
-use super::limits::*;
+use super::{assoc, limits::*};
 use crate::{
     cli::{client, endpoint, transport::ServiceIdentity},
     domain::{self, GoalId, ProjectId, ProjectState, TaskId},
@@ -17,6 +17,7 @@ use std::{
     future::Future,
     io::{self, Write},
     path::PathBuf,
+    sync::Arc,
 };
 use tokio::{
     io::BufReader,
@@ -1431,6 +1432,59 @@ fn task_status(
 }
 
 impl Snapshot {
+    fn association_projection(&self) -> assoc::Projection {
+        let mut result = assoc::Projection::default();
+        if let Some(chain) = &self.projects.published {
+            result.projects_complete = self.projects.issue.is_none()
+                && self.projects.unknown(None).is_none()
+                && chain.invalid_rows == 0;
+            for row in &chain.rows {
+                let Some(fields) =
+                    shown(&row.value.body).filter(|_| self.projects.unknown(Some(row)).is_none())
+                else {
+                    result.projects_complete = false;
+                    continue;
+                };
+                if fields.state != ProjectState::Registered {
+                    continue;
+                }
+                match (shown(&fields.base_branch), shown(&fields.repository)) {
+                    (Some(base), Some(repository)) => result.projects.push(assoc::Project {
+                        id: row.value.id,
+                        base: base.clone(),
+                        repository: repository.clone(),
+                    }),
+                    _ => result.projects_complete = false,
+                }
+            }
+        }
+        for (&(project, goal), read) in &self.tasks {
+            let Some(chain) = &read.scope.published else {
+                continue;
+            };
+            for row in &chain.rows {
+                let Some(fields) =
+                    shown(&row.value.body).filter(|_| read.scope.unknown(Some(row)).is_none())
+                else {
+                    continue;
+                };
+                if let Some(path) = shown(&fields.worktree) {
+                    result.tasks.push(assoc::Task {
+                        project,
+                        goal,
+                        id: row.value.id,
+                        issue: fields.issue,
+                        path: path.clone(),
+                        phase: fields.phase.clone(),
+                        branch: fields.branch.clone(),
+                        location_source: fields.location_source,
+                    });
+                }
+            }
+        }
+        result
+    }
+
     fn goal_status(
         &self,
         project: ProjectId,
@@ -1611,41 +1665,68 @@ impl Sweep {
     }
 
     fn answer_overview(&mut self, request: OverviewRequest) {
-        if request.reply.is_closed() {
+        let (cursor, focus, terminals, reply) = match request {
+            OverviewRequest::Page {
+                cursor,
+                focus,
+                terminals,
+                reply,
+            } => (cursor, focus, terminals, reply),
+            OverviewRequest::Association(reply) => {
+                if !reply.is_closed() {
+                    let _ = reply.send(self.snapshot.association_projection());
+                }
+                return;
+            }
+        };
+        if reply.is_closed() {
             return;
         }
-        self.focus = request.focus;
+        self.focus = focus;
         let page = (|| {
-            let extra = if request.terminals.is_empty() {
+            let extra = if terminals.is_empty() {
                 0
             } else {
-                r#","terminals":"#.len() + encoded_len(&request.terminals)?
+                r#","terminals":"#.len() + encoded_len(&terminals)?
             };
             let mut page = self.snapshot.overview(
-                request.cursor.as_ref(),
+                cursor.as_ref(),
                 Instant::now(),
                 COCKPIT_OVERVIEW_PAGE_BYTES
                     .checked_sub(extra)
                     .ok_or_else(|| anyhow::anyhow!("terminal overview exceeds page budget"))?,
             )?;
-            page.terminals = request.terminals;
+            page.terminals = terminals;
             Ok(serde_json::to_vec(&page)?)
         })();
-        let _ = request.reply.send(page);
+        let _ = reply.send(page);
     }
 }
 
-struct OverviewRequest {
-    cursor: Option<OverviewCursor>,
-    focus: Option<ProjectId>,
-    terminals: Vec<serde_json::Value>,
-    reply: oneshot::Sender<anyhow::Result<Vec<u8>>>,
+enum OverviewRequest {
+    Page {
+        cursor: Option<OverviewCursor>,
+        focus: Option<ProjectId>,
+        terminals: Vec<serde_json::Value>,
+        reply: oneshot::Sender<anyhow::Result<Vec<u8>>>,
+    },
+    Association(oneshot::Sender<assoc::Projection>),
 }
 
 #[derive(Clone)]
-pub(crate) struct OverviewClient(mpsc::Sender<OverviewRequest>);
+pub(crate) struct OverviewClient {
+    requests: mpsc::Sender<OverviewRequest>,
+    classifier: Option<Arc<assoc::Classifier>>,
+}
 
 impl OverviewClient {
+    fn new(requests: mpsc::Sender<OverviewRequest>) -> Self {
+        Self {
+            requests,
+            classifier: None,
+        }
+    }
+
     pub(crate) fn channel() -> (Self, impl FnOnce(PathBuf) -> tokio::task::JoinHandle<()>) {
         let (send, mut receive) = mpsc::channel(COCKPIT_CONNECTIONS);
         let start = move |state| {
@@ -1665,7 +1746,39 @@ impl OverviewClient {
                 }
             })
         };
-        (Self(send), start)
+        (Self::new(send), start)
+    }
+
+    pub(crate) fn with_git_home(mut self, home: PathBuf) -> Self {
+        self.classifier = Some(Arc::new(assoc::Classifier::new(home)));
+        self
+    }
+
+    pub(super) async fn associate(
+        &self,
+        kind: assoc::TerminalKind,
+        targets: Vec<(super::server::TargetToken, PathBuf)>,
+    ) -> assoc::Observations {
+        let Some(classifier) = &self.classifier else {
+            return assoc::Observations::new();
+        };
+        let empty = targets.is_empty();
+        let projection = async {
+            if empty {
+                return assoc::Projection::default();
+            }
+            let (reply, received) = oneshot::channel();
+            if self
+                .requests
+                .try_send(OverviewRequest::Association(reply))
+                .is_ok()
+            {
+                received.await.unwrap_or_default()
+            } else {
+                assoc::Projection::default()
+            }
+        };
+        classifier.poll(kind, projection, targets).await
     }
 
     #[cfg(test)]
@@ -1684,8 +1797,8 @@ impl OverviewClient {
         terminals: Vec<serde_json::Value>,
     ) -> anyhow::Result<Vec<u8>> {
         let (reply, received) = oneshot::channel();
-        self.0
-            .try_send(OverviewRequest {
+        self.requests
+            .try_send(OverviewRequest::Page {
                 cursor,
                 focus,
                 terminals,
