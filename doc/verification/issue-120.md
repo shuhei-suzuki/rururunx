@@ -124,6 +124,27 @@ A spawn error after the commit left no handle in this round, so unadmit
 could not wait for a client the OS may have started before the error.
 Round 2 replaces this path: see below.
 
+## Implementation review round 3 (on `628fe60b`)
+
+The review ended at its third round. Only the findings that change what the
+product shows or holds were fixed; the test-strength finding (the stop and
+first-query T-ADMIT cases do not detect releasing the flight before the
+child is reaped) and the T-PROVEN heading Low were recorded in #126.
+
+- The page re-checks which terminal rows are current by position, not by
+  their count, so one row expiring while another becomes current redraws the
+  list: the expired row shows `unknown (observation_stale)` without `View`.
+- The output collector reads at most one byte past the limit, so it never
+  holds more than `limit + 1` bytes before returning `TooLarge` and reaping
+  the child.
+
+At `628fe60b` plus this change, fmt, clippy, the build and 146 cockpit tests
+pass.
+
+`cockpit-tmux-adapter` at `628fe60b` (after the switch to std spawn):
+P-T4, P-T7, P-T7 restricted, P-T9, P-T14 and P-T8-adapter pass; P-T8 fails
+as not proven without the Ghostty comparison, as intended (4 of 5 tests).
+
 ## Implementation review round 2 (on `df0e0efe`)
 
 Fixes from the second Sol review (High 1, Medium 2, Low 2) and Opus L2 of

@@ -215,7 +215,10 @@ fn gather(
             return Err(Failure::Unavailable);
         }
         if open {
-            match stdout.read(&mut chunk) {
+            // Read at most one byte past the limit: enough to know the
+            // output is too large without holding more than limit + 1.
+            let want = (limit + 1 - out.len()).min(chunk.len());
+            match stdout.read(&mut chunk[..want]) {
                 Ok(0) => open = false,
                 Ok(read) => {
                     out.extend_from_slice(&chunk[..read]);

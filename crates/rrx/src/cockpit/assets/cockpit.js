@@ -228,7 +228,7 @@
     clearInterval(overview.expiry);
     overview.expiry = 0;
     overview.terminals = null;
-    overview.live = 0;
+    overview.live = "";
     overview.focus = null;
     overview.last = null;
     $("overview").replaceChildren();
@@ -437,7 +437,7 @@
   // the `expiry` interval redraws them when that number changes, so a row
   // past its TTL loses its inferred state and View even while reads are
   // pending, failing or dropped.
-  const overview = { timer: 0, busy: false, focus: null, last: null, expiry: 0, terminals: null, live: 0 };
+  const overview = { timer: 0, busy: false, focus: null, last: null, expiry: 0, terminals: null, live: "" };
 
   function scheduleOverview() {
     clearTimeout(overview.timer);
@@ -870,12 +870,14 @@
     });
   }
 
-  // How many terminal rows of `items` are current at `now`.
+  // Which terminal rows of `items` are current at `now`, by position: one
+  // row expiring while another becomes current changes this even when the
+  // number of current rows stays the same.
   function liveTerminals(items, now) {
-    let live = 0;
+    let live = "";
     for (const entry of items) {
-      if (entry.kind === "terminal" && currentTerminal(entry, now) === entry) {
-        live += 1;
+      if (entry.kind === "terminal") {
+        live += currentTerminal(entry, now) === entry ? "1" : "0";
       }
     }
     return live;
