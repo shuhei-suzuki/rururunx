@@ -221,10 +221,12 @@ fn gather(
             match stdout.read(&mut chunk[..want]) {
                 Ok(0) => open = false,
                 Ok(read) => {
-                    out.extend_from_slice(&chunk[..read]);
-                    if out.len() > limit {
+                    // The byte past the limit only signals the overflow; it
+                    // is never kept.
+                    if out.len() + read > limit {
                         return Err(Failure::TooLarge);
                     }
+                    out.extend_from_slice(&chunk[..read]);
                     continue;
                 }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,

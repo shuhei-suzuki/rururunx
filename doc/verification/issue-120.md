@@ -134,9 +134,10 @@ child is reaped) and the T-PROVEN heading Low were recorded in #126.
 - The page re-checks which terminal rows are current by position, not by
   their count, so one row expiring while another becomes current redraws the
   list: the expired row shows `unknown (observation_stale)` without `View`.
-- The output collector reads at most one byte past the limit, so it never
-  holds more than `limit + 1` bytes before returning `TooLarge` and reaping
-  the child.
+- The output collector reads at most one byte past the limit and checks the
+  limit before appending, so the overflow byte only signals `TooLarge` and is
+  never kept; the buffer never holds more than the limit before the child is
+  reaped.
 
 At `628fe60b` plus this change, fmt, clippy, the build and 146 cockpit tests
 pass.
