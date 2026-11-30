@@ -368,6 +368,126 @@ async fn t_bind_cas_checks_confirmed_preimages() {
     assert_eq!(f.store().lock().unwrap().cockpit_test_fingerprint(), before);
 }
 
+// T-BIND-CAS mutations: drop or weaken the Set size check (an above-bound
+// Set or Record update is stored), or raise TERMINAL_BINDING_SET_BYTES to the
+// List cap (the cleared row is withheld as TooLarge).
+#[tokio::test]
+async fn t_bind_cas_set_bound_keeps_bindings_listable_and_clearable() {
+    use crate::cli::transport::{self, REQUEST_BYTES};
+    use crate::state::TERMINAL_BINDING_SET_BYTES as BOUND;
+
+    let f = fixture();
+    let (project, worktree) = binding_project(&f, "binding-project");
+    // The stored body for this target and Issue, with the 13-digit times Set writes.
+    let body_bytes = |target: &TerminalBindingTarget, issue: Option<u64>| {
+        let now = crate::domain::now_ms();
+        assert_eq!(now.to_string().len(), 13);
+        serde_json::to_string(&TerminalBinding {
+            id: crate::domain::BindingId::new(),
+            version: 1,
+            project_id: project.id,
+            goal: None,
+            issue,
+            target: target.clone(),
+            worktree: worktree.clone(),
+            confirmed_at: now,
+            updated_at: now,
+            state: TerminalBindingState::Live,
+        })
+        .unwrap()
+        .len()
+    };
+    // Quotes are escaped once in the body and again in a Clear's key.
+    let padding = BOUND - body_bytes(&target(""), None);
+    let padded = |extra: usize| {
+        target(&format!(
+            "{}{}",
+            "\"".repeat(padding / 2),
+            "x".repeat(padding % 2 + extra)
+        ))
+    };
+    let at_bound = padded(0);
+    let above_bound = padded(1);
+    assert_eq!(body_bytes(&at_bound, None), BOUND);
+    assert_eq!(body_bytes(&above_bound, None), BOUND + 1);
+    // `null` → `12345` adds one byte; version 2 has as many digits as 1.
+    assert_eq!(body_bytes(&at_bound, Some(12_345)), BOUND + 1);
+    let set = |target: &TerminalBindingTarget, issue, expected| ControlAction::TerminalBindingSet {
+        project: project.id,
+        expected_project_version: project.version,
+        goal: None,
+        issue,
+        target: target.clone(),
+        worktree: worktree.clone(),
+        expected,
+    };
+    let absent = TerminalBindingExpected::Absent {};
+    let list = || ControlAction::TerminalBindingList {
+        project: Some(project.id),
+        after: None,
+        maximum: COCKPIT_PAGE_MAXIMUM,
+    };
+
+    refused(
+        &f,
+        set(&above_bound, None, absent),
+        UnavailableReason::TerminalBindingTooLarge,
+    )
+    .await;
+    let live = TerminalBindingState::Live;
+    let (id, version) = changed(&f, set(&at_bound, None, absent), live).await;
+    let ControlResponse::TerminalBindingPage { rows, next, .. } = call(&f, list()).await else {
+        panic!("expected a binding page");
+    };
+    assert!(next.is_none());
+    let [row] = rows.as_slice() else {
+        panic!("one binding listed");
+    };
+    let Shown::Value { value: listed } = &row.body else {
+        panic!("an at-bound binding is listed as a value: {:?}", row.body);
+    };
+    assert_eq!(serde_json::to_string(listed).unwrap().len(), BOUND);
+    assert_eq!(listed.target, at_bound);
+    let record = TerminalBindingExpected::Record { id, version };
+    refused(
+        &f,
+        set(&at_bound, Some(12_345), record),
+        UnavailableReason::TerminalBindingTooLarge,
+    )
+    .await;
+
+    let clear = ControlAction::TerminalBindingClear {
+        id,
+        expected_version: version,
+        expected_target_key: listed.target.target_key().unwrap(),
+        project: project.id,
+        expected_project_version: project.version,
+        goal: None,
+    };
+    let mut frame: Vec<u8> = Vec::new();
+    transport::send(&mut frame, &f.request(clear.clone()), REQUEST_BYTES)
+        .await
+        .expect("a Clear naming an at-bound key fits the request limit");
+    assert_eq!(
+        changed(&f, clear, TerminalBindingState::Cleared).await,
+        (id, version + 1)
+    );
+    let ControlResponse::TerminalBindingPage { rows, .. } = call(&f, list()).await else {
+        panic!("expected a binding page");
+    };
+    let [row] = rows.as_slice() else {
+        panic!("one binding listed");
+    };
+    let Shown::Value { value: cleared } = &row.body else {
+        panic!(
+            "a cleared at-bound binding is listed as a value: {:?}",
+            row.body
+        );
+    };
+    assert_eq!(cleared.state, TerminalBindingState::Cleared);
+    assert!(serde_json::to_string(cleared).unwrap().len() > BOUND);
+}
+
 // T-BIND-CAS mutation: route either write around HumanIngress::check.
 #[tokio::test]
 async fn t_bind_cas_writes_require_current_human_ingress() {

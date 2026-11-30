@@ -154,14 +154,24 @@ stored Project. The cockpit HTTP surface has no binding mutation route.
   of the optional Goal, and equality of the common directory and base root
   commits. `Absent` requires a free target. `Record` requires the exact live
   binding ID, version, target key and Project.
+- Set refuses with `terminal_binding_too_large` when the stored target key or
+  body would exceed `TERMINAL_BINDING_SET_BYTES` (128 KiB less 64 bytes) or
+  the binding's one-row List page would not fit. List returns such a binding
+  as a value before and after its Clear, and a Clear naming its target key
+  fits the 1 MiB request limit at any JSON escaping.
 - Clear checks the exact live binding ID, version, target key and Project. It
   checks the current Project version and the exact optional Goal and its
-  current version. Clear retains the row and its confirmation time and marks
+  current version. A stored body that cannot be read or decoded refuses as a
+  changed preimage. Clear retains the row and its confirmation time and marks
   it cleared. Every successful write advances the version of an existing row.
 - List seeks in binding ID order. It uses the Project index for scoped pages
-  and the primary key for the global page. The epoch and cursor must match
-  the scope. Pages include live and cleared records within bounded scan,
-  decode and response budgets.
+  and the primary key for the global page. The cursor epoch is checked before
+  any Project or binding row is read; the cursor key must exist in the scope.
+  Pages include live and cleared records within bounded scan, decode and
+  response budgets. A stored value that is oversized is withheld as too
+  large without reading its text. Stored text that is not valid UTF-8, or a
+  body that does not decode or match its columns, withholds that row as
+  invalid; later rows are still returned.
 
 CAS failures return typed reasons and preserve the preimage. rrxd's writes
 run in one immediate transaction, with no terminal or filesystem probe.
@@ -939,7 +949,9 @@ Snapshot revision checks reject stale writers.
 
 The `terminal_bindings` table uses UUID `id` as its primary key and
 `project_id` as a foreign key to `projects`. It stores a version, a state of
-`live` or `cleared`, the canonical JSON target key and a JSON snapshot. A
+`live` or `cleared`, the canonical JSON target key and a JSON snapshot, in
+that column order: the long `target_key` and `body` come last, so reading an
+earlier column never reads their overflow pages. A
 partial unique index on `target_key` applies to live rows. The
 `terminal_bindings_by_project` index is ordered by `(project_id, id)`.
 A new binding after a clear receives a new UUID. The writer contract guards

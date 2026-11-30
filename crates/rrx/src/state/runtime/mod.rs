@@ -12,6 +12,9 @@ mod service;
 mod terminal_bindings;
 mod waiting;
 
+#[cfg(test)]
+pub(crate) use terminal_bindings::TERMINAL_BINDING_SET_BYTES;
+
 use super::Store;
 use crate::domain::{GoalId, ProjectId};
 use crate::runtime::control::{

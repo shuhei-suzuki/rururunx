@@ -58,3 +58,47 @@ same-UID processes:
 
 No failure is attributed to step A. The full `scripts/local-ci.sh` run is
 still required before push. Mutation runs are pending.
+
+### Round 1 fixes
+
+Four confirmed findings of the first implementation review are fixed in one
+change. The tests below are new; their host results and mutation runs are
+still to be recorded.
+
+| Finding | Fix | Test | Mutation that must fail |
+| --- | --- | --- | --- |
+| Set can store a binding that List withholds and that a Clear cannot carry | Set refuses with `TerminalBindingTooLarge` and writes nothing when the `target_key` or body exceeds `TERMINAL_BINDING_SET_BYTES` (`READ_PAGE_BYTES / 2` less 64 bytes of Clear growth) or the one-row List page does not fit. A compile-time assertion keeps a Clear carrying such a key within `REQUEST_BYTES` even at 6× escaping. | `t_bind_cas_set_bound_keeps_bindings_listable_and_clearable` | Drop or weaken the Set size check (the above-bound Set or Record update is stored), or raise the bound to the List cap (the cleared row is withheld as `TooLarge`). |
+| The List scan reads overflow pages of a long `target_key` before the size check | `terminal_bindings` columns are `id, project_id, version, state, target_key, body`. The same SQL file installs every migration path and the layout reference. | `t_bind_cas_list_reads_no_overflow_page_of_a_long_target_key` | Put `target_key` (or `body`) before `version`, or select the text of an over-limit value. |
+| Invalid UTF-8 in a stored body fails the whole List | `project_row` reads `project_id`, `state`, `target_key` and `body` as raw values; text that is not UTF-8 withholds that row as `Invalid`. | `t_bind_cas_list_withholds_invalid_utf8_rows_alone` | Read any of the four columns with `row.get::<String>`. |
+| A stale-epoch cursor gets `Rejected` when the Project is missing | List compares the cursor epoch before the Project lookup and before any binding row. | `t_bind_cas_stale_cursor_is_checked_before_any_row` | Look the Project up, or read a binding row, before the epoch comparison. |
+
+rrx forbids `unsafe`, so SQLite's pager counters are not reachable. The
+overflow test therefore zeroes every overflow page of an over-limit
+`target_key` (`TERMINAL_BINDING_BODY_BYTES + 1` and four times the cap) in a
+file-backed Store and requires the first and continuation pages to answer
+without error. A negative control in the same test shows that reading the
+key's text then fails. The stale-cursor test denies every table read with the
+SQLite authorizer, so any Project or binding read before the epoch check
+fails the test.
+
+Same-pattern checks in the step A code:
+
+- Size bounds: both Set paths (`Absent` insert and `Record` update) pass the
+  new check. Clear does not refuse for size; the 64-byte headroom covers its
+  growth (`live` → `cleared`, one version digit, `updated_at`). The List caps
+  (`TERMINAL_BINDING_BODY_BYTES` for body and key, `COCKPIT_KEY_BYTES` for id,
+  Project and state) are unchanged.
+- Column order: the scan reads `id` and `version` and only the
+  `octet_length` of `target_key` and `body`; `project_row` reads the long
+  columns only below their caps. No other table was added in step A.
+- Stored-text reads: `project_row` (four columns); the Clear body read, which
+  used `read_tx` and now refuses an unreadable or undecodable body as
+  `TerminalBindingPreimageChanged` instead of failing the request; and
+  `live_version`, which now treats a non-integer stored version as no match.
+  The scan already maps an unreadable id to `ReadKeyUnrepresentable`, as
+  §5.3 step 4 requires. Reads of `projects` and `goals` in this module use
+  those tables' existing typed columns and are unchanged.
+- Check order: List now matches `CockpitGoals` and `CockpitProjects`. Set and
+  Clear call `owner_current` before any row. `CockpitTasks` (#119) reads the
+  Goal first because its cursor carries the Goal version; it is outside step A
+  and unchanged.

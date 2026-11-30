@@ -9,6 +9,8 @@ mod runtime;
 #[cfg(test)]
 mod sqlite_build_tests;
 pub(crate) use environment::EnvironmentAdmission;
+#[cfg(test)]
+pub(crate) use runtime::TERMINAL_BINDING_SET_BYTES;
 pub use runtime::driver::ProjectLimitUnsupported;
 pub(crate) use runtime::driver::{
     CandidateKey, CandidatePage, DriverExitPublication, DriverPreparationAdvance,

@@ -651,6 +651,10 @@ pub enum UnavailableReason {
     TerminalBindingGoalChanged,
     TerminalBindingRepositoryMismatch,
     TerminalBindingPreimageChanged,
+    /// The binding's stored `target_key` or body would exceed the size that
+    /// `TerminalBindingList` returns in full and a `TerminalBindingClear`
+    /// naming the key can carry; nothing was written.
+    TerminalBindingTooLarge,
     /// S4 D4: stored Review/Approval rows are not a qualified decision.
     ReviewDecisionUnqualified,
     /// S4 D8: stored Usage is not a qualified metric.

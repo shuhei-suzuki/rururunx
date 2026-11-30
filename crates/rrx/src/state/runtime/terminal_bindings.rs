@@ -1,6 +1,7 @@
 //! Terminal metadata only. The Runtime's execution paths do not consume it.
 use super::goals::owner_current;
 use super::read::{self, Packed, READ_PAGE_BYTES, ReadAnswer};
+use crate::cli::transport::REQUEST_BYTES;
 use crate::cockpit::limits::COCKPIT_PAGE_DECODE_BYTES;
 use crate::domain::{BindingId, Project, ProjectId, ProjectState, now_ms};
 use crate::runtime::control::{
@@ -10,11 +11,24 @@ use crate::runtime::control::{
 };
 use crate::state::{Store, decode, read_tx};
 use anyhow::{Context, Result, ensure};
-use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, named_params, params};
+use rusqlite::{OptionalExtension, Row, Transaction, TransactionBehavior, named_params, params};
 use std::path::PathBuf;
 
-// Reserve space for row metadata and the cursor in a one-row response.
+/// List withholds a stored `target_key` or body above this size as `TooLarge`.
+/// It reserves space for row metadata and the cursor in a one-row response.
 const TERMINAL_BINDING_BODY_BYTES: usize = READ_PAGE_BYTES / 2;
+/// Most a Clear can grow a body: `live` → `cleared` (3 bytes), one more
+/// version digit and an `updated_at` of at most 20 characters (19 bytes).
+const TERMINAL_BINDING_CLEAR_GROWTH_BYTES: usize = 64;
+/// Everything in a Clear request except the escaped `expected_target_key`.
+const TERMINAL_BINDING_CLEAR_FRAME_BYTES: usize = 4 * 1024;
+/// Largest `target_key` or body a Set stores. Such a binding is listed as a
+/// value before and after its Clear, and a Clear naming its key fits the
+/// request limit even if every key byte is re-escaped as `\u00XX`.
+pub(crate) const TERMINAL_BINDING_SET_BYTES: usize =
+    TERMINAL_BINDING_BODY_BYTES - TERMINAL_BINDING_CLEAR_GROWTH_BYTES;
+const _: () =
+    assert!(6 * TERMINAL_BINDING_SET_BYTES + TERMINAL_BINDING_CLEAR_FRAME_BYTES <= REQUEST_BYTES);
 
 impl Store {
     pub(crate) fn change_terminal_binding(
@@ -93,14 +107,51 @@ fn live_version(
     project: ProjectId,
     target_key: &str,
 ) -> Result<Option<u64>> {
+    // A stored version that is not a positive integer matches no expectation.
     Ok(tx
         .query_row(
-            "SELECT version FROM terminal_bindings
+            "SELECT CASE WHEN typeof(version)='integer' AND version>0 THEN version END
+             FROM terminal_bindings
              WHERE id=?1 AND state='live' AND project_id=?2 AND target_key=?3",
             params![id.to_string(), project.to_string(), target_key],
-            |row| row.get(0),
+            |row| row.get::<_, Option<u64>>(0),
         )
-        .optional()?)
+        .optional()?
+        .flatten())
+}
+
+/// Stored text as a `String`, or `None` for NULL, a non-text value or invalid UTF-8.
+fn text(row: &Row<'_>, index: usize) -> rusqlite::Result<Option<String>> {
+    use rusqlite::types::ValueRef;
+    Ok(match row.get_ref(index)? {
+        ValueRef::Text(bytes) => std::str::from_utf8(bytes).ok().map(str::to_owned),
+        _ => None,
+    })
+}
+
+/// The binding's one-row `TerminalBindingList` page fits the response and
+/// strict JSON limits, and its body is within the Set bound.
+fn listable(binding: &TerminalBinding, body: &str) -> bool {
+    let Ok(after) = CockpitKey::try_from(binding.id.to_string()) else {
+        return false;
+    };
+    body.len() <= TERMINAL_BINDING_SET_BYTES
+        && read::fits(&ControlResponse::TerminalBindingPage {
+            project: Some(binding.project_id),
+            epoch: u64::MAX,
+            rows: vec![TerminalBindingRow {
+                id: binding.id,
+                version: binding.version,
+                body: Shown::Value {
+                    value: binding.clone(),
+                },
+            }],
+            invalid_rows: 0,
+            next: Some(CockpitCursor {
+                epoch: u64::MAX,
+                after,
+            }),
+        })
 }
 
 fn next_version(version: u64) -> Result<u64> {
@@ -146,6 +197,9 @@ fn set(tx: &Transaction<'_>, action: &ControlAction) -> Result<ReadAnswer> {
     }
 
     let target_key = target.target_key()?;
+    if target_key.len() > TERMINAL_BINDING_SET_BYTES {
+        return Ok(Err(UnavailableReason::TerminalBindingTooLarge));
+    }
     let (id, version) = match *expected {
         TerminalBindingExpected::Absent {} => {
             let occupied: bool = tx.query_row(
@@ -179,15 +233,19 @@ fn set(tx: &Transaction<'_>, action: &ControlAction) -> Result<ReadAnswer> {
         state: TerminalBindingState::Live,
     };
     let body = serde_json::to_string(&binding)?;
+    // The body embeds the target, so it bounds the stored target_key too.
+    if !listable(&binding, &body) {
+        return Ok(Err(UnavailableReason::TerminalBindingTooLarge));
+    }
     if version == 1 {
         tx.execute(
-            "INSERT INTO terminal_bindings(id,project_id,target_key,version,state,body)
-             VALUES(?1,?2,?3,?4,'live',?5)",
+            "INSERT INTO terminal_bindings(id,project_id,version,state,target_key,body)
+             VALUES(?1,?2,?3,'live',?4,?5)",
             params![
                 id.to_string(),
                 project.to_string(),
-                target_key,
                 version,
+                target_key,
                 body
             ],
         )?;
@@ -215,8 +273,16 @@ fn clear(tx: &Transaction<'_>, action: &ControlAction) -> Result<ReadAnswer> {
     if project_version(tx, *project)? != Some(*expected_project_version) {
         return Ok(Err(UnavailableReason::TerminalBindingProjectChanged));
     }
-    let Some(mut binding) = read_tx::<TerminalBinding>(tx, "terminal_bindings", &id.to_string())?
-    else {
+    // An unreadable body was never listed as a value, so it is not the confirmed preimage.
+    let body = tx
+        .query_row(
+            "SELECT body FROM terminal_bindings WHERE id=?1",
+            [id.to_string()],
+            |row| text(row, 0),
+        )
+        .optional()?
+        .flatten();
+    let Some(mut binding) = body.and_then(|body| decode::<TerminalBinding>(body).ok()) else {
         return Ok(Err(UnavailableReason::TerminalBindingPreimageChanged));
     };
     if !matches_columns(
@@ -358,17 +424,18 @@ fn project_row(
     version: u64,
     key: &str,
 ) -> Result<Shown<TerminalBinding>> {
-    let (project, target, state, body): (Option<String>, Option<String>, String, Option<String>) =
-        tx.query_row(
-            "SELECT CASE WHEN typeof(project_id)='text' AND octet_length(project_id)<=?2 THEN project_id END,
-                    CASE WHEN typeof(target_key)='text' AND octet_length(target_key)<=?3 THEN target_key END,
-                    state,
-                    CASE WHEN typeof(body)='text' AND octet_length(body)<=?3 THEN body END
-             FROM terminal_bindings WHERE id=?1",
-            params![key, COCKPIT_KEY_BYTES as i64, TERMINAL_BINDING_BODY_BYTES as i64],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-        )?;
-    if let (Some(project), Some(target), Some(body)) = (project, target, body)
+    // Stored text that is not valid UTF-8 reads as None, so the row alone is
+    // withheld as Invalid (§5.3 step 8) instead of failing the whole list.
+    let (project, state, target, body) = tx.query_row(
+        "SELECT CASE WHEN typeof(project_id)='text' AND octet_length(project_id)<=?2 THEN project_id END,
+                CASE WHEN typeof(state)='text' AND octet_length(state)<=?2 THEN state END,
+                CASE WHEN typeof(target_key)='text' AND octet_length(target_key)<=?3 THEN target_key END,
+                CASE WHEN typeof(body)='text' AND octet_length(body)<=?3 THEN body END
+         FROM terminal_bindings WHERE id=?1",
+        params![key, COCKPIT_KEY_BYTES as i64, TERMINAL_BINDING_BODY_BYTES as i64],
+        |row| Ok((text(row, 0)?, text(row, 1)?, text(row, 2)?, text(row, 3)?)),
+    )?;
+    if let (Some(project), Some(state), Some(target), Some(body)) = (project, state, target, body)
         && let Ok(binding) = decode(body)
         && matches_columns(&binding, id, version, &project, &target, &state)
     {
@@ -386,14 +453,15 @@ fn list(
     after: Option<&CockpitCursor>,
     maximum: usize,
 ) -> Result<ReadAnswer> {
+    // §5.3 step 3: the cursor epoch is checked before any Project or binding row is read.
+    if after.is_some_and(|cursor| cursor.epoch != epoch) {
+        return Ok(Err(UnavailableReason::ReadScopeChanged));
+    }
     if let Some(project) = project {
         ensure!(project_version(tx, project)?.is_some(), "unknown Project");
     }
     let project_key = project.map(|id| id.to_string());
     if let Some(after) = after {
-        if after.epoch != epoch {
-            return Ok(Err(UnavailableReason::ReadScopeChanged));
-        }
         let key = after.after.as_str();
         let present: bool = match &project_key {
             Some(project) => tx.query_row(
@@ -529,14 +597,14 @@ mod tests {
 
     fn insert(store: &Store, binding: &TerminalBinding) -> rusqlite::Result<usize> {
         store.connection.execute(
-            "INSERT INTO terminal_bindings(id,project_id,target_key,version,state,body)
+            "INSERT INTO terminal_bindings(id,project_id,version,state,target_key,body)
              VALUES(?1,?2,?3,?4,?5,?6)",
             params![
                 binding.id.to_string(),
                 binding.project_id.to_string(),
-                binding.target.target_key().unwrap(),
                 binding.version,
                 binding.state.key(),
+                binding.target.target_key().unwrap(),
                 serde_json::to_string(binding).unwrap(),
             ],
         )
@@ -604,7 +672,7 @@ mod tests {
                     FROM ids
                 )
              INSERT INTO terminal_bindings
-             SELECT id,project_id,json_set(?3,'$.terminal_id',terminal_id),1,'live',
+             SELECT id,project_id,1,'live',json_set(?3,'$.terminal_id',terminal_id),
                     json_set(?4,'$.id',id,'$.project_id',project_id,'$.target.terminal_id',terminal_id)
              FROM images"
         ).unwrap();
@@ -653,7 +721,7 @@ mod tests {
         store
             .connection
             .execute(
-                "INSERT INTO terminal_bindings VALUES('',?1,'empty',1,'cleared','{}')",
+                "INSERT INTO terminal_bindings VALUES('',?1,1,'cleared','empty','{}')",
                 [selected.to_string()],
             )
             .unwrap();
@@ -811,5 +879,199 @@ mod tests {
         );
         same_target.state = TerminalBindingState::Cleared;
         insert(&store, &same_target).unwrap();
+    }
+
+    // T-BIND-CAS mutations: put `target_key` (or `body`) before `version` in
+    // terminal_bindings.sql, or select the text of an over-limit value.
+    // rrx forbids `unsafe`, so SQLite's page counters are out of reach: the
+    // test zeroes every overflow page of the over-limit key instead, and the
+    // list must still answer. Reading any of them fails with SQLITE_CORRUPT.
+    #[test]
+    fn t_bind_cas_list_reads_no_overflow_page_of_a_long_target_key() {
+        for key_bytes in [
+            TERMINAL_BINDING_BODY_BYTES + 1,
+            4 * TERMINAL_BINDING_BODY_BYTES,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("bindings.db");
+            let mut store = Store::open(&path).unwrap();
+            let selected = project(&mut store, "selected");
+            let small = binding(selected, 1, TerminalBindingState::Live);
+            insert(&store, &small).unwrap();
+            let mut long = binding(selected, 2, TerminalBindingState::Cleared);
+            long.version = 2;
+            let pragma = |name: &str| -> usize {
+                store
+                    .connection
+                    .pragma_query_value(None, name, |row| row.get(0))
+                    .unwrap()
+            };
+            // New pages come from the end of the file, not a free list.
+            assert_eq!(pragma("freelist_count"), 0);
+            let first_new = pragma("page_count") + 1;
+            store
+                .connection
+                .execute(
+                    "INSERT INTO terminal_bindings(id,project_id,version,state,target_key,body)
+                     VALUES(?1,?2,2,'cleared',?3,?4)",
+                    params![
+                        long.id.to_string(),
+                        selected.to_string(),
+                        "k".repeat(key_bytes),
+                        serde_json::to_string(&long).unwrap(),
+                    ],
+                )
+                .unwrap();
+            let last_new = pragma("page_count");
+            let page_size = pragma("page_size");
+            let busy: i64 = store
+                .connection
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(busy, 0);
+            drop(store);
+
+            // An overflow page starts with its 4-byte next-page number; a
+            // b-tree page starts with a nonzero page-type flag.
+            let mut file = std::fs::read(&path).unwrap();
+            let mut zeroed = 0;
+            for page in first_new..=last_new {
+                let start = (page - 1) * page_size;
+                if file[start] == 0 {
+                    file[start..start + page_size].fill(0);
+                    zeroed += 1;
+                }
+            }
+            assert!(
+                zeroed * page_size >= key_bytes / 2,
+                "{zeroed} overflow pages"
+            );
+            std::fs::write(&path, file).unwrap();
+
+            let store = Store::open(&path).unwrap();
+            // Negative control: the long value's own content is now unreadable.
+            let unreadable = store.connection.query_row(
+                "SELECT length(target_key) FROM terminal_bindings WHERE id=?1",
+                [long.id.to_string()],
+                |row| row.get::<_, i64>(0),
+            );
+            assert!(unreadable.is_err());
+            // First page: the long row is the lookahead, scanned but not consumed.
+            let first = read(&store, Some(selected), None, 1).unwrap();
+            let ControlResponse::TerminalBindingPage { rows, next, .. } = first else {
+                panic!("first binding page");
+            };
+            let small_row = TerminalBindingRow {
+                id: small.id,
+                version: 1,
+                body: Shown::Value { value: small },
+            };
+            assert_eq!(rows, [small_row]);
+            let cursor = next.unwrap();
+            // Continuation page: the long row is the candidate, withheld unread.
+            let long_row = TerminalBindingRow {
+                id: long.id,
+                version: 2,
+                body: Shown::Withheld {
+                    reason: Withheld::TooLarge,
+                },
+            };
+            for (project, maximum) in [(Some(selected), 1), (None, COCKPIT_PAGE_MAXIMUM)] {
+                let page = read(&store, project, Some(&cursor), maximum).unwrap();
+                let ControlResponse::TerminalBindingPage { rows, next, .. } = page else {
+                    panic!("continuation binding page");
+                };
+                assert!(next.is_none());
+                assert_eq!(rows, std::slice::from_ref(&long_row));
+            }
+        }
+    }
+
+    // T-BIND-CAS mutation: read `body`, `target_key`, `state` or `project_id`
+    // with `row.get::<String>` (invalid UTF-8 then fails the whole list).
+    #[test]
+    fn t_bind_cas_list_withholds_invalid_utf8_rows_alone() {
+        let mut store = Store::memory().unwrap();
+        let selected = project(&mut store, "selected");
+        let bad_body = binding(selected, 1, TerminalBindingState::Live);
+        let bad_key = binding(selected, 2, TerminalBindingState::Cleared);
+        let valid = binding(selected, 3, TerminalBindingState::Live);
+        for binding in [&bad_body, &bad_key, &valid] {
+            insert(&store, binding).unwrap();
+        }
+        // The check constraint is not what is under test.
+        store
+            .connection
+            .pragma_update(None, "ignore_check_constraints", true)
+            .unwrap();
+        let body: &[u8] = b"{\"x\":\"\xff\"}";
+        store
+            .connection
+            .execute(
+                "UPDATE terminal_bindings SET body=CAST(?2 AS TEXT) WHERE id=?1",
+                params![bad_body.id.to_string(), body],
+            )
+            .unwrap();
+        store
+            .connection
+            .execute(
+                "UPDATE terminal_bindings SET target_key=CAST(x'ff' AS TEXT) WHERE id=?1",
+                [bad_key.id.to_string()],
+            )
+            .unwrap();
+        store
+            .connection
+            .pragma_update(None, "ignore_check_constraints", false)
+            .unwrap();
+        let invalid = Shown::Withheld {
+            reason: Withheld::Invalid,
+        };
+        let page = read(&store, Some(selected), None, COCKPIT_PAGE_MAXIMUM).unwrap();
+        let ControlResponse::TerminalBindingPage {
+            rows,
+            invalid_rows,
+            next,
+            ..
+        } = page
+        else {
+            panic!("terminal binding page");
+        };
+        assert_eq!(invalid_rows, 0);
+        assert!(next.is_none());
+        let listed: Vec<_> = rows.into_iter().map(|row| (row.id, row.body)).collect();
+        let expected = [
+            (bad_body.id, invalid.clone()),
+            (bad_key.id, invalid),
+            (valid.id, Shown::Value { value: valid }),
+        ];
+        assert_eq!(listed, expected);
+    }
+
+    // T-BIND-CAS mutation: look the Project up (or read a binding row)
+    // before comparing the cursor epoch.
+    #[test]
+    fn t_bind_cas_stale_cursor_is_checked_before_any_row() {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        let mut store = Store::memory().unwrap();
+        let selected = project(&mut store, "selected");
+        let live = binding(selected, 1, TerminalBindingState::Live);
+        insert(&store, &live).unwrap();
+        let stale = CockpitCursor {
+            epoch: 0,
+            after: CockpitKey::try_from(live.id.to_string()).unwrap(),
+        };
+        let db = &store.connection;
+        db.authorizer(Some(|context: AuthContext<'_>| match context.action {
+            AuthAction::Read { .. } => Authorization::Deny,
+            _ => Authorization::Allow,
+        }));
+        for project in [Some(ProjectId::new()), Some(selected), None] {
+            assert_eq!(
+                read(&store, project, Some(&stale), 1).unwrap_err(),
+                UnavailableReason::ReadScopeChanged,
+                "{project:?}"
+            );
+        }
+        db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
     }
 }
