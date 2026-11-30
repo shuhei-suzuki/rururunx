@@ -612,7 +612,8 @@ fn input(server: &Server<'_>, pane: &PaneIdentity, data: &[u8]) -> Result<GuardR
             ensure!(payload.is_empty(), "input returned unexpected payload");
             GuardResult::Proven(b"")
         }
-        GuardResult::Refused => GuardResult::Refused,
+        GuardResult::RefusedGeneration => GuardResult::RefusedGeneration,
+        GuardResult::RefusedPane => GuardResult::RefusedPane,
         GuardResult::Unknown => GuardResult::Unknown,
     };
     Ok(result)
@@ -681,9 +682,10 @@ fn synchronize(server: &Server<'_>) -> Result<()> {
                 sync_configured(window, pane, &observed),
                 "{name}: settings did not read back with flags 1:1 ({observed:?})"
             );
+            // Synchronization is an input term of the nested pane guard.
             ensure!(
-                input(server, &target.pane, b"x")? == GuardResult::Refused,
-                "{name}: input not refused"
+                input(server, &target.pane, b"x")? == GuardResult::RefusedPane,
+                "{name}: input not refused by the pane guard"
             );
         }
         // A pane-level override can make the option and effective sync state
@@ -720,7 +722,7 @@ fn synchronize(server: &Server<'_>) -> Result<()> {
         if effective_only {
             // Mutation: accept a proven input here.
             ensure!(
-                input(server, &target.pane, b"y")? == GuardResult::Refused,
+                input(server, &target.pane, b"y")? == GuardResult::RefusedPane,
                 "effective sync did not refuse"
             );
         } else if eligible {
@@ -734,7 +736,8 @@ fn synchronize(server: &Server<'_>) -> Result<()> {
                     target_before_control = b"y";
                     "proven"
                 }
-                GuardResult::Refused => "refused",
+                GuardResult::RefusedGeneration => "refused_generation",
+                GuardResult::RefusedPane => "refused",
                 GuardResult::Unknown => "unknown",
             };
         }
@@ -1083,7 +1086,7 @@ fn stress_cohort(server: &Server<'_>, index: usize, mutation: Mutation) -> Resul
     let stop = AtomicBool::new(false);
     let old = target.pane.clone();
     let mut expected = HashMap::new();
-    let mut outcomes = [0usize; 3];
+    let mut outcomes = [0usize; 4];
     let mut matching_offers = 0;
     let mut blocked_offers = 0;
     let mut bad_proofs = 0;
@@ -1188,8 +1191,9 @@ fn stress_cohort(server: &Server<'_>, index: usize, mutation: Mutation) -> Resul
             blocked_offers += usize::from(blocked && receiver.is_some());
             outcomes[match outcome {
                 GuardResult::Proven(_) => 0,
-                GuardResult::Refused => 1,
+                GuardResult::RefusedPane => 1,
                 GuardResult::Unknown => 2,
+                GuardResult::RefusedGeneration => 3,
             }] += 1;
             if let Some(tag) = receiver.filter(|_| !blocked) {
                 expected.insert(frame, tag);
@@ -1230,7 +1234,8 @@ fn stress_cohort(server: &Server<'_>, index: usize, mutation: Mutation) -> Resul
         "deliveries": STRESS_DELIVERIES_PER_COHORT, "mutations": delivered, "matching_offers": matching_offers,
         "blocked_current_offers": blocked_offers, "wrong_proofs": bad_proofs,
         "matching_arrivals": matches, "invalid_bytes": invalid, "proven": outcomes[0],
-        "refused": outcomes[1], "unknown": outcomes[2]}),
+        "refused": outcomes[1] + outcomes[3], "refused_pane": outcomes[1],
+        "refused_generation": outcomes[3], "unknown": outcomes[2]}),
     );
     ensure!(
         !matches!(
@@ -1254,6 +1259,14 @@ fn view_isolation(server: &Server<'_>) -> Result<()> {
         wrong.pane_id = sibling.pane.pane_id.clone();
         // `others` lists fixtures that must not appear in the matching view.
         let check = |matching: &Recorder, others: &[&str], stale: &PaneIdentity| -> Result<()> {
+            // A stale identity of the same server fails only the nested pane
+            // guard; one of an old generation fails the outer guard.
+            // Mutation: move a pane term into the generation guard.
+            let refusal = if stale.generation == matching.pane.generation {
+                GuardResult::RefusedPane
+            } else {
+                GuardResult::RefusedGeneration
+            };
             let nonce = Nonce::random();
             for (name, control, old) in [
                 (
@@ -1283,8 +1296,8 @@ fn view_isolation(server: &Server<'_>) -> Result<()> {
                 let old = old.build(&Nonce::random()).expect("valid stale identity");
                 let reply = server.invoke(&old)?;
                 ensure!(
-                    old.classify(reply.success(), &reply.stdout) == GuardResult::Refused,
-                    "{name}: stale view did not refuse"
+                    old.classify(reply.success(), &reply.stdout) == refusal,
+                    "{name}: stale view did not refuse with {refusal:?}"
                 );
             }
             Ok(())
@@ -1377,13 +1390,18 @@ fn pause_after_begin(invocation: &Invocation, fault: &str) -> Result<(Vec<String
     let mut argv = invocation.argv().to_vec();
     let branch_index = argv.len() - 2;
     let branch = &mut argv[branch_index];
-    let begin = branch.find(" ; ").context("missing begin command")?;
-    let marker = branch[..begin]
-        .strip_prefix("display-message -p \"")
-        .and_then(|line| line.strip_suffix('"'))
-        .context("missing begin line")?
+    // The begin command opens the TRUE branch of the innermost guard: the
+    // outer branch itself for the list, the nested pane guard's first brace
+    // block for a pane template.
+    let marker = invocation
+        .test_markers()
+        .context("missing nonce markers")?
+        .begin
         .to_owned();
-    branch.insert_str(begin + 3, &format!("{fault} ; "));
+    let begin = format!("display-message -p \"{marker}\" ; ");
+    ensure!(branch.matches(&begin).count() == 1, "missing begin command");
+    let at = branch.find(&begin).context("missing begin command")? + begin.len();
+    branch.insert_str(at, &format!("{fault} ; "));
     Ok((argv, format!("{marker}\n")))
 }
 

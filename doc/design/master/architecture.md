@@ -208,7 +208,12 @@ under the canonical root-owned sticky temporary directory. A directory with
 an ACL or an unreadable ACL check is refused. A local Unix datagram lookup
 distinguishes a stale socket pathname without opening a tmux stream or sending
 a command. The first authenticated overview page carries the socket names
-and terminal display metadata within the overview byte budget.
+and terminal display metadata within half the overview byte budget. When
+entries do not fit, the list ends with a `terminals_partial` item that
+counts the omitted entries, and the page says the list is partial. Each
+terminal row carries its observation time and the observation TTL. The page
+shows a row whose TTL has passed as `unknown (observation_stale)` without a
+View button, also while it redraws the last page after failed reads.
 
 The private CLI socket handles `admit` and `unadmit`. Admission checks the
 fixed client version against the build's pin table. The CLI prints the fixed
@@ -216,16 +221,30 @@ hook, alias and socket-swap warning and waits for an interactive `y`. The
 cockpit rechecks the directory and socket before the first query and records
 the returned generation only if the bind path, client/server pair and
 limits digest match. Pending tickets and live admissions are process-local.
-A socket, directory or client executable change or a proven guard refusal
-expires the admission. Unadmit invalidates matching views and waits for their
+A socket, directory or client executable change or a proven refusal of the
+generation guard expires the admission. A proven refusal of the pane guard
+stops only that snapshot, tail or input with `target_stale`; other panes of
+the same generation stay usable. Unadmit invalidates matching views and waits for their
 delivery, frame-write and adapter client barriers before listing the delivery
 outcomes. It can cancel pending
 first contact or prevent an in-flight first contact from registering.
 
 Each tmux command runs a one-shot `-N -S` client with fixed argv, cleared
-environment, bounded output and a deadline. After first contact, the closed
-templates use a server-side generation or pane guard and per-command nonce
-markers. Background observation lists panes and scans a bounded portion of
+environment, bounded output and a deadline. After first contact, every
+closed template runs inside an `if-shell -F` whose condition holds only the
+admitted generation terms (version, socket path, server pid and start time);
+its FALSE branch prints the nonce line `refused-generation`. The list
+template's operation sits directly in that TRUE branch. The identity,
+snapshot, tail and input templates nest a second `if-shell -F -t <pane>`
+there, with the pane identity terms (and, for input, the synchronization,
+mode and input-off terms) single-quoted as its condition, the operation
+between the begin and end nonce lines in its TRUE brace block and the nonce
+line `refused-pane` in its FALSE brace block. Each `list-panes` row starts
+with the call's nonce row marker; one row without it, with surplus fields or
+outside the fixed grammar makes that whole listing unavailable without
+expiring the admission or keeping the previous observation. A spawn error
+after the admission commit is an unknown reply, never a refusal, and is not
+retried. Background observation lists panes and scans a bounded portion of
 the visible screen of known agents. The cockpit holds the latest observation
 and derived rule result. Screen captures retain printable text, newline and
 SGR. Browser target tokens are process-keyed HMACs of the complete pane

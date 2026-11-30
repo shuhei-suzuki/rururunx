@@ -659,7 +659,7 @@
         goals.set(item.project + ":" + item.id, item);
       } else if (item.kind === "task") {
         tasks.push(item);
-      } else if (item.kind === "terminal" || item.kind === "tmux_server") {
+      } else if (item.kind === "terminal" || item.kind === "tmux_server" || item.kind === "terminals_partial") {
         terminals.push(item);
       }
     }
@@ -839,9 +839,34 @@
     return fields;
   }
 
+  // A terminal row is an observation: once its observation TTL has passed
+  // (for example while overview reads keep failing and the last page is
+  // drawn again), its inferred values are no longer shown and it cannot be
+  // opened. A row without a usable time or TTL is treated as expired.
+  function currentTerminal(item, now) {
+    const age = now - item.observed_at_ms;
+    if (Number.isFinite(item.observed_at_ms) && Number.isFinite(item.observation_ttl_ms) &&
+        age >= 0 && age < item.observation_ttl_ms) {
+      return item;
+    }
+    return Object.assign({}, item, {
+      state: { is: "unknown", reason: "observation_stale" },
+      last_activity: "unavailable",
+      elapsed_seconds: null,
+      target_token: null,
+    });
+  }
+
   function renderTerminals(items) {
     const nodes = [];
-    for (const item of items) {
+    const now = Date.now();
+    for (const entry of items) {
+      if (entry.kind === "terminals_partial") {
+        const omitted = Number.isInteger(entry.omitted) ? entry.omitted : "some";
+        nodes.push(el("p", "note", "Partial: " + omitted + " tmux entries did not fit in the overview and are not shown."));
+        continue;
+      }
+      const item = entry.kind === "terminal" ? currentTerminal(entry, now) : entry;
       const box = el("div", "terminal");
       const fields = terminalFields(item);
       for (const [name, value] of fields) {
@@ -861,7 +886,8 @@
       open.type = "button";
       const target = item.target_token;
       open.addEventListener("click", (event) => {
-        if (event.isTrusted) {
+        // The row may have expired since it was drawn.
+        if (event.isTrusted && currentTerminal(entry, Date.now()).target_token === target) {
           openPane(target, fields);
         }
       });

@@ -118,8 +118,15 @@ impl ObservedPane {
             "agent": agent.map(|agent| json!({"is": "inferred", "value": agent, "rule_id": "pane_current_command"})),
             "state": state, "last_activity": last_activity, "elapsed_seconds": elapsed,
             "target_token": (!self.row.dead && fresh).then_some(self.token),
+            // The page applies the same TTL while it redraws a kept page.
+            "observed_at_ms": self.observed_at_ms,
+            "observation_ttl_ms": observation_ttl_ms(),
         })
     }
+}
+
+fn observation_ttl_ms() -> u64 {
+    u64::try_from(COCKPIT_OBSERVATION_TTL.as_millis()).unwrap_or(u64::MAX)
 }
 
 fn agent(command: &str) -> Option<&'static str> {
@@ -281,10 +288,15 @@ impl Adapter {
         let list = self
             .guarded(admission.clone(), Template::List(&admission.generation))
             .await?;
-        Ok(list
-            .split(|byte| *byte == b'\n')
-            .filter_map(|line| Row::parse(&admission.generation, line))
-            .collect())
+        let Some(body) = list.strip_suffix(b"\n") else {
+            return Ok(Vec::new());
+        };
+        // One malformed row makes the whole listing unavailable: the
+        // previous observation is not kept, and the admission stays live.
+        body.split(|byte| *byte == b'\n')
+            .map(|line| Row::parse(&admission.generation, line))
+            .collect::<Option<_>>()
+            .ok_or(Refusal::TargetStale)
     }
 
     pub(super) fn resolve(&self, token: TargetToken) -> Result<Arc<ObservedPane>, Refusal> {
@@ -322,14 +334,18 @@ impl Adapter {
     pub(crate) fn overview(&self) -> Vec<Value> {
         let inventory = self.inventory.lock().expect("tmux inventory mutex");
         let now = Instant::now();
-        // Reserve at least half the response budget for the rrxd projection.
-        let mut budget = COCKPIT_OVERVIEW_PAGE_BYTES / 2;
+        // Reserve at least half the response budget for the rrxd projection,
+        // and room for the marker that says the list is partial.
+        let mut budget = (COCKPIT_OVERVIEW_PAGE_BYTES / 2).saturating_sub(partial(usize::MAX).1);
         let mut result = Vec::new();
+        let mut omitted = 0;
         let mut append = |item: Value| {
             let bytes = item.to_string().len() + 1;
             if let Some(left) = budget.checked_sub(bytes) {
                 budget = left;
                 result.push(item);
+            } else {
+                omitted += 1;
             }
         };
         for (socket, unconnectable) in &inventory.sockets {
@@ -358,6 +374,17 @@ impl Adapter {
         for (pane, failed) in panes {
             append(pane.display(now, failed));
         }
+        if omitted > 0 {
+            result.push(partial(omitted).0);
+        }
         result
     }
+}
+
+/// The last terminal item when entries did not fit the budget, and its
+/// encoded size with the separator.
+fn partial(omitted: usize) -> (Value, usize) {
+    let item = json!({"kind": "terminals_partial", "omitted": omitted});
+    let bytes = item.to_string().len() + 1;
+    (item, bytes)
 }

@@ -149,6 +149,20 @@ impl Client for Process {
     }
 }
 
+/// Stands in for a client whose spawn returned an error after the command
+/// was committed. Its result is lost, so the reply is unknown.
+pub(super) struct Unowned;
+
+impl Client for Unowned {
+    fn wait(&mut self) -> FutureOf<'_, Result<Output, Failure>> {
+        Box::pin(async { Err(Failure::Unavailable) })
+    }
+
+    fn stop(&mut self) -> FutureOf<'_, ()> {
+        Box::pin(async {})
+    }
+}
+
 pub(super) struct Running<T> {
     cancel: Option<oneshot::Sender<()>>,
     result: JoinHandle<T>,

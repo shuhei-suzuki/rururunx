@@ -3,7 +3,6 @@ use super::{
     Adapter, Directory, ProvenVersion, TMUX, identity, limits_digest,
     spawn::{Client, Executable, Output, Request, Running, Spawner, System},
     template::{GuardResult, Nonce, PaneIdentity, ServerGeneration, Template},
-    tests::markers,
 };
 use crate::cockpit::{
     limits::*,
@@ -408,24 +407,29 @@ async fn p_t8_snapshot_modes_size_and_markers() -> Result<()> {
     let command = Template::Snapshot(&target)
         .build(&Nonce::random())
         .map_err(|_| anyhow::anyhow!("fixture identity invalid"))?;
-    let (begin, end, refused) = markers(&command);
-    write_screen(
-        &fixture.server,
-        id,
-        format!("\x1b[2J\x1b[H{refused}\r\n").as_bytes(),
-    )?;
-    wait_screen(&fixture, |screen| {
-        screen.cells.lines().any(|line| line == refused)
-    })
-    .await?;
-    let output = send_template(&command).await?;
-    ensure!(
-        matches!(
-            command.classify(output.success, &output.stdout),
-            GuardResult::Proven(_)
-        ),
-        "pane output forged a refused result"
-    );
+    let markers = command
+        .test_markers()
+        .context("snapshot has nonce markers")?;
+    let (begin, end) = (markers.begin, markers.end);
+    for refused in [markers.refused_generation, markers.refused_pane] {
+        write_screen(
+            &fixture.server,
+            id,
+            format!("\x1b[2J\x1b[H{refused}\r\n").as_bytes(),
+        )?;
+        wait_screen(&fixture, |screen| {
+            screen.cells.lines().any(|line| line == refused)
+        })
+        .await?;
+        let output = send_template(&command).await?;
+        ensure!(
+            matches!(
+                command.classify(output.success, &output.stdout),
+                GuardResult::Proven(_)
+            ),
+            "pane output forged a refused result"
+        );
+    }
     write_screen(
         &fixture.server,
         id,
@@ -452,10 +456,15 @@ async fn p_t8_snapshot_modes_size_and_markers() -> Result<()> {
     );
     fixture.server.kill()?;
     qualify::emit(json!({"condition": "P-T8-adapter", "status": "pass"}));
+    // P-T8 also needs the same modes compared with a Ghostty client of the
+    // same server. This harness has no such comparison, so the condition is
+    // not proven and the test fails, as P-T2 does in the #118 harness: a
+    // passing outside entry must not read as a qualified P-T8.
+    // Mutation: return Ok here, or emit "pass" for P-T8.
     qualify::emit(
         json!({"condition": "P-T8", "status": "not proven", "ghostty_visual_comparison": "not run"}),
     );
-    Ok(())
+    anyhow::bail!("P-T8 not proven: no Ghostty visual comparison evidence for this run")
 }
 
 #[tokio::test]

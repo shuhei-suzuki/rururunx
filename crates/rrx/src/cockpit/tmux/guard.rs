@@ -1,7 +1,7 @@
 use super::{
     Adapter,
     admission::Admission,
-    spawn::{Failure, Request, Running},
+    spawn::{Client, Failure, Request, Running, Unowned},
     template::{GuardResult, Invocation, Nonce, Template},
 };
 use crate::cockpit::server::Refusal;
@@ -51,21 +51,33 @@ impl Adapter {
             admission,
             invocation,
         } = prepared;
+        // A failure before this commit spawned nothing and is a refusal.
         let flight = self.registry.commit(&admission)?;
+        // After the commit a spawn error is not a refusal: the client process
+        // may have started before the error (for example when its pipes could
+        // not be registered), so the command may have reached tmux. With no
+        // handle to wait on, the reply is unknown and nothing is resent.
         let child = self
             .spawner
             .spawn(Request::Command(&invocation))
-            .map_err(|_| Refusal::Unavailable)?;
+            .unwrap_or_else(|_| Box::new(Unowned) as Box<dyn Client>);
         let adapter = self.clone();
         Ok(Running::new(child, move |output| {
             let _flight = flight;
             match output {
                 Ok(output) => match invocation.classify(output.success, &output.stdout) {
+                    // One line without this call's row marker makes the
+                    // whole listing unproven; it does not end the admission.
+                    GuardResult::Proven(payload) if invocation.is_list() => invocation
+                        .rows(payload)
+                        .map_or(Reply::Unknown, |rows| Reply::Proven(lines(&rows))),
                     GuardResult::Proven(payload) => Reply::Proven(payload.to_vec()),
-                    GuardResult::Refused => {
+                    // Only the generation guard's refusal ends the admission.
+                    GuardResult::RefusedGeneration => {
                         adapter.expire_admission(&admission);
                         Reply::Refused
                     }
+                    GuardResult::RefusedPane => Reply::Refused,
                     GuardResult::Unknown => Reply::Unknown,
                 },
                 Err(Failure::TooLarge) => Reply::TooLarge,
@@ -74,6 +86,8 @@ impl Adapter {
         }))
     }
 
+    /// Proven payload or rows; any other reply is a stale target for the
+    /// caller. The list rows come back one per line without their marker.
     pub(super) async fn guarded(
         self: &Arc<Self>,
         admission: Arc<Admission>,
@@ -86,4 +100,13 @@ impl Adapter {
             _ => Err(Refusal::TargetStale),
         }
     }
+}
+
+fn lines(rows: &[&[u8]]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for row in rows {
+        out.extend_from_slice(row);
+        out.push(b'\n');
+    }
+    out
 }

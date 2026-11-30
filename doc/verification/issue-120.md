@@ -27,13 +27,15 @@ next.
 | --- | --- | --- |
 | T-TMUX-ENV | The version and server command builders both clear the environment and provide fixed PATH and LANG | Omit `env_clear` or add a third variable |
 | T-SOCK | Reject symlink directories and entries, extra links, unsafe modes, invalid names and a foreign reported bind path. The ACL parser refuses an ACL even when the mode field ends in `@` | Follow symlinks, allow link count above one, ignore the directory mode or ACL, or skip the reported bind path comparison |
-| T-ADMIT | Warning before the interactive answer and no server call before confirmation. Unadmit before first contact prevents spawn; unadmit during contact waits and prevents registration. Later operations recheck the directory and socket and drain commands committed before revocation. A guard refusal expires the admission and restart clears admissions | Move first contact into preparation, remove the locked ticket check or registration check, omit the per-command lstat, or complete unadmit without its flight barrier |
-| T-PROVEN | Cross-pair and changed-digest refusals, qualification limits in the digest, restricted input refusal before spawn and a passing ASCII/control frame | Match client and server independently, omit a digest term, or skip the restricted byte check |
-| T-UNKNOWN | A lost fake client stops once and yields unknown. Existing Authority tests check that unknown invalidates the originating grant | Report acceptance on a lost client or repeat the spawn |
+| T-ADMIT | Warning before the interactive answer and no server call before confirmation. Unadmit before first contact prevents spawn; unadmit during contact waits and prevents registration. Later operations recheck the directory and socket and drain commands committed before revocation. A fake hook holds `prepare` after its lstat: unadmit there leaves the later commit refused with zero spawns. A hook holds the spawn after the commit: unadmit stays pending until that client ends, first contact does not register, and a committed input still completes. A pane-guard refusal keeps the admission and another pane of the generation accepts input; a generation-guard refusal expires it and later commands spawn nothing. A restart from a live admission resolves no token and sends nothing | Move first contact into preparation, remove the locked ticket check or registration check, omit the per-command lstat, complete unadmit without its flight barrier, expire on a pane refusal, keep the admission after a generation refusal, or share the registry or key with a restarted adapter |
+| T-PROVEN | Cross-pair and changed-digest refusals, qualification limits in the digest, restricted input refusal before spawn and a passing ASCII/control frame. Every shipped pin needs an index row whose evidence cell names a record with the same client, server, flag and digest and a commit | Match client and server independently, omit a digest term, skip the restricted byte check, accept an empty evidence cell, a record of another digest or pair, a missing record or one without its commit |
+| T-UNKNOWN | A lost fake client stops once and yields unknown. A spawn error after the commit yields unknown for input and a stale snapshot, keeps the admission, leaves no flight and is not resent. Existing Authority tests check that unknown invalidates the originating grant | Report acceptance on a lost client, repeat the spawn, or refuse after a spawn error that follows the commit |
 | T-STALE | Tokens with another pane, generation or key refuse. A proven snapshot that returns after the pane identity changes is dropped | Omit a tested field from the HMAC or accept capture without the final identity recheck |
 | T-SANITIZE | A proven fake snapshot and raw control-string fixtures retain text, line breaks and SGR. OSC, device reports, switches and controls are removed | Return raw snapshot contents or accept arbitrary CSI finals or OSC bodies |
 | T-INFER | A current visible match is labelled inferred with rule and time. When the prompt scrolls beyond the last non-empty lines the next observation clears it | Preserve the previous match or inspect more than the visible line budget |
-| PANEFMT L4 | Tab, newline, malformed target id and invalid flag rows are dropped and a neighbouring valid row survives | Accept surplus fields or remove fixed field grammar checks |
+| PANEFMT | A cwd or title holding a newline followed by a complete row without the call's marker or with another call's marker, a tab inside a value, a malformed target id or an invalid flag makes the whole listing unavailable. The observed row then shows `observation_unavailable` without a token, the admission stays live and the forged pane is never tailed | Accept a row without the call's marker, keep the other rows of such a listing, accept surplus fields or skip the fixed grammar, keep the previous observation, or expire the admission |
+| Overview | A terminal list over the budget ends with `terminals_partial` and the omitted count; rows carry `observed_at_ms` and `observation_ttl_ms` | Drop the marker, miscount the omitted entries, or omit the time or TTL |
+| T-TMUX-CMDSET, T-TMUX-GUARD, T-TMUX-RESULT | The generation terms appear only in the outer condition, the pane and input terms only in the nested one; the two refusal lines classify separately; the list template cannot report a pane refusal; list rows need the call's row marker | Move a term between the guards, merge the refusal lines, accept a pane refusal from the list, or accept a row without the marker |
 
 The macOS unit test sets an ACL granting search, add-file and delete-child
 rights on a 0700 fixture and repeats the refusal with an extended attribute
@@ -52,13 +54,19 @@ tests and uses `-S <temp>/s -f /dev/null` for fixtures.
 | P-T4 | Bind path through the direct path, hard link and symlink, stale pathname after shutdown where present, changed inode/generation after restart, stale adapter handle refusal with zero spawns | not run |
 | P-T7 | Byte-exact 0x00–0xFF through the product input path, with the recorder drained by a sentinel | not run |
 | P-T7 restricted | Entire reserved byte set delivered byte-exactly. Each other byte refuses a mixed frame before spawn | not run |
-| P-T8 | Target screen markers and dimensions in normal, alternate, copy mode and a resized non-active pane. Equal-nonce pane text cannot forge or duplicate the proof. Compare the same modes against a Ghostty tmux client on the host | not run |
+| P-T8 | Target screen markers and dimensions in normal, alternate, copy mode and a resized non-active pane. Equal-nonce pane text cannot forge either refusal line or duplicate the proof. Compare the same modes against a Ghostty tmux client on the host. The test records `P-T8-adapter` and then fails with `not proven` until that comparison exists, so the entry cannot pass on the adapter part alone | not run |
 | P-T9 | Maximum input frame fits the WebSocket message limit and reaches the recorder byte-exactly with either pin restriction | not run |
 | P-T14 | Read the guarded list before and after synthetic visible output and record whether decimal last-output time advances | not run |
 | Headed Chrome | On the qualified fixture path, check the authenticated overview, stale listing, view, grant, delivery, revocation and console/network results | not run |
 
-The nonce refusal line carries no failed-term detail. The adapter expires
-the admission whenever it receives that line with a successful client exit.
+The guard has two nonce refusal lines and neither names the failed term.
+`refused-generation` comes from the outer condition, which holds only the
+generation terms; the adapter expires the admission when it receives that
+line with a successful client exit. `refused-pane` comes from the nested
+pane condition; it stops only that snapshot, tail or input with
+`target_stale` and keeps the admission. A missing pane is expected to fail
+the nested `-t` lookup, so the client exits non-zero and the reply is
+unknown; the host qualification confirms this for the nested form.
 Inference matches fixed confirmation prompts for the two known agents and
 uses the latest visible prompt or a recognised confirmation footer.
 
@@ -73,7 +81,48 @@ a narrower digest. B4 evidence must name the exact client/server pair and
 the current digest. Re-collect the applicable qualification evidence for
 that digest before adding a pin.
 
+## Implementation review round 1 (fixed at `d67b8102`)
+
+Fixes from the initial implementation review. All tests and mutations below
+are **not run** in the writing session; the orchestrator runs them on the
+host.
+
+| Finding | Change | Tests | Mutations to run (not run) |
+| --- | --- | --- | --- |
+| Spawn error after the commit was `refused` | `start_guarded` turns a spawn error after `Registry::commit` into an `Unowned` client whose reply is unknown, for every template. The flight ends with that reply | `t_unknown_spawn_error_after_commit_is_unknown_without_resend` | Map the spawn error back to a refusal; resend after it; keep the flight |
+| A pane refusal expired the whole admission | Outer generation-only guard with `refused-generation`; nested pane/input guard with `refused-pane`. Only the former expires | `t_admit_pane_refusal_keeps_the_generation_and_generation_refusal_expires_it`, `t_tmux_cmdset`, `t_tmux_guard`, `t_tmux_result` | Expire on `RefusedPane`; do not expire on `RefusedGeneration`; move a pane term into the outer condition; merge the two lines |
+| A free-text newline could add a `PANEFMT` row | Per-call row marker as the first field; one bad line makes the listing unavailable | `panefmt_rows_need_the_call_marker`, `panefmt_one_bad_row_makes_the_whole_listing_unavailable` | Accept a line without the marker; drop only the bad line; expire the admission on a bad listing |
+| A kept page showed expired inferences and View | Rows carry `observed_at_ms` and `observation_ttl_ms`; the page shows expired rows as `unknown (observation_stale)` without View, and a View button drawn earlier rechecks the TTL on click | `overview_marks_a_partial_terminal_list_and_carries_the_ttl` (server fields); headed browser check | Omit either field; in the page, keep the inferred state or the View button past the TTL |
+| An over-budget terminal list was cut silently | Final `terminals_partial` item with the omitted count, shown by the page | `overview_marks_a_partial_terminal_list_and_carries_the_ttl` | Drop the marker or miscount |
+| T-ADMIT orderings | Fake hooks after the per-command lstat and between commit and spawn; restart from a live admission | `t_admit_unadmit_after_lstat_before_commit_spawns_nothing`, `t_admit_unadmit_between_commit_and_spawn_waits_for_the_child`, `t_admit_restart_with_a_live_admission_sends_nothing` | Drop the admission check in `Registry::commit`; take the flight after the spawn; complete unadmit without the barrier; share the registry with a restart |
+| P-T8 passed without the Ghostty comparison | `p_t8_snapshot_modes_size_and_markers` records `P-T8-adapter` and fails with `not proven` | Outside entry (host) | Return `Ok` or emit `pass` for P-T8 |
+| T-PROVEN accepted an empty evidence cell | `pin_evidence` requires a named record with the same pair, flag, digest and a commit | `t_proven_pin_index_names_a_matching_record` | Accept an empty cell, another digest or pair, a missing record, or no commit |
+
+The closed template set keeps its six operations; the guard shape differs
+from the single `COND` of the frozen design. The nested pane condition is
+part of a string that tmux parses, so its `$` session id sits inside single
+quotes, where tmux performs no expansion; the values still pass the closed
+value grammar and contain no quote. Because the argv of every guarded
+template changed, the #118 harness now expects `RefusedPane` for the
+synchronization and same-server stale-view cases and `RefusedGeneration`
+for the old-generation stale view, records refusal counts by class in
+P-T5, and finds the begin line inside the nested brace block for P-T13.
+Re-run `cockpit-tmux-qualify` (B1, P-T1, P-T2, P-T5, B2-view, P-T13) and
+`cockpit-tmux-adapter` on the host before any pin; earlier evidence does
+not cover the nested form.
+
+A spawn error after the commit leaves no handle, so unadmit cannot wait for
+a client the OS may have started before the error. The reply stays unknown
+and the frame is never resent; such a client is bounded only by tmux itself.
+
 ## Qualified pin index
+
+Each row's evidence cell names a record by its id (`` `E-<id>` ``). The
+record is a `### E-<id>` section below with the lines
+``- Client: `<tmux -V>` ``, ``- Server: `<version>` ``,
+``- Restricted input: `<true|false>` ``, ``- Limits digest: `<sha256>` `` and
+``- Commit: `<40-hex commit>` `` that match the row. The T-PROVEN test
+refuses a shipped pin without such a record.
 
 | Client | Server | Restricted input | Limits digest | Evidence |
 | --- | --- | --- | --- | --- |
