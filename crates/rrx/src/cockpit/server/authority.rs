@@ -1,6 +1,7 @@
 use super::{
-    Capture, DeliveryClient, Disabled, IssuedCode, Outcome, Pane, Refusal, Screen, SessionInfo,
-    TargetToken, TerminalBackend,
+    super::tmux::Adapter,
+    Capture, DeliveryClient, IssuedCode, Outcome, Pane, Refusal, Screen, SessionInfo, TargetToken,
+    TerminalBackend, Terminals,
     auth::{self, Exchange, SessionSecrets, Sessions},
     limits::*,
 };
@@ -187,9 +188,6 @@ impl Authority {
         {
             return Err(Refusal::Unauthorized);
         }
-        if !self.admissions.contains(&view.pane.admission) {
-            return Err(Refusal::TargetStale);
-        }
         Ok(connection)
     }
 
@@ -244,6 +242,7 @@ pub(crate) struct State {
     // authority state and is never held while waiting for a child to exit.
     start_gate: Semaphore,
     pub(super) backend: Arc<dyn TerminalBackend>,
+    pub(crate) tmux: Option<Arc<Adapter>>,
     #[cfg(test)]
     frame_hook: Mutex<Option<FrameHook>>,
 }
@@ -256,18 +255,49 @@ pub(super) struct FrameHook {
 }
 
 impl State {
+    #[cfg(test)]
     pub(crate) fn disabled() -> Arc<Self> {
-        Self::new(Arc::new(Disabled))
+        Self::new(Arc::new(super::Disabled))
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_tmux(adapter: Arc<Adapter>) -> Arc<Self> {
+        Self::assemble(adapter, None)
+    }
+
+    /// The state `serve` runs: both terminal adapters, Ghostty always wired.
+    pub(crate) fn with_terminals(
+        adapter: Arc<Adapter>,
+        ghostty: Arc<super::ghostty::Adapter<'static>>,
+    ) -> Arc<Self> {
+        Self::assemble(adapter, Some(ghostty))
+    }
+
+    fn assemble(
+        adapter: Arc<Adapter>,
+        ghostty: Option<Arc<super::ghostty::Adapter<'static>>>,
+    ) -> Arc<Self> {
+        let backend = Arc::new(Terminals {
+            tmux: adapter.has_pins().then(|| adapter.clone()),
+            ghostty,
+        });
+        Arc::new(Self::build(backend, Some(adapter)))
+    }
+
+    #[cfg(test)]
     pub(super) fn new(backend: Arc<dyn TerminalBackend>) -> Arc<Self> {
-        Arc::new(Self {
+        Arc::new(Self::build(backend, None))
+    }
+
+    fn build(backend: Arc<dyn TerminalBackend>, tmux: Option<Arc<Adapter>>) -> Self {
+        Self {
             authority: Mutex::new(Authority::default()),
             start_gate: Semaphore::new(1),
             backend,
+            tmux,
             #[cfg(test)]
             frame_hook: Mutex::new(None),
-        })
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, Authority> {
@@ -279,6 +309,58 @@ impl State {
             .acquire()
             .await
             .expect("gate is never closed")
+    }
+
+    fn pane_current(&self, authority: &Authority, pane: Pane) -> bool {
+        self.tmux.as_ref().map_or_else(
+            || authority.admissions.contains(&pane.admission),
+            |adapter| adapter.pane_current(pane),
+        )
+    }
+
+    fn live_view<'a>(
+        &self,
+        authority: &'a Authority,
+        view: View,
+        now: Instant,
+    ) -> Result<&'a Connection, Refusal> {
+        let connection = authority.live_view(view, now)?;
+        if !self.pane_current(authority, view.pane) {
+            return Err(Refusal::TargetStale);
+        }
+        Ok(connection)
+    }
+
+    pub(crate) async fn unadmit(&self, name: &str) -> Result<Vec<DeliveryResult>, Refusal> {
+        let adapter = self.tmux.as_ref().ok_or(Refusal::TerminalDisabled)?;
+        let (revocation, invalidation) = {
+            let _gate = self.order_start().await;
+            let revocation = adapter
+                .revoke_admission(name)?
+                .ok_or(Refusal::NotAdmitted)?;
+            let mut authority = self.lock();
+            let reason = Refusal::TargetStale;
+            let views: Vec<_> = authority
+                .connections
+                .values()
+                .filter_map(|connection| {
+                    (connection.view.pane.admission == revocation.id).then_some(connection.view.id)
+                })
+                .collect();
+            let mut invalidation = Invalidation::new(reason);
+            for view in views {
+                authority.invalidate_view(view, reason, false, &mut invalidation);
+            }
+            (revocation, invalidation)
+        };
+        let had_admission = revocation.had_admission;
+        revocation.complete().await;
+        let deliveries = invalidation.complete().await;
+        if had_admission {
+            Ok(deliveries)
+        } else {
+            Err(Refusal::NotAdmitted)
+        }
     }
 
     pub(crate) fn issue(&self, input_eligible: bool) -> Result<IssuedCode, Refusal> {
@@ -396,6 +478,18 @@ impl State {
             .filter_map(|(id, session)| (!session.live(now)).then_some(*id))
             .collect();
         authority.invalidate_sessions(&expired, Refusal::Revoked);
+        let stale: Vec<_> = authority
+            .connections
+            .values()
+            .filter_map(|connection| {
+                (connection.live() && !self.pane_current(&authority, connection.view.pane))
+                    .then_some(connection.view.id)
+            })
+            .collect();
+        let reason = Refusal::TargetStale;
+        for view in stale {
+            authority.invalidate_view(view, reason, false, &mut Invalidation::new(reason));
+        }
         for connection in authority.connections.values_mut() {
             if connection
                 .grant
@@ -416,7 +510,7 @@ impl State {
         let id = Uuid::new_v4();
         let mut authority = self.lock();
         authority.sessions.touch(session, Instant::now())?;
-        if !authority.admissions.contains(&pane.admission) {
+        if !self.pane_current(&authority, pane) {
             return Err(Refusal::TargetStale);
         }
         if authority.connections.len() >= COCKPIT_MAX_VIEWS
@@ -491,7 +585,7 @@ impl State {
         let id = Uuid::new_v4();
         let mut authority = self.lock();
         let now = Instant::now();
-        let session = authority.live_view(view, now)?.session;
+        let session = self.live_view(&authority, view, now)?.session;
         if !authority.sessions.touch(session, now)?.info.input_eligible {
             return Err(Refusal::InputNotEligible);
         }
@@ -517,7 +611,7 @@ impl State {
     pub(super) fn commit(&self, view: View, input: &Input) -> Result<Arc<Record>, Refusal> {
         let mut authority = self.lock();
         let now = Instant::now();
-        let session = authority.live_view(view, now)?.session;
+        let session = self.live_view(&authority, view, now)?.session;
         let session = authority.sessions.touch(session, now)?;
         if !session.info.input_eligible {
             return Err(Refusal::InputNotEligible);
@@ -587,6 +681,10 @@ impl State {
         record: &Record,
         bytes: &[u8],
     ) -> Result<(Box<dyn DeliveryClient>, watch::Receiver<bool>), Outcome> {
+        let prepared = self
+            .backend
+            .prepare_delivery(view.pane, bytes)
+            .map_err(Outcome::Refused)?;
         let _gate = self.order_start().await;
         let disconnected = {
             let authority = self.lock();
@@ -598,7 +696,8 @@ impl State {
                 return Err(Outcome::Unknown);
             }
             let now = Instant::now();
-            authority.live_view(view, now).map_err(Outcome::Refused)?;
+            self.live_view(&authority, view, now)
+                .map_err(Outcome::Refused)?;
             let still_current = connection
                 .in_flight
                 .as_ref()
@@ -613,10 +712,7 @@ impl State {
             }
             connection.disconnected.subscribe()
         };
-        let child = self
-            .backend
-            .spawn_delivery(view.pane, bytes)
-            .map_err(Outcome::Refused)?;
+        let child = prepared().map_err(Outcome::Refused)?;
         Ok((child, disconnected))
     }
 
@@ -702,7 +798,7 @@ impl State {
             return Err(Refusal::TooLarge);
         }
         let mut authority = self.lock();
-        authority.live_view(view, Instant::now())?;
+        self.live_view(&authority, view, Instant::now())?;
         authority.next_frame += 1;
         let frame_id = authority.next_frame;
         let connection = authority.connections.get_mut(&view.id).expect("live view");
@@ -718,7 +814,7 @@ impl State {
 
     pub(super) fn begin_frame(self: &Arc<Self>, view: View) -> Option<(Frame, FrameWrite)> {
         let mut authority = self.lock();
-        authority.live_view(view, Instant::now()).ok()?;
+        self.live_view(&authority, view, Instant::now()).ok()?;
         let connection = authority.connections.get_mut(&view.id)?;
         if connection.writing.is_some() {
             return None;

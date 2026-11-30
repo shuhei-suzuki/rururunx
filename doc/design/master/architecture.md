@@ -196,11 +196,163 @@ client stops and the delivery resolves `unknown`, even when the terminal
 accepts the bytes afterwards.
 An uncertain delivery is recorded as `unknown` and input is never resent.
 Deliveries are kept in a bounded memory ring without input bytes. A view has
-one queued frame, and revocation aborts a frame write in progress. The active
-terminal backend returns a typed disabled state for terminal operations.
+one queued frame, and revocation aborts a frame write in progress.
 Ghostty Discover and Focus share a one-second interval per session. Requests
 inside that interval receive HTTP 429 (`rate_limited`) before calling the
 backend. A call that returns a backend refusal still consumes the interval.
+
+### Cockpit tmux adapter
+
+The cockpit lists same-UID, single-link sockets in the UID's 0700 directory
+under the canonical root-owned sticky temporary directory. A directory with
+an ACL or an unreadable ACL check is refused. On macOS the ACL check is a
+`/bin/ls` child with bounded output and the tmux command deadline, whose
+stderr shares the output pipe; async paths run the socket checks on a
+blocking thread. A local Unix datagram lookup
+distinguishes a stale socket pathname without opening a tmux stream or sending
+a command. The first authenticated overview page carries the socket names
+and terminal display metadata within half the overview byte budget. When
+entries do not fit, the list ends with a `terminals_partial` item that
+counts the omitted entries, and the page says the list is partial. Each
+terminal row carries its observation time and the observation TTL. The page
+shows a row whose TTL has passed as `unknown (observation_stale)` without a
+View button. It rechecks the drawn rows every second, independently of
+overview reads, so this also holds while reads are pending, failing or
+dropped, and a View click rechecks the TTL. The server row of an admitted
+server whose latest listing was unavailable, including the first listing
+after admission, carries the reason `observation_unavailable`.
+
+The private CLI socket handles `admit` and `unadmit`. Admission checks the
+fixed client version against the build's pin table. The CLI prints the fixed
+hook, alias and socket-swap warning on stderr and waits for `y` with both
+stdin and stderr attached to terminals. The `y` is an operator prompt. The
+private socket authorizes peers by UID alone, so any same-UID process can
+confirm an admission. This grants nothing beyond the tmux access that
+process already has.
+
+The cockpit rechecks the directory and socket before the first query and records
+the returned generation only if the bind path, client/server pair and
+limits digest match. If the CLI disconnects after confirming, the query
+can finish. A registered generation is listed as `admitted`. On failure
+the listing shows `admission_failed` even if the socket disappears, until
+the bounded admission registry reuses the slot. Pending tickets and
+admissions are process-local.
+The identity includes the device and inode of both the directory and the
+socket entry, plus the entry's birth time or, where birth time is
+unavailable, its ctime. On filesystems using the fallback, a ctime change
+expires the admission. Equal timestamps on inode reuse and replacement
+between the filesystem check and connection remain possible.
+A pane listing row that does not fit the call marker, field count or grammar
+makes the whole listing of that server `observation_unavailable`
+(fail-closed). Anyone who can create a directory whose name holds a newline
+or tab (the author of a cloned repository or an archive, for example) can
+therefore stop the observation of every pane of that server while the
+operator's shell sits in it; nothing is misrouted and the admission stays.
+A socket, directory or client executable change or a proven refusal of the
+generation guard expires the admission. A proven refusal of the pane guard
+stops only that snapshot, tail or input with `target_stale`; other panes of
+the same generation stay usable. Unadmit invalidates matching views and waits for their
+delivery, frame-write and adapter client barriers before listing the delivery
+outcomes. It can cancel pending first contact or prevent an in-flight first
+contact from registering. Unadmit reports `not_admitted` when the name has
+no admission and preserves the `expired` reason for an expired entry.
+
+Each tmux command runs a one-shot `-N -S` client with fixed argv, cleared
+environment, working directory `/`, bounded output and a deadline. The
+version check also runs from `/`. The client starts through std's
+spawn; a launch error means no process ran. A blocking collector owns every
+launched client from the launch: it reads the bounded output and waits for
+the exit, and at the deadline or on stop kills the client before waiting. A
+command's admission flight ends only after that wait. After first contact, every
+closed template runs inside an `if-shell -F` whose condition holds only the
+admitted generation terms (version, socket path, server pid and start time);
+its FALSE branch prints the nonce line `refused-generation`. The list
+template's operation sits directly in that TRUE branch. The identity,
+snapshot, tail and input templates nest a second `if-shell -F -t <pane>`
+there, with the pane identity terms (and, for input, the synchronization,
+mode and input-off terms) single-quoted as its condition, the operation
+between the begin and end nonce lines in its TRUE brace block and the nonce
+line `refused-pane` in its FALSE brace block. Each `list-panes` row starts
+with the call's nonce row marker; one row without it, with surplus fields or
+outside the fixed grammar makes that whole listing unavailable without
+expiring the admission or keeping the previous observation. A launch error
+after the admission commit is a refusal: nothing was sent, a first contact
+registers nothing, and the command is not retried. After a launch, a lost
+result or the deadline is an unknown reply and is not resent. Background observation lists panes and scans a bounded portion of
+the visible screen of known agents. The cockpit holds the latest observation
+and derived rule result. Screen captures retain printable text, newline and
+SGR. Browser target tokens are process-keyed HMACs of the complete pane
+identity. Input preparation checks the qualified byte set, builds the
+guarded invocation and rechecks the filesystem before the Authority start
+gate. The final Authority check still commits the delivery under that gate,
+and the prepared operation commits the admission before spawning the client.
+An incomplete proof yields an unknown outcome.
+
+The shipped tmux version and last-output qualification lists are empty, so
+terminal sessions cannot be admitted. Socket inventory remains available.
+The public page receives display fields and opaque tokens.
+
+### Cockpit Ghostty adapter
+
+On macOS, explicit Discover enumerates processes with libproc and reads bundle
+metadata with CoreFoundation. A candidate must match the caller's effective
+UID, the canonical bundle executable layout and the Ghostty bundle identifier.
+A plausible candidate with unreadable or unstable metadata is skipped.
+Discover reports the count as `skipped.reason = unreadable_candidate`.
+An initial identity read refused with `EPERM` is treated as a foreign
+process and excluded from the count.
+A failed process inventory is `unobservable`. Multiple verified generations
+of proven versions are `ambiguous_instances`.
+
+For one proven generation, the adapter runs one of two embedded JXA scripts
+by PID through `/usr/bin/osascript -l JavaScript - <pid> [<id>]`. A pipe supplies
+the body on stdin. The child has a 45-second deadline for the Automation
+dialog and a 1 MiB stdout cap. The adapter checks the generation before and
+after the child. A generation change returns `target_stale` and discards the
+reply. Each successful Discover refreshes the display title and working
+directory. A browser token refers to a validated terminal ID in that process
+generation and is bound to the authenticated session that received it. It
+becomes stale on relaunch and unusable when that session ends.
+
+Only Discover may attempt the first scripting event. Focus requires a token
+from Discover and a fresh PID-addressed Automation preflight with prompting
+disabled. Discover still lists readable terminals when candidates are
+skipped. Focus returns `unreadable_candidate` until a Discover succeeds
+with no skipped candidates. The preflight calls the safe macOS API in
+`rrx-process-tracker` on a worker thread inside the `rrx` process. Missing or
+denied consent returns `consent_required`. Focus waits at most 45 seconds
+for the query and returns `unavailable` on timeout. A stalled native query
+can keep its worker occupied, in which case subsequent queries return
+`unavailable`. Discover can use the inventory while the worker is running.
+The preflight and JXA child are separate calls, so product qualification must
+verify caller attribution and consent transitions. The HTTP routes keep the
+per-session interval. The adapter serializes its scripts independently of
+the server's Authority lock.
+
+Both HTTP routes check the session before the blocking call and again after
+it returns. A session revoked or expired in between receives `unauthorized`
+with no titles, directories or tokens. Focus also checks the session just
+before it starts the child; that check takes the Authority lock briefly and
+releases it before the child starts.
+
+Remaining risk: nothing stops a prompt inside the `osascript` event itself.
+The preflight is a point-in-time check, followed by a generation read and the
+child's start. If consent returns to unset in that gap (the operator resets
+it after the preflight passed), the Focus event can show the Automation
+prompt. The same holds if macOS attributes the preflight and the child's
+event to different callers, so that the preflight's answer does not describe
+the event. Qualification covers a kept token after consent was withdrawn
+before the Focus, not a change inside the gap.
+
+Automation consent is granted to the calling app that started
+`rrx cockpit serve`. Every process started from that app can script Ghostty
+under the grant, including using Ghostty's input verbs. When the cockpit
+runs inside Ghostty, the sender and target can be the same app.
+
+The shipped Ghostty proven-version list is empty pending B3 and P-G1–P-G7.
+An unproven instance reports `unsupported_version` from process detection.
+Terminal listing and focus require a proven version. Other platforms return
+`terminal_disabled`.
 
 ### Cockpit page
 

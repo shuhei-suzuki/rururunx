@@ -183,6 +183,9 @@ fn process_path(pid: u32) -> io::Result<std::path::PathBuf> {
     )))
 }
 
+mod automation;
+pub use automation::{AutomationPermission, automation_permission};
+
 #[path = "macos/metadata.rs"]
 mod metadata;
 pub use metadata::{bundle_identity, executable, live_identity, process_ids};

@@ -1,7 +1,12 @@
 use super::*;
-use crate::cockpit::ghostty::{
-    process::{DiscoveryError, Generation, candidates, select},
-    scripts::{OSASCRIPT, Script, checked_call},
+use crate::cockpit::{
+    ghostty::{
+        Adapter,
+        process::{DiscoveryError, Generation, candidates, select},
+        scripts::{OSASCRIPT, Script, checked_call},
+    },
+    limits::{COCKPIT_LIST_BYTES, GHOSTTY_SCRIPT_TIMEOUT},
+    server::{Refusal, TargetToken},
 };
 use rrx_process_tracker::macos_metadata::{executable, live_identity, process_ids};
 use std::{
@@ -9,8 +14,8 @@ use std::{
     process::{Child, ChildStdin},
     sync::mpsc::{self, Receiver},
 };
+use uuid::Uuid;
 
-const SCRIPT_TIMEOUT: Duration = Duration::from_secs(45);
 const OBSERVER_TIMEOUT: Duration = Duration::from_secs(10);
 const FOCUS_RUNS: usize = 1_000;
 const EXITED_RUNS: usize = 1_000;
@@ -21,8 +26,6 @@ const TITLE_B: &str = "rrx-118-b";
 struct Harness {
     dir: PathBuf,
     evidence: PathBuf,
-    list: PathBuf,
-    focus: PathBuf,
     version: String,
     observer: Observer,
     screenshots: usize,
@@ -304,6 +307,34 @@ enum Negative {
     NeedsOperator,
 }
 
+/// The tool's verdict for one observed call. A call is judged only after
+/// its interval closed with every watch intact and every count present.
+#[derive(Debug, Eq, PartialEq)]
+enum Verdict {
+    Unobservable,
+    PositiveControl,
+    Negative(Negative),
+}
+
+impl Verdict {
+    fn label(&self) -> String {
+        match self {
+            Self::Unobservable => "unobservable".to_owned(),
+            Self::PositiveControl => "positive_control".to_owned(),
+            Self::Negative(Negative::Moved(what)) => format!("moved: {what}"),
+            Self::Negative(Negative::NeedsOperator) => "needs_operator".to_owned(),
+        }
+    }
+}
+
+fn case_verdict(closed: bool, positive: bool, movement: Option<&Movement>) -> Verdict {
+    match movement {
+        Some(_) if closed && positive => Verdict::PositiveControl,
+        Some(movement) if closed => Verdict::Negative(negative_verdict(movement)),
+        _ => Verdict::Unobservable,
+    }
+}
+
 fn negative_verdict(movement: &Movement) -> Negative {
     [
         (movement.launches > 0, "launch notification"),
@@ -364,14 +395,13 @@ impl Harness {
     }
 
     fn script(&self, script: Script<'_>, pid: u32) -> Result<ScriptReply> {
-        let file = match script {
-            Script::List => &self.list,
-            Script::Focus(_) => &self.focus,
-        };
-        let args = script.argv(file, pid).context("invalid script arguments")?;
-        let mut cmd = command(Path::new(OSASCRIPT), &self.dir);
-        cmd.args(args);
-        let reply = run(cmd, &self.dir, 1024 * 1024, SCRIPT_TIMEOUT)?;
+        let invocation = script.invocation(pid).context("invalid script arguments")?;
+        let reply = run(
+            invocation.command()?,
+            &self.dir,
+            COCKPIT_LIST_BYTES,
+            GHOSTTY_SCRIPT_TIMEOUT,
+        )?;
         ensure!(
             reply.success(),
             "JXA child did not exit successfully within its limits"
@@ -412,9 +442,10 @@ impl Harness {
         );
         ensure!(
             reply.terminals[0].id != reply.terminals[1].id
-                && reply.terminals.iter().all(|t| Script::Focus(&t.id)
-                    .argv(&self.focus, generation.pid)
-                    .is_some()),
+                && reply
+                    .terminals
+                    .iter()
+                    .all(|t| Script::Focus(&t.id).invocation(generation.pid).is_some()),
             "fixture terminal IDs invalid or equal"
         );
         ensure!(
@@ -483,11 +514,14 @@ impl Harness {
             registered(&registration, &required, self.observer.child.id()),
             "unobservable: {case} watches were not registered before the script; B3 stops"
         );
+        // This path runs the product invocation through the harness runner,
+        // not the product adapter; the record names the JXA reply and the
+        // harness's generation check separately.
         let mut script_result = None;
         let stable_call = visible
             .filter(|generation| generation.pid == pid)
             .filter(|_| matches!(case, "P-G6-positive" | "P-G2-stale-id"));
-        let product_result = stable_call.map(|expected| {
+        let generation_check = stable_call.map(|expected| {
             checked_call(
                 expected,
                 || self.current(),
@@ -496,7 +530,7 @@ impl Harness {
                 },
             )
         });
-        if product_result.is_none() {
+        if generation_check.is_none() {
             script_result = Some(self.script(script, pid));
         }
         // The script child has exited. Close the interval with a fresh mark;
@@ -523,19 +557,18 @@ impl Harness {
             candidates_before != candidates_after,
             before != after,
             front_before != front_after,
-        )?;
-        let verdict = (!positive).then(|| negative_verdict(&movement));
-        let tool_verdict = match &verdict {
-            None => "positive_control".to_owned(),
-            Some(Negative::Moved(what)) => format!("moved: {what}"),
-            Some(Negative::NeedsOperator) => "needs_operator".to_owned(),
-        };
+        );
+        // Judge the close, the watches and the counts before any verdict.
+        let watched = watched_pids(&registration).unwrap_or_default();
+        let observable = closed(&events, mark, &watched, self.observer.child.id());
+        let verdict = case_verdict(observable, positive, movement.as_ref().ok());
+        let counts = movement.as_ref().ok();
         emit(
-            json!({"condition": case, "type": "whole_call", "tool_verdict": tool_verdict,
-            "script_result": script_result.as_ref().map(|result| result.as_ref().map_or("child_failure", status)),
-            "product_result": product_result.map(|result| if result.is_ok() {"generation_confirmed"} else {"stale"}),
-            "launches": movement.launches, "activations": movement.activations,
-            "focus_events": movement.focus,
+            json!({"condition": case, "type": "whole_call", "tool_verdict": verdict.label(),
+            "jxa_reply": script_result.as_ref().map_or("not_run", |result| result.as_ref().map_or("child_failure", status)),
+            "generation_check": generation_check.map_or("not_run", |result| if result.is_ok() {"confirmed"} else {"changed"}),
+            "launches": counts.map(|m| m.launches), "activations": counts.map(|m| m.activations),
+            "focus_events": counts.map(|m| m.focus),
             "front_app_changed": before.1 != after.1, "front_terminal_changed": front_before != front_after,
             "fixture_frontmost_before": visible.is_some() && before.1 == u64::from(visible_pid),
             "fixture_frontmost_after": visible.is_some() && after.1 == u64::from(visible_pid),
@@ -548,21 +581,23 @@ impl Harness {
             "process_list_before_sha256": process_list_digest(processes_before),
             "process_list_after_sha256": process_list_digest(processes_after),
             "watched_pids": registration["watched"], "required_pids": required,
-            "focus_state_changed": movement.state_changed, "close_mark": events["mark"],
+            "focus_state_changed": counts.map(|m| m.state_changed), "close_mark": events["mark"],
             "watches_intact": events["intact"], "round_trips_answered": events["responsive"],
             "frontmost_at_close": events["frontmost"], "screenshots": self.screenshots}),
         );
-        let watched = watched_pids(&registration).unwrap_or_default();
-        ensure!(
-            closed(&events, mark, &watched, self.observer.child.id()),
-            "unobservable: {case} interval was not closed with every watch observed; B3 stops"
-        );
+        let movement = match movement {
+            Ok(movement) if observable => movement,
+            _ => anyhow::bail!(
+                "unobservable: {case} interval was not closed with every watch observed and every count present; B3 stops"
+            ),
+        };
         ensure!(
             movement.launches == 0 && !movement.generations_changed,
             "call caused a launch or changed the Ghostty generations"
         );
         match verdict {
-            None => {
+            Verdict::Unobservable => unreachable!("an unobservable case stopped above"),
+            Verdict::PositiveControl => {
                 let Script::Focus(id) = script else {
                     unreachable!()
                 };
@@ -577,11 +612,13 @@ impl Harness {
             }
             // Mutation: pass the case on the tool's observations alone (no
             // `Negative` variant can), or let a notification count through.
-            Some(Negative::Moved(what)) => anyhow::bail!("negative case moved: {what}"),
-            Some(Negative::NeedsOperator) => {}
+            Verdict::Negative(Negative::Moved(what)) => {
+                anyhow::bail!("negative case moved: {what}")
+            }
+            Verdict::Negative(Negative::NeedsOperator) => {}
         }
         ensure!(
-            product_result.is_none_or(|result| result.is_ok()),
+            generation_check.is_none_or(|result| result.is_ok()),
             "stable generation changed"
         );
         script_result.context("generation refused before script dispatch")?
@@ -628,6 +665,8 @@ fn qualify() -> Result<()> {
     emit(
         json!({"group": "ghostty", "osascript_sha256": digest(Path::new(OSASCRIPT))?,
         "osascript_macos_build": String::from_utf8(os_build)?.trim(),
+        "script_timeout_ms": GHOSTTY_SCRIPT_TIMEOUT.as_millis(),
+        "script_output_bytes": COCKPIT_LIST_BYTES,
         "focus_iterations": FOCUS_RUNS, "exited_iterations": EXITED_RUNS}),
     );
     let log_dir = PathBuf::from(
@@ -641,16 +680,10 @@ fn qualify() -> Result<()> {
         .prefix("ghostty-fixtures.")
         .tempdir_in(log_dir)?
         .keep();
-    let list = dir.join("list.js");
-    let focus = dir.join("focus.js");
-    fs::write(&list, Script::List.source())?;
-    fs::write(&focus, Script::Focus("").source())?;
     let mut harness = Harness {
         observer: Observer::start(&dir)?,
         dir,
         evidence,
-        list,
-        focus,
         version: original.version.clone(),
         screenshots: 0,
     };
@@ -659,7 +692,7 @@ fn qualify() -> Result<()> {
         harness.evidence.display()
     );
 
-    condition("P-G3", || consent(&harness, &original))?;
+    condition("P-G3", || consent(&original.version))?;
     let initial = harness.fixture_list(&original);
     condition("P-G1", || {
         ensure!(
@@ -683,7 +716,12 @@ fn qualify() -> Result<()> {
         ensure!(status(&reply) == "stale", "nonexistent ID did not refuse");
         Ok(())
     })?;
-    condition("P-G7", || cwd(&harness, &original))?;
+    // This step observes only the cwd in the JXA reply. The worktree
+    // reclassification after a product Discover is not wired yet, so P-G7
+    // stays not proven either way.
+    let cwd_transition = cwd(&harness, &original);
+    emit(p_g7_record(cwd_transition.is_ok()));
+    cwd_transition?;
     let old_id = &initial.terminals[0].id;
     operator_condition("P-G5", || restart_boundary(&mut harness, &original, old_id))?;
     let relaunched = harness.current().context("relaunch fixture missing")?;
@@ -697,43 +735,38 @@ fn qualify() -> Result<()> {
     Ok(())
 }
 
-fn consent(harness: &Harness, original: &Generation) -> Result<()> {
-    let mut stale = original.clone();
-    stale.start_time.1 ^= 1;
-    let attempted = std::cell::Cell::new(false);
-    let precheck = checked_call(&stale, || harness.current(), || attempted.set(true));
+fn consent(version: &str) -> Result<()> {
+    let versions = [version];
+    let adapter = Adapter::qualification_fixture(&versions);
+    let unknown = TargetToken([0; 32]);
+    operator(
+        "Leave Automation consent unset. The next step is a product Focus call before any Discover. Watch for a prompt until the next question.",
+    )?;
+    // The harness uses one synthetic session that stays live throughout P-G3.
+    let session = Uuid::nil();
+    let live = || true;
     ensure!(
-        precheck.is_err() && !attempted.get(),
-        "stale precheck attempted a script before Discover"
+        adapter.focus(session, unknown, &live) == Err(Refusal::ConsentRequired),
+        "product Focus with unset consent did not report consent_required"
+    );
+    operator_observed(
+        "Did an Automation prompt appear before Discover?",
+        "no-prompt",
+    )?;
+    operator(
+        "The next step is product Discover. When its Automation prompt appears, choose Don't Allow.",
+    )?;
+    ensure!(
+        adapter.discover(session).err().map(|failure| failure.error)
+            == Some(Refusal::ConsentRequired),
+        "product Discover did not expose the denied consent state"
     );
     operator(
-        "Confirm no Automation prompt has appeared. The next step is Discover. When its consent prompt appears, choose Don't Allow.",
+        "Confirm the Automation prompt appeared during Discover and that you denied it. Do not change the setting yet. The next step is another product Focus call: watch the screen until the next question.",
     )?;
-    let denied = checked_call(
-        original,
-        || harness.current(),
-        || harness.script(Script::List, original.pid),
-    )
-    .map_err(|_| anyhow::anyhow!("fixture changed during Discover"))??;
     ensure!(
-        status(&denied) == "consent_required",
-        "Discover did not expose the denied consent state"
-    );
-    operator(
-        "Confirm the Automation prompt appeared during Discover and that you denied it. Do not change the setting yet. The next step is a focus call outside Discover: watch the screen from now until the next question (P-G3 watch interval).",
-    )?;
-    // A non-Discover call on the valid, generation-matching target while
-    // consent is denied must report the typed state without a prompt.
-    // Mutation: drop this call, or accept another status.
-    let focus = checked_call(
-        original,
-        || harness.current(),
-        || harness.script(Script::Focus("rrx-118-no-terminal"), original.pid),
-    )
-    .map_err(|_| anyhow::anyhow!("fixture changed during the non-Discover call"))??;
-    ensure!(
-        status(&focus) == "consent_required",
-        "non-Discover focus with denied consent did not report consent_required"
+        adapter.focus(session, unknown, &live) == Err(Refusal::ConsentRequired),
+        "product Focus with denied consent did not report consent_required"
     );
     // The absence of a prompt is a screen observation, not a continue key.
     operator_observed(
@@ -743,12 +776,45 @@ fn consent(harness: &Harness, original: &Generation) -> Result<()> {
     operator(
         "Enable the caller's Ghostty permission in System Settings → Privacy & Security → Automation. Return with consent granted and the same fixture instance.",
     )?;
-    // With consent unset, any Apple Event can prompt; only the product's
-    // Discover gate keeps non-Discover paths from sending one. #118 measures
-    // the denied state; the unset state on the product path is #120's.
-    emit(json!({"condition": "P-G3", "stale_precheck_spawned": false,
-        "discover_denied": "consent_required", "non_discover_denied": "consent_required",
-        "non_discover_unset": "product_path_120"}));
+    let discovered = adapter
+        .discover(session)
+        .map_err(|_| anyhow::anyhow!("product Discover failed after consent was granted"))?;
+    let discovered = serde_json::to_value(discovered)?;
+    let token = serde_json::from_value(discovered["terminals"][0]["target_token"].clone())?;
+    operator(
+        "The next step is a product Focus with a token from Discover and consent granted. Watch for an Automation prompt until the next question.",
+    )?;
+    adapter
+        .focus(session, token, &live)
+        .map_err(|_| anyhow::anyhow!("product Focus failed after consent was granted"))?;
+    operator_observed(
+        "Did the granted Focus show an Automation prompt?",
+        "no-prompt",
+    )?;
+    // The token from the granted Discover stays known to the adapter while
+    // the operator withdraws consent. Its Focus must stop at the preflight.
+    // Mutation: skip the preflight for a known token (with consent unset,
+    // the child's event then prompts, which the operator records).
+    operator(
+        "Withdraw the consent now: reset the caller's Apple Events consent so that it is unset (tccutil reset AppleEvents <caller bundle id>). Only if that is impossible, turn the caller's Ghostty switch off in System Settings → Privacy & Security → Automation and note that the case ran with denied consent. Keep the same fixture instance running. The next step is a product Focus with the token kept from the granted Discover: watch for a prompt until the next question.",
+    )?;
+    ensure!(
+        adapter.focus(session, token, &live) == Err(Refusal::ConsentRequired),
+        "product Focus with a kept token after withdrawn consent did not report consent_required"
+    );
+    operator_observed(
+        "Did an Automation prompt appear during the Focus with the kept token?",
+        "no-prompt",
+    )?;
+    operator(
+        "Grant the caller's Ghostty permission again in System Settings → Privacy & Security → Automation. Return with consent granted and the same fixture instance; the remaining conditions need it.",
+    )?;
+    emit(
+        json!({"condition": "P-G3", "path": "product_adapter", "adapter_results": {
+        "focus_unset": "consent_required", "discover_denied": "consent_required",
+        "focus_denied": "consent_required", "discover_granted": "ok", "focus_granted": "ok",
+        "focus_kept_token_after_withdrawal": "consent_required"}}),
+    );
     Ok(())
 }
 
@@ -769,7 +835,9 @@ fn positive(harness: &mut Harness, generation: &Generation, initial: &ScriptRepl
         );
         index ^= 1;
     }
-    emit(json!({"condition": "P-G6-positive", "iterations": FOCUS_RUNS, "product_result": "ok"}));
+    emit(
+        json!({"condition": "P-G6-positive", "iterations": FOCUS_RUNS, "jxa_reply": "ok", "generation_check": "confirmed"}),
+    );
     Ok(())
 }
 
@@ -804,10 +872,15 @@ fn cwd(harness: &Harness, generation: &Generation) -> Result<()> {
             && Path::new(&after.cwd).canonicalize()? == second,
         "Discover did not follow the terminal cwd change"
     );
-    emit(
-        json!({"condition": "P-G7", "cwd_transition": true, "worktree_reclassification": "product_not_wired"}),
-    );
     Ok(())
+}
+
+/// P-G7 needs the worktree reclassification after a product Discover, which
+/// this tool cannot observe. It records the cwd observation and never `pass`.
+fn p_g7_record(cwd_observed: bool) -> Value {
+    json!({"condition": "P-G7", "status": "not_proven",
+        "cwd_transition": if cwd_observed {"observed"} else {"fail"},
+        "worktree_reclassification": "not_observed"})
 }
 
 fn restart_boundary(harness: &mut Harness, original: &Generation, old_id: &str) -> Result<()> {
@@ -842,7 +915,7 @@ fn restart_boundary(harness: &mut Harness, original: &Generation, old_id: &str) 
         attempted.is_some(),
         "relaunch case not produced or not observed"
     );
-    emit(json!({"condition": "P-G5", "product_result": "stale"}));
+    emit(json!({"condition": "P-G5", "generation_check": "changed"}));
     Ok(())
 }
 
@@ -922,7 +995,9 @@ fn exited(harness: &mut Harness, original: &Generation) -> Result<()> {
     });
     detail.context("before-read rejected the exited-PID fixture")??;
     ensure!(product.is_err(), "exited generation was not stale");
-    emit(json!({"condition": "P-G6-exited", "iterations": EXITED_RUNS, "product_result": "stale"}));
+    emit(
+        json!({"condition": "P-G6-exited", "iterations": EXITED_RUNS, "generation_check": "changed"}),
+    );
     Ok(())
 }
 
@@ -1020,7 +1095,7 @@ fn foreign_reuse(harness: &mut Harness) -> Result<()> {
     });
     detail.context("foreign reuse before-read failed")??;
     ensure!(product.is_err(), "foreign reuse did not result in stale");
-    emit(json!({"condition": "P-G6-foreign-reuse", "product_result": "stale"}));
+    emit(json!({"condition": "P-G6-foreign-reuse", "generation_check": "changed"}));
     Ok(())
 }
 
@@ -1087,7 +1162,7 @@ fn ghostty_reuse(harness: &mut Harness) -> Result<()> {
         replacement.is_some() && product.is_err(),
         "new same-PID Ghostty generation was not stale"
     );
-    emit(json!({"condition": "P-G6-ghostty-reuse", "product_result": "stale"}));
+    emit(json!({"condition": "P-G6-ghostty-reuse", "generation_check": "changed"}));
     Ok(())
 }
 
@@ -1200,5 +1275,42 @@ mod tests {
             let movement = Movement::observed(&quiet, generations, capture, terminal).unwrap();
             assert!(matches!(negative_verdict(&movement), Negative::Moved(_)));
         }
+    }
+
+    #[test]
+    fn t_ghostty_qualify_verdict_needs_a_closed_interval() {
+        // Mutations: judge the movement before the close check, or record
+        // `needs_operator` or the positive control for an unclosed interval
+        // or a missing count.
+        let quiet = json!({"launches": 0, "activations": 0, "focus": 0, "state_changed": false});
+        let still = Movement::observed(&quiet, false, false, false).unwrap();
+        for positive in [false, true] {
+            assert_eq!(
+                case_verdict(false, positive, Some(&still)),
+                Verdict::Unobservable
+            );
+            assert_eq!(case_verdict(true, positive, None), Verdict::Unobservable);
+        }
+        assert_eq!(Verdict::Unobservable.label(), "unobservable");
+        assert_eq!(
+            case_verdict(true, false, Some(&still)),
+            Verdict::Negative(Negative::NeedsOperator)
+        );
+        assert_eq!(
+            case_verdict(true, true, Some(&still)),
+            Verdict::PositiveControl
+        );
+    }
+
+    #[test]
+    fn t_ghostty_qualify_p_g7_is_never_passed() {
+        // Mutation: record P-G7 as `pass` once the cwd transition is seen.
+        for observed in [true, false] {
+            let record = p_g7_record(observed);
+            assert_eq!(record["condition"], "P-G7");
+            assert_eq!(record["status"], "not_proven");
+        }
+        assert_eq!(p_g7_record(true)["cwd_transition"], "observed");
+        assert_eq!(p_g7_record(false)["cwd_transition"], "fail");
     }
 }

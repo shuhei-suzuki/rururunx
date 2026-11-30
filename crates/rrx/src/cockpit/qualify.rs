@@ -2,7 +2,7 @@
 
 #[cfg(target_os = "macos")]
 mod ghostty;
-mod tmux;
+pub(super) mod tmux;
 
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
@@ -16,15 +16,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-const TMUX: &str = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-    "/opt/homebrew/bin/tmux"
-} else if cfg!(target_os = "macos") {
-    "/usr/local/bin/tmux"
-} else {
-    "/usr/bin/tmux"
-};
+use super::tmux::TMUX;
 
-fn emit(value: Value) {
+pub(super) fn emit(value: Value) {
     println!("RRX_QUALIFY {value}");
 }
 
@@ -34,7 +28,7 @@ fn condition(name: &'static str, run: impl FnOnce() -> Result<()>) -> Result<()>
     result
 }
 
-fn directory() -> Result<PathBuf> {
+pub(super) fn directory() -> Result<PathBuf> {
     let dir =
         PathBuf::from(std::env::var_os("RRX_QUALIFY_TEMP").context("use scripts/test-outside.sh")?);
     ensure!(
@@ -56,7 +50,13 @@ fn digest(file: &Path) -> Result<String> {
     Ok(format!("{:x}", hash.finalize()))
 }
 
-fn provenance(dir: &Path, group: &str, name: &str, tool: &Path, version: &str) -> Result<()> {
+pub(super) fn provenance(
+    dir: &Path,
+    group: &str,
+    name: &str,
+    tool: &Path,
+    version: &str,
+) -> Result<()> {
     let commit = std::env::var("RRX_QUALIFY_COMMIT")?;
     ensure!(
         commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit()),
@@ -70,6 +70,22 @@ fn provenance(dir: &Path, group: &str, name: &str, tool: &Path, version: &str) -
             include_bytes!("tmux/mod.rs"),
             include_bytes!("limits.rs"),
         ],
+        "tmux-adapter" => &[
+            include_bytes!("tmux/outside.rs"),
+            include_bytes!("qualify/tmux.rs"),
+            include_bytes!("tmux/template.rs"),
+            include_bytes!("tmux/mod.rs"),
+            include_bytes!("tmux/spawn.rs"),
+            include_bytes!("tmux/listing.rs"),
+            include_bytes!("tmux/admission.rs"),
+            include_bytes!("tmux/identity.rs"),
+            include_bytes!("tmux/guard.rs"),
+            include_bytes!("tmux/observe.rs"),
+            include_bytes!("tmux/snapshot.rs"),
+            include_bytes!("tmux/input.rs"),
+            include_bytes!("sanitize.rs"),
+            include_bytes!("limits.rs"),
+        ],
         "ghostty" => &[
             include_bytes!("qualify/ghostty.rs"),
             include_bytes!("qualify/ghostty-observer.swift"),
@@ -77,7 +93,12 @@ fn provenance(dir: &Path, group: &str, name: &str, tool: &Path, version: &str) -
             include_bytes!("ghostty/focus.js"),
             include_bytes!("ghostty/scripts.rs"),
             include_bytes!("ghostty/process.rs"),
+            include_bytes!("ghostty/adapter.rs"),
+            include_bytes!("ghostty/consent.rs"),
+            include_bytes!("limits.rs"),
+            include_bytes!("tmux/spawn.rs"),
             include_bytes!("../../../rrx-process-tracker/src/macos/metadata.rs"),
+            include_bytes!("../../../rrx-process-tracker/src/macos/automation.rs"),
         ],
         _ => unreachable!(),
     };

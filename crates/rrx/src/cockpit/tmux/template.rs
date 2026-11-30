@@ -132,7 +132,9 @@ impl Nonce {
         Markers {
             begin: format!("{prefix} begin"),
             end: format!("{prefix} end"),
-            refused: format!("{prefix} refused"),
+            refused_generation: format!("{prefix} refused-generation"),
+            refused_pane: format!("{prefix} refused-pane"),
+            row: format!("{prefix} row"),
         }
     }
 }
@@ -140,6 +142,8 @@ impl Nonce {
 pub(crate) enum Template<'a> {
     FirstContact(&'a str),
     List(&'a ServerGeneration),
+    // Snapshot and tail already prove identity in their own command.
+    #[cfg_attr(not(test), allow(dead_code))]
     Identity(&'a PaneIdentity),
     Snapshot(&'a PaneIdentity),
     Tail(&'a PaneIdentity),
@@ -152,24 +156,77 @@ pub(crate) struct Invocation {
     argv: Vec<String>,
     pub stdout_limit: usize,
     markers: Option<Markers>,
+    list: bool,
+    pane_guard: bool,
 }
 
 struct Markers {
     begin: String,
     end: String,
-    refused: String,
+    refused_generation: String,
+    refused_pane: String,
+    // The first field of every `list-panes` row; only the list template uses it.
+    row: String,
 }
 
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) enum GuardResult<'a> {
     Proven(&'a [u8]),
-    Refused,
+    /// The generation terms failed: the admitted server is gone.
+    RefusedGeneration,
+    /// The generation matched but a pane or input term failed.
+    RefusedPane,
     Unknown,
+}
+
+/// The nonce lines a test fixture needs to answer or forge a reply.
+#[cfg(test)]
+pub(crate) struct TestMarkers<'a> {
+    pub begin: &'a str,
+    pub end: &'a str,
+    pub refused_generation: &'a str,
+    pub refused_pane: &'a str,
+    pub row: &'a str,
 }
 
 impl Invocation {
     pub(crate) fn argv(&self) -> &[String] {
         &self.argv
+    }
+
+    pub(crate) fn is_list(&self) -> bool {
+        self.list
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_markers(&self) -> Option<TestMarkers<'_>> {
+        self.markers.as_ref().map(|markers| TestMarkers {
+            begin: &markers.begin,
+            end: &markers.end,
+            refused_generation: &markers.refused_generation,
+            refused_pane: &markers.refused_pane,
+            row: &markers.row,
+        })
+    }
+
+    /// The list rows of a proven `list-panes` payload, with the per-call row
+    /// marker removed. `None` unless every line starts with that marker and a
+    /// tab: a line split out of a free-text value has no marker, so it makes
+    /// the whole listing unproven instead of becoming a row.
+    pub(crate) fn rows<'a>(&self, payload: &'a [u8]) -> Option<Vec<&'a [u8]>> {
+        let markers = self.markers.as_ref()?;
+        if !self.list {
+            return None;
+        }
+        let Some(body) = payload.strip_suffix(b"\n") else {
+            return payload.is_empty().then(Vec::new);
+        };
+        body.split(|byte| *byte == b'\n')
+            .map(|line| {
+                line.strip_prefix(markers.row.as_bytes())
+                    .and_then(|rest| rest.strip_prefix(b"\t"))
+            })
+            .collect()
     }
 
     /// Pass success only if the child exited 0 and stdout reached EOF within bounds.
@@ -181,8 +238,12 @@ impl Invocation {
             return GuardResult::Unknown;
         }
         let output = stdout.strip_suffix(b"\n").unwrap_or(stdout);
-        if output == markers.refused.as_bytes() {
-            return GuardResult::Refused;
+        if output == markers.refused_generation.as_bytes() {
+            return GuardResult::RefusedGeneration;
+        }
+        // Only a template with the nested pane guard can print this line.
+        if self.pane_guard && output == markers.refused_pane.as_bytes() {
+            return GuardResult::RefusedPane;
         }
         let Some(rest) = output
             .strip_prefix(markers.begin.as_bytes())
@@ -215,6 +276,8 @@ impl Template<'_> {
                         .into(),
                     stdout_limit: COCKPIT_LIST_BYTES,
                     markers: None,
+                    list: false,
+                    pane_guard: false,
                 });
             }
             Self::List(generation) => {
@@ -233,43 +296,38 @@ impl Template<'_> {
             require(!bytes.is_empty() && bytes.len() <= COCKPIT_INPUT_FRAME_BYTES)?;
         }
 
-        let mut argv: Vec<_> = ["-N", "-S", &generation.socket_path, "if-shell", "-F"]
-            .map(str::to_owned)
-            .into();
-        let mut terms = vec![
+        let generation_condition = condition(vec![
             ("version", generation.version.as_str()),
             ("socket_path", generation.socket_path.as_str()),
             ("pid", generation.server_pid.as_str()),
             ("start_time", generation.start_time.as_str()),
-        ];
-        if let Some(pane) = pane {
-            argv.extend(["-t".into(), pane.pane_id.clone()]);
-            terms.extend([
+        ]);
+        let pane_condition = pane.map(|pane| {
+            let mut terms = vec![
                 ("session_id", pane.session_id.as_str()),
                 ("window_id", pane.window_id.as_str()),
                 ("pane_id", pane.pane_id.as_str()),
                 ("pane_pid", pane.pane_pid.as_str()),
                 ("pane_dead", "0"),
-            ]);
-        }
-        if matches!(self, Self::Input(..)) {
-            terms.extend([
-                ("synchronize-panes", "0"),
-                ("pane_synchronized", "0"),
-                ("pane_in_mode", "0"),
-                ("pane_input_off", "0"),
-            ]);
-        }
-        let condition = terms
-            .into_iter()
-            .rev()
-            .map(|(key, value)| format!("#{{==:#{{{key}}},{value}}}"))
-            .reduce(|right, left| format!("#{{&&:{left},{right}}}"))
-            .expect("generation contains guard terms");
+            ];
+            if matches!(self, Self::Input(..)) {
+                terms.extend([
+                    ("synchronize-panes", "0"),
+                    ("pane_synchronized", "0"),
+                    ("pane_in_mode", "0"),
+                    ("pane_input_off", "0"),
+                ]);
+            }
+            condition(terms)
+        });
 
+        let markers = nonce.markers();
         let (operation, stdout_limit) = match *self {
             Self::FirstContact(_) => unreachable!(),
-            Self::List(_) => (format!("list-panes -a -F '{PANEFMT}'"), COCKPIT_LIST_BYTES),
+            Self::List(_) => (
+                format!("list-panes -a -F '{}\t{PANEFMT}'", markers.row),
+                COCKPIT_LIST_BYTES,
+            ),
             Self::Identity(_) => (String::new(), COCKPIT_LIST_BYTES),
             Self::Snapshot(pane) => (
                 format!(
@@ -290,7 +348,6 @@ impl Template<'_> {
                 (command, COCKPIT_LIST_BYTES)
             }
         };
-        let markers = nonce.markers();
         let mut on_true = display(&markers.begin);
         if !operation.is_empty() {
             on_true.push_str(" ; ");
@@ -298,13 +355,50 @@ impl Template<'_> {
         }
         on_true.push_str(" ; ");
         on_true.push_str(&display(&markers.end));
-        argv.extend([condition, on_true, display(&markers.refused)]);
+        // The outer guard holds the generation terms alone, so its FALSE
+        // branch means the admitted generation is gone. A pane template nests
+        // its pane and input terms in a second `if-shell` inside the outer
+        // TRUE branch, whose FALSE branch prints a separate line. That string
+        // is parsed by tmux: the condition is single-quoted (its values are
+        // validated and hold no quote) and both branches are brace blocks.
+        let on_generation = match (pane, pane_condition) {
+            (Some(pane), Some(pane_condition)) => format!(
+                "if-shell -F -t {id} '{pane_condition}' {{ {on_true} }} {{ {refuse} }}",
+                id = pane.pane_id,
+                refuse = display(&markers.refused_pane),
+            ),
+            _ => on_true,
+        };
+        let argv: Vec<String> = [
+            "-N",
+            "-S",
+            generation.socket_path.as_str(),
+            "if-shell",
+            "-F",
+            generation_condition.as_str(),
+            on_generation.as_str(),
+            display(&markers.refused_generation).as_str(),
+        ]
+        .map(str::to_owned)
+        .into();
         Ok(Invocation {
             argv,
             stdout_limit,
             markers: Some(markers),
+            list: matches!(self, Self::List(_)),
+            pane_guard: pane.is_some(),
         })
     }
+}
+
+/// A nested binary `#{&&:…}` of `#{==:#{key},value}` terms, in order.
+fn condition(terms: Vec<(&str, &str)>) -> String {
+    terms
+        .into_iter()
+        .rev()
+        .map(|(key, value)| format!("#{{==:#{{{key}}},{value}}}"))
+        .reduce(|right, left| format!("#{{&&:{left},{right}}}"))
+        .expect("guard contains terms")
 }
 
 fn display(marker: &str) -> String {
@@ -319,7 +413,9 @@ mod tests {
     const NONCE: Nonce = Nonce([0xab; 16]);
     const BEGIN: &str = "rrx abababababababababababababababab begin";
     const END: &str = "rrx abababababababababababababababab end";
-    const REFUSED: &str = "rrx abababababababababababababababab refused";
+    const REFUSED_GENERATION: &str = "rrx abababababababababababababababab refused-generation";
+    const REFUSED_PANE: &str = "rrx abababababababababababababababab refused-pane";
+    const ROW: &str = "rrx abababababababababababababababab row";
 
     fn pane() -> PaneIdentity {
         PaneIdentity {
@@ -362,10 +458,24 @@ mod tests {
     const SIZE_FIELDS: &str =
         "#{pane_width}\t#{pane_height}\t#{cursor_x}\t#{cursor_y}\t#{alternate_on}\t#{pane_in_mode}";
 
+    fn nested(terms: &[&str]) -> String {
+        let prefixes = terms[..terms.len() - 1]
+            .iter()
+            .map(|term| format!("#{{&&:{term},"))
+            .collect::<String>();
+        format!(
+            "{prefixes}{}{}",
+            terms.last().unwrap(),
+            "}".repeat(terms.len() - 1)
+        )
+    }
+
     #[test]
     fn t_tmux_cmdset() {
-        // Mutations: drop -F, a guard term or the end marker, add an argument,
-        // or drop a required field from GENFMT, PANEFMT or SIZEFMT.
+        // Mutations: drop -F, a guard term, the end marker or the row marker,
+        // move a pane term into the generation guard, merge the two refusal
+        // lines, add an argument, or drop a required field from GENFMT,
+        // PANEFMT or SIZEFMT.
         let pane = pane();
         let first = Template::FirstContact(SOCKET).build(&NONCE).unwrap();
         assert_eq!(
@@ -384,7 +494,7 @@ mod tests {
         let cases = [
             (
                 Template::List(&pane.generation),
-                format!("list-panes -a -F '{PANE_FIELDS}'"),
+                format!("list-panes -a -F '{ROW}\t{PANE_FIELDS}'"),
                 COCKPIT_LIST_BYTES,
             ),
             (Template::Identity(&pane), String::new(), COCKPIT_LIST_BYTES),
@@ -406,34 +516,38 @@ mod tests {
         ];
         for (template, operation, limit) in cases {
             let argv = template.build(&NONCE).unwrap();
-            let mut expected = vec!["-N", "-S", SOCKET, "if-shell", "-F"];
-            let mut terms = GENERATION.to_vec();
-            if !matches!(template, Template::List(_)) {
-                expected.extend(["-t", "%9"]);
-                terms.extend(PANE);
-            }
-            if matches!(template, Template::Input(..)) {
-                terms.extend(INPUT);
-            }
-            let prefixes = terms[..terms.len() - 1]
-                .iter()
-                .map(|term| format!("#{{&&:{term},"))
-                .collect::<String>();
-            let condition = format!(
-                "{prefixes}{}{}",
-                terms.last().unwrap(),
-                "}".repeat(terms.len() - 1)
-            );
+            let generation = nested(GENERATION);
             let start = format!("display-message -p \"{BEGIN}\"");
             let end = format!("display-message -p \"{END}\"");
-            let refuse = format!("display-message -p \"{REFUSED}\"");
             let mut commands = vec![start.as_str()];
             if !operation.is_empty() {
                 commands.push(&operation);
             }
             commands.push(&end);
             let commands = commands.join(" ; ");
-            expected.extend([condition.as_str(), commands.as_str(), refuse.as_str()]);
+            let on_generation = if matches!(template, Template::List(_)) {
+                commands
+            } else {
+                let mut terms = PANE.to_vec();
+                if matches!(template, Template::Input(..)) {
+                    terms.extend(INPUT);
+                }
+                format!(
+                    "if-shell -F -t %9 '{}' {{ {commands} }} {{ display-message -p \"{REFUSED_PANE}\" }}",
+                    nested(&terms)
+                )
+            };
+            let refuse = format!("display-message -p \"{REFUSED_GENERATION}\"");
+            let expected = [
+                "-N",
+                "-S",
+                SOCKET,
+                "if-shell",
+                "-F",
+                generation.as_str(),
+                on_generation.as_str(),
+                refuse.as_str(),
+            ];
             assert_eq!(argv.argv(), expected);
             assert_eq!(argv.stdout_limit, limit);
         }
@@ -441,12 +555,18 @@ mod tests {
 
     #[test]
     fn t_tmux_guard() {
-        // Mutation: remove any conjunct, or permit metacharacters or path aliases.
+        // Mutation: remove any conjunct, move a term to the other guard, or
+        // permit metacharacters or path aliases.
         let pane = pane();
         let built = Template::Input(&pane, b"input").build(&NONCE).unwrap();
-        let condition = &built.argv()[7];
-        for term in GENERATION.iter().chain(PANE).chain(INPUT) {
-            assert_eq!(condition.matches(term).count(), 1, "{term}");
+        let (generation, nested) = (&built.argv()[5], &built.argv()[6]);
+        for term in GENERATION {
+            assert_eq!(generation.matches(term).count(), 1, "{term}");
+            assert_eq!(nested.matches(term).count(), 0, "{term}");
+        }
+        for term in PANE.iter().chain(INPUT) {
+            assert_eq!(generation.matches(term).count(), 0, "{term}");
+            assert_eq!(nested.matches(term).count(), 1, "{term}");
         }
         for bad in ["$", "\"", "'", ";", "#", " ", ",", "}", "\n"] {
             let mut altered = pane.clone();
@@ -500,7 +620,8 @@ mod tests {
 
     #[test]
     fn t_tmux_result() {
-        // Mutation: trust the begin marker alone.
+        // Mutations: trust the begin marker alone, merge the two refusal
+        // classes, or accept a pane refusal from the generation-only list.
         let pane = pane();
         let argv = Template::Tail(&pane).build(&NONCE).unwrap();
         let full = format!("{BEGIN}\nbody\n{END}\n");
@@ -513,18 +634,33 @@ mod tests {
             GuardResult::Proven(b"")
         );
         assert_eq!(
-            argv.classify(true, format!("{REFUSED}\n").as_bytes()),
-            GuardResult::Refused
+            argv.classify(true, format!("{REFUSED_GENERATION}\n").as_bytes()),
+            GuardResult::RefusedGeneration
+        );
+        assert_eq!(
+            argv.classify(true, format!("{REFUSED_PANE}\n").as_bytes()),
+            GuardResult::RefusedPane
+        );
+        let list = Template::List(&pane.generation).build(&NONCE).unwrap();
+        assert_eq!(
+            list.classify(true, format!("{REFUSED_PANE}\n").as_bytes()),
+            GuardResult::Unknown
+        );
+        assert_eq!(
+            list.classify(true, format!("{REFUSED_GENERATION}\n").as_bytes()),
+            GuardResult::RefusedGeneration
         );
         for (success, invalid) in [
             (true, format!("{BEGIN}\n")),
             (false, full),
-            (false, format!("{REFUSED}\n")),
+            (false, format!("{REFUSED_GENERATION}\n")),
+            (false, format!("{REFUSED_PANE}\n")),
             (true, format!("{BEGIN}\n{BEGIN}\n{END}\n")),
             (true, format!("{BEGIN}\n{END}\n{END}\n")),
             (true, format!("{BEGIN}\nbody{END}\n")),
             (true, format!("{BEGIN}\n{END}\n\n")),
-            (true, format!("{REFUSED}\nextra")),
+            (true, format!("{REFUSED_GENERATION}\nextra")),
+            (true, format!("{REFUSED_PANE}\n{REFUSED_GENERATION}\n")),
             (
                 true,
                 format!("{BEGIN}\n{}\n{END}", "x".repeat(COCKPIT_TAIL_BYTES)),
@@ -535,5 +671,31 @@ mod tests {
                 GuardResult::Unknown
             );
         }
+    }
+
+    #[test]
+    fn panefmt_rows_need_the_call_marker() {
+        // Mutations: accept a line without the row marker, accept another
+        // call's marker, or return rows for a non-list template.
+        let pane = pane();
+        let list = Template::List(&pane.generation).build(&NONCE).unwrap();
+        let rows = format!("{ROW}\ta\n{ROW}\tb\n");
+        assert_eq!(
+            list.rows(rows.as_bytes()),
+            Some(vec![b"a".as_slice(), b"b".as_slice()])
+        );
+        assert_eq!(list.rows(b""), Some(Vec::new()));
+        let other = "rrx cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd row";
+        for bad in [
+            format!("{ROW}\ta\nb\n"),
+            format!("{ROW}\ta\n{other}\tb\n"),
+            format!("{ROW}a\n"),
+            format!("{ROW}\ta"),
+            format!("{ROW}\ta\n\n"),
+        ] {
+            assert_eq!(list.rows(bad.as_bytes()), None, "{bad:?}");
+        }
+        let tail = Template::Tail(&pane).build(&NONCE).unwrap();
+        assert_eq!(tail.rows(rows.as_bytes()), None);
     }
 }

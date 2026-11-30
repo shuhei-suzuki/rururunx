@@ -1,13 +1,14 @@
 use crate::cockpit::{
     limits::{COCKPIT_VIEW_INTERVAL, LAUNCH_CODE_TTL},
-    local_socket::{self, LocalSocket, Reply, Request},
+    local_socket::{self, AdmissionAnswer, LocalSocket, Reply, Request},
     projection::OverviewClient,
     server::{Listener, State},
+    tmux::{self, Adapter},
 };
 use anyhow::{Context, Result, bail, ensure};
 use clap::Subcommand;
 use std::{
-    io::{self, Write},
+    io::{self, BufRead, IsTerminal, Write},
     path::Path,
 };
 use tokio::{
@@ -38,6 +39,48 @@ pub enum Command {
         #[arg(long)]
         all: bool,
     },
+    /// Admit the currently listed generation of a tmux server.
+    Admit {
+        #[arg(value_parser = parse_socket_name)]
+        socket_name: String,
+    },
+    /// Revoke a tmux server admission and wait for its clients to stop.
+    Unadmit {
+        #[arg(value_parser = parse_socket_name)]
+        socket_name: String,
+    },
+}
+
+const ADMIT_WARNING: &str = concat!(
+    "Admitting lets the cockpit send tmux commands to this server, including one unguarded first query. ",
+    "Server hooks and command aliases can run and change what the guards, operations and replies mean ",
+    "(make a guard pass or refuse, run another command, or print a reply that looks like the cockpit's). ",
+    "The cockpit does not inspect or block hooks and aliases. ",
+    "A same-UID process can replace the socket between the cockpit's check and its connection. ",
+    "The B1 record for this version is in doc/verification/issue-118.md.\n",
+);
+
+fn confirm_admission(
+    name: &str,
+    mut input: impl BufRead,
+    mut output: impl Write,
+    stdin_is_terminal: bool,
+    stderr_is_terminal: bool,
+) -> io::Result<bool> {
+    if !stdin_is_terminal || !stderr_is_terminal {
+        return Err(io::Error::other("admit requires terminal stdin and stderr"));
+    }
+    write!(output, "{ADMIT_WARNING}Admit {name}? [y/N] ")?;
+    output.flush()?;
+    let mut answer = String::new();
+    input.read_line(&mut answer)?;
+    Ok(answer.trim_end_matches(['\r', '\n']) == "y")
+}
+
+fn parse_socket_name(name: &str) -> Result<String, String> {
+    tmux::valid_name(name)
+        .then(|| name.to_owned())
+        .ok_or_else(|| "expected a tmux socket name".to_owned())
 }
 
 fn parse_label(label: &str) -> Result<String, String> {
@@ -59,6 +102,8 @@ pub async fn run(state: &Path, command: Command) -> Result<()> {
         Command::Serve { port } => return serve(state, port).await,
         Command::Open { allow_input } => Request::Open { allow_input },
         Command::Sessions => Request::Sessions,
+        Command::Admit { socket_name } => Request::Admit { name: socket_name },
+        Command::Unadmit { socket_name } => Request::Unadmit { name: socket_name },
         Command::Revoke { session, all } => {
             ensure!(session.is_some() != all, "select one session or --all");
             Request::Revoke { session }
@@ -102,6 +147,33 @@ pub async fn run(state: &Path, command: Command) -> Result<()> {
         (Request::Revoke { .. }, Reply::Revoked { deliveries }) => {
             println!("{}", serde_json::to_string_pretty(&deliveries)?);
         }
+        (Request::Admit { name }, Reply::ConfirmAdmission) => {
+            let stdin = io::stdin();
+            let stderr = io::stderr();
+            ensure!(
+                confirm_admission(
+                    &name,
+                    stdin.lock(),
+                    stderr.lock(),
+                    stdin.is_terminal(),
+                    stderr.is_terminal(),
+                )?,
+                "admission declined"
+            );
+            local_socket::send(&mut peer, &AdmissionAnswer { confirmed: true }).await?;
+            match local_socket::receive(&mut peer).await? {
+                Reply::Admitted { generation } => {
+                    println!("{}", serde_json::to_string_pretty(&generation)?)
+                }
+                Reply::Refused { reason } => {
+                    bail!("cockpit refused: {}", serde_json::to_string(&reason)?)
+                }
+                _ => bail!("unexpected cockpit admission response"),
+            }
+        }
+        (Request::Unadmit { .. }, Reply::Unadmitted { deliveries }) => {
+            println!("{}", serde_json::to_string_pretty(&deliveries)?);
+        }
         (_, Reply::Refused { reason }) => {
             bail!("cockpit refused: {}", serde_json::to_string(&reason)?)
         }
@@ -114,7 +186,10 @@ async fn serve(rrxd_state: &Path, port: u16) -> Result<()> {
     let listener = Listener::bind(port).await?;
     let port = listener.port()?;
     let local = LocalSocket::bind(rrxd_state).await?;
-    let state = State::disabled();
+    let adapter =
+        Adapter::product().map_err(|_| anyhow::anyhow!("could not initialise the tmux adapter"))?;
+    let ghostty = crate::cockpit::ghostty::Adapter::product();
+    let state = State::with_terminals(adapter.clone(), ghostty);
     let (overview, start_sweep) = OverviewClient::channel();
     let sweep = start_sweep(rrxd_state.to_path_buf());
     println!("http://127.0.0.1:{port}/");
@@ -122,15 +197,111 @@ async fn serve(rrxd_state: &Path, port: u16) -> Result<()> {
         result = listener.run(state.clone(), overview) => result.map_err(anyhow::Error::from),
         result = local.run(port, &state) => result,
         result = tokio::signal::ctrl_c() => result.map_err(anyhow::Error::from),
+        _ = adapter.clone().observe() => unreachable!(),
         _ = async {
             let mut interval = time::interval(COCKPIT_VIEW_INTERVAL);
             interval.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
             loop {
-                interval.tick().await;
+                tokio::select! {
+                    _ = interval.tick() => {},
+                    _ = adapter.changed() => {},
+                }
                 state.expire().await;
             }
         } => unreachable!(),
     };
     sweep.abort();
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    // T-ADMIT mutation: read the answer before printing the complete warning.
+    #[test]
+    fn t_admit_warns_before_it_accepts_only_y() {
+        struct Answer<'a> {
+            warning: &'a RefCell<Vec<u8>>,
+            answer: &'a [u8],
+        }
+
+        impl io::Read for Answer<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.fill_buf()?;
+                io::Read::read(&mut self.answer, buf)
+            }
+        }
+
+        impl io::BufRead for Answer<'_> {
+            fn fill_buf(&mut self) -> io::Result<&[u8]> {
+                let warning = self.warning.borrow();
+                let text = std::str::from_utf8(&warning).unwrap();
+                for required in [
+                    "one unguarded first query",
+                    "change what the guards, operations and replies mean",
+                    "same-UID process can replace the socket",
+                    "doc/verification/issue-118.md",
+                ] {
+                    assert!(text.contains(required));
+                }
+                Ok(self.answer)
+            }
+
+            fn consume(&mut self, amount: usize) {
+                self.answer.consume(amount);
+            }
+        }
+
+        struct Prompt<'a>(&'a RefCell<Vec<u8>>);
+        impl io::Write for Prompt<'_> {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.borrow_mut().write(bytes)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        for (answer, expected) in [(b"y\n".as_slice(), true), (b"yes\n", false), (b"\n", false)] {
+            let warning = RefCell::new(Vec::new());
+            assert_eq!(
+                confirm_admission(
+                    "s",
+                    Answer {
+                        warning: &warning,
+                        answer
+                    },
+                    Prompt(&warning),
+                    true,
+                    true,
+                )
+                .unwrap(),
+                expected
+            );
+        }
+    }
+
+    // Mutation: drop either terminal check and allow y without a visible interactive prompt.
+    #[test]
+    fn t_admit_requires_terminal_stdin_and_stderr() {
+        for (stdin_is_terminal, stderr_is_terminal) in [(false, true), (true, false)] {
+            let mut input = io::Cursor::new(b"y\n");
+            let mut output = Vec::new();
+            assert!(
+                confirm_admission(
+                    "s",
+                    &mut input,
+                    &mut output,
+                    stdin_is_terminal,
+                    stderr_is_terminal
+                )
+                .is_err()
+            );
+            assert_eq!(input.position(), 0);
+            assert!(output.is_empty());
+        }
+    }
 }

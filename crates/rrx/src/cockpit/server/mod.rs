@@ -7,7 +7,11 @@ mod ws;
 #[cfg(test)]
 mod tests;
 
-use super::{limits, projection::OverviewClient};
+use super::{
+    ghostty::{self, DiscoverRefusal, Discovery},
+    limits,
+    projection::OverviewClient,
+};
 use serde::{Deserialize, Serialize};
 use std::{fmt, future::Future, pin::Pin, str::FromStr, sync::Arc};
 use uuid::Uuid;
@@ -35,20 +39,32 @@ pub(crate) enum Refusal {
     InvalidInput,
     RateLimited,
     TooLarge,
+    SocketUnavailable,
+    ClientUnsupported,
+    UnsupportedVersion,
+    ExcludedForeign,
+    AdmissionExpired,
+    NotAdmitted,
+    NotRunning,
+    AmbiguousInstances,
+    AmbiguousTerminal,
+    Unobservable,
+    UnreadableCandidate,
+    ConsentRequired,
 }
 
 /// Local-only identity for the currently admitted generation of a pane.
 /// The adapter resolves its own opaque browser token to this value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Pane {
-    identity: Uuid,
-    admission: Uuid,
-    restricted_input: bool,
+pub(super) struct Pane {
+    pub(super) identity: TargetToken,
+    pub(super) admission: Uuid,
+    pub(super) restricted_input: bool,
 }
 
 /// Browser representation of an opaque terminal target digest.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct TargetToken([u8; 32]);
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct TargetToken(pub(super) [u8; 32]);
 
 impl FromStr for TargetToken {
     type Err = Refusal;
@@ -100,24 +116,24 @@ impl<'de> Deserialize<'de> for TargetToken {
 }
 
 #[derive(Serialize)]
-struct Screen {
-    width: u32,
-    height: u32,
-    cursor: Option<[u32; 2]>,
-    alternate_on: bool,
-    mode_on: bool,
+pub(super) struct Screen {
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) cursor: Option<[u32; 2]>,
+    pub(super) alternate_on: bool,
+    pub(super) mode_on: bool,
     // The terminal backend supplies sanitized screen text.
-    cells: String,
+    pub(super) cells: String,
 }
 
-struct Capture {
-    pane: Pane,
-    screen: Screen,
+pub(super) struct Capture {
+    pub(super) pane: Pane,
+    pub(super) screen: Screen,
 }
 
-type BackendFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+pub(super) type BackendFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-trait DeliveryClient: Send {
+pub(super) trait DeliveryClient: Send {
     /// A result resolves after the child exits. A lost pipe is unknown.
     fn wait(&mut self) -> BackendFuture<'_, Outcome>;
     /// Cancel and confirm the child has stopped. The adapter must bound this.
@@ -126,22 +142,36 @@ trait DeliveryClient: Send {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "outcome", content = "reason", rename_all = "snake_case")]
-enum Outcome {
+pub(super) enum Outcome {
     AcceptedByTmux,
     Refused(Refusal),
     Unknown,
 }
 
+pub(super) type StartDelivery<'a> =
+    Box<dyn FnOnce() -> Result<Box<dyn DeliveryClient>, Refusal> + Send + 'a>;
+
 trait TerminalBackend: Send + Sync {
     fn resolve_pane(&self, token: TargetToken) -> Result<Pane, Refusal>;
     fn capture(&self, pane: Pane) -> BackendFuture<'_, Result<Capture, Refusal>>;
 
-    /// Synchronously start exactly one client or refuse before starting one.
-    /// Command preparation and filesystem checks belong outside this step.
-    fn spawn_delivery(&self, pane: Pane, bytes: &[u8]) -> Result<Box<dyn DeliveryClient>, Refusal>;
+    /// Prepare before taking the start gate. The returned operation commits
+    /// its admission and synchronously starts at most one client.
+    fn prepare_delivery<'a>(
+        &'a self,
+        pane: Pane,
+        bytes: &'a [u8],
+    ) -> Result<StartDelivery<'a>, Refusal>;
 
-    fn ghostty_discover(&self) -> Result<(), Refusal>;
-    fn ghostty_focus(&self, token: TargetToken) -> Result<(), Refusal>;
+    fn ghostty_discover(&self, session: Uuid) -> Result<Discovery, DiscoverRefusal>;
+    /// `live` is the session check the adapter repeats just before it
+    /// starts the Focus child.
+    fn ghostty_focus(
+        &self,
+        session: Uuid,
+        token: TargetToken,
+        live: &dyn Fn() -> bool,
+    ) -> Result<(), Refusal>;
 }
 
 struct Disabled;
@@ -155,16 +185,67 @@ impl TerminalBackend for Disabled {
         Box::pin(async { Err(Refusal::TerminalDisabled) })
     }
 
-    fn spawn_delivery(&self, _: Pane, _: &[u8]) -> Result<Box<dyn DeliveryClient>, Refusal> {
+    fn prepare_delivery<'a>(&'a self, _: Pane, _: &'a [u8]) -> Result<StartDelivery<'a>, Refusal> {
         Err(Refusal::TerminalDisabled)
     }
 
-    fn ghostty_discover(&self) -> Result<(), Refusal> {
-        Err(Refusal::TerminalDisabled)
+    fn ghostty_discover(&self, _: Uuid) -> Result<Discovery, DiscoverRefusal> {
+        Err(Refusal::TerminalDisabled.into())
     }
 
-    fn ghostty_focus(&self, _: TargetToken) -> Result<(), Refusal> {
+    fn ghostty_focus(&self, _: Uuid, _: TargetToken, _: &dyn Fn() -> bool) -> Result<(), Refusal> {
         Err(Refusal::TerminalDisabled)
+    }
+}
+
+struct Terminals {
+    tmux: Option<Arc<super::tmux::Adapter>>,
+    ghostty: Option<Arc<ghostty::Adapter<'static>>>,
+}
+
+impl TerminalBackend for Terminals {
+    fn resolve_pane(&self, token: TargetToken) -> Result<Pane, Refusal> {
+        self.tmux
+            .as_ref()
+            .ok_or(Refusal::TerminalDisabled)?
+            .resolve_pane(token)
+    }
+
+    fn capture(&self, pane: Pane) -> BackendFuture<'_, Result<Capture, Refusal>> {
+        match &self.tmux {
+            Some(tmux) => Box::pin(tmux.capture(pane)),
+            None => Disabled.capture(pane),
+        }
+    }
+
+    fn prepare_delivery<'a>(
+        &'a self,
+        pane: Pane,
+        bytes: &'a [u8],
+    ) -> Result<StartDelivery<'a>, Refusal> {
+        self.tmux
+            .as_ref()
+            .ok_or(Refusal::TerminalDisabled)?
+            .prepare_input(pane, bytes)
+    }
+
+    fn ghostty_discover(&self, session: Uuid) -> Result<Discovery, DiscoverRefusal> {
+        match &self.ghostty {
+            Some(ghostty) => ghostty.discover(session),
+            None => Disabled.ghostty_discover(session),
+        }
+    }
+
+    fn ghostty_focus(
+        &self,
+        session: Uuid,
+        token: TargetToken,
+        live: &dyn Fn() -> bool,
+    ) -> Result<(), Refusal> {
+        match &self.ghostty {
+            Some(ghostty) => ghostty.focus(session, token, live),
+            None => Disabled.ghostty_focus(session, token, live),
+        }
     }
 }
 

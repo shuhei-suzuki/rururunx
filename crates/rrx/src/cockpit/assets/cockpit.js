@@ -10,6 +10,9 @@
   const SUBPROTOCOL = "rrx-cockpit." + BUILD;
   const OVERVIEW_INTERVAL_MS = 2000;
   const OVERVIEW_HIDDEN_INTERVAL_MS = 10000;
+  // How often the shown terminal rows are checked against their observation
+  // TTL, independently of overview reads.
+  const TERMINAL_EXPIRY_CHECK_MS = 1000;
   // The most pages one snapshot can take: the server's snapshot bound
   // (COCKPIT_SNAPSHOT_BYTES) divided by its page bound
   // (COCKPIT_OVERVIEW_PAGE_BYTES), rounded up, plus one.
@@ -196,6 +199,8 @@
     session.inputFrameBytes = Number.isInteger(value.input_frame_bytes) ? value.input_frame_bytes : 0;
     renderSession();
     setStatus("status", "Session open. Match the label with the one `rrx cockpit open` printed.");
+    clearInterval(overview.expiry);
+    overview.expiry = setInterval(checkTerminals, TERMINAL_EXPIRY_CHECK_MS);
     pollOverview();
   }
 
@@ -220,6 +225,10 @@
     }
     clearTimeout(overview.timer);
     overview.timer = 0;
+    clearInterval(overview.expiry);
+    overview.expiry = 0;
+    overview.terminals = null;
+    overview.live = "";
     overview.focus = null;
     overview.last = null;
     $("overview").replaceChildren();
@@ -423,8 +432,12 @@
 
   // `last` is the last snapshot shown, kept to show it with its age when a
   // later read fails. A poll starts only after the previous one has ended
-  // (`busy`) and its interval has passed.
-  const overview = { timer: 0, busy: false, focus: null, last: null };
+  // (`busy`) and its interval has passed. `terminals` are the terminal items
+  // drawn last and `live` how many of their rows were current when drawn;
+  // the `expiry` interval redraws them when that number changes, so a row
+  // past its TTL loses its inferred state and View even while reads are
+  // pending, failing or dropped.
+  const overview = { timer: 0, busy: false, focus: null, last: null, expiry: 0, terminals: null, live: "" };
 
   function scheduleOverview() {
     clearTimeout(overview.timer);
@@ -485,6 +498,11 @@
         return { ok: true, changed: true };
       }
       const received = Date.now();
+      if (cursor === null && Array.isArray(value.terminals)) {
+        for (const item of value.terminals) {
+          entries.push({ item, received });
+        }
+      }
       for (const item of value.items) {
         entries.push({ item, received });
       }
@@ -654,7 +672,7 @@
         goals.set(item.project + ":" + item.id, item);
       } else if (item.kind === "task") {
         tasks.push(item);
-      } else if (item.kind === "terminal") {
+      } else if (item.kind === "terminal" || item.kind === "tmux_server" || item.kind === "terminals_partial") {
         terminals.push(item);
       }
     }
@@ -810,16 +828,23 @@
     return box;
   }
 
-  // Terminal entries are listed when the overview carries them. A build with
-  // the terminal backend disabled lists none.
-  const TERMINAL_FIELDS = ["server", "session", "window", "title", "cwd", "project", "worktree", "branch", "agent", "state", "last_activity"];
+  const TERMINAL_FIELDS = ["server", "session", "window", "title", "cwd", "project", "worktree", "branch", "agent", "state", "last_activity", "elapsed_seconds"];
 
   function terminalFields(item) {
     const fields = [];
     for (const name of TERMINAL_FIELDS) {
       const value = item[name];
       if (typeof value === "string" || typeof value === "number") {
-        fields.push([name, String(value)]);
+        const reason = name === "state" && item.kind === "tmux_server" && item.reason
+          ? " (" + item.reason + ")" : "";
+        fields.push([name, String(value) + reason]);
+      } else if (value && typeof value === "object" && value.is === "inferred") {
+        const rule = value.rule_id ? " · " + value.rule_id : "";
+        const observed = Number.isFinite(value.observed_at_ms)
+          ? " · " + new Date(value.observed_at_ms).toLocaleTimeString() : "";
+        fields.push([name, String(value.value) + " (inferred" + rule + observed + ")"]);
+      } else if (value && typeof value === "object" && value.is === "unknown") {
+        fields.push([name, "unknown (" + value.reason + ")"]);
       } else if (value && typeof value === "object" && value.is) {
         fields.push([name, shown(value).text]);
       }
@@ -827,33 +852,88 @@
     return fields;
   }
 
+  // A terminal row is an observation: once its observation TTL has passed
+  // (for example while overview reads keep failing and the last page is
+  // drawn again), its inferred values are no longer shown and it cannot be
+  // opened. A row without a usable time or TTL is treated as expired.
+  function currentTerminal(item, now) {
+    const age = now - item.observed_at_ms;
+    if (Number.isFinite(item.observed_at_ms) && Number.isFinite(item.observation_ttl_ms) &&
+        age >= 0 && age < item.observation_ttl_ms) {
+      return item;
+    }
+    return Object.assign({}, item, {
+      state: { is: "unknown", reason: "observation_stale" },
+      last_activity: "unavailable",
+      elapsed_seconds: null,
+      target_token: null,
+    });
+  }
+
+  // Which terminal rows of `items` are current at `now`, by position: one
+  // row expiring while another becomes current changes this even when the
+  // number of current rows stays the same.
+  function liveTerminals(items, now) {
+    let live = "";
+    for (const entry of items) {
+      if (entry.kind === "terminal") {
+        live += currentTerminal(entry, now) === entry ? "1" : "0";
+      }
+    }
+    return live;
+  }
+
+  // Redraws the shown terminal rows once one of them has expired (or, after
+  // a clock change, become current again), without waiting for a read.
+  function checkTerminals() {
+    if (session.token === null || overview.terminals === null) {
+      return;
+    }
+    if (liveTerminals(overview.terminals, Date.now()) !== overview.live) {
+      renderTerminals(overview.terminals);
+    }
+  }
+
   function renderTerminals(items) {
     const nodes = [];
-    for (const item of items) {
-      if (typeof item.target_token !== "string" || !TARGET_TOKEN.test(item.target_token)) {
+    const now = Date.now();
+    overview.terminals = items;
+    overview.live = liveTerminals(items, now);
+    for (const entry of items) {
+      if (entry.kind === "terminals_partial") {
+        const omitted = Number.isInteger(entry.omitted) ? entry.omitted : "some";
+        nodes.push(el("p", "note", "Partial: " + omitted + " tmux entries did not fit in the overview and are not shown."));
         continue;
       }
+      const item = entry.kind === "terminal" ? currentTerminal(entry, now) : entry;
       const box = el("div", "terminal");
       const fields = terminalFields(item);
       for (const [name, value] of fields) {
         box.append(el("div", "meta", name + ": " + value));
       }
+      nodes.push(box);
+      if (item.kind !== "terminal") {
+        continue;
+      }
       const source = typeof item.source === "string" ? item.source : "unknown";
       const inferred = item.inferred === true ? " · inferred" : "";
       box.append(el("div", "source", "association " + source + inferred));
+      if (typeof item.target_token !== "string" || !TARGET_TOKEN.test(item.target_token)) {
+        continue;
+      }
       const open = el("button", "", "View");
       open.type = "button";
       const target = item.target_token;
       open.addEventListener("click", (event) => {
-        if (event.isTrusted) {
+        // The row may have expired since it was drawn.
+        if (event.isTrusted && currentTerminal(entry, Date.now()).target_token === target) {
           openPane(target, fields);
         }
       });
       box.append(open);
-      nodes.push(box);
     }
     if (nodes.length === 0) {
-      nodes.push(el("p", "muted", "No terminals are listed: the terminal backend is disabled in this build, or no admitted tmux server has panes."));
+      nodes.push(el("p", "muted", "No tmux sockets or panes found."));
     }
     $("terminals").replaceChildren(...nodes);
   }
@@ -1628,7 +1708,17 @@
   const GHOSTTY_STATES = {
     terminal_disabled: "Ghostty operations are disabled in this build (terminal_disabled).",
     rate_limited: "Wait a second between Ghostty requests (rate_limited).",
+    consent_required: "In System Settings → Privacy & Security → Automation, turn on Ghostty under the app that started rrx cockpit serve (consent_required).",
+    unreadable_candidate: "Some Ghostty candidates could not be read. Run Discover again before using Focus (unreadable_candidate).",
   };
+
+  function ghosttySkipped(value) {
+    const skipped = value?.skipped;
+    if (skipped?.reason === "unreadable_candidate" && Number.isSafeInteger(skipped.count) && skipped.count > 0) {
+      return " Skipped unreadable Ghostty candidates (" + skipped.count + ").";
+    }
+    return "";
+  }
 
   function ghosttyRefusal(status, value) {
     if (sessionRefused(status, value)) {
@@ -1636,7 +1726,7 @@
     }
     const reason = reasonOf(value, status);
     const message = Object.hasOwn(GHOSTTY_STATES, reason) ? GHOSTTY_STATES[reason] : "Ghostty request refused (" + reason + ").";
-    setStatus("ghostty-status", message);
+    setStatus("ghostty-status", message + ghosttySkipped(value));
   }
 
   async function discoverGhostty() {
@@ -1649,6 +1739,9 @@
         return;
       }
       if (status !== 200 || !value || !Array.isArray(value.terminals)) {
+        if (status !== 429 && reasonOf(value, status) !== "busy") {
+          $("ghostty-list").replaceChildren();
+        }
         ghosttyRefusal(status, value);
         return;
       }
@@ -1675,7 +1768,7 @@
         nodes.push(item);
       }
       $("ghostty-list").replaceChildren(...nodes);
-      setStatus("ghostty-status", nodes.length + " Ghostty terminals.");
+      setStatus("ghostty-status", nodes.length + " Ghostty terminals." + ghosttySkipped(value));
     } finally {
       button.disabled = session.token === null;
     }

@@ -1307,6 +1307,8 @@ impl OverviewCursor {
 pub(crate) struct OverviewPage<'a> {
     pub banner: Option<Banner>,
     pub items: Vec<OverviewItem<'a>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub terminals: Vec<serde_json::Value>,
     pub next: Option<OverviewCursor>,
 }
 
@@ -1554,6 +1556,7 @@ impl Snapshot {
         &self,
         cursor: Option<&OverviewCursor>,
         now: Instant,
+        page_bytes: usize,
     ) -> anyhow::Result<OverviewPage<'_>> {
         let mut offset = cursor
             .and_then(|cursor| cursor.offset(self.revision))
@@ -1567,6 +1570,7 @@ impl Snapshot {
         let mut page = OverviewPage {
             banner: self.banner,
             items: Vec::new(),
+            terminals: Vec::new(),
             next: None,
         };
         let mut rows_bytes = 0;
@@ -1578,9 +1582,10 @@ impl Snapshot {
             let envelope = OverviewPage {
                 banner: self.banner,
                 items: Vec::new(),
+                terminals: Vec::new(),
                 next: next.clone(),
             };
-            if encoded_len(&envelope)? + rows_bytes + item_bytes > COCKPIT_OVERVIEW_PAGE_BYTES {
+            if encoded_len(&envelope)? + rows_bytes + item_bytes > page_bytes {
                 anyhow::ensure!(
                     !page.items.is_empty(),
                     "cockpit overview item exceeds page budget"
@@ -1596,11 +1601,13 @@ impl Snapshot {
 }
 
 impl Sweep {
+    #[cfg(test)]
     pub(crate) fn overview(
         &self,
         cursor: Option<&OverviewCursor>,
     ) -> anyhow::Result<OverviewPage<'_>> {
-        self.snapshot.overview(cursor, Instant::now())
+        self.snapshot
+            .overview(cursor, Instant::now(), COCKPIT_OVERVIEW_PAGE_BYTES)
     }
 
     fn answer_overview(&mut self, request: OverviewRequest) {
@@ -1608,9 +1615,22 @@ impl Sweep {
             return;
         }
         self.focus = request.focus;
-        let page = self
-            .overview(request.cursor.as_ref())
-            .and_then(|page| serde_json::to_vec(&page).map_err(Into::into));
+        let page = (|| {
+            let extra = if request.terminals.is_empty() {
+                0
+            } else {
+                r#","terminals":"#.len() + encoded_len(&request.terminals)?
+            };
+            let mut page = self.snapshot.overview(
+                request.cursor.as_ref(),
+                Instant::now(),
+                COCKPIT_OVERVIEW_PAGE_BYTES
+                    .checked_sub(extra)
+                    .ok_or_else(|| anyhow::anyhow!("terminal overview exceeds page budget"))?,
+            )?;
+            page.terminals = request.terminals;
+            Ok(serde_json::to_vec(&page)?)
+        })();
         let _ = request.reply.send(page);
     }
 }
@@ -1618,6 +1638,7 @@ impl Sweep {
 struct OverviewRequest {
     cursor: Option<OverviewCursor>,
     focus: Option<ProjectId>,
+    terminals: Vec<serde_json::Value>,
     reply: oneshot::Sender<anyhow::Result<Vec<u8>>>,
 }
 
@@ -1647,16 +1668,27 @@ impl OverviewClient {
         (Self(send), start)
     }
 
+    #[cfg(test)]
     pub(crate) async fn page(
         &self,
         cursor: Option<OverviewCursor>,
         focus: Option<ProjectId>,
+    ) -> anyhow::Result<Vec<u8>> {
+        self.page_with_terminals(cursor, focus, Vec::new()).await
+    }
+
+    pub(crate) async fn page_with_terminals(
+        &self,
+        cursor: Option<OverviewCursor>,
+        focus: Option<ProjectId>,
+        terminals: Vec<serde_json::Value>,
     ) -> anyhow::Result<Vec<u8>> {
         let (reply, received) = oneshot::channel();
         self.0
             .try_send(OverviewRequest {
                 cursor,
                 focus,
+                terminals,
                 reply,
             })
             .map_err(|_| anyhow::anyhow!("cockpit overview queue unavailable"))?;

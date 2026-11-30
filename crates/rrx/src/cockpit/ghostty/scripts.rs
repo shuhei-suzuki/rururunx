@@ -1,10 +1,18 @@
-use std::{ffi::OsString, path::Path};
+use std::{
+    ffi::OsString,
+    io::{self, Write},
+    process::{Command, Stdio},
+};
 
 use super::process::Generation;
 
 pub(crate) const OSASCRIPT: &str = "/usr/bin/osascript";
 const LIST: &str = include_str!("list.js");
 const FOCUS: &str = include_str!("focus.js");
+
+pub(super) fn valid_id(id: &str) -> bool {
+    (1..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
 
 #[derive(Clone, Copy)]
 pub(crate) enum Script<'a> {
@@ -13,32 +21,72 @@ pub(crate) enum Script<'a> {
 }
 
 impl Script<'_> {
-    pub(crate) fn source(self) -> &'static str {
+    fn source(self) -> &'static str {
         match self {
             Self::List => LIST,
             Self::Focus(_) => FOCUS,
         }
     }
 
-    pub(crate) fn argv(self, script_file: &Path, pid: u32) -> Option<Vec<OsString>> {
-        if pid == 0 || i32::try_from(pid).is_err() || !script_file.is_absolute() {
+    pub(crate) fn invocation(self, pid: u32) -> Option<Invocation> {
+        if pid == 0 || i32::try_from(pid).is_err() {
             return None;
         }
         let mut argv = vec![
             "-l".into(),
             "JavaScript".into(),
-            script_file.into(),
+            "-".into(),
             pid.to_string().into(),
         ];
         if let Self::Focus(id) = self {
-            if !(1..=64).contains(&id.len())
-                || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            {
+            if !valid_id(id) {
                 return None;
             }
             argv.push(id.into());
         }
-        Some(argv)
+        Some(Invocation {
+            argv,
+            source: self.source(),
+        })
+    }
+}
+
+/// The only way to build an invocation is to select one of the embedded scripts.
+pub(crate) struct Invocation {
+    argv: Vec<OsString>,
+    source: &'static str,
+}
+
+impl Invocation {
+    pub(crate) fn command(&self) -> io::Result<Command> {
+        self.confined(OSASCRIPT, &self.argv)
+    }
+
+    /// `program` with `args` and the confinement of every invocation: the
+    /// root directory, two variables, the embedded script on stdin and no
+    /// stderr. Tests run a harmless program here to observe the stdin.
+    fn confined(&self, program: &str, args: &[OsString]) -> io::Result<Command> {
+        let mut command = Command::new(program);
+        command
+            .args(args)
+            .current_dir("/")
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("LANG", "en_US.UTF-8")
+            .stdin(self.stdin()?)
+            .stderr(Stdio::null());
+        Ok(command)
+    }
+
+    pub(super) fn stdin(&self) -> io::Result<io::PipeReader> {
+        let (reader, mut writer) = io::pipe()?;
+        // Feed the small embedded script and close the write end before
+        // spawning. A script too large for the pipe fails before dispatch.
+        let flags = rustix::fs::fcntl_getfl(&writer)?;
+        rustix::fs::fcntl_setfl(&writer, flags | rustix::fs::OFlags::NONBLOCK)?;
+        writer.write_all(self.source.as_bytes())?;
+        drop(writer);
+        Ok(reader)
     }
 }
 
@@ -309,7 +357,6 @@ mod tests {
         assert_eq!(focus.matches(".focus(").count(), 1);
         assert_eq!(focus.matches("matches[").count(), 1);
         assert!(!Script::List.source().contains(".focus("));
-        let file = Path::new("/private/tmp/scripts/focus.js");
         for bad in [
             "",
             "-- abc",
@@ -322,23 +369,58 @@ mod tests {
             "not/ascii",
             "日本語",
         ] {
-            assert!(Script::Focus(bad).argv(file, 42).is_none());
+            assert!(Script::Focus(bad).invocation(42).is_none());
         }
-        assert!(Script::Focus(&"x".repeat(65)).argv(file, 42).is_none());
-        assert!(Script::List.argv(file, 0).is_none());
-        assert!(Script::List.argv(file, u32::MAX).is_none());
-        assert!(Script::List.argv(Path::new("list.js"), 42).is_none());
+        assert!(Script::Focus(&"x".repeat(65)).invocation(42).is_none());
+        assert!(Script::List.invocation(0).is_none());
+        assert!(Script::List.invocation(u32::MAX).is_none());
         assert_eq!(
-            Script::Focus("TERM-1").argv(file, 42).unwrap(),
-            [
-                "-l",
-                "JavaScript",
-                "/private/tmp/scripts/focus.js",
-                "42",
-                "TERM-1"
-            ]
-            .map(OsString::from)
+            Script::Focus("TERM-1").invocation(42).unwrap().argv,
+            ["-l", "JavaScript", "-", "42", "TERM-1"].map(OsString::from)
         );
+    }
+
+    // L3 mutations: give the child `Stdio::null()` (or any other stdin) in
+    // `confined`, write only part of the script to the pipe, or build the
+    // product command without `confined`.
+    #[test]
+    fn t_ghostty_l3_child_reads_the_whole_script_on_stdin() {
+        use crate::cockpit::{limits::COCKPIT_LIST_BYTES, tmux::BoundedChild};
+        use std::{
+            collections::BTreeMap,
+            ffi::OsStr,
+            path::Path,
+            sync::atomic::AtomicBool,
+            time::{Duration, Instant},
+        };
+
+        for script in [Script::List, Script::Focus("TERM-1")] {
+            let invocation = script.invocation(42).unwrap();
+            let product = invocation.command().unwrap();
+            assert_eq!(product.get_program(), OsStr::new(OSASCRIPT));
+            assert_eq!(product.get_current_dir(), Some(Path::new("/")));
+            assert_eq!(
+                product.get_envs().collect::<BTreeMap<_, _>>(),
+                BTreeMap::from([
+                    (OsStr::new("LANG"), Some(OsStr::new("en_US.UTF-8"))),
+                    (OsStr::new("PATH"), Some(OsStr::new("/usr/bin:/bin"))),
+                ])
+            );
+            assert!(format!("{product:?}").contains("env -i "));
+
+            // The same confinement around a child that echoes its stdin.
+            let cat = invocation.confined("/bin/cat", &[]).unwrap();
+            let output = BoundedChild::piped(cat)
+                .unwrap()
+                .collect(
+                    COCKPIT_LIST_BYTES,
+                    Instant::now() + Duration::from_secs(10),
+                    &AtomicBool::new(false),
+                )
+                .unwrap();
+            assert!(output.success);
+            assert_eq!(output.stdout, script.source().as_bytes());
+        }
     }
 
     #[test]

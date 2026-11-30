@@ -13,7 +13,27 @@ pub(crate) enum DiscoveryError {
     NotRunning,
     UnsupportedVersion,
     AmbiguousInstances,
+    #[cfg(target_os = "macos")]
     Unobservable,
+}
+
+#[derive(Default)]
+pub(super) struct Candidates {
+    pub(super) generations: Vec<Generation>,
+    pub(super) unreadable: usize,
+}
+
+impl FromIterator<Result<Generation, ()>> for Candidates {
+    fn from_iter<T: IntoIterator<Item = Result<Generation, ()>>>(observations: T) -> Self {
+        let mut candidates = Self::default();
+        for observation in observations {
+            match observation {
+                Ok(generation) => candidates.generations.push(generation),
+                Err(()) => candidates.unreadable += 1,
+            }
+        }
+        candidates
+    }
 }
 
 pub(crate) fn select(
@@ -37,93 +57,257 @@ pub(crate) fn select(
     })
 }
 
+/// The process metadata one scan reads. Tests replace it to inject read
+/// failures behind a plausible candidate.
 #[cfg(target_os = "macos")]
-pub(crate) fn discover() -> Result<Generation, DiscoveryError> {
-    select(candidates()?, super::super::limits::GHOSTTY_PROVEN_VERSIONS)
+trait Metadata {
+    fn process_ids(&self) -> std::io::Result<Vec<u32>>;
+    fn identity(&self, pid: u32) -> std::io::Result<rrx_process_tracker::Identity>;
+    fn executable(&self, pid: u32) -> std::io::Result<PathBuf>;
+    fn canonical(&self, path: &std::path::Path) -> std::io::Result<PathBuf>;
+    /// The bundle identifier and version from `<contents>/Info.plist`.
+    fn bundle(&self, contents: &std::path::Path) -> Option<(String, String)>;
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn candidates() -> Result<Vec<Generation>, DiscoveryError> {
-    use rrx_process_tracker::macos_metadata::{executable, live_identity, process_ids};
+struct Libproc;
+
+#[cfg(target_os = "macos")]
+impl Metadata for Libproc {
+    fn process_ids(&self) -> std::io::Result<Vec<u32>> {
+        rrx_process_tracker::macos_metadata::process_ids()
+    }
+
+    fn identity(&self, pid: u32) -> std::io::Result<rrx_process_tracker::Identity> {
+        rrx_process_tracker::macos_metadata::live_identity(pid)
+    }
+
+    fn executable(&self, pid: u32) -> std::io::Result<PathBuf> {
+        rrx_process_tracker::macos_metadata::executable(pid)
+    }
+
+    fn canonical(&self, path: &std::path::Path) -> std::io::Result<PathBuf> {
+        path.canonicalize()
+    }
+
+    fn bundle(&self, contents: &std::path::Path) -> Option<(String, String)> {
+        bundle_identity(contents)
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn scan() -> Result<Candidates, DiscoveryError> {
+    scan_with(&Libproc, rustix::process::geteuid().as_raw())
+}
+
+#[cfg(target_os = "macos")]
+fn scan_with(metadata: &dyn Metadata, uid: u32) -> Result<Candidates, DiscoveryError> {
+    use rustix::io::Errno;
+    use std::path::Path;
+
+    fn bundle_contents(path: &Path) -> Option<&Path> {
+        if !path.ends_with("Contents/MacOS/ghostty") {
+            return None;
+        }
+        let contents = path.parent()?.parent()?;
+        (contents.parent()?.extension()? == "app").then_some(contents)
+    }
+
+    let pids = metadata
+        .process_ids()
+        .map_err(|_| DiscoveryError::Unobservable)?;
+    Ok(pids
+        .into_iter()
+        .filter_map(|pid| {
+            let before = match metadata.identity(pid) {
+                Ok(identity) if identity.uid != uid => return None,
+                // libproc can deny another user's identity even when its
+                // executable path is readable. Do not report that process.
+                Err(error) if error.raw_os_error() == Some(Errno::PERM.raw_os_error()) => {
+                    return None;
+                }
+                result => result,
+            };
+            let path = metadata.executable(pid).ok()?;
+            if !path.ends_with("Contents/MacOS/ghostty") {
+                return None;
+            }
+
+            let observe = || {
+                let before = before.map_err(|_| ())?;
+                let path = metadata.canonical(&path).map_err(|_| ())?;
+                let Some(contents) = bundle_contents(&path) else {
+                    return Ok(None);
+                };
+                let (identifier, version) = metadata.bundle(contents).ok_or(())?;
+                if identifier != "com.mitchellh.ghostty" {
+                    return Ok(None);
+                }
+                // Recheck both birth and executable, including exec under the same PID.
+                if metadata
+                    .executable(pid)
+                    .and_then(|path| metadata.canonical(&path))
+                    .map_err(|_| ())?
+                    != path
+                    || metadata.identity(pid).map_err(|_| ())? != before
+                {
+                    return Err(());
+                }
+                Ok(Some(Generation {
+                    pid,
+                    start_time: before.birth,
+                    executable_path: path,
+                    version,
+                }))
+            };
+            observe().transpose()
+        })
+        .collect())
+}
+
+#[cfg(target_os = "macos")]
+fn bundle_identity(contents: &std::path::Path) -> Option<(String, String)> {
     use std::{fs, io::Read};
 
-    // The effective UID, as in the process tracker's own discovery.
-    let uid = rustix::process::geteuid().as_raw();
-    let mut result = Vec::new();
-    for pid in process_ids().map_err(|_| DiscoveryError::Unobservable)? {
-        let Ok(before) = live_identity(pid) else {
-            continue;
-        };
-        if before.uid != uid {
-            continue;
-        }
-        let Ok(path) = executable(pid) else { continue };
-        if !path.ends_with("Contents/MacOS/ghostty") {
-            continue;
-        }
-        let path = path
-            .canonicalize()
-            .map_err(|_| DiscoveryError::Unobservable)?;
-        if !path.ends_with("Contents/MacOS/ghostty") {
-            continue;
-        }
-        let contents = path
-            .parent()
-            .and_then(std::path::Path::parent)
-            .ok_or(DiscoveryError::Unobservable)?;
-        if !contents.parent().is_some_and(|bundle| {
-            bundle
-                .extension()
-                .is_some_and(|extension| extension == "app")
-        }) {
-            continue;
-        }
-        let plist_path = contents.join("Info.plist");
-        if !fs::symlink_metadata(&plist_path).is_ok_and(|m| m.file_type().is_file()) {
-            return Err(DiscoveryError::Unobservable);
-        }
-        let plist = rustix::fs::open(
+    let plist_path = contents.join("Info.plist");
+    if !fs::symlink_metadata(&plist_path).ok()?.is_file() {
+        return None;
+    }
+    let plist = fs::File::from(
+        rustix::fs::open(
             &plist_path,
             rustix::fs::OFlags::RDONLY
                 | rustix::fs::OFlags::NOFOLLOW
                 | rustix::fs::OFlags::NONBLOCK,
             rustix::fs::Mode::empty(),
         )
-        .map(fs::File::from)
-        .map_err(|_| DiscoveryError::Unobservable)?;
-        if !plist.metadata().is_ok_and(|metadata| metadata.is_file()) {
-            return Err(DiscoveryError::Unobservable);
-        }
-        const MAX_PLIST_BYTES: u64 = 1024 * 1024;
-        let mut bytes = Vec::new();
-        plist
-            .take(MAX_PLIST_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|_| DiscoveryError::Unobservable)?;
-        if bytes.len() as u64 > MAX_PLIST_BYTES {
-            return Err(DiscoveryError::Unobservable);
-        }
-        let (identifier, version) = rrx_process_tracker::macos_metadata::bundle_identity(&bytes)
-            .ok_or(DiscoveryError::Unobservable)?;
-        if identifier != "com.mitchellh.ghostty" {
-            continue;
-        }
-        // Recheck both birth and executable, including exec under the same PID.
-        if executable(pid)
-            .and_then(|path| path.canonicalize())
-            .as_ref()
-            .ok()
-            != Some(&path)
-            || live_identity(pid).ok() != Some(before)
-        {
-            return Err(DiscoveryError::Unobservable);
-        }
-        result.push(Generation {
-            pid,
-            start_time: before.birth,
-            executable_path: path,
-            version,
-        });
+        .ok()?,
+    );
+    if !plist.metadata().ok()?.is_file() {
+        return None;
     }
-    Ok(result)
+    const MAX_PLIST_BYTES: u64 = 1024 * 1024;
+    let mut bytes = Vec::new();
+    plist
+        .take(MAX_PLIST_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_PLIST_BYTES {
+        return None;
+    }
+    rrx_process_tracker::macos_metadata::bundle_identity(&bytes)
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+    use rrx_process_tracker::Identity;
+    use std::{cell::Cell, io, path::Path};
+
+    const UID: u32 = 501;
+
+    /// Pid 10 is readable; pid 11 has an unreadable Info.plist; pid 12
+    /// changes its identity between the two reads; pid 13 is another
+    /// user's; pid 14 is not a Ghostty executable.
+    struct Fake {
+        pids: &'static [u32],
+        reads_of_12: Cell<u32>,
+    }
+
+    fn bundle(pid: u32) -> PathBuf {
+        format!("/fixture/{pid}.app/Contents/MacOS/ghostty").into()
+    }
+
+    impl Metadata for Fake {
+        fn process_ids(&self) -> io::Result<Vec<u32>> {
+            Ok(self.pids.to_vec())
+        }
+
+        fn identity(&self, pid: u32) -> io::Result<Identity> {
+            use rustix::io::Errno;
+
+            match pid {
+                15 => return Err(Errno::PERM.into()),
+                16 => return Err(Errno::SRCH.into()),
+                17 => return Err(Errno::ACCESS.into()),
+                _ => {}
+            }
+            let mut birth: (u64, u64) = (pid.into(), 0);
+            if pid == 12 {
+                self.reads_of_12.set(self.reads_of_12.get() + 1);
+                birth.1 = self.reads_of_12.get().into();
+            }
+            let uid = if pid == 13 { UID + 1 } else { UID };
+            Ok(Identity { pid, uid, birth })
+        }
+
+        fn executable(&self, pid: u32) -> io::Result<PathBuf> {
+            Ok(if pid == 14 {
+                "/usr/bin/true".into()
+            } else {
+                bundle(pid)
+            })
+        }
+
+        fn canonical(&self, path: &Path) -> io::Result<PathBuf> {
+            Ok(path.into())
+        }
+
+        fn bundle(&self, contents: &Path) -> Option<(String, String)> {
+            (!contents.starts_with("/fixture/11.app"))
+                .then(|| ("com.mitchellh.ghostty".into(), "fixture-version".into()))
+        }
+    }
+
+    // L8 mutations: drop the failed observations in `scan_with` (for
+    // example `observe().ok().flatten().map(Ok)`), skip the identity
+    // recheck, stop the scan at the first failure, or count another user's
+    // process or a non-Ghostty executable.
+    #[test]
+    fn t_ghostty_l8_scan_counts_unreadable_candidates() {
+        let fake = Fake {
+            pids: &[10, 11, 12, 13, 14],
+            reads_of_12: Cell::new(0),
+        };
+        let scan = scan_with(&fake, UID).unwrap();
+        assert_eq!(scan.unreadable, 2);
+        assert_eq!(
+            scan.generations,
+            [Generation {
+                pid: 10,
+                start_time: (10, 0),
+                executable_path: bundle(10),
+                version: "fixture-version".into(),
+            }]
+        );
+    }
+
+    // Opus L2 mutation: count initial EPERM, or suppress other identity
+    // errors (including ESRCH or EACCES) along with EPERM.
+    #[test]
+    fn t_ghostty_scan_omits_eperm_only() {
+        let cases: [(&[u32], usize); 2] = [(&[15], 0), (&[15, 16, 17], 2)];
+        for (pids, unreadable) in cases {
+            let scan = scan_with(
+                &Fake {
+                    pids,
+                    reads_of_12: Cell::new(0),
+                },
+                UID,
+            )
+            .unwrap();
+            assert_eq!(scan.unreadable, unreadable);
+            assert!(scan.generations.is_empty());
+        }
+    }
+}
+
+// The observer must watch every plausible generation for a negative case.
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn candidates() -> Result<Vec<Generation>, DiscoveryError> {
+    let scan = scan()?;
+    if scan.unreadable != 0 {
+        return Err(DiscoveryError::Unobservable);
+    }
+    Ok(scan.generations)
 }

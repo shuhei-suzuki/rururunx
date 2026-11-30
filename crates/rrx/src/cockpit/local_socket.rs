@@ -3,6 +3,7 @@ use super::{
     accept,
     limits::*,
     server::{BUILD_ID, DeliveryResult, Refusal, SessionInfo, State},
+    tmux::AdmissionInfo,
 };
 use crate::cli::{
     endpoint::{owned_private_directory, private_file},
@@ -59,6 +60,8 @@ pub(crate) enum Request {
     Open { allow_input: bool },
     Sessions,
     Revoke { session: Option<String> },
+    Admit { name: String },
+    Unadmit { name: String },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -69,7 +72,16 @@ pub(crate) enum Reply {
     Expired,
     Sessions { sessions: Vec<SessionInfo> },
     Revoked { deliveries: Vec<DeliveryResult> },
+    ConfirmAdmission,
+    Admitted { generation: AdmissionInfo },
+    Unadmitted { deliveries: Vec<DeliveryResult> },
     Refused { reason: Refusal },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AdmissionAnswer {
+    pub confirmed: bool,
 }
 
 fn paths(state: &Path) -> Result<PathBuf> {
@@ -239,6 +251,36 @@ async fn serve_peer(stream: UnixStream, port: u16, state: &State) -> Result<()> 
             Ok(deliveries) => Reply::Revoked { deliveries },
             Err(reason) => Reply::Refused { reason },
         },
+        Request::Admit { name } => {
+            let Some(adapter) = &state.tmux else {
+                return send(
+                    &mut peer,
+                    &Reply::Refused {
+                        reason: Refusal::TerminalDisabled,
+                    },
+                )
+                .await;
+            };
+            match adapter.prepare_admission(&name).await {
+                Ok(ticket) => {
+                    send(&mut peer, &Reply::ConfirmAdmission).await?;
+                    let answer: AdmissionAnswer =
+                        time::timeout(CANDIDATE_CODE_TTL, receive(&mut peer)).await??;
+                    if !answer.confirmed {
+                        return Ok(());
+                    }
+                    match adapter.confirm_admission(ticket).await {
+                        Ok(generation) => Reply::Admitted { generation },
+                        Err(reason) => Reply::Refused { reason },
+                    }
+                }
+                Err(reason) => Reply::Refused { reason },
+            }
+        }
+        Request::Unadmit { name } => match state.unadmit(&name).await {
+            Ok(deliveries) => Reply::Unadmitted { deliveries },
+            Err(reason) => Reply::Refused { reason },
+        },
     };
     send(&mut peer, &reply).await
 }
@@ -261,7 +303,7 @@ pub(crate) async fn connect(state: &Path, request: &Request) -> Result<BufReader
     Ok(peer)
 }
 
-async fn send(peer: &mut BufReader<UnixStream>, value: &impl Serialize) -> Result<()> {
+pub(crate) async fn send(peer: &mut BufReader<UnixStream>, value: &impl Serialize) -> Result<()> {
     transport::send(peer, value, COCKPIT_LOCAL_BYTES).await
 }
 

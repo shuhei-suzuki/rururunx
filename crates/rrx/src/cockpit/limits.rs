@@ -69,10 +69,12 @@ pub(crate) const GRANT_IDLE: Duration = Duration::from_secs(30 * 60);
 pub(crate) const GRANT_ABSOLUTE: Duration = Duration::from_secs(2 * 60 * 60);
 pub(crate) const CANDIDATE_CODE_TTL: Duration = Duration::from_secs(10 * 60);
 pub(crate) const GHOSTTY_FOCUS_MIN_INTERVAL: Duration = Duration::from_secs(1);
+pub(crate) const GHOSTTY_SCRIPT_TIMEOUT: Duration = Duration::from_secs(45);
 pub(crate) const COCKPIT_API_BODY_BYTES: usize = 16 * 1024;
 pub(crate) const DELIVERY_RING: usize = 1024;
 pub(crate) const TMUX_RESTRICTED_INPUT_BYTES: std::ops::RangeInclusive<u8> = 0..=0x7e;
 pub(crate) const TMUX_PROVEN_VERSIONS: &[super::tmux::ProvenVersion] = &[];
+pub(crate) const TMUX_LAST_OUTPUT_PROVEN_VERSIONS: &[&str] = &[];
 pub(crate) const GHOSTTY_PROVEN_VERSIONS: &[&str] = &[];
 
 // CLI issuances and live sessions can outlast their TCP connection.
@@ -199,6 +201,30 @@ fn limits_inputs(restricted_input: bool) -> Vec<(&'static str, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // T-PROVEN mutation: omit a qualification-relevant limit from the digest.
+    #[test]
+    fn tmux_limits_digest_covers_the_pinned_client_bounds() {
+        let inputs = limits_inputs(false);
+        let relevant = [
+            "COCKPIT_INPUT_FRAME_BYTES",
+            "COCKPIT_INPUT_FRAMES_PER_SECOND",
+            "COCKPIT_FRAME_BYTES",
+            "COCKPIT_LIST_BYTES",
+            "COCKPIT_TAIL_BYTES",
+            "TMUX_COMMAND_TIMEOUT",
+            "TMUX_RESTRICTED_INPUT_BYTES",
+        ];
+        for name in relevant {
+            let mut changed = inputs.clone();
+            let (.., value) = changed
+                .iter_mut()
+                .find(|(field, _)| *field == name)
+                .unwrap();
+            value.push('0');
+            assert_ne!(digest_of(&changed), limits_digest(false), "{name}");
+        }
+    }
 
     // R5-M10 mutations: drop COCKPIT_WS_MESSAGE_BYTES from the digest input,
     // or reuse the digest of a build whose only change is that value.

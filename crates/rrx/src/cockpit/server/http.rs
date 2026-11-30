@@ -87,15 +87,21 @@ pub(super) fn error(status: StatusCode, code: &'static str) -> Reply {
     response(status, JSON, format!(r#"{{"error":"{code}"}}"#).into())
 }
 
-fn refusal(reason: Refusal) -> Reply {
-    let status = match reason {
+fn refusal_status(reason: Refusal) -> StatusCode {
+    match reason {
         Refusal::Unauthorized => StatusCode::UNAUTHORIZED,
         Refusal::TargetStale => StatusCode::CONFLICT,
         Refusal::RateLimited => StatusCode::TOO_MANY_REQUESTS,
         Refusal::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
         _ => StatusCode::SERVICE_UNAVAILABLE,
-    };
-    json(status, &serde_json::json!({ "error": reason }))
+    }
+}
+
+fn refusal(reason: Refusal) -> Reply {
+    json(
+        refusal_status(reason),
+        &serde_json::json!({ "error": reason }),
+    )
 }
 
 fn method(allowed: &'static str) -> Reply {
@@ -377,7 +383,19 @@ async fn execute(
                 cursor,
                 focus_project,
             } = parse(bytes)?;
-            let page = server.overview.page(cursor, focus_project).await;
+            let terminals = if cursor.is_none() {
+                server
+                    .state
+                    .tmux
+                    .as_ref()
+                    .map_or_else(Vec::new, |adapter| adapter.overview())
+            } else {
+                Vec::new()
+            };
+            let page = server
+                .overview
+                .page_with_terminals(cursor, focus_project, terminals)
+                .await;
             if !session.is_some_and(|id| server.state.session_live(id)) {
                 return Ok(refusal(Refusal::Unauthorized));
             }
@@ -388,28 +406,51 @@ async fn execute(
         }
         Api::Discover => {
             let Empty {} = parse(bytes)?;
-            if let Err(reason) = server
-                .state
-                .permit_ghostty_request(session.expect("authenticated route"))
-            {
+            let session = session.expect("authenticated route");
+            if let Err(reason) = server.state.permit_ghostty_request(session) {
                 return Ok(refusal(reason));
             }
-            match server.state.backend.ghostty_discover() {
-                Ok(()) => json(StatusCode::OK, &serde_json::json!({ "terminals": [] })),
-                Err(reason) => refusal(reason),
+            let state = Arc::clone(&server.state);
+            let result = tokio::task::spawn_blocking(move || {
+                if !state.session_live(session) {
+                    return Err(Refusal::Unauthorized.into());
+                }
+                state.backend.ghostty_discover(session)
+            })
+            .await;
+            // A session revoked while the backend ran receives no terminal data.
+            if !server.state.session_live(session) {
+                return Ok(refusal(Refusal::Unauthorized));
+            }
+            match result {
+                Ok(Ok(discovery)) => json(StatusCode::OK, &discovery),
+                Ok(Err(failure)) => json(refusal_status(failure.error), &failure),
+                Err(_) => refusal(Refusal::Unavailable),
             }
         }
         Api::Focus => {
             let Focus { target_token } = parse(bytes)?;
-            if let Err(reason) = server
-                .state
-                .permit_ghostty_request(session.expect("authenticated route"))
-            {
+            let session = session.expect("authenticated route");
+            if let Err(reason) = server.state.permit_ghostty_request(session) {
                 return Ok(refusal(reason));
             }
-            match server.state.backend.ghostty_focus(target_token) {
-                Ok(()) => json(StatusCode::OK, &serde_json::json!({ "state": "focused" })),
-                Err(reason) => refusal(reason),
+            let state = Arc::clone(&server.state);
+            let result = tokio::task::spawn_blocking(move || {
+                if !state.session_live(session) {
+                    return Err(Refusal::Unauthorized);
+                }
+                state
+                    .backend
+                    .ghostty_focus(session, target_token, &|| state.session_live(session))
+            })
+            .await;
+            if !server.state.session_live(session) {
+                return Ok(refusal(Refusal::Unauthorized));
+            }
+            match result {
+                Ok(Ok(())) => json(StatusCode::OK, &serde_json::json!({ "state": "focused" })),
+                Ok(Err(reason)) => refusal(reason),
+                Err(_) => refusal(Refusal::Unavailable),
             }
         }
     };
