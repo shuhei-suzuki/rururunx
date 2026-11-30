@@ -81,6 +81,14 @@ a narrower digest. B4 evidence must name the exact client/server pair and
 the current digest. Re-collect the applicable qualification evidence for
 that digest before adding a pin.
 
+### Host runs (2026-11-30, macOS, tmux 3.8, `/opt/homebrew/bin/tmux` SHA-256 `dfbb8c547d6df2aafdf3d106bff3480b7e9a751753f9e77da0257897c629998b`)
+
+| Entry | SHA | Result |
+| --- | --- | --- |
+| `cockpit-tmux-adapter` | `d67b8102` | P-T4, P-T7, P-T7 restricted, P-T9, P-T14 and P-T8-adapter pass; the stale socket after a restart reads `unconnectable` (5 tests passed; P-T8 was then counted as passed without the Ghostty comparison, fixed at `df0e0efe`) |
+| `cockpit-tmux-adapter` | `df0e0efe` | P-T4, P-T7, P-T7 restricted, P-T9, P-T14 and P-T8-adapter pass; P-T8 fails as not proven (no Ghostty comparison), as intended; 4 of 5 tests passed |
+| `cockpit-tmux-qualify` (#118 harness with the nested guard) | `df0e0efe`, harness SHA-256 `aa8bef621b34fcb1edd3617c86fe01e2d2339e055d7e02bbda0c9c23d970f399` | B1 (measured), P-T1, P-T5, B2 view, P-T6 and P-T13 pass; P-T2 not proven (`0:1` not produced; accepted residual), so B2 fails. P-T5 over 7 cohorts of 10,000 deliveries: 0 wrong proofs and 0 invalid bytes; the server-restart cohort was refused as `refused-generation` (6,576) and the pane cohorts as `refused-pane` (respawn 7,949, kill pane 8,418, window sync 7,498, pane sync 7,510, copy mode 7,495, input off 7,515), so the nested guard separates the two on the real server |
+
 ## Implementation review round 1 (fixed at `d67b8102`)
 
 Fixes from the initial implementation review. All tests and mutations below
