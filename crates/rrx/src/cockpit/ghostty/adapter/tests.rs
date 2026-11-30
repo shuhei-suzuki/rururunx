@@ -1,9 +1,10 @@
 use super::*;
 use serde_json::json;
 use std::{collections::VecDeque, ffi::OsString, io::Read, sync::atomic::Ordering};
-use tokio::sync::oneshot;
+use tokio::{sync::oneshot, time};
 
 const VERSION: &str = "fixture-version";
+const SESSION: Uuid = Uuid::nil();
 pub(in crate::cockpit) const LISTED: &[u8] = br#"{"status":"ok","terminals":[
   {"id":"fixture-terminal","title":"Fixture","cwd":"/fixture/first"},
   {"id":"unsafe;id","title":"Invalid row"}
@@ -161,11 +162,11 @@ impl Fixture {
     }
 
     fn focus(&self, token: TargetToken) -> Result<(), Refusal> {
-        self.adapter.focus(token, &|| true)
+        self.adapter.focus(SESSION, token, &|| true)
     }
 
     fn discover_token(&self) -> TargetToken {
-        self.adapter.discover().unwrap().terminals[0].target_token
+        self.adapter.discover(SESSION).unwrap().terminals[0].target_token
     }
 
     pub(in crate::cockpit) fn calls(&self) -> usize {
@@ -178,7 +179,7 @@ impl Fixture {
 #[test]
 fn t_ghostty_closed_adapter() {
     let fixture = Fixture::new(&[VERSION], &[LISTED, FOCUSED]);
-    let discovery = fixture.adapter.discover().unwrap();
+    let discovery = fixture.adapter.discover(SESSION).unwrap();
     assert_eq!(discovery.terminals.len(), 1);
     let token = discovery.terminals[0].target_token;
     let public = serde_json::to_value(discovery).unwrap();
@@ -244,10 +245,10 @@ fn t_ghostty_gen_adapter_discards_unstable_list() {
     ]
     .into();
     assert_eq!(
-        fixture.adapter.discover().unwrap_err().error,
+        fixture.adapter.discover(SESSION).unwrap_err().error,
         Refusal::TargetStale
     );
-    assert!(fixture.adapter.inventory.lock().unwrap().is_none());
+    assert!(fixture.adapter.inventory.lock().unwrap().listing.is_none());
     assert_eq!(fixture.calls(), 1);
 }
 
@@ -257,7 +258,7 @@ fn t_ghostty_gen_adapter_discards_unstable_list() {
 fn t_ghostty_gen_adapter_refuses_unproven_and_ambiguous() {
     let unproven = Fixture::new(&[], &[]);
     assert_eq!(
-        unproven.adapter.discover().unwrap_err().error,
+        unproven.adapter.discover(SESSION).unwrap_err().error,
         Refusal::UnsupportedVersion
     );
     assert_eq!(
@@ -271,7 +272,7 @@ fn t_ghostty_gen_adapter_refuses_unproven_and_ambiguous() {
     second.pid += 1;
     *ambiguous.processes.present.lock().unwrap() = vec![Ok(generation()), Ok(second)];
     assert_eq!(
-        ambiguous.adapter.discover().unwrap_err().error,
+        ambiguous.adapter.discover(SESSION).unwrap_err().error,
         Refusal::AmbiguousInstances
     );
     assert_eq!(
@@ -292,7 +293,7 @@ fn t_ghostty_consent_only_discover_may_run_without_consent() {
     assert_eq!(fixture.focus(unknown), Err(Refusal::ConsentRequired));
     assert_eq!(fixture.calls(), 0);
     assert_eq!(
-        fixture.adapter.discover().unwrap_err().error,
+        fixture.adapter.discover(SESSION).unwrap_err().error,
         Refusal::ConsentRequired
     );
     assert_eq!(fixture.focus(unknown), Err(Refusal::ConsentRequired));
@@ -333,20 +334,84 @@ fn t_ghostty_l3_embedded_scripts_on_stdin() {
 fn t_ghostty_l8_skips_unreadable_candidates() {
     let fixture = Fixture::new(&[VERSION], &[LISTED]);
     *fixture.processes.present.lock().unwrap() = vec![Err(()), Ok(generation())];
-    let listed = serde_json::to_value(fixture.adapter.discover().unwrap()).unwrap();
+    let listed = serde_json::to_value(fixture.adapter.discover(SESSION).unwrap()).unwrap();
     assert_eq!(listed["terminals"].as_array().unwrap().len(), 1);
     let skipped = json!({"reason":"unreadable_candidate","count":1});
     assert_eq!(listed["skipped"], skipped);
     assert_eq!(fixture.calls(), 1);
 
     *fixture.processes.present.lock().unwrap() = vec![Err(())];
-    let error = fixture.adapter.discover().unwrap_err();
+    let error = fixture.adapter.discover(SESSION).unwrap_err();
     assert_eq!(error.error, Refusal::UnreadableCandidate);
     assert_eq!(serde_json::to_value(error).unwrap()["skipped"], skipped);
     *fixture.processes.present.lock().unwrap() = vec![];
     assert_eq!(
-        fixture.adapter.discover().unwrap_err().error,
+        fixture.adapter.discover(SESSION).unwrap_err().error,
         Refusal::NotRunning
     );
     assert_eq!(fixture.calls(), 1);
+}
+
+// Opus L5 mutations: wait indefinitely, keep the inventory locked while
+// waiting, or allow a second native query while the first is still blocked.
+#[tokio::test]
+async fn t_ghostty_stalled_consent_leaves_discover_available() {
+    let mut fixture = Fixture::proven(&[LISTED, LISTED, FOCUSED]);
+    Arc::get_mut(&mut fixture.adapter).unwrap().consent_timeout = Duration::from_secs(1);
+    let token = fixture.discover_token();
+    let Pause { reached, resume } = fixture.pause_consent();
+    let adapter = fixture.adapter();
+    let focus = tokio::task::spawn_blocking(move || adapter.focus(SESSION, token, &|| true));
+    let guard_timeout = Duration::from_secs(5);
+    time::timeout(guard_timeout, reached)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // The fake has no result until released below, after both checks.
+    assert_eq!(fixture.discover_token(), token);
+    assert_eq!(
+        time::timeout(guard_timeout, focus).await.unwrap().unwrap(),
+        Err(Refusal::Unavailable)
+    );
+    assert_eq!(fixture.focus(token), Err(Refusal::Unavailable));
+    assert_eq!(fixture.calls(), 2);
+    resume.send(()).unwrap();
+}
+
+// Opus L7 mutations: ignore skips on Discover, update the Focus guard
+// only after a successful List, or skip the recheck after consent.
+#[tokio::test]
+async fn t_ghostty_focus_requires_a_complete_discover() {
+    let fixture = Fixture::proven(&[LISTED, LISTED, FOCUSED, FOCUSED]);
+    fixture.unreadable(1);
+    let token = fixture.discover_token();
+
+    fixture.unreadable(0);
+    assert_eq!(fixture.focus(token), Err(Refusal::UnreadableCandidate));
+    assert_eq!(fixture.calls(), 1);
+    assert_eq!(fixture.discover_token(), token);
+    assert_eq!(fixture.focus(token), Ok(()));
+
+    let Pause { reached, resume } = fixture.pause_consent();
+    let adapter = fixture.adapter();
+    let focus = tokio::task::spawn_blocking(move || adapter.focus(SESSION, token, &|| true));
+    let guard_timeout = Duration::from_secs(5);
+    time::timeout(guard_timeout, reached)
+        .await
+        .unwrap()
+        .unwrap();
+    *fixture.processes.present.lock().unwrap() = vec![Err(())];
+    assert_eq!(
+        fixture.adapter.discover(SESSION).unwrap_err().error,
+        Refusal::UnreadableCandidate
+    );
+    fixture.unreadable(0);
+    resume.send(()).unwrap();
+    assert_eq!(
+        time::timeout(guard_timeout, focus).await.unwrap().unwrap(),
+        Err(Refusal::UnreadableCandidate)
+    );
+    assert_eq!(fixture.focus(token), Err(Refusal::UnreadableCandidate));
+    assert_eq!(fixture.calls(), 3);
 }

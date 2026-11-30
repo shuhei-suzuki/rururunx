@@ -102,6 +102,7 @@ pub(super) fn scan() -> Result<Candidates, DiscoveryError> {
 
 #[cfg(target_os = "macos")]
 fn scan_with(metadata: &dyn Metadata, uid: u32) -> Result<Candidates, DiscoveryError> {
+    use rustix::io::Errno;
     use std::path::Path;
 
     fn bundle_contents(path: &Path) -> Option<&Path> {
@@ -118,10 +119,15 @@ fn scan_with(metadata: &dyn Metadata, uid: u32) -> Result<Candidates, DiscoveryE
     Ok(pids
         .into_iter()
         .filter_map(|pid| {
-            let before = metadata.identity(pid);
-            if before.as_ref().is_ok_and(|identity| identity.uid != uid) {
-                return None;
-            }
+            let before = match metadata.identity(pid) {
+                Ok(identity) if identity.uid != uid => return None,
+                // libproc can deny another user's identity even when its
+                // executable path is readable. Do not report that process.
+                Err(error) if error.raw_os_error() == Some(Errno::PERM.raw_os_error()) => {
+                    return None;
+                }
+                result => result,
+            };
             let path = metadata.executable(pid).ok()?;
             if !path.ends_with("Contents/MacOS/ghostty") {
                 return None;
@@ -204,6 +210,7 @@ mod tests {
     /// changes its identity between the two reads; pid 13 is another
     /// user's; pid 14 is not a Ghostty executable.
     struct Fake {
+        pids: &'static [u32],
         reads_of_12: Cell<u32>,
     }
 
@@ -213,10 +220,18 @@ mod tests {
 
     impl Metadata for Fake {
         fn process_ids(&self) -> io::Result<Vec<u32>> {
-            Ok(vec![10, 11, 12, 13, 14])
+            Ok(self.pids.to_vec())
         }
 
         fn identity(&self, pid: u32) -> io::Result<Identity> {
+            use rustix::io::Errno;
+
+            match pid {
+                15 => return Err(Errno::PERM.into()),
+                16 => return Err(Errno::SRCH.into()),
+                17 => return Err(Errno::ACCESS.into()),
+                _ => {}
+            }
             let mut birth: (u64, u64) = (pid.into(), 0);
             if pid == 12 {
                 self.reads_of_12.set(self.reads_of_12.get() + 1);
@@ -251,6 +266,7 @@ mod tests {
     #[test]
     fn t_ghostty_l8_scan_counts_unreadable_candidates() {
         let fake = Fake {
+            pids: &[10, 11, 12, 13, 14],
             reads_of_12: Cell::new(0),
         };
         let scan = scan_with(&fake, UID).unwrap();
@@ -264,6 +280,25 @@ mod tests {
                 version: "fixture-version".into(),
             }]
         );
+    }
+
+    // Opus L2 mutation: count initial EPERM, or suppress other identity
+    // errors (including ESRCH or EACCES) along with EPERM.
+    #[test]
+    fn t_ghostty_scan_omits_eperm_only() {
+        let cases: [(&[u32], usize); 2] = [(&[15], 0), (&[15, 16, 17], 2)];
+        for (pids, unreadable) in cases {
+            let scan = scan_with(
+                &Fake {
+                    pids,
+                    reads_of_12: Cell::new(0),
+                },
+                UID,
+            )
+            .unwrap();
+            assert_eq!(scan.unreadable, unreadable);
+            assert!(scan.generations.is_empty());
+        }
     }
 }
 

@@ -14,6 +14,7 @@ use std::{
     process::{Child, ChildStdin},
     sync::mpsc::{self, Receiver},
 };
+use uuid::Uuid;
 
 const OBSERVER_TIMEOUT: Duration = Duration::from_secs(10);
 const FOCUS_RUNS: usize = 1_000;
@@ -741,10 +742,11 @@ fn consent(version: &str) -> Result<()> {
     operator(
         "Leave Automation consent unset. The next step is a product Focus call before any Discover. Watch for a prompt until the next question.",
     )?;
-    // The harness has no session; every product Focus here is live.
+    // The harness uses one synthetic session that stays live throughout P-G3.
+    let session = Uuid::nil();
     let live = || true;
     ensure!(
-        adapter.focus(unknown, &live) == Err(Refusal::ConsentRequired),
+        adapter.focus(session, unknown, &live) == Err(Refusal::ConsentRequired),
         "product Focus with unset consent did not report consent_required"
     );
     operator_observed(
@@ -755,14 +757,15 @@ fn consent(version: &str) -> Result<()> {
         "The next step is product Discover. When its Automation prompt appears, choose Don't Allow.",
     )?;
     ensure!(
-        adapter.discover().err().map(|failure| failure.error) == Some(Refusal::ConsentRequired),
+        adapter.discover(session).err().map(|failure| failure.error)
+            == Some(Refusal::ConsentRequired),
         "product Discover did not expose the denied consent state"
     );
     operator(
         "Confirm the Automation prompt appeared during Discover and that you denied it. Do not change the setting yet. The next step is another product Focus call: watch the screen until the next question.",
     )?;
     ensure!(
-        adapter.focus(unknown, &live) == Err(Refusal::ConsentRequired),
+        adapter.focus(session, unknown, &live) == Err(Refusal::ConsentRequired),
         "product Focus with denied consent did not report consent_required"
     );
     // The absence of a prompt is a screen observation, not a continue key.
@@ -774,7 +777,7 @@ fn consent(version: &str) -> Result<()> {
         "Enable the caller's Ghostty permission in System Settings → Privacy & Security → Automation. Return with consent granted and the same fixture instance.",
     )?;
     let discovered = adapter
-        .discover()
+        .discover(session)
         .map_err(|_| anyhow::anyhow!("product Discover failed after consent was granted"))?;
     let discovered = serde_json::to_value(discovered)?;
     let token = serde_json::from_value(discovered["terminals"][0]["target_token"].clone())?;
@@ -782,7 +785,7 @@ fn consent(version: &str) -> Result<()> {
         "The next step is a product Focus with a token from Discover and consent granted. Watch for an Automation prompt until the next question.",
     )?;
     adapter
-        .focus(token, &live)
+        .focus(session, token, &live)
         .map_err(|_| anyhow::anyhow!("product Focus failed after consent was granted"))?;
     operator_observed(
         "Did the granted Focus show an Automation prompt?",
@@ -796,7 +799,7 @@ fn consent(version: &str) -> Result<()> {
         "Withdraw the consent now: reset the caller's Apple Events consent so that it is unset (tccutil reset AppleEvents <caller bundle id>). Only if that is impossible, turn the caller's Ghostty switch off in System Settings → Privacy & Security → Automation and note that the case ran with denied consent. Keep the same fixture instance running. The next step is a product Focus with the token kept from the granted Discover: watch for a prompt until the next question.",
     )?;
     ensure!(
-        adapter.focus(token, &live) == Err(Refusal::ConsentRequired),
+        adapter.focus(session, token, &live) == Err(Refusal::ConsentRequired),
         "product Focus with a kept token after withdrawn consent did not report consent_required"
     );
     operator_observed(

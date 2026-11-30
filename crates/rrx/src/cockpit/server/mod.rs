@@ -163,10 +163,15 @@ trait TerminalBackend: Send + Sync {
         bytes: &'a [u8],
     ) -> Result<StartDelivery<'a>, Refusal>;
 
-    fn ghostty_discover(&self) -> Result<Discovery, DiscoverRefusal>;
+    fn ghostty_discover(&self, session: Uuid) -> Result<Discovery, DiscoverRefusal>;
     /// `live` is the session check the adapter repeats just before it
     /// starts the Focus child.
-    fn ghostty_focus(&self, token: TargetToken, live: &dyn Fn() -> bool) -> Result<(), Refusal>;
+    fn ghostty_focus(
+        &self,
+        session: Uuid,
+        token: TargetToken,
+        live: &dyn Fn() -> bool,
+    ) -> Result<(), Refusal>;
 }
 
 struct Disabled;
@@ -184,11 +189,11 @@ impl TerminalBackend for Disabled {
         Err(Refusal::TerminalDisabled)
     }
 
-    fn ghostty_discover(&self) -> Result<Discovery, DiscoverRefusal> {
+    fn ghostty_discover(&self, _: Uuid) -> Result<Discovery, DiscoverRefusal> {
         Err(Refusal::TerminalDisabled.into())
     }
 
-    fn ghostty_focus(&self, _: TargetToken, _: &dyn Fn() -> bool) -> Result<(), Refusal> {
+    fn ghostty_focus(&self, _: Uuid, _: TargetToken, _: &dyn Fn() -> bool) -> Result<(), Refusal> {
         Err(Refusal::TerminalDisabled)
     }
 }
@@ -224,17 +229,22 @@ impl TerminalBackend for Terminals {
             .prepare_input(pane, bytes)
     }
 
-    fn ghostty_discover(&self) -> Result<Discovery, DiscoverRefusal> {
+    fn ghostty_discover(&self, session: Uuid) -> Result<Discovery, DiscoverRefusal> {
         match &self.ghostty {
-            Some(ghostty) => ghostty.discover(),
-            None => Disabled.ghostty_discover(),
+            Some(ghostty) => ghostty.discover(session),
+            None => Disabled.ghostty_discover(session),
         }
     }
 
-    fn ghostty_focus(&self, token: TargetToken, live: &dyn Fn() -> bool) -> Result<(), Refusal> {
+    fn ghostty_focus(
+        &self,
+        session: Uuid,
+        token: TargetToken,
+        live: &dyn Fn() -> bool,
+    ) -> Result<(), Refusal> {
         match &self.ghostty {
-            Some(ghostty) => ghostty.focus(token, live),
-            None => Disabled.ghostty_focus(token, live),
+            Some(ghostty) => ghostty.focus(session, token, live),
+            None => Disabled.ghostty_focus(session, token, live),
         }
     }
 }

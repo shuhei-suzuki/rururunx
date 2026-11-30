@@ -1708,7 +1708,8 @@
   const GHOSTTY_STATES = {
     terminal_disabled: "Ghostty operations are disabled in this build (terminal_disabled).",
     rate_limited: "Wait a second between Ghostty requests (rate_limited).",
-    consent_required: "Allow Ghostty in System Settings → Privacy & Security → Automation (consent_required).",
+    consent_required: "In System Settings → Privacy & Security → Automation, turn on Ghostty under the app that started rrx cockpit serve (consent_required).",
+    unreadable_candidate: "Some Ghostty candidates could not be read. Run Discover again before using Focus (unreadable_candidate).",
   };
 
   function ghosttySkipped(value) {

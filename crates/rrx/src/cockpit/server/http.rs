@@ -415,7 +415,7 @@ async fn execute(
                 if !state.session_live(session) {
                     return Err(Refusal::Unauthorized.into());
                 }
-                state.backend.ghostty_discover()
+                state.backend.ghostty_discover(session)
             })
             .await;
             // A session revoked while the backend ran receives no terminal data.
@@ -441,7 +441,7 @@ async fn execute(
                 }
                 state
                     .backend
-                    .ghostty_focus(target_token, &|| state.session_live(session))
+                    .ghostty_focus(session, target_token, &|| state.session_live(session))
             })
             .await;
             if !server.state.session_live(session) {

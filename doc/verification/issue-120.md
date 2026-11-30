@@ -228,9 +228,13 @@ The adapter enumerates same-UID Ghostty bundle processes without scripting
 events. Eligibility counts verified, proven generations. A process whose
 executable identifies a plausible candidate but whose metadata or identity
 cannot be read consistently is omitted and counted as `unreadable_candidate`.
-If it is the only observation, Discover reports that reason in place of
-`not_running`. A failed libproc inventory reports `unobservable`. An executable
-path that libproc cannot read gives no basis for classifying that PID.
+An initial `EPERM` from the identity read is treated as a foreign process
+and excluded before counting. `ESRCH` and unstable identities still count
+when the executable identifies a plausible candidate.
+If there are only skipped observations, Discover reports
+`unreadable_candidate`. A failed libproc inventory reports `unobservable`.
+An executable path that libproc cannot read gives no basis for classifying
+that PID.
 
 The embedded JXA body goes through a pipe on stdin. The argv contains the
 fixed `-l JavaScript -` prefix, a validated PID and the validated terminal ID
@@ -239,6 +243,19 @@ status. The shipped proven-version list is empty. With an unproven version,
 the product reaches process detection and returns `unsupported_version`.
 Working directories come from each new List reply. Worktree association is
 part of #122.
+
+Discover keeps its list when it skips candidates. Focus then returns
+`unreadable_candidate` until a Discover succeeds with zero skips. The
+Automation preflight runs on a worker with a 45-second wait limit and no
+inventory lock held by the waiter. Timeout returns `unavailable`. While a
+native query remains stuck, another Focus cannot start a second query and
+Discover can still run.
+
+Ghostty target tokens are derived from the authenticated session UUID and a
+random seed stored with the terminal in the inventory. Session binding
+keeps one bounded inventory and uses the existing session lifecycle. A
+replacement session cannot use a token from a session that ended, expired
+or was revoked, including by `revoke --all`.
 
 ### Host tests and mutations
 
@@ -272,6 +289,10 @@ run** in this implementation session.
 | L3 | `cockpit::ghostty::scripts::tests::t_ghostty_l3_child_reads_the_whole_script_on_stdin` | Give the child `Stdio::null()` in `Invocation::confined`, write part of the script, or build `command()` without `confined` |
 | L8 | `cockpit::ghostty::adapter::tests::t_ghostty_l8_skips_unreadable_candidates` | Stop counting at the unreadable candidate, omit its typed reason, or call an unreadable-only scan `not_running` |
 | L8 | `cockpit::ghostty::process::tests::t_ghostty_l8_scan_counts_unreadable_candidates` | Drop failed observations in `scan_with` (`observe().ok().flatten().map(Ok)`), skip the identity recheck, or count another user's process |
+| Opus L2 | `cockpit::ghostty::process::tests::t_ghostty_scan_omits_eperm_only` | Count initial EPERM or suppress ESRCH or EACCES along with EPERM |
+| Opus L5 | `cockpit::ghostty::adapter::tests::t_ghostty_stalled_consent_leaves_discover_available` | Wait indefinitely, hold the inventory lock while waiting, or let a second query start while the first is blocked |
+| Opus L6 | `cockpit::server::tests::t_ghostty_http_target_token_belongs_to_the_issuing_session` | Omit the session from token derivation or pass a shared session ID through the routes |
+| Opus L7 | `cockpit::ghostty::adapter::tests::t_ghostty_focus_requires_a_complete_discover` | Ignore Discover skips, record them only after a successful List, or omit the check after consent |
 | Session limits | `cockpit::server::tests::t_ghostty_discover_and_focus_share_a_per_session_interval` | Bypass the route interval or share it across sessions |
 | Wiring | `cockpit::server::tests::t_ghostty_http_discover_lists_and_focus_reaches_the_listed_terminal` | `State::with_terminals` drops the Ghostty adapter, Discover answers with no terminals or no `skipped`, or Focus reaches another terminal |
 | Revocation | `cockpit::server::tests::t_ghostty_http_revoked_session_gets_no_terminal_data` | Drop the session recheck after the blocking Discover or Focus, or the check before the Focus child starts |
@@ -296,11 +317,16 @@ observations. Status for this step is **not proven**.
   `consent_required` without a prompt except the granted one, which succeeds
   without a prompt. The operator grants consent again before the remaining
   conditions. The record lists each adapter result under `adapter_results`.
+  In the operator's run record, note which calling app's entry in System
+  Settings → Privacy & Security → Automation received the Ghostty grant.
   The native preflight uses the macOS code in `rrx-process-tracker` inside the
   `rrx` process and the event runs in the child. A consent change between
   the preflight and the child's event, and a preflight attributed to another
   caller than the event, are not exercised; the master design lists them as
   remaining risk.
+- With a second OS user running Ghostty and no Ghostty running under the
+  cockpit's UID, confirm that Discover reports `not_running` with no skipped
+  count. Record the result without user identifiers.
 - Observe B3 and P-G1–P-G6 with two synthetic windows, same-version relaunch,
   a second bundle and the stale ID. P-G6 starts with the exact-target positive
   control and then exercises the exited PID, foreign reuse and same-PID Ghostty
@@ -324,8 +350,10 @@ observations. Status for this step is **not proven**.
   the per-session rate-limit and view-session checks in Chrome. On the
   qualified fixture path, verify that the page shows the inferred title and
   current directory, typed messages including Automation guidance, and the
-  skipped-candidate count when present. Check Console and Network and capture
-  a synthetic screenshot. Browser verification is **not run**.
+  skipped-candidate count when present. Verify that Focus reports
+  `unreadable_candidate` after an incomplete Discover and works after a clean
+  Discover. Check Console and Network and capture a synthetic screenshot.
+  Browser verification is **not run**.
 
 Keep `GHOSTTY_PROVEN_VERSIONS` empty until the applicable evidence meets B3
 and P-G1–P-G7. The headed product-path acceptance is part of #123.
@@ -333,8 +361,8 @@ and P-G1–P-G7. The headed product-path acceptance is part of #123.
 ### Step B review round 1 (on `30562fd5`)
 
 Sol found 4 Medium and 6 Low findings; Opus found 7 Low findings and a nit.
-This round fixes all Sol findings and Opus L1 and L4 (the same as Sol M2 and
-M1). Opus L2, L3, L5–L7 and the nit are handled separately.
+The first follow-up handled the Sol findings and Opus L1 and L4 (the same as
+Sol M2 and M1). The remaining Opus findings and the consent copy are below.
 
 | Finding | Fix | Test |
 | --- | --- | --- |
@@ -348,7 +376,15 @@ M1). Opus L2, L3, L5–L7 and the nit are handled separately.
 | Sol Low: HTTP tests did not cover the wiring or a successful reply | `State::with_terminals` takes the Ghostty adapter without an `Option`; the test runs Discover and Focus over HTTP through it | `t_ghostty_http_discover_lists_and_focus_reaches_the_listed_terminal` |
 | Sol Low: qualification hash lacked the FFI | `macos/automation.rs` is a Ghostty harness hash input | None |
 | Sol Low: short names in the mutation procedure | The table above uses full names and asks for `running 1 test` | None |
+| Opus L2: foreign processes can inflate the skipped count | Exclude an initial `EPERM` and retain other identity failures for an otherwise plausible candidate | `t_ghostty_scan_omits_eperm_only` and the second-user real-machine check |
+| Opus L3 and nit: scope and location of Automation consent | Record the calling app's grant and input scope as residual risk. Point the page to the Ghostty switch in the calling app's Automation entry and record the entry in P-G3 | P-G3 and headed browser verification |
+| Opus L5: the permission query has no deadline | Wait on a separate worker for up to 45 seconds without locking the inventory. Return `unavailable` on timeout and keep one query in flight | `t_ghostty_stalled_consent_leaves_discover_available` |
+| Opus L6: target tokens are shared between sessions | Bind tokens to the authenticated session without editing the Authority lifecycle or storing an inventory per session | `t_ghostty_http_target_token_belongs_to_the_issuing_session` |
+| Opus L7: Focus could use a partial inventory | Preserve the Discover list and refuse Focus with `unreadable_candidate` until a clean successful Discover | `t_ghostty_focus_requires_a_complete_discover` and the HTTP wiring test |
 
 Every new test names the mutations it must catch in its comment and in the
 table above. Their mutations, like the rest of the table, are **not run**.
+Static checks for the Opus follow-up passed with Rust 1.91.1 `rustfmt --check`
+on the seven changed Rust sources, `node --check` on `cockpit.js` and
+`git diff --check`.
 

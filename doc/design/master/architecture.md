@@ -299,6 +299,8 @@ metadata with CoreFoundation. A candidate must match the caller's effective
 UID, the canonical bundle executable layout and the Ghostty bundle identifier.
 A plausible candidate with unreadable or unstable metadata is skipped.
 Discover reports the count as `skipped.reason = unreadable_candidate`.
+An initial identity read refused with `EPERM` is treated as a foreign
+process and excluded from the count.
 A failed process inventory is `unobservable`. Multiple verified generations
 of proven versions are `ambiguous_instances`.
 
@@ -309,15 +311,22 @@ dialog and a 1 MiB stdout cap. The adapter checks the generation before and
 after the child. A generation change returns `target_stale` and discards the
 reply. Each successful Discover refreshes the display title and working
 directory. A browser token refers to a validated terminal ID in that process
-generation and becomes stale on relaunch.
+generation and is bound to the authenticated session that received it. It
+becomes stale on relaunch and unusable when that session ends.
 
 Only Discover may attempt the first scripting event. Focus requires a token
 from Discover and a fresh PID-addressed Automation preflight with prompting
-disabled. The preflight calls the safe macOS API in `rrx-process-tracker`
-from the `rrx` process. Missing or denied consent returns `consent_required`.
+disabled. Discover still lists readable terminals when candidates are
+skipped. Focus returns `unreadable_candidate` until a Discover succeeds
+with no skipped candidates. The preflight calls the safe macOS API in
+`rrx-process-tracker` on a worker thread inside the `rrx` process. Missing or
+denied consent returns `consent_required`. Focus waits at most 45 seconds
+for the query and returns `unavailable` on timeout. A stalled native query
+can keep its worker occupied, in which case subsequent queries return
+`unavailable`. Discover can use the inventory while the worker is running.
 The preflight and JXA child are separate calls, so product qualification must
 verify caller attribution and consent transitions. The HTTP routes keep the
-per-session interval. The adapter serializes its operations independently of
+per-session interval. The adapter serializes its scripts independently of
 the server's Authority lock.
 
 Both HTTP routes check the session before the blocking call and again after
@@ -334,6 +343,11 @@ prompt. The same holds if macOS attributes the preflight and the child's
 event to different callers, so that the preflight's answer does not describe
 the event. Qualification covers a kept token after consent was withdrawn
 before the Focus, not a change inside the gap.
+
+Automation consent is granted to the calling app that started
+`rrx cockpit serve`. Every process started from that app can script Ghostty
+under the grant, including using Ghostty's input verbs. When the cockpit
+runs inside Ghostty, the sender and target can be the same app.
 
 The shipped Ghostty proven-version list is empty pending B3 and P-G1–P-G7.
 An unproven instance reports `unsupported_version` from process detection.

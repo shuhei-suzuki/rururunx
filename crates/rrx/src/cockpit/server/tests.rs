@@ -485,11 +485,11 @@ impl TerminalBackend for Fake {
         Ok(Box::new(move || self.spawn_delivery(pane, bytes)))
     }
 
-    fn ghostty_discover(&self) -> Result<Discovery, DiscoverRefusal> {
+    fn ghostty_discover(&self, _: Uuid) -> Result<Discovery, DiscoverRefusal> {
         self.ghostty_calls.fetch_add(1, Ordering::SeqCst);
         Err(Refusal::TerminalDisabled.into())
     }
-    fn ghostty_focus(&self, _: TargetToken, _: &dyn Fn() -> bool) -> Result<(), Refusal> {
+    fn ghostty_focus(&self, _: Uuid, _: TargetToken, _: &dyn Fn() -> bool) -> Result<(), Refusal> {
         self.ghostty_calls.fetch_add(1, Ordering::SeqCst);
         Err(Refusal::TerminalDisabled)
     }
@@ -734,7 +734,7 @@ fn bearer(path: &str, params: Value, token: &str) -> Request<Full<Bytes>> {
 #[tokio::test(start_paused = true)]
 async fn t_ghostty_http_discover_lists_and_focus_reaches_the_listed_terminal() {
     use crate::cockpit::ghostty::{FOCUSED, Fixture, LISTED};
-    let ghostty = Fixture::proven(&[LISTED, FOCUSED]);
+    let ghostty = Fixture::proven(&[LISTED, LISTED, FOCUSED]);
     ghostty.unreadable(1);
     let state = ghostty_state(&ghostty);
     let token = new_token(&state, false);
@@ -758,14 +758,67 @@ async fn t_ghostty_http_discover_lists_and_focus_reaches_the_listed_terminal() {
 
     time::advance(GHOSTTY_FOCUS_MIN_INTERVAL).await;
     let focus = json!({ "target_token": target });
+    let reply = dispatch(&server, bearer("/api/ghostty/focus", focus.clone(), &token)).await;
+    assert_eq!(reply.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        body(reply).await.as_ref(),
+        br#"{"error":"unreadable_candidate"}"#
+    );
+
+    ghostty.unreadable(0);
+    time::advance(GHOSTTY_FOCUS_MIN_INTERVAL).await;
+    let reply = dispatch(&server, bearer("/api/ghostty/discover", json!({}), &token)).await;
+    assert_eq!(reply.status(), StatusCode::OK);
+    time::advance(GHOSTTY_FOCUS_MIN_INTERVAL).await;
     let reply = dispatch(&server, bearer("/api/ghostty/focus", focus, &token)).await;
     assert_eq!(reply.status(), StatusCode::OK);
     assert_eq!(body(reply).await.as_ref(), br#"{"state":"focused"}"#);
     let args: Vec<Vec<std::ffi::OsString>> = vec![
         vec!["42".into()],
+        vec!["42".into()],
         vec!["42".into(), "fixture-terminal".into()],
     ];
     assert_eq!(ghostty.script_args(), args);
+}
+
+// Opus L6 mutation: omit the session from the target-token derivation or
+// pass a shared session ID through the routes.
+#[tokio::test(start_paused = true)]
+async fn t_ghostty_http_target_token_belongs_to_the_issuing_session() {
+    use crate::cockpit::ghostty::{FOCUSED, Fixture, LISTED};
+    let ghostty = Fixture::proven(&[LISTED, FOCUSED]);
+    let state = ghostty_state(&ghostty);
+    let issuer = new_token(&state, false);
+    let other = new_token(&state, false);
+    let server = server(state.clone());
+
+    let reply = dispatch(&server, bearer("/api/ghostty/discover", json!({}), &issuer)).await;
+    assert_eq!(reply.status(), StatusCode::OK);
+    let listed: Value = serde_json::from_slice(&body(reply).await).unwrap();
+    let focus = |session: &str| {
+        bearer(
+            "/api/ghostty/focus",
+            json!({ "target_token": listed["terminals"][0]["target_token"] }),
+            session,
+        )
+    };
+
+    let reply = dispatch(&server, focus(&other)).await;
+    assert_eq!(reply.status(), StatusCode::CONFLICT);
+    assert_eq!(body(reply).await.as_ref(), br#"{"error":"target_stale"}"#);
+
+    time::advance(GHOSTTY_FOCUS_MIN_INTERVAL).await;
+    let reply = dispatch(&server, focus(&issuer)).await;
+    assert_eq!(reply.status(), StatusCode::OK);
+
+    state.revoke(None).await.unwrap();
+    let reply = dispatch(&server, focus(&issuer)).await;
+    assert_eq!(reply.status(), StatusCode::UNAUTHORIZED);
+    let replacement = new_token(&state, false);
+    let reply = dispatch(&server, focus(&replacement)).await;
+    assert_eq!(reply.status(), StatusCode::CONFLICT);
+    assert_eq!(body(reply).await.as_ref(), br#"{"error":"target_stale"}"#);
+    assert_eq!(ghostty.calls(), 2);
 }
 
 // Session mutations: drop the session recheck after the blocking Discover
