@@ -102,3 +102,47 @@ Same-pattern checks in the step A code:
   Clear call `owner_current` before any row. `CockpitTasks` (#119) reads the
   Goal first because its cursor carries the Goal version; it is outside step A
   and unchanged.
+
+### Round 2 fixes
+
+The re-review found the same class as round 1 again: a value measured or
+stored one way and read another way. Round 2 closes the class with two
+structural rules instead of more point fixes: one text encoding for the whole
+Store, and every variable-length column after every fixed one. The tests below
+are new or rewritten; their host results and mutation runs are still to be
+recorded.
+
+| Finding | Fix | Test | Mutation that must fail |
+| --- | --- | --- | --- |
+| A UTF-16 Store lets Set store a binding that List withholds: Set measures UTF-8 bytes, `octet_length` measures bytes in the database encoding | `Store::initialize_observed` calls `ensure_utf8` with the version and application-id check, before any reader or writer, and again under the Immediate lock and in the current-schema recheck. A database whose `PRAGMA encoding` is not `UTF-8` is refused unchanged at open, create and migrate. | `t_bind_cas_store_refuses_a_non_utf8_database` (UTF-16le and UTF-16be; the database stays empty at version 0) | Make `ensure_utf8` accept any encoding. |
+| An over-long `id` or `project_id` stored before `version` makes the List walk its overflow chain | `terminal_bindings` columns are now `version, state, id, project_id, target_key, body`. `version` is checked as `typeof(version) = 'integer' AND version >= 1`, because a text value compares above 1 and would otherwise be a variable-length column in front. `project_row` loads a text value only when all four text columns are within their bounds (`BINDING_TEXT_BOUNDED`), so it never walks an over-long `project_id` to reach `target_key` or `body`. | `t_bind_cas_list_reads_no_overflow_page_of_a_long_id` (`ReadKeyUnrepresentable`), `..._long_project_id` (`Withheld(Invalid)`, the scan continues), `..._long_target_key` and `..._long_body` (`Withheld(TooLarge)`) | Move that test's column in front of `version` in `terminal_bindings.sql`. For the `project_id` test also: read `state`, `target_key` or `body` in `project_row` without the bound of `project_id`. For the `target_key` and `body` tests also: select the text of an over-limit value. |
+| Low 1: only `target_key` was over-long in the overflow test | Covered by the four tests above, one per text column. | as above | as above |
+| Low 2: the invalid UTF-8 test broke only `body` and `target_key`, and the bad body had an unknown field only | The test breaks `project_id`, `state`, `target_key` and `body` in four separate rows, and lists them unscoped. The bad byte in the body replaces part of the known string `worktree.git_dir`, so a lossy conversion decodes a valid binding. | `t_bind_cas_list_withholds_invalid_utf8_rows_alone` | Read any of the four columns with `row.get::<String>`, or convert stored text with `String::from_utf8_lossy`. |
+| Low 3: the frozen design shows the old column order | Frozen `doc/design/issue-117-cockpit-design.md` §7.1 lists `id, project_id, …` as decided then. The current column order is in `doc/design/master/architecture.md`, in the `terminal_bindings` paragraph of the SQLite section. | — | — |
+
+The overflow tests use one fixture, `with_long_column`. It stores three
+bindings of one Project in a file-backed Store, writes an over-limit value
+(`TERMINAL_BINDING_BODY_BYTES + 1` and four times the cap) into one column of
+the middle row, and then zeroes every overflow page of that row's table
+record. The pages are found by following the record's own overflow chain from
+its table b-tree cell, so the index entries of `id` and `project_id` keep
+their overflow pages: index seeks must read their whole key and are not what
+is under test. A negative control reads `length(body)` of the record and must
+fail. Each test lists the Store page by page with a maximum of 1 and of 32, so
+the long row is both the lookahead and the candidate.
+
+Same-pattern checks:
+
+- `octet_length` bounds elsewhere in Store readers: the cockpit readers in
+  `crates/rrx/src/state/runtime/cockpit.rs` bound `projects`, `goals`,
+  `tasks` and `pipeline_runs` text with `octet_length` against Rust-side byte
+  limits. They rely on the same UTF-8 assumption and are covered by the same
+  entry check; none of them changed.
+- Positional inserts into `terminal_bindings` now name their columns: two in
+  `crates/rrx/src/state/execution/pipeline/tests.rs` and two in the
+  `terminal_bindings.rs` tests. Every migration path and the layout reference
+  still install the one `terminal_bindings.sql`.
+- Read-only connections opened outside `Store` (`execution/phase.rs`,
+  `native_phase/terminal.rs`, `managed_binding/snapshot.rs`) open a database
+  the Store has already opened and checked, and do not read
+  `terminal_bindings`.

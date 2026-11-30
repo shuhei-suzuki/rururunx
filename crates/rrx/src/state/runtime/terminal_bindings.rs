@@ -379,6 +379,8 @@ fn scan(
         (None, Some(_)) => "WHERE id>:after",
         (None, None) => "",
     };
+    // `version` is stored before every text column. Of the text columns, only
+    // an `id` within its bound is loaded; the others are read for their size.
     let mut statement = tx.prepare(&format!(
         "SELECT CASE WHEN octet_length(id)<=:key_cap THEN id END,
                 CASE WHEN typeof(version)='integer' AND version>0 THEN version END,
@@ -418,21 +420,36 @@ fn scan(
     Ok(Some(scanned))
 }
 
+/// Every text column of a binding row is text within its bound. `typeof` and
+/// `octet_length` read only the record header, so checking this loads no value.
+const BINDING_TEXT_BOUNDED: &str = "typeof(project_id)='text' AND octet_length(project_id)<=?2
+     AND typeof(state)='text' AND octet_length(state)<=?2
+     AND typeof(target_key)='text' AND octet_length(target_key)<=?3
+     AND typeof(body)='text' AND octet_length(body)<=?3";
+
 fn project_row(
     tx: &Transaction<'_>,
     id: BindingId,
     version: u64,
     key: &str,
 ) -> Result<Shown<TerminalBinding>> {
+    // Each value is read only when every text column is within its bound, so
+    // no read walks the overflow pages of an over-long value stored before it.
     // Stored text that is not valid UTF-8 reads as None, so the row alone is
     // withheld as Invalid (§5.3 step 8) instead of failing the whole list.
-    let (project, state, target, body) = tx.query_row(
-        "SELECT CASE WHEN typeof(project_id)='text' AND octet_length(project_id)<=?2 THEN project_id END,
-                CASE WHEN typeof(state)='text' AND octet_length(state)<=?2 THEN state END,
-                CASE WHEN typeof(target_key)='text' AND octet_length(target_key)<=?3 THEN target_key END,
-                CASE WHEN typeof(body)='text' AND octet_length(body)<=?3 THEN body END
+    let sql = format!(
+        "SELECT CASE WHEN {b} THEN project_id END, CASE WHEN {b} THEN state END,
+                CASE WHEN {b} THEN target_key END, CASE WHEN {b} THEN body END
          FROM terminal_bindings WHERE id=?1",
-        params![key, COCKPIT_KEY_BYTES as i64, TERMINAL_BINDING_BODY_BYTES as i64],
+        b = BINDING_TEXT_BOUNDED
+    );
+    let (project, state, target, body) = tx.query_row(
+        &sql,
+        params![
+            key,
+            COCKPIT_KEY_BYTES as i64,
+            TERMINAL_BINDING_BODY_BYTES as i64
+        ],
         |row| Ok((text(row, 0)?, text(row, 1)?, text(row, 2)?, text(row, 3)?)),
     )?;
     if let (Some(project), Some(state), Some(target), Some(body)) = (project, state, target, body)
@@ -671,7 +688,7 @@ mod tests {
                            printf('foreign-%d',n) AS terminal_id
                     FROM ids
                 )
-             INSERT INTO terminal_bindings
+             INSERT INTO terminal_bindings(id,project_id,version,state,target_key,body)
              SELECT id,project_id,1,'live',json_set(?3,'$.terminal_id',terminal_id),
                     json_set(?4,'$.id',id,'$.project_id',project_id,'$.target.terminal_id',terminal_id)
              FROM images"
@@ -721,7 +738,8 @@ mod tests {
         store
             .connection
             .execute(
-                "INSERT INTO terminal_bindings VALUES('',?1,1,'cleared','empty','{}')",
+                "INSERT INTO terminal_bindings(id,project_id,version,state,target_key,body)
+                 VALUES('',?1,1,'cleared','empty','{}')",
                 [selected.to_string()],
             )
             .unwrap();
@@ -881,152 +899,351 @@ mod tests {
         insert(&store, &same_target).unwrap();
     }
 
-    // T-BIND-CAS mutations: put `target_key` (or `body`) before `version` in
-    // terminal_bindings.sql, or select the text of an over-limit value.
-    // rrx forbids `unsafe`, so SQLite's page counters are out of reach: the
-    // test zeroes every overflow page of the over-limit key instead, and the
-    // list must still answer. Reading any of them fails with SQLITE_CORRUPT.
-    #[test]
-    fn t_bind_cas_list_reads_no_overflow_page_of_a_long_target_key() {
-        for key_bytes in [
-            TERMINAL_BINDING_BODY_BYTES + 1,
-            4 * TERMINAL_BINDING_BODY_BYTES,
-        ] {
-            let dir = tempfile::tempdir().unwrap();
-            let path = dir.path().join("bindings.db");
-            let mut store = Store::open(&path).unwrap();
-            let selected = project(&mut store, "selected");
-            let small = binding(selected, 1, TerminalBindingState::Live);
-            insert(&store, &small).unwrap();
-            let mut long = binding(selected, 2, TerminalBindingState::Cleared);
-            long.version = 2;
-            let pragma = |name: &str| -> usize {
-                store
-                    .connection
-                    .pragma_query_value(None, name, |row| row.get(0))
-                    .unwrap()
-            };
-            // New pages come from the end of the file, not a free list.
-            assert_eq!(pragma("freelist_count"), 0);
-            let first_new = pragma("page_count") + 1;
-            store
-                .connection
-                .execute(
-                    "INSERT INTO terminal_bindings(id,project_id,version,state,target_key,body)
-                     VALUES(?1,?2,2,'cleared',?3,?4)",
-                    params![
-                        long.id.to_string(),
-                        selected.to_string(),
-                        "k".repeat(key_bytes),
-                        serde_json::to_string(&long).unwrap(),
-                    ],
-                )
-                .unwrap();
-            let last_new = pragma("page_count");
-            let page_size = pragma("page_size");
-            let busy: i64 = store
-                .connection
-                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
-                .unwrap();
-            assert_eq!(busy, 0);
-            drop(store);
+    /// Over-limit sizes of a stored value: just above the List bound, and
+    /// several overflow pages more.
+    const LONG_BYTES: [usize; 2] = [
+        TERMINAL_BINDING_BODY_BYTES + 1,
+        4 * TERMINAL_BINDING_BODY_BYTES,
+    ];
 
-            // An overflow page starts with its 4-byte next-page number; a
-            // b-tree page starts with a nonzero page-type flag.
-            let mut file = std::fs::read(&path).unwrap();
-            let mut zeroed = 0;
-            for page in first_new..=last_new {
-                let start = (page - 1) * page_size;
-                if file[start] == 0 {
-                    file[start..start + page_size].fill(0);
-                    zeroed += 1;
-                }
+    /// A SQLite varint (file format §1.6) and its length in bytes.
+    fn varint(bytes: &[u8]) -> (u64, usize) {
+        let mut value = 0_u64;
+        for (at, byte) in bytes.iter().take(8).enumerate() {
+            value = (value << 7) | u64::from(byte & 0x7f);
+            if byte & 0x80 == 0 {
+                return (value, at + 1);
             }
-            assert!(
-                zeroed * page_size >= key_bytes / 2,
-                "{zeroed} overflow pages"
-            );
-            std::fs::write(&path, file).unwrap();
+        }
+        ((value << 8) | u64::from(bytes[8]), 9)
+    }
 
-            let store = Store::open(&path).unwrap();
-            // Negative control: the long value's own content is now unreadable.
-            let unreadable = store.connection.query_row(
-                "SELECT length(target_key) FROM terminal_bindings WHERE id=?1",
-                [long.id.to_string()],
-                |row| row.get::<_, i64>(0),
-            );
-            assert!(unreadable.is_err());
-            // First page: the long row is the lookahead, scanned but not consumed.
-            let first = read(&store, Some(selected), None, 1).unwrap();
-            let ControlResponse::TerminalBindingPage { rows, next, .. } = first else {
-                panic!("first binding page");
+    /// The first overflow page of the record `rowid` in the table b-tree
+    /// rooted at `page`, if the record is in that tree (file format §1.6).
+    fn first_overflow(
+        file: &[u8],
+        page_size: usize,
+        usable: usize,
+        page: usize,
+        rowid: u64,
+    ) -> Option<usize> {
+        let base = (page - 1) * page_size;
+        let header = base + if page == 1 { 100 } else { 0 };
+        let be16 = |at: usize| usize::from(u16::from_be_bytes([file[at], file[at + 1]]));
+        let be32 = |at: usize| u32::from_be_bytes(file[at..at + 4].try_into().unwrap()) as usize;
+        let leaf = match file[header] {
+            0x0d => true,
+            0x05 => false,
+            kind => panic!("page {page} is not a table b-tree page: {kind:#x}"),
+        };
+        let pointers = header + if leaf { 8 } else { 12 };
+        let mut cells = (0..be16(header + 3)).map(|cell| base + be16(pointers + 2 * cell));
+        if !leaf {
+            // An interior cell starts with its left child; the right-most
+            // child follows the page header.
+            return cells
+                .map(be32)
+                .chain([be32(header + 8)])
+                .find_map(|child| first_overflow(file, page_size, usable, child, rowid));
+        }
+        cells.find_map(|at| {
+            let (payload, payload_len) = varint(&file[at..]);
+            let (key, key_len) = varint(&file[at + payload_len..]);
+            (key == rowid).then(|| {
+                let payload = usize::try_from(payload).unwrap();
+                let max_local = usable - 35;
+                assert!(payload > max_local, "record {rowid} has no overflow page");
+                let min_local = (usable - 12) * 32 / 255 - 23;
+                let local = min_local + (payload - min_local) % (usable - 4);
+                let local = if local <= max_local { local } else { min_local };
+                be32(at + payload_len + key_len + local)
+            })
+        })
+    }
+
+    /// Zeroes every overflow page of the table record `rowid`, and returns
+    /// how many. Index entries keep their own overflow pages. A read that
+    /// walks the zeroed chain fails with SQLITE_CORRUPT.
+    fn zero_record_overflow(
+        path: &std::path::Path,
+        page_size: usize,
+        root: usize,
+        rowid: i64,
+    ) -> usize {
+        let mut file = std::fs::read(path).unwrap();
+        let usable = page_size - usize::from(file[20]);
+        let rowid = u64::try_from(rowid).unwrap();
+        let mut next = first_overflow(&file, page_size, usable, root, rowid).unwrap();
+        let mut zeroed = 0;
+        while next != 0 {
+            assert!(zeroed < file.len() / page_size, "overflow chain loops");
+            let start = (next - 1) * page_size;
+            next = u32::from_be_bytes(file[start..start + 4].try_into().unwrap()) as usize;
+            file[start..start + page_size].fill(0);
+            zeroed += 1;
+        }
+        std::fs::write(path, file).unwrap();
+        zeroed
+    }
+
+    /// The rows of every page of a List, following its cursors.
+    fn list_all(
+        store: &Store,
+        project: Option<ProjectId>,
+        maximum: usize,
+    ) -> Result<Vec<TerminalBindingRow>, UnavailableReason> {
+        let mut listed = Vec::new();
+        let mut after = None;
+        loop {
+            let ControlResponse::TerminalBindingPage { rows, next, .. } =
+                read(store, project, after.as_ref(), maximum)?
+            else {
+                panic!("terminal binding page");
             };
-            let small_row = TerminalBindingRow {
-                id: small.id,
-                version: 1,
-                body: Shown::Value { value: small },
-            };
-            assert_eq!(rows, [small_row]);
-            let cursor = next.unwrap();
-            // Continuation page: the long row is the candidate, withheld unread.
-            let long_row = TerminalBindingRow {
-                id: long.id,
-                version: 2,
-                body: Shown::Withheld {
-                    reason: Withheld::TooLarge,
-                },
-            };
-            for (project, maximum) in [(Some(selected), 1), (None, COCKPIT_PAGE_MAXIMUM)] {
-                let page = read(&store, project, Some(&cursor), maximum).unwrap();
-                let ControlResponse::TerminalBindingPage { rows, next, .. } = page else {
-                    panic!("continuation binding page");
-                };
-                assert!(next.is_none());
-                assert_eq!(rows, std::slice::from_ref(&long_row));
+            listed.extend(rows);
+            match next {
+                Some(cursor) => after = Some(cursor),
+                None => return Ok(listed),
             }
         }
     }
 
-    // T-BIND-CAS mutation: read `body`, `target_key`, `state` or `project_id`
-    // with `row.get::<String>` (invalid UTF-8 then fails the whole list).
+    fn shown(binding: &TerminalBinding) -> TerminalBindingRow {
+        TerminalBindingRow {
+            id: binding.id,
+            version: binding.version,
+            body: Shown::Value {
+                value: binding.clone(),
+            },
+        }
+    }
+
+    fn withheld(binding: &TerminalBinding, reason: Withheld) -> TerminalBindingRow {
+        TerminalBindingRow {
+            id: binding.id,
+            version: binding.version,
+            body: Shown::Withheld { reason },
+        }
+    }
+
+    /// Runs `check` on a file Store holding three bindings of one Project.
+    /// The middle one (cleared, version 2) stores an over-limit value of
+    /// `bytes` bytes in `column`, and every overflow page of its table record
+    /// is zeroed. rrx forbids `unsafe`, so SQLite's page counters are out of
+    /// reach: a List that walks the chain fails with SQLITE_CORRUPT instead.
+    fn with_long_column(
+        column: &str,
+        bytes: usize,
+        check: impl Fn(&Store, ProjectId, [&TerminalBinding; 3]),
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bindings.db");
+        let mut store = Store::open(&path).unwrap();
+        let selected = project(&mut store, "selected");
+        let before = binding(selected, 1, TerminalBindingState::Live);
+        let mut long = binding(selected, 2, TerminalBindingState::Cleared);
+        long.version = 2;
+        let after = binding(selected, 3, TerminalBindingState::Live);
+        for binding in [&before, &long, &after] {
+            insert(&store, binding).unwrap();
+        }
+        let db = &store.connection;
+        let rowid: i64 = db
+            .query_row(
+                "SELECT rowid FROM terminal_bindings WHERE id=?1",
+                [long.id.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let value = "k".repeat(bytes);
+        let value = match column {
+            "body" => serde_json::to_string(&value).unwrap(),
+            _ => value,
+        };
+        // An over-long `project_id` names no Project.
+        db.pragma_update(None, "foreign_keys", false).unwrap();
+        db.execute(
+            &format!("UPDATE terminal_bindings SET {column}=?2 WHERE rowid=?1"),
+            params![rowid, value],
+        )
+        .unwrap();
+        db.pragma_update(None, "foreign_keys", true).unwrap();
+        let root: usize = db
+            .query_row(
+                "SELECT rootpage FROM sqlite_schema WHERE type='table' AND name='terminal_bindings'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let page_size: usize = db
+            .pragma_query_value(None, "page_size", |row| row.get(0))
+            .unwrap();
+        // Every column stored after the value is off the record's first page.
+        assert!(bytes > page_size);
+        let busy: i64 = db
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(busy, 0);
+        drop(store);
+        let zeroed = zero_record_overflow(&path, page_size, root, rowid);
+        assert!(zeroed * page_size >= bytes / 2, "{zeroed} overflow pages");
+
+        let store = Store::open(&path).unwrap();
+        // Negative control: content past the record's first page is unreadable.
+        let unreadable = store.connection.query_row(
+            "SELECT length(body) FROM terminal_bindings WHERE rowid=?1",
+            [rowid],
+            |row| row.get::<_, i64>(0),
+        );
+        assert!(unreadable.is_err());
+        check(&store, selected, [&before, &long, &after]);
+    }
+
+    // T-BIND-CAS mutation: put `id` before `version` in terminal_bindings.sql.
+    #[test]
+    fn t_bind_cas_list_reads_no_overflow_page_of_a_long_id() {
+        for bytes in LONG_BYTES {
+            with_long_column("id", bytes, |store, selected, _| {
+                for project in [Some(selected), None] {
+                    for maximum in [1, COCKPIT_PAGE_MAXIMUM] {
+                        assert_eq!(
+                            list_all(store, project, maximum).unwrap_err(),
+                            UnavailableReason::ReadKeyUnrepresentable
+                        );
+                    }
+                }
+            });
+        }
+    }
+
+    // T-BIND-CAS mutations: put `project_id` before `version` in
+    // terminal_bindings.sql, or read `state`, `target_key` or `body` in
+    // `project_row` without the bound of `project_id`.
+    #[test]
+    fn t_bind_cas_list_reads_no_overflow_page_of_a_long_project_id() {
+        for bytes in LONG_BYTES {
+            with_long_column(
+                "project_id",
+                bytes,
+                |store, selected, [before, long, after]| {
+                    for maximum in [1, COCKPIT_PAGE_MAXIMUM] {
+                        assert_eq!(
+                            list_all(store, None, maximum).unwrap(),
+                            [
+                                shown(before),
+                                withheld(long, Withheld::Invalid),
+                                shown(after),
+                            ]
+                        );
+                        assert_eq!(
+                            list_all(store, Some(selected), maximum).unwrap(),
+                            [shown(before), shown(after)]
+                        );
+                    }
+                },
+            );
+        }
+    }
+
+    // T-BIND-CAS mutations: put `target_key` before `version` in
+    // terminal_bindings.sql, or select the text of an over-limit value.
+    #[test]
+    fn t_bind_cas_list_reads_no_overflow_page_of_a_long_target_key() {
+        for bytes in LONG_BYTES {
+            with_long_column(
+                "target_key",
+                bytes,
+                |store, selected, [before, long, after]| {
+                    for project in [Some(selected), None] {
+                        for maximum in [1, COCKPIT_PAGE_MAXIMUM] {
+                            assert_eq!(
+                                list_all(store, project, maximum).unwrap(),
+                                [
+                                    shown(before),
+                                    withheld(long, Withheld::TooLarge),
+                                    shown(after),
+                                ]
+                            );
+                        }
+                    }
+                },
+            );
+        }
+    }
+
+    // T-BIND-CAS mutations: put `body` before `version` in
+    // terminal_bindings.sql, or select the text of an over-limit value.
+    #[test]
+    fn t_bind_cas_list_reads_no_overflow_page_of_a_long_body() {
+        for bytes in LONG_BYTES {
+            with_long_column("body", bytes, |store, selected, [before, long, after]| {
+                for project in [Some(selected), None] {
+                    for maximum in [1, COCKPIT_PAGE_MAXIMUM] {
+                        assert_eq!(
+                            list_all(store, project, maximum).unwrap(),
+                            [
+                                shown(before),
+                                withheld(long, Withheld::TooLarge),
+                                shown(after),
+                            ]
+                        );
+                    }
+                }
+            });
+        }
+    }
+
+    // T-BIND-CAS mutations: read `project_id`, `state`, `target_key` or `body`
+    // with `row.get::<String>` (invalid UTF-8 then fails the whole list), or
+    // convert stored text with `String::from_utf8_lossy` (the bad body then
+    // decodes to a binding with U+FFFD in `git_dir` and is listed as a value).
     #[test]
     fn t_bind_cas_list_withholds_invalid_utf8_rows_alone() {
         let mut store = Store::memory().unwrap();
         let selected = project(&mut store, "selected");
-        let bad_body = binding(selected, 1, TerminalBindingState::Live);
-        let bad_key = binding(selected, 2, TerminalBindingState::Cleared);
-        let valid = binding(selected, 3, TerminalBindingState::Live);
-        for binding in [&bad_body, &bad_key, &valid] {
+        let mut bad_body = binding(selected, 1, TerminalBindingState::Live);
+        bad_body.worktree.git_dir = "/p/INVALID".into();
+        let bad_project = binding(selected, 2, TerminalBindingState::Live);
+        let bad_state = binding(selected, 3, TerminalBindingState::Live);
+        let bad_key = binding(selected, 4, TerminalBindingState::Cleared);
+        let valid = binding(selected, 5, TerminalBindingState::Live);
+        for binding in [&bad_body, &bad_project, &bad_state, &bad_key, &valid] {
             insert(&store, binding).unwrap();
         }
-        // The check constraint is not what is under test.
-        store
-            .connection
-            .pragma_update(None, "ignore_check_constraints", true)
+        let db = &store.connection;
+        // The check and foreign key constraints are not what is under test.
+        db.pragma_update(None, "ignore_check_constraints", true)
             .unwrap();
-        let body: &[u8] = b"{\"x\":\"\xff\"}";
-        store
-            .connection
-            .execute(
-                "UPDATE terminal_bindings SET body=CAST(?2 AS TEXT) WHERE id=?1",
-                params![bad_body.id.to_string(), body],
+        db.pragma_update(None, "foreign_keys", false).unwrap();
+        // The invalid byte replaces a known string field, so only a strict
+        // conversion withholds the row.
+        let json = serde_json::to_string(&bad_body).unwrap();
+        let (head, tail) = json.split_once("INVALID").unwrap();
+        let body = [head.as_bytes(), b"\xff", tail.as_bytes()].concat();
+        db.execute(
+            "UPDATE terminal_bindings SET body=CAST(?2 AS TEXT) WHERE id=?1",
+            params![bad_body.id.to_string(), body],
+        )
+        .unwrap();
+        for (binding, column) in [
+            (&bad_project, "project_id"),
+            (&bad_state, "state"),
+            (&bad_key, "target_key"),
+        ] {
+            db.execute(
+                &format!(
+                    "UPDATE terminal_bindings SET {column}=CAST(x'ff' AS TEXT)
+                     WHERE id=?1"
+                ),
+                [binding.id.to_string()],
             )
             .unwrap();
-        store
-            .connection
-            .execute(
-                "UPDATE terminal_bindings SET target_key=CAST(x'ff' AS TEXT) WHERE id=?1",
-                [bad_key.id.to_string()],
-            )
+        }
+        db.pragma_update(None, "foreign_keys", true).unwrap();
+        db.pragma_update(None, "ignore_check_constraints", false)
             .unwrap();
-        store
-            .connection
-            .pragma_update(None, "ignore_check_constraints", false)
-            .unwrap();
-        let invalid = Shown::Withheld {
-            reason: Withheld::Invalid,
-        };
-        let page = read(&store, Some(selected), None, COCKPIT_PAGE_MAXIMUM).unwrap();
+        // Unscoped: the row with a bad `project_id` is in no Project's scope.
+        let page = read(&store, None, None, COCKPIT_PAGE_MAXIMUM).unwrap();
         let ControlResponse::TerminalBindingPage {
             rows,
             invalid_rows,
@@ -1038,13 +1255,48 @@ mod tests {
         };
         assert_eq!(invalid_rows, 0);
         assert!(next.is_none());
-        let listed: Vec<_> = rows.into_iter().map(|row| (row.id, row.body)).collect();
-        let expected = [
-            (bad_body.id, invalid.clone()),
-            (bad_key.id, invalid),
-            (valid.id, Shown::Value { value: valid }),
-        ];
-        assert_eq!(listed, expected);
+        assert_eq!(
+            rows,
+            [
+                withheld(&bad_body, Withheld::Invalid),
+                withheld(&bad_project, Withheld::Invalid),
+                withheld(&bad_state, Withheld::Invalid),
+                withheld(&bad_key, Withheld::Invalid),
+                shown(&valid),
+            ]
+        );
+    }
+
+    // T-BIND-CAS mutation: make `ensure_utf8` in Store initialization accept
+    // any encoding. A UTF-16 Store then opens, and its List measures stored
+    // text in UTF-16 bytes while Set measures it in UTF-8 bytes.
+    #[test]
+    fn t_bind_cas_store_refuses_a_non_utf8_database() {
+        for encoding in ["UTF-16le", "UTF-16be"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("state.db");
+            let raw = rusqlite::Connection::open(&path).unwrap();
+            raw.pragma_update(None, "encoding", encoding).unwrap();
+            // The first write fixes the encoding; the database stays empty.
+            raw.execute_batch("CREATE TABLE fix(x); DROP TABLE fix;")
+                .unwrap();
+            drop(raw);
+            let error = Store::open(&path).err().expect("a UTF-16 Store opened");
+            assert!(format!("{error:#}").contains("text encoding"), "{error:#}");
+            let raw = rusqlite::Connection::open(&path).unwrap();
+            let stored: String = raw
+                .pragma_query_value(None, "encoding", |row| row.get(0))
+                .unwrap();
+            assert_eq!(stored, encoding);
+            let version: i64 = raw
+                .pragma_query_value(None, "user_version", |row| row.get(0))
+                .unwrap();
+            assert_eq!(version, 0);
+            let objects: i64 = raw
+                .query_row("SELECT count(*) FROM sqlite_schema", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(objects, 0);
+        }
     }
 
     // T-BIND-CAS mutation: look the Project up (or read a binding row)

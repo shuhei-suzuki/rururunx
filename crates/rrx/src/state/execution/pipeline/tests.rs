@@ -361,7 +361,8 @@ fn t_schema18_refuses_schema17_open_and_preopened_writer_contract() {
     );
     assert!(
         old.execute(
-            "INSERT INTO terminal_bindings VALUES('b','p',1,'live','target','{}')",
+            "INSERT INTO terminal_bindings(id,project_id,version,state,target_key,body)
+             VALUES('b','p',1,'live','target','{}')",
             [],
         )
         .unwrap_err()
@@ -376,7 +377,8 @@ fn t_schema18_refuses_schema17_open_and_preopened_writer_contract() {
     store
         .connection
         .execute(
-            "INSERT INTO terminal_bindings VALUES('b','p',1,'live','target','{}')",
+            "INSERT INTO terminal_bindings(id,project_id,version,state,target_key,body)
+             VALUES('b','p',1,'live','target','{}')",
             [],
         )
         .unwrap();

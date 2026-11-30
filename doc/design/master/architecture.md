@@ -936,7 +936,11 @@ atomically through ordered v2/v3 markers; Project blocked_reason defaults to Non
 v3 adds authoritative Task Workflow records, and SQL
 ownership/audit layout is unchanged. Foreign/unmarked v1 and nonempty v0 databases
 are rejected. New databases initialize in one transaction; unsupported future
-versions fail before migration. Each connection
+versions fail before migration. The Store opens, creates and migrates only a
+database whose `PRAGMA encoding` is `UTF-8`, checked with the version and
+application id before any reader or writer runs and again under the
+initialization lock. Store readers bound stored text with `octet_length`, and
+writers bound text in Rust UTF-8 bytes, so both measure the same bytes. Each connection
 enables foreign keys and a bounded busy timeout; WAL supports concurrent readers.
 Composite foreign keys enforce Goal/Task ownership and scoped records/context/usage.
 Project roots/identity and Goal/Task ownership cannot silently change on updates.
@@ -948,10 +952,15 @@ and verified completion authority remain pending.
 Snapshot revision checks reject stale writers.
 
 The `terminal_bindings` table uses UUID `id` as its primary key and
-`project_id` as a foreign key to `projects`. It stores a version, a state of
-`live` or `cleared`, the canonical JSON target key and a JSON snapshot, in
-that column order: the long `target_key` and `body` come last, so reading an
-earlier column never reads their overflow pages. A
+`project_id` as a foreign key to `projects`. Its columns are, in order,
+`version` (an integer of at least 1), `state` (`live` or `cleared`), `id`,
+`project_id`, `target_key` (the canonical JSON target key) and `body` (a JSON
+snapshot). Every fixed-size or checked column comes before every
+variable-length text column, so reading `version` or `state` never walks the
+overflow pages of a text value. The List scan loads only an `id` within its
+bound and reads the other text columns only for their size; the row
+projection loads a text value only when every text column of the row is
+within its bound. A
 partial unique index on `target_key` applies to live rows. The
 `terminal_bindings_by_project` index is ordered by `(project_id, id)`.
 A new binding after a clear receives a new UUID. The writer contract guards

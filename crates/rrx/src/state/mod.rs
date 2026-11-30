@@ -146,6 +146,19 @@ fn read_supported_schema(connection: &Connection, supported: i64) -> Result<i64>
     Ok(version)
 }
 
+/// The Store reads and writes only a UTF-8 database. Its readers bound stored
+/// text with `octet_length`, which counts bytes in the database encoding,
+/// and its writers bound the same text in Rust UTF-8 bytes; in one encoding
+/// both measure the same bytes.
+fn ensure_utf8(connection: &Connection) -> Result<()> {
+    let encoding: String = connection.pragma_query_value(None, "encoding", |row| row.get(0))?;
+    ensure!(
+        encoding == "UTF-8",
+        "unsupported state text encoding {encoding}, supported UTF-8"
+    );
+    Ok(())
+}
+
 fn register_writer_contract(
     connection: &Connection,
 ) -> Result<std::sync::Arc<managed_binding::PrivatePermitManager>> {
@@ -214,12 +227,16 @@ impl Store {
             application == APPLICATION_ID || (version == 0 && application == 0),
             "not an rrx state database (application_id={application})"
         );
+        ensure_utf8(&connection)?;
         connection.pragma_update(None, "foreign_keys", true)?;
         if version < SCHEMA_VERSION {
             let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             // Recheck under the write lock: another runtime may have initialized it.
             let locked_version: i64 =
                 tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+            // An empty file gets its encoding from its first writer: recheck
+            // under the write lock, before anything is created or migrated.
+            ensure_utf8(&tx)?;
             if locked_version == SCHEMA_VERSION {
                 // A concurrent initializer completed while this connection waited
                 // for Immediate. Recheck its application, then do not reinstall
@@ -374,6 +391,7 @@ impl Store {
                 current == SCHEMA_VERSION && application == APPLICATION_ID,
                 "current state version/application changed"
             );
+            ensure_utf8(&tx)?;
             managed_binding::validate_current_layout(&tx)?;
             tx.commit()?;
         }
