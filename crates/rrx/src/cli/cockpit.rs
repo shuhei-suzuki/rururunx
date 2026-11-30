@@ -64,7 +64,12 @@ fn confirm_admission(
     name: &str,
     mut input: impl BufRead,
     mut output: impl Write,
+    stdin_is_terminal: bool,
+    stderr_is_terminal: bool,
 ) -> io::Result<bool> {
+    if !stdin_is_terminal || !stderr_is_terminal {
+        return Err(io::Error::other("admit requires terminal stdin and stderr"));
+    }
     write!(output, "{ADMIT_WARNING}Admit {name}? [y/N] ")?;
     output.flush()?;
     let mut answer = String::new();
@@ -143,12 +148,16 @@ pub async fn run(state: &Path, command: Command) -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&deliveries)?);
         }
         (Request::Admit { name }, Reply::ConfirmAdmission) => {
+            let stdin = io::stdin();
+            let stderr = io::stderr();
             ensure!(
-                io::stdin().is_terminal(),
-                "admit requires an interactive terminal"
-            );
-            ensure!(
-                confirm_admission(&name, io::stdin().lock(), io::stderr().lock())?,
+                confirm_admission(
+                    &name,
+                    stdin.lock(),
+                    stderr.lock(),
+                    stdin.is_terminal(),
+                    stderr.is_terminal(),
+                )?,
                 "admission declined"
             );
             local_socket::send(&mut peer, &AdmissionAnswer { confirmed: true }).await?;
@@ -264,11 +273,34 @@ mod tests {
                         warning: &warning,
                         answer
                     },
-                    Prompt(&warning)
+                    Prompt(&warning),
+                    true,
+                    true,
                 )
                 .unwrap(),
                 expected
             );
+        }
+    }
+
+    // Mutation: drop either terminal check and allow y without a visible interactive prompt.
+    #[test]
+    fn t_admit_requires_terminal_stdin_and_stderr() {
+        for (stdin_is_terminal, stderr_is_terminal) in [(false, true), (true, false)] {
+            let mut input = io::Cursor::new(b"y\n");
+            let mut output = Vec::new();
+            assert!(
+                confirm_admission(
+                    "s",
+                    &mut input,
+                    &mut output,
+                    stdin_is_terminal,
+                    stderr_is_terminal
+                )
+                .is_err()
+            );
+            assert_eq!(input.position(), 0);
+            assert!(output.is_empty());
         }
     }
 }

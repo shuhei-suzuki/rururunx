@@ -40,6 +40,7 @@ pub(crate) enum Refusal {
     UnsupportedVersion,
     ExcludedForeign,
     AdmissionExpired,
+    NotAdmitted,
 }
 
 /// Local-only identity for the currently admitted generation of a pane.

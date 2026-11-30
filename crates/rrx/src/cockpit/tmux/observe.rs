@@ -1,6 +1,6 @@
 use super::{
     Adapter,
-    admission::Admission,
+    admission::{Admission, End},
     identity::{self, Row},
     listing::Socket,
     template::Template,
@@ -350,6 +350,7 @@ impl Adapter {
         let mut budget = (COCKPIT_OVERVIEW_PAGE_BYTES / 2).saturating_sub(partial(usize::MAX).1);
         let mut result = Vec::new();
         let mut omitted = 0;
+        let mut inactive = self.registry.inactive_reasons();
         let mut append = |item: Value| {
             let bytes = item.to_string().len() + 1;
             if let Some(left) = budget.checked_sub(bytes) {
@@ -360,6 +361,7 @@ impl Adapter {
             }
         };
         for (socket, unconnectable) in &inventory.sockets {
+            let end = inactive.remove(&socket.name);
             let state = if *unconnectable {
                 "unconnectable"
             } else if self.registry.admitted(socket) {
@@ -367,20 +369,25 @@ impl Adapter {
             } else {
                 "not_admitted"
             };
-            let reason = if state == "not_admitted" && self.registry.expired(&socket.name) {
-                Some("expired")
-            } else if state == "admitted"
-                && inventory.servers.iter().any(|(id, server)| {
-                    server.failed && server.server == socket.name && self.registry.current(*id)
-                })
-            {
-                Some("observation_unavailable")
+            let reason = if state == "admitted" {
+                inventory
+                    .servers
+                    .iter()
+                    .any(|(id, server)| {
+                        server.failed && server.server == socket.name && self.registry.current(*id)
+                    })
+                    .then_some("observation_unavailable")
             } else {
-                None
+                end.and_then(End::reason)
             };
-            append(
-                json!({"kind": "tmux_server", "server": socket.name, "state": state, "reason": reason}),
-            );
+            append(server_row(&socket.name, state, reason));
+        }
+        // A confirmed first contact can fail because the socket disappeared.
+        // Keep its outcome visible for as long as the slot retains it.
+        for (name, end) in inactive {
+            if matches!(end, End::AdmissionFailed) {
+                append(server_row(&name, "not_admitted", end.reason()));
+            }
         }
         let mut panes: Vec<_> = inventory
             .servers
@@ -399,6 +406,10 @@ impl Adapter {
         }
         result
     }
+}
+
+fn server_row(name: &str, state: &str, reason: Option<&str>) -> Value {
+    json!({"kind": "tmux_server", "server": name, "state": state, "reason": reason})
 }
 
 /// The last terminal item when entries did not fit the budget, and its

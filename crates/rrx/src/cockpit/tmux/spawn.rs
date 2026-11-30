@@ -80,6 +80,7 @@ pub(super) struct System;
 fn command(request: Request<'_>) -> (Command, usize) {
     let mut command = Command::new(TMUX);
     command
+        .current_dir("/")
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
         .env("LANG", "en_US.UTF-8")
@@ -339,7 +340,7 @@ mod tests {
     use crate::cockpit::tmux::template::{Nonce, Template};
     use std::{collections::BTreeMap, ffi::OsStr};
 
-    // T-TMUX-ENV mutation: omit env_clear or add a third child variable.
+    // T-TMUX-ENV mutations: inherit cwd, omit env_clear or add a third child variable.
     #[test]
     fn t_tmux_env() {
         let invocation = Template::FirstContact("/tmp/tmux-12/s")
@@ -348,6 +349,7 @@ mod tests {
         for request in [Request::Version, Request::Command(&invocation)] {
             let (command, _) = command(request);
             assert_eq!(command.get_program(), OsStr::new(TMUX));
+            assert_eq!(command.get_current_dir(), Some(std::path::Path::new("/")));
             assert_eq!(
                 command.get_envs().collect::<BTreeMap<_, _>>(),
                 BTreeMap::from([
@@ -356,7 +358,7 @@ mod tests {
                 ])
             );
             // get_envs alone cannot distinguish inheritance from env_clear.
-            assert!(format!("{command:?}").starts_with("env -i "));
+            assert!(format!("{command:?}").contains("env -i "));
         }
     }
 

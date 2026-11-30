@@ -224,20 +224,36 @@ after admission, carries the reason `observation_unavailable`.
 
 The private CLI socket handles `admit` and `unadmit`. Admission checks the
 fixed client version against the build's pin table. The CLI prints the fixed
-hook, alias and socket-swap warning and waits for an interactive `y`. The
-cockpit rechecks the directory and socket before the first query and records
+hook, alias and socket-swap warning on stderr and waits for `y` with both
+stdin and stderr attached to terminals. The `y` is an operator prompt. The
+private socket authorizes peers by UID alone, so any same-UID process can
+confirm an admission. This grants nothing beyond the tmux access that
+process already has.
+
+The cockpit rechecks the directory and socket before the first query and records
 the returned generation only if the bind path, client/server pair and
-limits digest match. Pending tickets and live admissions are process-local.
+limits digest match. If the CLI disconnects after confirming, the query
+can finish. A registered generation is listed as `admitted`. On failure
+the listing shows `admission_failed` even if the socket disappears, until
+the bounded admission registry reuses the slot. Pending tickets and
+admissions are process-local.
+The identity includes the device and inode of both the directory and the
+socket entry, plus the entry's birth time or, where birth time is
+unavailable, its ctime. On filesystems using the fallback, a ctime change
+expires the admission. Equal timestamps on inode reuse and replacement
+between the filesystem check and connection remain possible.
 A socket, directory or client executable change or a proven refusal of the
 generation guard expires the admission. A proven refusal of the pane guard
 stops only that snapshot, tail or input with `target_stale`; other panes of
 the same generation stay usable. Unadmit invalidates matching views and waits for their
 delivery, frame-write and adapter client barriers before listing the delivery
-outcomes. It can cancel pending
-first contact or prevent an in-flight first contact from registering.
+outcomes. It can cancel pending first contact or prevent an in-flight first
+contact from registering. Unadmit reports `not_admitted` when the name has
+no admission and preserves the `expired` reason for an expired entry.
 
 Each tmux command runs a one-shot `-N -S` client with fixed argv, cleared
-environment, bounded output and a deadline. The client starts through std's
+environment, working directory `/`, bounded output and a deadline. The
+version check also runs from `/`. The client starts through std's
 spawn; a launch error means no process ran. A blocking collector owns every
 launched client from the launch: it reads the bounded output and waits for
 the exit, and at the deadline or on stop kills the client before waiting. A

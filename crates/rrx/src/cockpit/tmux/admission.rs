@@ -8,7 +8,7 @@ use super::{
 use crate::cockpit::{limits::COCKPIT_ADMISSIONS, server::Refusal};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     sync::{Arc, Mutex, MutexGuard},
 };
 use tokio::sync::watch;
@@ -37,13 +37,19 @@ pub(crate) struct Pending {
     id: Uuid,
     client: String,
     executable: Option<Executable>,
+    confirmed: bool,
 }
 
 impl Drop for Pending {
     fn drop(&mut self) {
+        let end = if self.confirmed {
+            End::AdmissionFailed
+        } else {
+            End::Inactive
+        };
         self.adapter
             .registry
-            .cancel_pending(&self.socket.name, self.id);
+            .cancel_pending(&self.socket.name, self.id, end);
     }
 }
 
@@ -57,7 +63,8 @@ struct Reserved<'a> {
 
 impl Drop for Reserved<'_> {
     fn drop(&mut self) {
-        self.registry.cancel_pending(self.name, self.id);
+        self.registry
+            .cancel_pending(self.name, self.id, End::Inactive);
     }
 }
 
@@ -65,12 +72,29 @@ enum Phase {
     Pending,
     Querying,
     Live(Arc<Admission>),
-    Dead { expired: bool },
+    Dead(End),
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum End {
+    Inactive,
+    Expired,
+    AdmissionFailed,
+}
+
+impl End {
+    pub(super) fn reason(self) -> Option<&'static str> {
+        match self {
+            Self::Inactive => None,
+            Self::Expired => Some("expired"),
+            Self::AdmissionFailed => Some("admission_failed"),
+        }
+    }
 }
 
 impl Phase {
     fn dead(&self) -> bool {
-        matches!(self, Self::Dead { .. })
+        matches!(self, Self::Dead(_))
     }
 }
 
@@ -94,6 +118,7 @@ impl Drop for Flight {
 
 pub(crate) struct Revocation {
     pub(crate) id: Uuid,
+    pub(crate) had_admission: bool,
     flights: watch::Receiver<usize>,
 }
 
@@ -143,12 +168,12 @@ impl Registry {
         Ok(id)
     }
 
-    fn cancel_pending(&self, name: &str, id: Uuid) {
+    fn cancel_pending(&self, name: &str, id: Uuid, end: End) {
         if let Some(slot) = self.lock().get_mut(name)
             && slot.id == id
             && matches!(slot.phase, Phase::Pending | Phase::Querying)
         {
-            slot.phase = Phase::Dead { expired: false };
+            slot.phase = Phase::Dead(end);
         }
     }
 
@@ -201,14 +226,18 @@ impl Registry {
             && slot.id == id
             && matches!(slot.phase, Phase::Live(_))
         {
-            slot.phase = Phase::Dead { expired: true };
+            slot.phase = Phase::Dead(End::Expired);
         }
     }
 
-    pub(super) fn expired(&self, name: &str) -> bool {
+    pub(super) fn inactive_reasons(&self) -> BTreeMap<String, End> {
         self.lock()
-            .get(name)
-            .is_some_and(|slot| matches!(slot.phase, Phase::Dead { expired: true }))
+            .iter()
+            .filter_map(|(name, slot)| match slot.phase {
+                Phase::Dead(end) if end.reason().is_some() => Some((name.clone(), end)),
+                _ => None,
+            })
+            .collect()
     }
 
     pub(super) fn admitted(&self, socket: &Socket) -> bool {
@@ -220,9 +249,16 @@ impl Registry {
     fn revoke(&self, name: &str) -> Option<Revocation> {
         let mut entries = self.lock();
         let slot = entries.get_mut(name)?;
-        slot.phase = Phase::Dead { expired: false };
+        let had_admission = match &slot.phase {
+            Phase::Dead(end) => matches!(end, End::Expired),
+            _ => {
+                slot.phase = Phase::Dead(End::Inactive);
+                true
+            }
+        };
         Some(Revocation {
             id: slot.id,
+            had_admission,
             flights: slot.flights.subscribe(),
         })
     }
@@ -285,6 +321,7 @@ impl Adapter {
             id,
             client: String::new(),
             executable: None,
+            confirmed: false,
         };
         if self.pins.is_empty() {
             return Err(Refusal::ClientUnsupported);
@@ -313,8 +350,11 @@ impl Adapter {
 
     pub(crate) async fn confirm_admission(
         &self,
-        ticket: Pending,
+        mut ticket: Pending,
     ) -> Result<AdmissionInfo, Refusal> {
+        // The confirmed attempt can finish even if its CLI peer goes away.
+        // On failure the ticket leaves a reason on its own slot for the listing.
+        ticket.confirmed = true;
         let invocation = Template::FirstContact(&ticket.socket.path)
             .build(&Nonce::random())
             .map_err(|_| Refusal::SocketUnavailable)?;

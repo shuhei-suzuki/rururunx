@@ -320,9 +320,9 @@ impl State {
         let adapter = self.tmux.as_ref().ok_or(Refusal::TerminalDisabled)?;
         let (revocation, invalidation) = {
             let _gate = self.order_start().await;
-            let Some(revocation) = adapter.revoke_admission(name)? else {
-                return Ok(Vec::new());
-            };
+            let revocation = adapter
+                .revoke_admission(name)?
+                .ok_or(Refusal::NotAdmitted)?;
             let mut authority = self.lock();
             let reason = Refusal::TargetStale;
             let views: Vec<_> = authority
@@ -338,8 +338,14 @@ impl State {
             }
             (revocation, invalidation)
         };
+        let had_admission = revocation.had_admission;
         revocation.complete().await;
-        Ok(invalidation.complete().await)
+        let deliveries = invalidation.complete().await;
+        if had_admission {
+            Ok(deliveries)
+        } else {
+            Err(Refusal::NotAdmitted)
+        }
     }
 
     pub(crate) fn issue(&self, input_eligible: bool) -> Result<IssuedCode, Refusal> {

@@ -168,6 +168,23 @@ a launch error is an attempt with no client. The T-STALE in-flight snapshot
 test polls the capture until the client is launched, because its recheck now
 runs on a blocking thread first.
 
+## Remaining Opus findings (based on `56935d41`)
+
+| Finding | Change | Host test and mutation |
+| --- | --- | --- |
+| L1 | Socket identity includes birth time from entry metadata, with nanosecond ctime as the fallback. The same identity is compared in the inventory, both first-contact rechecks and the recheck for guarded listing, capture, tail and input. The filesystem check and connection remain separate | `t_sock_reused_inode_with_different_entry_time_refuses_before_spawn` uses a real socket's metadata and simulates the same inode with a different time. Omit the entry time from equality or use ctime when birth time is available |
+| L3 | The same-UID socket accepts confirmation as before. The design records that `y` is an operator prompt. The CLI requires terminal stdin and stderr before printing the warning or reading the answer | `t_admit_requires_terminal_stdin_and_stderr` and the existing warning-before-`y` test. Drop either terminal check |
+| tmux client cwd | Both version and server commands start from `/` | `t_tmux_env` checks both requests. Omit `current_dir("/")` |
+| Unadmit without an admission | The CLI receives `not_admitted` for a missing or inactive slot, including an earlier declined or completed unadmit. An expired slot still goes through the existing revocation barriers and keeps its reason | `t_unadmit_reports_no_admission` and `t_admit_pane_refusal_keeps_the_generation_and_generation_refusal_expires_it`. Return empty success for a missing or inactive slot, or reset the expired reason on unadmit |
+| CLI disconnect during first contact | A confirmed attempt can finish after the private peer disconnects. The overview shows `admitted` if it registered or displays `admission_failed` if it failed, including when the socket disappears | `t_admit_disconnect_leaves_outcome_in_listing` drops the Unix peer while the fake client is held, for a successful registration, an unsupported server version and a socket removed during the query. Cancel the query on disconnect, discard its failure reason, or omit failed attempts whose sockets disappeared |
+
+The Rust 1.91.1 `rustfmt --edition 2024 --check` check on the eight changed
+Rust files and `git diff --check` pass on this patch. The Rust build, tests,
+mutations and headed Chrome check are **not run** in the writing session.
+Run the existing Authority ordering tests along with the focused cases on
+the host. In headed Chrome with a qualified fixture, confirm the overview's
+admission status and failure reason.
+
 ## Qualified pin index
 
 Each row's evidence cell names a record by its id (`` `E-<id>` ``). The

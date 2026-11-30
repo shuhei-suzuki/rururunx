@@ -8,6 +8,7 @@ use std::{
         net::UnixDatagram,
     },
     path::{Path, PathBuf},
+    time::SystemTime,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -16,6 +17,13 @@ pub(super) struct Socket {
     pub path: String,
     pub directory: (u64, u64),
     pub entry: (u64, u64),
+    pub entry_time: EntryTime,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum EntryTime {
+    Birth(SystemTime),
+    Change(i64, i64),
 }
 
 #[derive(Clone)]
@@ -114,6 +122,10 @@ impl Directory {
             path: path.into(),
             directory: dir.1,
             entry: inode(&metadata),
+            entry_time: metadata.created().map_or_else(
+                |_| EntryTime::Change(metadata.ctime(), metadata.ctime_nsec()),
+                EntryTime::Birth,
+            ),
         })
     }
 

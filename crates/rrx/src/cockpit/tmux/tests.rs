@@ -1,5 +1,6 @@
 use super::{
     Adapter, Directory, ProvenVersion, identity, limits_digest,
+    listing::EntryTime,
     spawn::{Client, Executable, Failure, FutureOf, Output, Request, Spawner},
     template::Template,
 };
@@ -10,12 +11,16 @@ use crate::cockpit::{
 use std::{
     collections::VecDeque,
     fs, io,
-    os::unix::{fs::PermissionsExt, net::UnixListener},
+    os::unix::{
+        fs::{MetadataExt, PermissionsExt},
+        net::UnixListener,
+    },
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
         mpsc,
     },
+    time::Duration,
 };
 use tokio::sync::oneshot;
 
@@ -291,6 +296,117 @@ async fn t_sock_foreign_bind_path_never_registers() {
     assert_eq!(fixture.fake.count(), 1);
 }
 
+// Mutations: ignore the entry timestamp in Socket equality, use ctime when
+// birth time is available, or omit the metadata timestamp in Directory::entry.
+#[tokio::test]
+async fn t_sock_reused_inode_with_different_entry_time_refuses_before_spawn() {
+    let fixture = Fixture::normal(false);
+    fixture.admit().await;
+    let mut previous = (*fixture.adapter.registry.live().pop().unwrap()).clone();
+    let metadata = fixture.temp.path().join("s").symlink_metadata().unwrap();
+    previous.socket.entry_time = match metadata.created() {
+        Ok(birth) => {
+            assert_eq!(previous.socket.entry_time, EntryTime::Birth(birth));
+            EntryTime::Birth(birth - Duration::from_secs(1))
+        }
+        Err(_) => {
+            assert_eq!(
+                previous.socket.entry_time,
+                EntryTime::Change(metadata.ctime(), metadata.ctime_nsec()),
+            );
+            EntryTime::Change(metadata.ctime() - 1, metadata.ctime_nsec())
+        }
+    };
+    let previous = Arc::new(previous);
+    let attempts = fixture.fake.attempts();
+    fixture.fake.enqueue(Response::Proven(String::new()));
+    assert_eq!(
+        fixture
+            .adapter
+            .guarded(previous.clone(), Template::List(&previous.generation))
+            .await,
+        Err(Refusal::TargetStale)
+    );
+    assert_eq!(fixture.fake.attempts(), attempts);
+    assert!(!fixture.adapter.registry.current(previous.id));
+}
+
+// Mutation: return empty success for a missing slot or an inactive slot.
+#[tokio::test]
+async fn t_unadmit_reports_no_admission() {
+    let fixture = Fixture::normal(false);
+    let state = State::with_tmux(fixture.adapter.clone());
+    assert_eq!(state.unadmit("s").await, Err(Refusal::NotAdmitted));
+    drop(fixture.adapter.prepare_admission("s").await.unwrap());
+    assert_eq!(state.unadmit("s").await, Err(Refusal::NotAdmitted));
+    fixture.admit().await;
+    assert!(state.unadmit("s").await.unwrap().is_empty());
+    assert_eq!(state.unadmit("s").await, Err(Refusal::NotAdmitted));
+}
+
+// Mutations: cancel first contact when the CLI drops, clear its slot without
+// an admission_failed reason, or hide that reason when the socket disappears.
+#[tokio::test]
+async fn t_admit_disconnect_leaves_outcome_in_listing() {
+    use crate::cockpit::local_socket::{self, AdmissionAnswer, LocalSocket, Reply, Request};
+    use tokio::time::{sleep, timeout};
+
+    let deadline = Duration::from_secs(5);
+    for (version, remove_socket, expected_state, expected_reason) in [
+        ("3.9", false, "not_admitted", Some("admission_failed")),
+        (SERVER, true, "not_admitted", Some("admission_failed")),
+        (SERVER, false, "admitted", None),
+    ] {
+        let fixture = Fixture::normal(false);
+        fixture.adapter.refresh().await;
+        let store = fixture.temp.path().join("r");
+        let socket = LocalSocket::bind(&store).await.unwrap();
+        let state = State::with_tmux(fixture.adapter.clone());
+        let serve = tokio::spawn(async move { socket.run(34567, &state).await });
+        let release = fixture.fake.pause(Response::Generation {
+            socket: None,
+            version,
+        });
+        let mut peer = local_socket::connect(&store, &Request::Admit { name: "s".into() })
+            .await
+            .unwrap();
+        assert!(matches!(
+            local_socket::receive(&mut peer).await.unwrap(),
+            Reply::ConfirmAdmission
+        ));
+        local_socket::send(&mut peer, &AdmissionAnswer { confirmed: true })
+            .await
+            .unwrap();
+        timeout(deadline, fixture.fake.entered.notified())
+            .await
+            .unwrap();
+        drop(peer);
+        if remove_socket {
+            fs::remove_file(fixture.temp.path().join("s")).unwrap();
+            fixture.adapter.refresh().await;
+            assert!(fixture.adapter.overview().is_empty());
+        }
+        release.send(()).unwrap();
+        timeout(deadline, async {
+            loop {
+                if fixture.adapter.overview().iter().any(|row| {
+                    row["kind"] == "tmux_server"
+                        && row["server"] == "s"
+                        && row["state"] == expected_state
+                        && row["reason"].as_str() == expected_reason
+                }) {
+                    break;
+                }
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the listing reflects the confirmed query's outcome");
+        serve.abort();
+        assert!(serve.await.unwrap_err().is_cancelled());
+    }
+}
+
 // T-ADMIT mutations: first contact before confirmation, skip locked ticket
 // commit, accept a late registration, or report revocation with a child live.
 #[tokio::test]
@@ -468,7 +584,8 @@ async fn t_admit_later_commands_recheck_and_drain() {
 }
 
 // T-ADMIT mutations: expire the admission on a pane refusal, keep it after
-// a generation refusal, or send a later command after the generation refusal.
+// a generation refusal, send a later command after expiry, or clear the
+// expired reason on unadmit.
 #[tokio::test]
 async fn t_admit_pane_refusal_keeps_the_generation_and_generation_refusal_expires_it() {
     let fixture = Fixture::normal(false);
@@ -507,6 +624,10 @@ async fn t_admit_pane_refusal_keeps_the_generation_and_generation_refusal_expire
     );
     fixture.adapter.refresh().await;
     assert_eq!(fixture.fake.count(), count);
+    State::with_tmux(fixture.adapter.clone())
+        .unadmit("s")
+        .await
+        .unwrap();
     let overview = fixture.adapter.overview();
     let server = overview
         .iter()
