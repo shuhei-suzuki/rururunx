@@ -47,6 +47,20 @@ impl Drop for Pending {
     }
 }
 
+/// Cancels a reservation that no ticket owns yet, when admission preparation
+/// is dropped or fails before its ticket exists.
+struct Reserved<'a> {
+    registry: &'a Registry,
+    name: &'a str,
+    id: Uuid,
+}
+
+impl Drop for Reserved<'_> {
+    fn drop(&mut self) {
+        self.registry.cancel_pending(self.name, self.id);
+    }
+}
+
 enum Phase {
     Pending,
     Querying,
@@ -257,10 +271,14 @@ impl Adapter {
         // Reserve before inspecting the filesystem or client. Unadmit can
         // cancel the whole attempt while either check is in progress.
         let id = self.registry.reserve(name)?;
-        let socket = self
-            .directory
-            .socket(name)
-            .inspect_err(|_| self.registry.cancel_pending(name, id))?;
+        let reserved = Reserved {
+            registry: &self.registry,
+            name,
+            id,
+        };
+        let socket = self.socket_blocking(name).await?;
+        // The ticket owns the reservation from here; its drop cancels it.
+        std::mem::forget(reserved);
         let mut ticket = Pending {
             adapter: self.clone(),
             socket,
@@ -300,7 +318,13 @@ impl Adapter {
         let invocation = Template::FirstContact(&ticket.socket.path)
             .build(&Nonce::random())
             .map_err(|_| Refusal::SocketUnavailable)?;
-        if self.directory.socket(&ticket.socket.name).ok().as_ref() != Some(&ticket.socket) {
+        if self
+            .socket_blocking(&ticket.socket.name)
+            .await
+            .ok()
+            .as_ref()
+            != Some(&ticket.socket)
+        {
             return Err(Refusal::AdmissionExpired);
         }
         self.check_executable(ticket.executable)?;
@@ -313,17 +337,36 @@ impl Adapter {
         invocation: super::template::Invocation,
     ) -> Result<AdmissionInfo, Refusal> {
         let flight = self.registry.commit_first(&ticket)?;
+        // A launch error means no client ran: nothing is registered, and the
+        // dropped ticket cancels the attempt. A launched client is owned by
+        // its collector; the flight ends only after it has been waited for.
         let child = self
             .spawner
             .spawn(Request::Command(&invocation))
             .map_err(|_| Refusal::SocketUnavailable)?;
-        let result = Running::new(child, move |output| {
-            let _flight = flight;
-            ticket.adapter.finish_contact(&ticket, output)
+        let output = Running::new(child, move |output| {
+            drop(flight);
+            output
         })
         .wait()
-        .await;
-        result.ok_or(Refusal::SocketUnavailable)?
+        .await
+        .ok_or(Refusal::SocketUnavailable)?;
+        // Registration still requires the slot to be querying, so an unadmit
+        // after the client ended prevents it.
+        let adapter = ticket.adapter.clone();
+        tokio::task::spawn_blocking(move || adapter.finish_contact(&ticket, output))
+            .await
+            .map_err(|_| Refusal::SocketUnavailable)?
+    }
+
+    /// The lstat and ACL check of one socket on a blocking thread: the ACL
+    /// listing runs a bounded child process.
+    pub(super) async fn socket_blocking(&self, name: &str) -> Result<Socket, Refusal> {
+        let directory = self.directory.clone();
+        let name = name.to_owned();
+        tokio::task::spawn_blocking(move || directory.socket(&name))
+            .await
+            .unwrap_or(Err(Refusal::SocketUnavailable))
     }
 
     fn finish_contact(
@@ -343,6 +386,7 @@ impl Adapter {
             .map_err(|_| Refusal::SocketUnavailable)?;
         let pin = match_pin(self.pins, &ticket.client, Some(&generation.version))
             .ok_or(Refusal::UnsupportedVersion)?;
+        // Runs on a blocking thread (see `first_contact`).
         if self.directory.socket(&ticket.socket.name).ok().as_ref() != Some(&ticket.socket) {
             return Err(Refusal::AdmissionExpired);
         }

@@ -205,7 +205,10 @@ backend. A call that returns a backend refusal still consumes the interval.
 
 The cockpit lists same-UID, single-link sockets in the UID's 0700 directory
 under the canonical root-owned sticky temporary directory. A directory with
-an ACL or an unreadable ACL check is refused. A local Unix datagram lookup
+an ACL or an unreadable ACL check is refused. On macOS the ACL check is a
+`/bin/ls` child with bounded output and the tmux command deadline, whose
+stderr shares the output pipe; async paths run the socket checks on a
+blocking thread. A local Unix datagram lookup
 distinguishes a stale socket pathname without opening a tmux stream or sending
 a command. The first authenticated overview page carries the socket names
 and terminal display metadata within half the overview byte budget. When
@@ -213,7 +216,11 @@ entries do not fit, the list ends with a `terminals_partial` item that
 counts the omitted entries, and the page says the list is partial. Each
 terminal row carries its observation time and the observation TTL. The page
 shows a row whose TTL has passed as `unknown (observation_stale)` without a
-View button, also while it redraws the last page after failed reads.
+View button. It rechecks the drawn rows every second, independently of
+overview reads, so this also holds while reads are pending, failing or
+dropped, and a View click rechecks the TTL. The server row of an admitted
+server whose latest listing was unavailable, including the first listing
+after admission, carries the reason `observation_unavailable`.
 
 The private CLI socket handles `admit` and `unadmit`. Admission checks the
 fixed client version against the build's pin table. The CLI prints the fixed
@@ -230,7 +237,11 @@ outcomes. It can cancel pending
 first contact or prevent an in-flight first contact from registering.
 
 Each tmux command runs a one-shot `-N -S` client with fixed argv, cleared
-environment, bounded output and a deadline. After first contact, every
+environment, bounded output and a deadline. The client starts through std's
+spawn; a launch error means no process ran. A blocking collector owns every
+launched client from the launch: it reads the bounded output and waits for
+the exit, and at the deadline or on stop kills the client before waiting. A
+command's admission flight ends only after that wait. After first contact, every
 closed template runs inside an `if-shell -F` whose condition holds only the
 admitted generation terms (version, socket path, server pid and start time);
 its FALSE branch prints the nonce line `refused-generation`. The list
@@ -242,9 +253,10 @@ between the begin and end nonce lines in its TRUE brace block and the nonce
 line `refused-pane` in its FALSE brace block. Each `list-panes` row starts
 with the call's nonce row marker; one row without it, with surplus fields or
 outside the fixed grammar makes that whole listing unavailable without
-expiring the admission or keeping the previous observation. A spawn error
-after the admission commit is an unknown reply, never a refusal, and is not
-retried. Background observation lists panes and scans a bounded portion of
+expiring the admission or keeping the previous observation. A launch error
+after the admission commit is a refusal: nothing was sent, a first contact
+registers nothing, and the command is not retried. After a launch, a lost
+result or the deadline is an unknown reply and is not resent. Background observation lists panes and scans a bounded portion of
 the visible screen of known agents. The cockpit holds the latest observation
 and derived rule result. Screen captures retain printable text, newline and
 SGR. Browser target tokens are process-keyed HMACs of the complete pane

@@ -166,21 +166,29 @@ fn acl_clear(path: &Path) -> bool {
 
 #[cfg(target_os = "macos")]
 fn acl_clear(path: &Path) -> bool {
-    use std::process::{Command, Stdio};
+    use super::spawn::Owned;
+    use crate::cockpit::limits::TMUX_COMMAND_TIMEOUT;
+    use std::{
+        process::{Command, Stdio},
+        sync::atomic::AtomicBool,
+        time::Instant,
+    };
     // macOS ls -e prints ACL entries even when the mode marker is '@'
     // (extended attributes). Refuse every ACL and every unreadable result.
+    // The listing has a bounded output and the tmux command deadline; its
+    // stderr shares the pipe, so any diagnostic adds a line and refuses.
     let mut command = Command::new("/bin/ls");
     command
         .args(["-lden"])
         .arg(path)
         .env_clear()
         .env("LC_ALL", "C")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    rrx_spawn_hygiene::output_std(command).is_ok_and(|output| {
-        output.status.success() && output.stderr.is_empty() && acl_listing_clear(&output.stdout)
-    })
+        .stdin(Stdio::null());
+    let deadline = Instant::now() + TMUX_COMMAND_TIMEOUT;
+    Owned::merged(command)
+        .ok()
+        .and_then(|child| child.collect(4096, deadline, &AtomicBool::new(false)).ok())
+        .is_some_and(|output| output.success && acl_listing_clear(&output.stdout))
 }
 
 #[cfg(any(target_os = "macos", test))]

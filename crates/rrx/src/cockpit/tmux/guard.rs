@@ -1,7 +1,7 @@
 use super::{
     Adapter,
     admission::Admission,
-    spawn::{Client, Failure, Request, Running, Unowned},
+    spawn::{Failure, Request, Running},
     template::{GuardResult, Invocation, Nonce, Template},
 };
 use crate::cockpit::server::Refusal;
@@ -20,15 +20,29 @@ pub(super) enum Reply {
     Unknown,
 }
 
+fn build(template: Template<'_>) -> Result<Invocation, Refusal> {
+    template
+        .build(&Nonce::random())
+        .map_err(|_| Refusal::TargetStale)
+}
+
 impl Adapter {
+    /// Builds the invocation and rechecks on the calling thread. The recheck
+    /// runs the bounded ACL listing; async callers use `guarded`, which runs
+    /// it on a blocking thread.
     pub(super) fn prepare(
         &self,
         admission: Arc<Admission>,
         template: Template<'_>,
     ) -> Result<Prepared, Refusal> {
-        let invocation = template
-            .build(&Nonce::random())
-            .map_err(|_| Refusal::TargetStale)?;
+        self.recheck(admission, build(template)?)
+    }
+
+    fn recheck(
+        &self,
+        admission: Arc<Admission>,
+        invocation: Invocation,
+    ) -> Result<Prepared, Refusal> {
         if self.directory.socket(&admission.socket.name).ok().as_ref() != Some(&admission.socket) {
             self.expire_admission(&admission);
             return Err(Refusal::TargetStale);
@@ -53,14 +67,14 @@ impl Adapter {
         } = prepared;
         // A failure before this commit spawned nothing and is a refusal.
         let flight = self.registry.commit(&admission)?;
-        // After the commit a spawn error is not a refusal: the client process
-        // may have started before the error (for example when its pipes could
-        // not be registered), so the command may have reached tmux. With no
-        // handle to wait on, the reply is unknown and nothing is resent.
+        // A launch error means no client process ran, so nothing reached
+        // tmux: it is a refusal and the flight ends here. A launched client
+        // is owned by its collector, and the flight ends only after that
+        // client has exited and been waited for.
         let child = self
             .spawner
             .spawn(Request::Command(&invocation))
-            .unwrap_or_else(|_| Box::new(Unowned) as Box<dyn Client>);
+            .map_err(|_| Refusal::Unavailable)?;
         let adapter = self.clone();
         Ok(Running::new(child, move |output| {
             let _flight = flight;
@@ -93,7 +107,11 @@ impl Adapter {
         admission: Arc<Admission>,
         template: Template<'_>,
     ) -> Result<Vec<u8>, Refusal> {
-        let prepared = self.prepare(admission, template)?;
+        let invocation = build(template)?;
+        let adapter = self.clone();
+        let prepared = tokio::task::spawn_blocking(move || adapter.recheck(admission, invocation))
+            .await
+            .map_err(|_| Refusal::Unavailable)??;
         match self.start_guarded(prepared)?.wait().await {
             Some(Reply::Proven(payload)) => Ok(payload),
             Some(Reply::TooLarge) => Err(Refusal::TooLarge),

@@ -46,7 +46,7 @@ enum Response {
     RefusedGeneration,
     RefusedPane,
     Lost,
-    /// The spawn call itself fails after the command was committed.
+    /// The launch fails: no client process exists.
     SpawnError,
 }
 
@@ -63,7 +63,10 @@ struct Hold {
 
 #[derive(Default)]
 struct Fake {
+    /// Command clients launched (a failed launch is not counted).
     spawns: AtomicUsize,
+    /// Command launch attempts, including failed ones.
+    attempts: AtomicUsize,
     stopped: Arc<AtomicUsize>,
     trial: Mutex<VecDeque<Trial>>,
     entered: tokio::sync::Notify,
@@ -94,6 +97,10 @@ impl Fake {
         self.spawns.load(Ordering::SeqCst)
     }
 
+    fn attempts(&self) -> usize {
+        self.attempts.load(Ordering::SeqCst)
+    }
+
     fn hold(slot: &Mutex<Option<Hold>>) -> (oneshot::Receiver<()>, mpsc::Sender<()>) {
         let (reached, reached_rx) = oneshot::channel();
         let (resume_tx, resume) = mpsc::channel();
@@ -121,7 +128,7 @@ impl Spawner for Fake {
             Request::Version => (ok(format!("{CLIENT}\n")), None),
             Request::Command(invocation) => {
                 Self::wait_hold(&self.hold_spawn);
-                self.spawns.fetch_add(1, Ordering::SeqCst);
+                self.attempts.fetch_add(1, Ordering::SeqCst);
                 let Trial { response, gate } = self
                     .trial
                     .lock()
@@ -153,9 +160,10 @@ impl Spawner for Fake {
                     Response::Lost => Err(Failure::Unavailable),
                     Response::SpawnError => {
                         self.entered.notify_one();
-                        return Err(io::Error::other("stdout registration failed"));
+                        return Err(io::Error::other("exec failed"));
                     }
                 };
+                self.spawns.fetch_add(1, Ordering::SeqCst);
                 self.entered.notify_one();
                 (reply, gate)
             }
@@ -347,14 +355,16 @@ async fn t_admit_unadmit_after_lstat_before_commit_spawns_nothing() {
 }
 
 // T-ADMIT mutations: take the flight after the spawn instead of at the
-// commit, complete unadmit without its flight barrier, or register a first
-// contact whose admission was revoked while its client started.
+// commit, release the flight when the client is launched rather than when it
+// has been waited for, complete unadmit without its flight barrier, or
+// register a first contact whose admission was revoked while its client ran.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t_admit_unadmit_between_commit_and_spawn_waits_for_the_child() {
     let fixture = Fixture::normal(false);
     let state = State::with_tmux(fixture.adapter.clone());
     let ticket = fixture.adapter.prepare_admission("s").await.unwrap();
-    fixture.fake.enqueue(Response::Generation {
+    // The launched child is held at its own gate after the spawn returns.
+    let release = fixture.fake.pause(Response::Generation {
         socket: None,
         version: SERVER,
     });
@@ -365,6 +375,15 @@ async fn t_admit_unadmit_between_commit_and_spawn_waits_for_the_child() {
     let mut revoke = std::pin::pin!(state.unadmit("s"));
     assert!(futures_util::poll!(&mut revoke).is_pending());
     resume.send(()).unwrap();
+    fixture.fake.entered.notified().await;
+    assert_eq!(fixture.fake.count(), 1);
+    // Give first contact time to return from the spawn and start waiting,
+    // so a flight released at the launch would already be gone.
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    // Launched and still running: unadmit waits, nothing is registered.
+    assert!(futures_util::poll!(&mut revoke).is_pending());
+    assert!(fixture.adapter.registry.live().is_empty());
+    release.send(()).unwrap();
     revoke.await.unwrap();
     assert_eq!(
         admitting.await.unwrap().err(),
@@ -378,7 +397,7 @@ async fn t_admit_unadmit_between_commit_and_spawn_waits_for_the_child() {
     fixture.admit().await;
     let pane = fixture.observe(ROW, Some("ordinary output")).await;
     let count = fixture.fake.count();
-    fixture.fake.enqueue(Response::Proven(String::new()));
+    let release = fixture.fake.pause(Response::Proven(String::new()));
     let start = fixture.adapter.prepare_input(pane, b"x").unwrap();
     let (reached, resume) = Fake::hold(&fixture.fake.hold_spawn);
     let starting = tokio::task::spawn_blocking(start);
@@ -387,6 +406,9 @@ async fn t_admit_unadmit_between_commit_and_spawn_waits_for_the_child() {
     assert!(futures_util::poll!(&mut revoke).is_pending());
     resume.send(()).unwrap();
     let mut running = starting.await.unwrap().unwrap();
+    assert_eq!(fixture.fake.count(), count + 1);
+    assert!(futures_util::poll!(&mut revoke).is_pending());
+    release.send(()).unwrap();
     revoke.await.unwrap();
     assert_eq!(running.wait().await, Outcome::AcceptedByTmux);
     assert_eq!(fixture.fake.count(), count + 1);
@@ -531,19 +553,75 @@ async fn t_admit_restart_with_a_live_admission_sends_nothing() {
             .all(|item| item["kind"] != "terminal")
     );
     assert_eq!(fixture.fake.count(), count);
+
+    // After its own admission the restarted adapter observes the same pane
+    // under a token of its own key; the old token still resolves nothing.
+    let ticket = restart.prepare_admission("s").await.unwrap();
+    fixture.fake.enqueue(Response::Generation {
+        socket: None,
+        version: SERVER,
+    });
+    restart.confirm_admission(ticket).await.unwrap();
+    fixture.fake.enqueue(Response::Rows(vec![ROW.into()]));
+    fixture
+        .fake
+        .enqueue(Response::Proven("ordinary output\n".into()));
+    restart.refresh().await;
+    let admission = restart.registry.live().pop().unwrap();
+    let row = identity::Row::parse(&admission.generation, ROW.as_bytes()).unwrap();
+    let fresh = identity::token(&restart.key, &row.identity);
+    assert_ne!(fresh, pane.identity);
+    let renewed = restart.resolve_pane(fresh).unwrap();
+    assert_eq!(renewed.admission, admission.id);
+    assert_eq!(
+        restart.resolve_pane(pane.identity),
+        Err(Refusal::TargetStale)
+    );
+    assert_eq!(
+        restart.prepare_input(pane, b"x").err(),
+        Some(Refusal::TargetStale)
+    );
+    fixture.fake.enqueue(Response::Proven(String::new()));
+    let mut running = restart.prepare_input(renewed, b"x").unwrap()().unwrap();
+    assert_eq!(running.wait().await, Outcome::AcceptedByTmux);
+}
+
+/// The single value of the record item `name`: exactly one line in the body
+/// names the item, in the form ``- <name>: `<value>` ``.
+fn record_item<'a>(body: &[&'a str], name: &str) -> Result<&'a str, String> {
+    let lowered = name.to_ascii_lowercase();
+    let mut lines = body.iter().copied().filter(|line| {
+        line.trim_start()
+            .trim_start_matches(['-', '*', '+'])
+            .trim_start()
+            .to_ascii_lowercase()
+            .starts_with(&lowered)
+    });
+    let line = lines
+        .next()
+        .ok_or_else(|| format!("the record lacks `{name}`"))?;
+    if lines.next().is_some() {
+        return Err(format!("the record names `{name}` more than once"));
+    }
+    line.strip_prefix(&format!("- {name}: `"))
+        .and_then(|value| value.strip_suffix('`'))
+        .filter(|value| !value.contains('`'))
+        .ok_or_else(|| format!("`{name}` is not one code span"))
 }
 
 /// The proven-pin index row names a verification record for the same pair,
-/// flag and digest, with the commit the record was collected on.
+/// flag and digest, with the commit the record was collected on. The row and
+/// the record's section are each unique, and each record item appears once.
 fn pin_evidence(index: &str, entry: &ProvenVersion) -> Result<(), String> {
     let prefix = format!(
         "| `{}` | `{}` | `{}` | `{}` | ",
         entry.client, entry.server, entry.restricted_input, entry.limits_digest
     );
-    let cell = index
-        .lines()
-        .find_map(|line| line.strip_prefix(&prefix))
-        .ok_or("no index row for the pin")?;
+    let mut cells = index.lines().filter_map(|line| line.strip_prefix(&prefix));
+    let cell = cells.next().ok_or("no index row for the pin")?;
+    if cells.next().is_some() {
+        return Err("more than one index row for the pin".into());
+    }
     let id = cell
         .strip_suffix(" |")
         .and_then(|cell| cell.strip_prefix('`'))
@@ -557,30 +635,45 @@ fn pin_evidence(index: &str, entry: &ProvenVersion) -> Result<(), String> {
             })
         })
         .ok_or("the evidence cell does not name a record")?;
-    let heading = format!("### {id}");
-    let mut lines = index.lines().skip_while(|line| *line != heading);
-    lines.next().ok_or("the named record is missing")?;
-    let body: Vec<_> = lines.take_while(|line| !line.starts_with('#')).collect();
-    for required in [
-        format!("- Client: `{}`", entry.client),
-        format!("- Server: `{}`", entry.server),
-        format!("- Restricted input: `{}`", entry.restricted_input),
-        format!("- Limits digest: `{}`", entry.limits_digest),
+    // Any heading level that names the id counts, so a second section of
+    // the same id cannot hide behind another level.
+    let headings = index
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| line.starts_with('#') && line.trim_start_matches('#').trim() == id)
+        .collect::<Vec<_>>();
+    let [(start, heading)] = headings[..] else {
+        return Err(format!("{} sections name the record", headings.len()));
+    };
+    if heading != format!("### {id}") {
+        return Err("the record heading is not a level-3 heading".into());
+    }
+    let body: Vec<_> = index
+        .lines()
+        .skip(start + 1)
+        .take_while(|line| !line.starts_with('#'))
+        .collect();
+    for (name, expected) in [
+        ("Client", entry.client.to_owned()),
+        ("Server", entry.server.to_owned()),
+        ("Restricted input", entry.restricted_input.to_string()),
+        ("Limits digest", entry.limits_digest.to_owned()),
     ] {
-        if !body.contains(&required.as_str()) {
-            return Err(format!("the record lacks `{required}`"));
+        let value = record_item(&body, name)?;
+        if value != expected {
+            return Err(format!("the record's `{name}` is `{value}`"));
         }
     }
-    body.iter()
-        .find_map(|line| line.strip_prefix("- Commit: `")?.strip_suffix('`'))
-        .filter(|commit| {
-            commit.len() == 40
-                && commit
-                    .bytes()
-                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-        })
-        .map(drop)
-        .ok_or_else(|| "the record names no commit".into())
+    let commit = record_item(&body, "Commit")?;
+    if commit.len() == 40
+        && commit
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        Ok(())
+    } else {
+        Err("the record names no commit".into())
+    }
 }
 
 // T-PROVEN mutations: accept independently known client/server versions,
@@ -638,7 +731,8 @@ async fn t_proven_requires_a_pair_digest_and_the_restricted_byte_set() {
 
 // T-PROVEN mutations: accept an empty evidence cell, a record of another
 // digest or pair, a reference to a missing record, or a record without its
-// commit.
+// commit; accept a second value of an item beside the pinned one (`contains`
+// in place of one-per-item), a second section or index row for the same id.
 #[test]
 fn t_proven_pin_index_names_a_matching_record() {
     let entry = pin(CLIENT, SERVER, false);
@@ -656,6 +750,17 @@ fn t_proven_pin_index_names_a_matching_record() {
     let valid = row("`E-1`") + &record("E-1", SERVER, digest, commit);
     assert_eq!(pin_evidence(&valid, &entry), Ok(()));
     let other_digest = "0".repeat(64);
+    let other_commit = "fedcba9876543210fedcba9876543210fedcba98";
+    let conflicting_digest = valid.clone() + &format!("- Limits digest: `{other_digest}`\n");
+    let conflicting_bullet = valid.clone() + &format!("* Limits digest: `{other_digest}`\n");
+    let conflicting_server = valid.clone() + "- Server: `3.9`\n";
+    let conflicting_commit = valid.clone() + &format!("- Commit: `{other_commit}`\n");
+    let other_record = record("E-1", SERVER, &other_digest, commit);
+    let second_section = valid.clone() + &other_record;
+    let second_level = valid.clone() + &other_record.replacen("### ", "#### ", 1);
+    let second_row = valid.clone() + &row("`E-2`") + &record("E-2", SERVER, digest, commit);
+    let spans = format!("`{digest}` `{other_digest}`");
+    let two_spans = row("`E-1`") + &record("E-1", SERVER, &spans[1..spans.len() - 1], commit);
     for invalid in [
         row("") + &record("E-1", SERVER, digest, commit),
         row("see the run log") + &record("E-1", SERVER, digest, commit),
@@ -664,6 +769,14 @@ fn t_proven_pin_index_names_a_matching_record() {
         row("`E-2`") + &record("E-1", SERVER, digest, commit),
         row("`E-1`") + &record("E-1", SERVER, digest, ""),
         record("E-1", SERVER, digest, commit),
+        conflicting_digest,
+        conflicting_bullet,
+        conflicting_server,
+        conflicting_commit,
+        second_section,
+        second_level,
+        second_row,
+        two_spans,
     ] {
         assert!(pin_evidence(&invalid, &entry).is_err(), "{invalid}");
     }
@@ -683,31 +796,47 @@ async fn t_unknown_stops_the_client_and_issues_no_retry() {
     assert_eq!(fixture.fake.stopped.load(Ordering::SeqCst), 1);
 }
 
-// T-UNKNOWN mutations: refuse after a spawn error that follows the commit,
-// resend after it, or keep its flight past the reply.
+// T-UNKNOWN mutations: report a launch error as unknown or accepted, retry
+// the launch, keep the flight after it, expire the admission on it, or
+// register a first contact whose launch failed.
 #[tokio::test]
-async fn t_unknown_spawn_error_after_commit_is_unknown_without_resend() {
+async fn t_unknown_launch_error_is_a_refusal_without_resend() {
     let fixture = Fixture::normal(false);
+    let state = State::with_tmux(fixture.adapter.clone());
+    // First contact: nothing launched, nothing registered, no retry.
+    let ticket = fixture.adapter.prepare_admission("s").await.unwrap();
+    fixture.fake.enqueue(Response::SpawnError);
+    assert_eq!(
+        fixture.adapter.confirm_admission(ticket).await.err(),
+        Some(Refusal::SocketUnavailable)
+    );
+    assert_eq!((fixture.fake.count(), fixture.fake.attempts()), (0, 1));
+    assert!(fixture.adapter.registry.live().is_empty());
+
+    // The slot is free again; later commands refuse without a client.
     fixture.admit().await;
     let pane = fixture.observe(ROW, Some("ordinary output")).await;
-    let state = State::with_tmux(fixture.adapter.clone());
-    let count = fixture.fake.count();
+    let (count, attempts) = (fixture.fake.count(), fixture.fake.attempts());
     fixture.fake.enqueue(Response::SpawnError);
-    let mut child = fixture.adapter.prepare_input(pane, b"x").unwrap()().unwrap();
-    assert_eq!(child.wait().await, Outcome::Unknown);
-    assert_eq!(fixture.fake.count(), count + 1);
+    assert_eq!(
+        fixture.adapter.prepare_input(pane, b"x").unwrap()().err(),
+        Some(Refusal::Unavailable)
+    );
     // Not a refusal of the generation: the admission stays.
     assert!(fixture.adapter.registry.current(pane.admission));
     fixture.fake.enqueue(Response::SpawnError);
     assert_eq!(
         fixture.adapter.capture(pane).await.err(),
-        Some(Refusal::TargetStale)
+        Some(Refusal::Unavailable)
     );
-    assert_eq!(fixture.fake.count(), count + 2);
-    // No flight is left behind, so unadmit completes; an extra spawn would
+    assert_eq!(
+        (fixture.fake.count(), fixture.fake.attempts()),
+        (count, attempts + 2)
+    );
+    // No flight is left behind, so unadmit completes; an extra launch would
     // find no queued reply and fail the test.
     state.unadmit("s").await.unwrap();
-    assert_eq!(fixture.fake.count(), count + 2);
+    assert_eq!(fixture.fake.attempts(), attempts + 2);
 }
 
 // T-STALE mutations: omit a pane/generation field or the process key from
@@ -748,7 +877,11 @@ async fn t_stale_tokens_and_inflight_snapshot() {
         .fake
         .pause(Response::Proven("80\t24\t0\t0\t0\t0\nold screen\n".into()));
     let mut capture = std::pin::pin!(fixture.adapter.capture(pane));
-    assert!(futures_util::poll!(&mut capture).is_pending());
+    // The recheck runs on a blocking thread before the launch.
+    while fixture.fake.count() == previous {
+        assert!(futures_util::poll!(&mut capture).is_pending());
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
     assert_eq!(fixture.fake.count(), previous + 1);
     let replacement = ROW.replacen("%3\t40", "%3\t41", 1);
     fixture.observe(&replacement, Some("ordinary output")).await;
@@ -876,6 +1009,53 @@ async fn panefmt_one_bad_row_makes_the_whole_listing_unavailable() {
             .unwrap()
             .is_empty()
     );
+}
+
+// PANEFMT mutations: mark only an existing observation as failed (the first
+// listing then looks like an empty server), adopt or tail the forged row of a
+// first listing, expire the admission on it, or keep the server unavailable
+// after the next proven listing.
+#[tokio::test]
+async fn panefmt_bad_first_listing_marks_the_server_unavailable() {
+    let fixture = Fixture::normal(false);
+    fixture.admit().await;
+    let admission = fixture.adapter.registry.live().pop().unwrap();
+    let server = |fixture: &Fixture| {
+        fixture
+            .adapter
+            .overview()
+            .into_iter()
+            .find(|item| item["kind"] == "tmux_server")
+            .unwrap()
+    };
+    let count = fixture.fake.count();
+    let forged = "$1\t@2\t%5\t99\t0\t\t\t10\tsession\twindow\tforged\tclaude\t/tmp";
+    fixture.fake.enqueue(Response::Rows(vec![
+        ROW.replacen("/tmp", &format!("/tmp/x\n{forged}"), 1),
+        ROW_B.into(),
+    ]));
+    fixture.adapter.refresh().await;
+    // Only the listing ran: the forged claude row was not tailed.
+    assert_eq!(fixture.fake.count(), count + 1);
+    assert!(fixture.adapter.registry.current(admission.id));
+    let row = server(&fixture);
+    assert_eq!(row["state"], "admitted");
+    assert_eq!(row["reason"], "observation_unavailable");
+    let overview = fixture.adapter.overview();
+    assert!(overview.iter().all(|item| item["kind"] != "terminal"));
+    for line in [ROW, ROW_B, forged] {
+        let row = identity::Row::parse(&admission.generation, line.as_bytes()).unwrap();
+        let token = identity::token(&fixture.adapter.key, &row.identity);
+        assert_eq!(
+            fixture.adapter.resolve_pane(token),
+            Err(Refusal::TargetStale)
+        );
+    }
+
+    // The next proven listing restores the server and its panes.
+    let pane = fixture.observe(ROW, Some("ordinary output")).await;
+    assert!(server(&fixture)["reason"].is_null());
+    assert!(fixture.adapter.pane_current(pane));
 }
 
 // Overview mutations: drop the entries past the terminal budget without the

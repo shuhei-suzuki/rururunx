@@ -41,6 +41,8 @@ pub(super) struct Inventory {
 }
 
 struct ServerObservation {
+    /// The socket name of the admission.
+    server: String,
     panes: HashMap<TargetToken, Arc<ObservedPane>>,
     failed: bool,
 }
@@ -214,10 +216,18 @@ impl Adapter {
         let observed_at = Instant::now();
         let observed_at_ms = crate::domain::now_ms();
         let Ok(rows) = self.read_panes(&admission).await else {
+            // Also the first listing of an admission: the server row then
+            // says the observation is unavailable, not an empty server.
             let mut inventory = self.inventory.lock().expect("tmux inventory mutex");
-            if let Some(server) = inventory.servers.get_mut(&admission.id) {
-                server.failed = true;
-            }
+            inventory
+                .servers
+                .entry(admission.id)
+                .or_insert_with(|| ServerObservation {
+                    server: admission.socket.name.clone(),
+                    panes: HashMap::new(),
+                    failed: true,
+                })
+                .failed = true;
             self.changes.notify_one();
             return;
         };
@@ -274,6 +284,7 @@ impl Adapter {
             .insert(
                 admission.id,
                 ServerObservation {
+                    server: admission.socket.name.clone(),
                     panes: observations,
                     failed: false,
                 },
@@ -356,8 +367,17 @@ impl Adapter {
             } else {
                 "not_admitted"
             };
-            let reason = (state == "not_admitted" && self.registry.expired(&socket.name))
-                .then_some("expired");
+            let reason = if state == "not_admitted" && self.registry.expired(&socket.name) {
+                Some("expired")
+            } else if state == "admitted"
+                && inventory.servers.iter().any(|(id, server)| {
+                    server.failed && server.server == socket.name && self.registry.current(*id)
+                })
+            {
+                Some("observation_unavailable")
+            } else {
+                None
+            };
             append(
                 json!({"kind": "tmux_server", "server": socket.name, "state": state, "reason": reason}),
             );

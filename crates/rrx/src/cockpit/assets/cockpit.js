@@ -10,6 +10,9 @@
   const SUBPROTOCOL = "rrx-cockpit." + BUILD;
   const OVERVIEW_INTERVAL_MS = 2000;
   const OVERVIEW_HIDDEN_INTERVAL_MS = 10000;
+  // How often the shown terminal rows are checked against their observation
+  // TTL, independently of overview reads.
+  const TERMINAL_EXPIRY_CHECK_MS = 1000;
   // The most pages one snapshot can take: the server's snapshot bound
   // (COCKPIT_SNAPSHOT_BYTES) divided by its page bound
   // (COCKPIT_OVERVIEW_PAGE_BYTES), rounded up, plus one.
@@ -196,6 +199,8 @@
     session.inputFrameBytes = Number.isInteger(value.input_frame_bytes) ? value.input_frame_bytes : 0;
     renderSession();
     setStatus("status", "Session open. Match the label with the one `rrx cockpit open` printed.");
+    clearInterval(overview.expiry);
+    overview.expiry = setInterval(checkTerminals, TERMINAL_EXPIRY_CHECK_MS);
     pollOverview();
   }
 
@@ -220,6 +225,10 @@
     }
     clearTimeout(overview.timer);
     overview.timer = 0;
+    clearInterval(overview.expiry);
+    overview.expiry = 0;
+    overview.terminals = null;
+    overview.live = 0;
     overview.focus = null;
     overview.last = null;
     $("overview").replaceChildren();
@@ -423,8 +432,12 @@
 
   // `last` is the last snapshot shown, kept to show it with its age when a
   // later read fails. A poll starts only after the previous one has ended
-  // (`busy`) and its interval has passed.
-  const overview = { timer: 0, busy: false, focus: null, last: null };
+  // (`busy`) and its interval has passed. `terminals` are the terminal items
+  // drawn last and `live` how many of their rows were current when drawn;
+  // the `expiry` interval redraws them when that number changes, so a row
+  // past its TTL loses its inferred state and View even while reads are
+  // pending, failing or dropped.
+  const overview = { timer: 0, busy: false, focus: null, last: null, expiry: 0, terminals: null, live: 0 };
 
   function scheduleOverview() {
     clearTimeout(overview.timer);
@@ -857,9 +870,33 @@
     });
   }
 
+  // How many terminal rows of `items` are current at `now`.
+  function liveTerminals(items, now) {
+    let live = 0;
+    for (const entry of items) {
+      if (entry.kind === "terminal" && currentTerminal(entry, now) === entry) {
+        live += 1;
+      }
+    }
+    return live;
+  }
+
+  // Redraws the shown terminal rows once one of them has expired (or, after
+  // a clock change, become current again), without waiting for a read.
+  function checkTerminals() {
+    if (session.token === null || overview.terminals === null) {
+      return;
+    }
+    if (liveTerminals(overview.terminals, Date.now()) !== overview.live) {
+      renderTerminals(overview.terminals);
+    }
+  }
+
   function renderTerminals(items) {
     const nodes = [];
     const now = Date.now();
+    overview.terminals = items;
+    overview.live = liveTerminals(items, now);
     for (const entry of items) {
       if (entry.kind === "terminals_partial") {
         const omitted = Number.isInteger(entry.omitted) ? entry.omitted : "some";

@@ -1,14 +1,27 @@
 //! The sole product process boundary for tmux clients.
+//!
+//! Clients start through std's spawn. std reaps a child whose exec failed
+//! before it returns the error, so a launch error means that no process ran
+//! and nothing reached tmux. A launched child is always owned by a collector
+//! that reads its bounded output and waits for its exit on a blocking
+//! thread; at the deadline or on stop it kills the child first. A client
+//! reports its end only after that wait.
 use super::template::Invocation;
 use crate::cockpit::limits::TMUX_COMMAND_TIMEOUT;
-use std::{future::Future, io, os::unix::fs::MetadataExt, pin::Pin, process::Stdio};
-use tokio::{
-    io::AsyncReadExt,
-    process::{Child, ChildStdout, Command},
-    sync::oneshot,
-    task::JoinHandle,
-    time::{self, Instant},
+use std::{
+    fs::File,
+    future::Future,
+    io::{self, Read},
+    os::{fd::OwnedFd, unix::fs::MetadataExt},
+    pin::Pin,
+    process::{Child, Command, ExitStatus, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
 };
+use tokio::{runtime::Handle, sync::oneshot, task::JoinHandle};
 
 pub(in crate::cockpit) const TMUX: &str = if cfg!(all(target_os = "macos", target_arch = "aarch64"))
 {
@@ -19,6 +32,9 @@ pub(in crate::cockpit) const TMUX: &str = if cfg!(all(target_os = "macos", targe
     "/usr/bin/tmux"
 };
 
+/// How often a collector looks at its pipe, its child and its stop flag.
+const POLL: Duration = Duration::from_millis(5);
+
 pub(super) type FutureOf<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 pub(super) enum Request<'a> {
@@ -26,17 +42,20 @@ pub(super) enum Request<'a> {
     Command(&'a Invocation),
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub(super) enum Failure {
     Unavailable,
     TooLarge,
 }
 
+#[derive(Debug)]
 pub(super) struct Output {
     pub success: bool,
     pub stdout: Vec<u8>,
 }
 
+/// A launched client. `wait` and `stop` return only after the client's
+/// process has exited and been waited for.
 pub(super) trait Client: Send {
     fn wait(&mut self) -> FutureOf<'_, Result<Output, Failure>>;
     fn stop(&mut self) -> FutureOf<'_, ()>;
@@ -52,6 +71,7 @@ pub(super) struct Executable {
 
 pub(super) trait Spawner: Send + Sync {
     fn executable(&self) -> io::Result<Option<Executable>>;
+    /// An error means that no client process was started.
     fn spawn(&self, request: Request<'_>) -> io::Result<Box<dyn Client>>;
 }
 
@@ -65,8 +85,7 @@ fn command(request: Request<'_>) -> (Command, usize) {
         .env("LANG", "en_US.UTF-8")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
+        .stderr(Stdio::null());
     let limit = match request {
         Request::Version => {
             command.arg("-V");
@@ -96,70 +115,176 @@ impl Spawner for System {
 
     fn spawn(&self, request: Request<'_>) -> io::Result<Box<dyn Client>> {
         let (command, limit) = command(request);
-        let deadline = Instant::now() + TMUX_COMMAND_TIMEOUT;
-        let mut child = rrx_spawn_hygiene::spawn_tokio(command)?;
-        let stdout = child.stdout.take().expect("piped tmux stdout");
-        Ok(Box::new(Process {
-            child,
-            stdout,
-            limit,
-            deadline,
-        }))
+        Ok(Box::new(Process::launch(command, limit)?))
     }
 }
 
-struct Process {
-    child: Child,
-    stdout: ChildStdout,
+/// A started child that is always waited for: by `collect`, or, when it is
+/// dropped uncollected (a panic, or a blocking task that never ran), by
+/// killing it and waiting on the dropping thread.
+pub(super) struct Owned {
+    child: Option<Child>,
+    stdout: Option<OwnedFd>,
+}
+
+impl Owned {
+    /// Starts `command` with its stdout on a new pipe.
+    pub(super) fn piped(mut command: Command) -> io::Result<Self> {
+        command.stdout(Stdio::piped());
+        let mut child = rrx_spawn_hygiene::spawn_std(command)?;
+        let stdout = child.stdout.take().map(OwnedFd::from);
+        Ok(Self {
+            child: Some(child),
+            stdout,
+        })
+    }
+
+    /// Starts `command` with its stdout and stderr on one new pipe.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(super) fn merged(mut command: Command) -> io::Result<Self> {
+        let (reader, writer) = io::pipe()?;
+        command.stdout(writer.try_clone()?).stderr(writer);
+        // The command, and with it the parent's write ends, is consumed here.
+        let child = rrx_spawn_hygiene::spawn_std(command)?;
+        Ok(Self {
+            child: Some(child),
+            stdout: Some(reader.into()),
+        })
+    }
+
+    #[cfg(test)]
+    fn id(&self) -> u32 {
+        self.child.as_ref().map_or(0, Child::id)
+    }
+
+    /// Reads at most `limit` output bytes and waits for the exit on the
+    /// calling thread, until `deadline` or until `stop` is set. On any
+    /// failure the child is killed first. Either way the child has exited
+    /// and been waited for when this returns.
+    pub(super) fn collect(
+        mut self,
+        limit: usize,
+        deadline: Instant,
+        stop: &AtomicBool,
+    ) -> Result<Output, Failure> {
+        let Some(mut child) = self.child.take() else {
+            return Err(Failure::Unavailable);
+        };
+        let result = match self.stdout.take() {
+            Some(stdout) => gather(&mut child, File::from(stdout), limit, deadline, stop),
+            None => Err(Failure::Unavailable),
+        };
+        if result.is_err() {
+            let _ = child.kill();
+        }
+        // After a successful gather the status is already reaped and cached.
+        let status = child.wait();
+        let (stdout, _) = result?;
+        let status = status.map_err(|_| Failure::Unavailable)?;
+        Ok(Output {
+            success: status.success(),
+            stdout,
+        })
+    }
+}
+
+impl Drop for Owned {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn gather(
+    child: &mut Child,
+    mut stdout: File,
     limit: usize,
     deadline: Instant,
+    stop: &AtomicBool,
+) -> Result<(Vec<u8>, ExitStatus), Failure> {
+    let flags = rustix::fs::fcntl_getfl(&stdout).map_err(|_| Failure::Unavailable)?;
+    rustix::fs::fcntl_setfl(&stdout, flags | rustix::fs::OFlags::NONBLOCK)
+        .map_err(|_| Failure::Unavailable)?;
+    let mut out = Vec::new();
+    let mut chunk = [0_u8; 4096];
+    let mut open = true;
+    loop {
+        if stop.load(Ordering::SeqCst) || Instant::now() >= deadline {
+            return Err(Failure::Unavailable);
+        }
+        if open {
+            match stdout.read(&mut chunk) {
+                Ok(0) => open = false,
+                Ok(read) => {
+                    out.extend_from_slice(&chunk[..read]);
+                    if out.len() > limit {
+                        return Err(Failure::TooLarge);
+                    }
+                    continue;
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                Err(_) => return Err(Failure::Unavailable),
+            }
+        }
+        if !open {
+            match child.try_wait() {
+                Ok(Some(status)) => return Ok((out, status)),
+                Ok(None) => {}
+                Err(_) => return Err(Failure::Unavailable),
+            }
+        }
+        std::thread::sleep(POLL);
+    }
+}
+
+/// A tmux client whose collector runs on the blocking pool from its launch.
+struct Process {
+    stop: Arc<AtomicBool>,
+    job: Option<JoinHandle<Result<Output, Failure>>>,
+}
+
+impl Process {
+    fn launch(command: Command, limit: usize) -> io::Result<Self> {
+        // Checked before the launch: after it the child must be collected.
+        let runtime = Handle::try_current().map_err(io::Error::other)?;
+        let deadline = Instant::now() + TMUX_COMMAND_TIMEOUT;
+        let child = Owned::piped(command)?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let job = runtime.spawn_blocking(move || child.collect(limit, deadline, &flag));
+        Ok(Self {
+            stop,
+            job: Some(job),
+        })
+    }
 }
 
 impl Client for Process {
     fn wait(&mut self) -> FutureOf<'_, Result<Output, Failure>> {
         Box::pin(async {
-            time::timeout_at(self.deadline, async {
-                let mut stdout = Vec::new();
-                (&mut self.stdout)
-                    .take(self.limit as u64 + 1)
-                    .read_to_end(&mut stdout)
-                    .await
-                    .map_err(|_| Failure::Unavailable)?;
-                if stdout.len() > self.limit {
-                    return Err(Failure::TooLarge);
-                }
-                let status = self.child.wait().await.map_err(|_| Failure::Unavailable)?;
-                Ok(Output {
-                    success: status.success(),
-                    stdout,
-                })
-            })
-            .await
-            .unwrap_or(Err(Failure::Unavailable))
+            let Some(job) = self.job.as_mut() else {
+                return Err(Failure::Unavailable);
+            };
+            // A cancelled wait leaves the job for `stop`.
+            let result = job.await.unwrap_or(Err(Failure::Unavailable));
+            self.job = None;
+            result
         })
     }
 
     fn stop(&mut self) -> FutureOf<'_, ()> {
         Box::pin(async {
-            // Only the one-shot client is signalled. Wait for it before
-            // reporting completion or releasing an admission's flight.
-            let _ = self.child.start_kill();
-            let _ = self.child.wait().await;
+            // The collector kills the client at its next look and waits for
+            // it. Wait for the collector before reporting completion or
+            // releasing an admission's flight.
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(job) = self.job.take() {
+                let _ = job.await;
+            }
         })
-    }
-}
-
-/// Stands in for a client whose spawn returned an error after the command
-/// was committed. Its result is lost, so the reply is unknown.
-pub(super) struct Unowned;
-
-impl Client for Unowned {
-    fn wait(&mut self) -> FutureOf<'_, Result<Output, Failure>> {
-        Box::pin(async { Err(Failure::Unavailable) })
-    }
-
-    fn stop(&mut self) -> FutureOf<'_, ()> {
-        Box::pin(async {})
     }
 }
 
@@ -217,7 +342,6 @@ mod tests {
             .unwrap();
         for request in [Request::Version, Request::Command(&invocation)] {
             let (command, _) = command(request);
-            let command = command.as_std();
             assert_eq!(command.get_program(), OsStr::new(TMUX));
             assert_eq!(
                 command.get_envs().collect::<BTreeMap<_, _>>(),
@@ -229,5 +353,114 @@ mod tests {
             // get_envs alone cannot distinguish inheritance from env_clear.
             assert!(format!("{command:?}").starts_with("env -i "));
         }
+    }
+
+    fn shell(script: &str) -> Command {
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", script])
+            .env_clear()
+            .stdin(Stdio::null())
+            .stderr(Stdio::null());
+        command
+    }
+
+    /// Whether `pid` names no process, not even an unreaped one.
+    fn reaped(pid: u32) -> bool {
+        let pid = rustix::process::Pid::from_raw(i32::try_from(pid).unwrap()).unwrap();
+        rustix::process::test_kill_process(pid).is_err()
+    }
+
+    // T-SPAWN mutations: skip the kill at the deadline, the stop flag or the
+    // output bound, or return before waiting for the killed child.
+    #[test]
+    fn t_spawn_collect_bounds_kills_and_waits() {
+        let never = AtomicBool::new(false);
+        let soon = || Instant::now() + Duration::from_secs(5);
+
+        let child = Owned::piped(shell("printf done")).unwrap();
+        let output = child.collect(16, soon(), &never).unwrap();
+        assert!(output.success);
+        assert_eq!(output.stdout, b"done");
+
+        let child = Owned::piped(shell("exec /bin/sleep 30")).unwrap();
+        let pid = child.id();
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(200);
+        assert_eq!(
+            child.collect(16, deadline, &never).err(),
+            Some(Failure::Unavailable)
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(reaped(pid));
+
+        let child = Owned::piped(shell("exec /bin/sleep 30")).unwrap();
+        let pid = child.id();
+        let stopped = AtomicBool::new(true);
+        assert_eq!(
+            child.collect(16, soon(), &stopped).err(),
+            Some(Failure::Unavailable)
+        );
+        assert!(reaped(pid));
+
+        let child = Owned::piped(shell("exec /usr/bin/yes")).unwrap();
+        let pid = child.id();
+        assert_eq!(
+            child.collect(4096, soon(), &never).err(),
+            Some(Failure::TooLarge)
+        );
+        assert!(reaped(pid));
+
+        // A child that closes its output but keeps running is still killed
+        // at the deadline and waited for.
+        let child = Owned::piped(shell("exec /bin/sleep 30 >&-")).unwrap();
+        let pid = child.id();
+        let deadline = Instant::now() + Duration::from_millis(200);
+        assert_eq!(
+            child.collect(16, deadline, &never).err(),
+            Some(Failure::Unavailable)
+        );
+        assert!(reaped(pid));
+
+        let child = Owned::piped(shell("exec /bin/sleep 30")).unwrap();
+        let pid = child.id();
+        drop(child);
+        assert!(reaped(pid));
+    }
+
+    // T-SPAWN mutation: send stderr elsewhere than the merged pipe.
+    #[test]
+    fn t_spawn_merged_reads_both_streams() {
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", "echo out; echo err >&2"])
+            .env_clear()
+            .stdin(Stdio::null());
+        let output = Owned::merged(command)
+            .unwrap()
+            .collect(
+                64,
+                Instant::now() + Duration::from_secs(5),
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(text.contains("out\n") && text.contains("err\n"), "{text:?}");
+    }
+
+    // T-SPAWN mutations: report a stopped client before its collector ends,
+    // or let the collector outlive the stop.
+    #[tokio::test]
+    async fn t_spawn_stop_returns_after_the_child_is_waited_for() {
+        let process = Process::launch(shell("exec /bin/sleep 30"), 16).unwrap();
+        let started = Instant::now();
+        let running = Running::new(Box::new(process), |output| output);
+        running.stop().await;
+        assert!(started.elapsed() < Duration::from_secs(5));
+
+        let mut process = Process::launch(shell("printf ok"), 16).unwrap();
+        let output = process.wait().await.unwrap();
+        assert_eq!(output.stdout, b"ok");
+        assert!(process.job.is_none());
     }
 }
