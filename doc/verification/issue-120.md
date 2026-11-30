@@ -197,3 +197,28 @@ shipped pin without such a record.
 
 | Client | Server | Restricted input | Limits digest | Evidence |
 | --- | --- | --- | --- | --- |
+
+## Step A mutations observed at `fe927e56`
+
+2026-11-30, macOS. One mutation at a time in the product part of the file,
+the named test run alone with `--exact`, the file restored byte for byte and
+the worktree clean afterwards. Every unmutated test passed; all 11 mutations
+were detected (the test compiled, ran and failed).
+
+| Mutation | Named test | Result |
+| --- | --- | --- |
+| A pane refusal also expires the admission | `t_admit_pane_refusal_keeps_the_generation_and_generation_refusal_expires_it` | detected |
+| Listing rows accepted without the call marker | `panefmt_rows_need_the_call_marker` | detected |
+| Drop only the bad rows and adopt the listing | `panefmt_one_bad_row_makes_the_whole_listing_unavailable` | detected |
+| `Registry::commit` ignores the admission phase | `t_admit_unadmit_after_lstat_before_commit_spawns_nothing` | detected |
+| Release the flight at the launch, before the child is waited for | `t_admit_unadmit_between_commit_and_spawn_waits_for_the_child` | detected |
+| No kill at the deadline or on a failed read | `t_spawn_collect_bounds_kills_and_waits` | detected |
+| Socket identity without the entry time | `t_sock_reused_inode_with_different_entry_time_refuses_before_spawn` | detected |
+| CLI admits without terminal stdin and stderr | `t_admit_requires_terminal_stdin_and_stderr` | detected |
+| `unadmit` of a name without an admission reports success | `t_unadmit_reports_no_admission` | detected |
+| The sanitizer passes an OSC introducer | `t_sanitize_terminal_output` | detected |
+| tmux clients inherit the environment (no `env_clear`) | `t_tmux_env` | detected |
+
+Not run as a one-line mutation: mapping a launch error to `unknown` (it
+needs a different control flow, not a substitution).
+
