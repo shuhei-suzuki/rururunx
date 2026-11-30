@@ -1,7 +1,12 @@
 use super::*;
-use crate::cockpit::ghostty::{
-    process::{DiscoveryError, Generation, candidates, select},
-    scripts::{OSASCRIPT, Script, checked_call},
+use crate::cockpit::{
+    ghostty::{
+        Adapter,
+        process::{DiscoveryError, Generation, candidates, select},
+        scripts::{OSASCRIPT, Script, checked_call},
+    },
+    limits::{COCKPIT_LIST_BYTES, GHOSTTY_SCRIPT_TIMEOUT},
+    server::{Refusal, TargetToken},
 };
 use rrx_process_tracker::macos_metadata::{executable, live_identity, process_ids};
 use std::{
@@ -10,7 +15,6 @@ use std::{
     sync::mpsc::{self, Receiver},
 };
 
-const SCRIPT_TIMEOUT: Duration = Duration::from_secs(45);
 const OBSERVER_TIMEOUT: Duration = Duration::from_secs(10);
 const FOCUS_RUNS: usize = 1_000;
 const EXITED_RUNS: usize = 1_000;
@@ -21,8 +25,6 @@ const TITLE_B: &str = "rrx-118-b";
 struct Harness {
     dir: PathBuf,
     evidence: PathBuf,
-    list: PathBuf,
-    focus: PathBuf,
     version: String,
     observer: Observer,
     screenshots: usize,
@@ -364,14 +366,13 @@ impl Harness {
     }
 
     fn script(&self, script: Script<'_>, pid: u32) -> Result<ScriptReply> {
-        let file = match script {
-            Script::List => &self.list,
-            Script::Focus(_) => &self.focus,
-        };
-        let args = script.argv(file, pid).context("invalid script arguments")?;
-        let mut cmd = command(Path::new(OSASCRIPT), &self.dir);
-        cmd.args(args);
-        let reply = run(cmd, &self.dir, 1024 * 1024, SCRIPT_TIMEOUT)?;
+        let invocation = script.invocation(pid).context("invalid script arguments")?;
+        let reply = run(
+            invocation.command()?,
+            &self.dir,
+            COCKPIT_LIST_BYTES,
+            GHOSTTY_SCRIPT_TIMEOUT,
+        )?;
         ensure!(
             reply.success(),
             "JXA child did not exit successfully within its limits"
@@ -412,9 +413,10 @@ impl Harness {
         );
         ensure!(
             reply.terminals[0].id != reply.terminals[1].id
-                && reply.terminals.iter().all(|t| Script::Focus(&t.id)
-                    .argv(&self.focus, generation.pid)
-                    .is_some()),
+                && reply
+                    .terminals
+                    .iter()
+                    .all(|t| Script::Focus(&t.id).invocation(generation.pid).is_some()),
             "fixture terminal IDs invalid or equal"
         );
         ensure!(
@@ -628,6 +630,8 @@ fn qualify() -> Result<()> {
     emit(
         json!({"group": "ghostty", "osascript_sha256": digest(Path::new(OSASCRIPT))?,
         "osascript_macos_build": String::from_utf8(os_build)?.trim(),
+        "script_timeout_ms": GHOSTTY_SCRIPT_TIMEOUT.as_millis(),
+        "script_output_bytes": COCKPIT_LIST_BYTES,
         "focus_iterations": FOCUS_RUNS, "exited_iterations": EXITED_RUNS}),
     );
     let log_dir = PathBuf::from(
@@ -641,16 +645,10 @@ fn qualify() -> Result<()> {
         .prefix("ghostty-fixtures.")
         .tempdir_in(log_dir)?
         .keep();
-    let list = dir.join("list.js");
-    let focus = dir.join("focus.js");
-    fs::write(&list, Script::List.source())?;
-    fs::write(&focus, Script::Focus("").source())?;
     let mut harness = Harness {
         observer: Observer::start(&dir)?,
         dir,
         evidence,
-        list,
-        focus,
         version: original.version.clone(),
         screenshots: 0,
     };
@@ -659,7 +657,7 @@ fn qualify() -> Result<()> {
         harness.evidence.display()
     );
 
-    condition("P-G3", || consent(&harness, &original))?;
+    condition("P-G3", || consent(&original.version))?;
     let initial = harness.fixture_list(&original);
     condition("P-G1", || {
         ensure!(
@@ -697,43 +695,34 @@ fn qualify() -> Result<()> {
     Ok(())
 }
 
-fn consent(harness: &Harness, original: &Generation) -> Result<()> {
-    let mut stale = original.clone();
-    stale.start_time.1 ^= 1;
-    let attempted = std::cell::Cell::new(false);
-    let precheck = checked_call(&stale, || harness.current(), || attempted.set(true));
+fn consent(version: &str) -> Result<()> {
+    let versions = [version];
+    let adapter = Adapter::qualification_fixture(&versions);
+    let unknown = TargetToken([0; 32]);
+    operator(
+        "Leave Automation consent unset. The next step is a product Focus call before any Discover. Watch for a prompt until the next question.",
+    )?;
     ensure!(
-        precheck.is_err() && !attempted.get(),
-        "stale precheck attempted a script before Discover"
+        adapter.focus(unknown) == Err(Refusal::ConsentRequired),
+        "product Focus with unset consent did not report consent_required"
+    );
+    operator_observed(
+        "Did an Automation prompt appear before Discover?",
+        "no-prompt",
+    )?;
+    operator(
+        "The next step is product Discover. When its Automation prompt appears, choose Don't Allow.",
+    )?;
+    ensure!(
+        adapter.discover().err().map(|failure| failure.error) == Some(Refusal::ConsentRequired),
+        "product Discover did not expose the denied consent state"
     );
     operator(
-        "Confirm no Automation prompt has appeared. The next step is Discover. When its consent prompt appears, choose Don't Allow.",
+        "Confirm the Automation prompt appeared during Discover and that you denied it. Do not change the setting yet. The next step is another product Focus call: watch the screen until the next question.",
     )?;
-    let denied = checked_call(
-        original,
-        || harness.current(),
-        || harness.script(Script::List, original.pid),
-    )
-    .map_err(|_| anyhow::anyhow!("fixture changed during Discover"))??;
     ensure!(
-        status(&denied) == "consent_required",
-        "Discover did not expose the denied consent state"
-    );
-    operator(
-        "Confirm the Automation prompt appeared during Discover and that you denied it. Do not change the setting yet. The next step is a focus call outside Discover: watch the screen from now until the next question (P-G3 watch interval).",
-    )?;
-    // A non-Discover call on the valid, generation-matching target while
-    // consent is denied must report the typed state without a prompt.
-    // Mutation: drop this call, or accept another status.
-    let focus = checked_call(
-        original,
-        || harness.current(),
-        || harness.script(Script::Focus("rrx-118-no-terminal"), original.pid),
-    )
-    .map_err(|_| anyhow::anyhow!("fixture changed during the non-Discover call"))??;
-    ensure!(
-        status(&focus) == "consent_required",
-        "non-Discover focus with denied consent did not report consent_required"
+        adapter.focus(unknown) == Err(Refusal::ConsentRequired),
+        "product Focus with denied consent did not report consent_required"
     );
     // The absence of a prompt is a screen observation, not a continue key.
     operator_observed(
@@ -743,12 +732,24 @@ fn consent(harness: &Harness, original: &Generation) -> Result<()> {
     operator(
         "Enable the caller's Ghostty permission in System Settings → Privacy & Security → Automation. Return with consent granted and the same fixture instance.",
     )?;
-    // With consent unset, any Apple Event can prompt; only the product's
-    // Discover gate keeps non-Discover paths from sending one. #118 measures
-    // the denied state; the unset state on the product path is #120's.
-    emit(json!({"condition": "P-G3", "stale_precheck_spawned": false,
-        "discover_denied": "consent_required", "non_discover_denied": "consent_required",
-        "non_discover_unset": "product_path_120"}));
+    let discovered = adapter
+        .discover()
+        .map_err(|_| anyhow::anyhow!("product Discover failed after consent was granted"))?;
+    let discovered = serde_json::to_value(discovered)?;
+    let token = serde_json::from_value(discovered["terminals"][0]["target_token"].clone())?;
+    operator(
+        "The next step is a product Focus with a token from Discover and consent granted. Watch for an Automation prompt until the next question.",
+    )?;
+    adapter
+        .focus(token)
+        .map_err(|_| anyhow::anyhow!("product Focus failed after consent was granted"))?;
+    operator_observed(
+        "Did the granted Focus show an Automation prompt?",
+        "no-prompt",
+    )?;
+    emit(json!({"condition": "P-G3", "path": "product_adapter",
+        "discover_denied": "consent_required", "focus_denied": "consent_required",
+        "focus_unset": "consent_required", "discover_granted": "ok", "focus_granted": "ok"}));
     Ok(())
 }
 

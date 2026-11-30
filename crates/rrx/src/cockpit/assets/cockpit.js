@@ -1708,7 +1708,16 @@
   const GHOSTTY_STATES = {
     terminal_disabled: "Ghostty operations are disabled in this build (terminal_disabled).",
     rate_limited: "Wait a second between Ghostty requests (rate_limited).",
+    consent_required: "Allow Ghostty in System Settings → Privacy & Security → Automation (consent_required).",
   };
+
+  function ghosttySkipped(value) {
+    const skipped = value?.skipped;
+    if (skipped?.reason === "unreadable_candidate" && Number.isSafeInteger(skipped.count) && skipped.count > 0) {
+      return " Skipped unreadable Ghostty candidates (" + skipped.count + ").";
+    }
+    return "";
+  }
 
   function ghosttyRefusal(status, value) {
     if (sessionRefused(status, value)) {
@@ -1716,7 +1725,7 @@
     }
     const reason = reasonOf(value, status);
     const message = Object.hasOwn(GHOSTTY_STATES, reason) ? GHOSTTY_STATES[reason] : "Ghostty request refused (" + reason + ").";
-    setStatus("ghostty-status", message);
+    setStatus("ghostty-status", message + ghosttySkipped(value));
   }
 
   async function discoverGhostty() {
@@ -1729,6 +1738,9 @@
         return;
       }
       if (status !== 200 || !value || !Array.isArray(value.terminals)) {
+        if (status !== 429 && reasonOf(value, status) !== "busy") {
+          $("ghostty-list").replaceChildren();
+        }
         ghosttyRefusal(status, value);
         return;
       }
@@ -1755,7 +1767,7 @@
         nodes.push(item);
       }
       $("ghostty-list").replaceChildren(...nodes);
-      setStatus("ghostty-status", nodes.length + " Ghostty terminals.");
+      setStatus("ghostty-status", nodes.length + " Ghostty terminals." + ghosttySkipped(value));
     } finally {
       button.disabled = session.token === null;
     }

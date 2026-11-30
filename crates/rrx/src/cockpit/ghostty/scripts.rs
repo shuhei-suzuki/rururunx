@@ -1,10 +1,18 @@
-use std::{ffi::OsString, path::Path};
+use std::{
+    ffi::OsString,
+    io::{self, Write},
+    process::{Command, Stdio},
+};
 
 use super::process::Generation;
 
 pub(crate) const OSASCRIPT: &str = "/usr/bin/osascript";
 const LIST: &str = include_str!("list.js");
 const FOCUS: &str = include_str!("focus.js");
+
+pub(super) fn valid_id(id: &str) -> bool {
+    (1..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
 
 #[derive(Clone, Copy)]
 pub(crate) enum Script<'a> {
@@ -13,32 +21,65 @@ pub(crate) enum Script<'a> {
 }
 
 impl Script<'_> {
-    pub(crate) fn source(self) -> &'static str {
+    fn source(self) -> &'static str {
         match self {
             Self::List => LIST,
             Self::Focus(_) => FOCUS,
         }
     }
 
-    pub(crate) fn argv(self, script_file: &Path, pid: u32) -> Option<Vec<OsString>> {
-        if pid == 0 || i32::try_from(pid).is_err() || !script_file.is_absolute() {
+    pub(crate) fn invocation(self, pid: u32) -> Option<Invocation> {
+        if pid == 0 || i32::try_from(pid).is_err() {
             return None;
         }
         let mut argv = vec![
             "-l".into(),
             "JavaScript".into(),
-            script_file.into(),
+            "-".into(),
             pid.to_string().into(),
         ];
         if let Self::Focus(id) = self {
-            if !(1..=64).contains(&id.len())
-                || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            {
+            if !valid_id(id) {
                 return None;
             }
             argv.push(id.into());
         }
-        Some(argv)
+        Some(Invocation {
+            argv,
+            source: self.source(),
+        })
+    }
+}
+
+/// The only way to build an invocation is to select one of the embedded scripts.
+pub(crate) struct Invocation {
+    argv: Vec<OsString>,
+    source: &'static str,
+}
+
+impl Invocation {
+    pub(crate) fn command(&self) -> io::Result<Command> {
+        let mut command = Command::new(OSASCRIPT);
+        command
+            .args(&self.argv)
+            .current_dir("/")
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("LANG", "en_US.UTF-8")
+            .stdin(self.stdin()?)
+            .stderr(Stdio::null());
+        Ok(command)
+    }
+
+    pub(super) fn stdin(&self) -> io::Result<io::PipeReader> {
+        let (reader, mut writer) = io::pipe()?;
+        // Feed the small embedded script and close the write end before
+        // spawning. A script too large for the pipe fails before dispatch.
+        let flags = rustix::fs::fcntl_getfl(&writer)?;
+        rustix::fs::fcntl_setfl(&writer, flags | rustix::fs::OFlags::NONBLOCK)?;
+        writer.write_all(self.source.as_bytes())?;
+        drop(writer);
+        Ok(reader)
     }
 }
 
@@ -309,7 +350,6 @@ mod tests {
         assert_eq!(focus.matches(".focus(").count(), 1);
         assert_eq!(focus.matches("matches[").count(), 1);
         assert!(!Script::List.source().contains(".focus("));
-        let file = Path::new("/private/tmp/scripts/focus.js");
         for bad in [
             "",
             "-- abc",
@@ -322,22 +362,14 @@ mod tests {
             "not/ascii",
             "日本語",
         ] {
-            assert!(Script::Focus(bad).argv(file, 42).is_none());
+            assert!(Script::Focus(bad).invocation(42).is_none());
         }
-        assert!(Script::Focus(&"x".repeat(65)).argv(file, 42).is_none());
-        assert!(Script::List.argv(file, 0).is_none());
-        assert!(Script::List.argv(file, u32::MAX).is_none());
-        assert!(Script::List.argv(Path::new("list.js"), 42).is_none());
+        assert!(Script::Focus(&"x".repeat(65)).invocation(42).is_none());
+        assert!(Script::List.invocation(0).is_none());
+        assert!(Script::List.invocation(u32::MAX).is_none());
         assert_eq!(
-            Script::Focus("TERM-1").argv(file, 42).unwrap(),
-            [
-                "-l",
-                "JavaScript",
-                "/private/tmp/scripts/focus.js",
-                "42",
-                "TERM-1"
-            ]
-            .map(OsString::from)
+            Script::Focus("TERM-1").invocation(42).unwrap().argv,
+            ["-l", "JavaScript", "-", "42", "TERM-1"].map(OsString::from)
         );
     }
 

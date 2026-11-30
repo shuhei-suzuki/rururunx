@@ -290,8 +290,40 @@ An incomplete proof yields an unknown outcome.
 
 The shipped tmux version and last-output qualification lists are empty, so
 terminal sessions cannot be admitted. Socket inventory remains available.
-The public page receives display fields and opaque tokens. Ghostty Discover
-and Focus return a typed disabled state.
+The public page receives display fields and opaque tokens.
+
+### Cockpit Ghostty adapter
+
+On macOS, explicit Discover enumerates processes with libproc and reads bundle
+metadata with CoreFoundation. A candidate must match the caller's effective
+UID, the canonical bundle executable layout and the Ghostty bundle identifier.
+A plausible candidate with unreadable or unstable metadata is skipped.
+Discover reports the count as `skipped.reason = unreadable_candidate`.
+A failed process inventory is `unobservable`. Multiple verified generations
+of proven versions are `ambiguous_instances`.
+
+For one proven generation, the adapter runs one of two embedded JXA scripts
+by PID through `/usr/bin/osascript -l JavaScript - <pid> [<id>]`. A pipe supplies
+the body on stdin. The child has a 45-second deadline for the Automation
+dialog and a 1 MiB stdout cap. The adapter checks the generation before and
+after the child. A generation change returns `target_stale` and discards the
+reply. Each successful Discover refreshes the display title and working
+directory. A browser token refers to a validated terminal ID in that process
+generation and becomes stale on relaunch.
+
+Only Discover may attempt the first scripting event. Focus requires a token
+from Discover and a fresh PID-addressed Automation preflight with prompting
+disabled. The preflight calls the safe macOS API in `rrx-process-tracker`
+from the `rrx` process. Missing or denied consent returns `consent_required`.
+The preflight and JXA child are separate calls, so product qualification must
+verify caller attribution and consent transitions. The HTTP routes keep the
+per-session interval. The adapter serializes its operations independently of
+the server's Authority lock.
+
+The shipped Ghostty proven-version list is empty pending B3 and P-G1–P-G7.
+An unproven instance reports `unsupported_version` from process detection.
+Terminal listing and focus require a proven version. Other platforms return
+`terminal_disabled`.
 
 ### Cockpit page
 

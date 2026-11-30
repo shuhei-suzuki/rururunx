@@ -43,13 +43,13 @@ pub(super) enum Request<'a> {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum Failure {
+pub(in crate::cockpit) enum Failure {
     Unavailable,
     TooLarge,
 }
 
 #[derive(Debug)]
-pub(super) struct Output {
+pub(in crate::cockpit) struct Output {
     pub success: bool,
     pub stdout: Vec<u8>,
 }
@@ -123,14 +123,14 @@ impl Spawner for System {
 /// A started child that is always waited for: by `collect`, or, when it is
 /// dropped uncollected (a panic, or a blocking task that never ran), by
 /// killing it and waiting on the dropping thread.
-pub(super) struct Owned {
+pub(in crate::cockpit) struct Owned {
     child: Option<Child>,
     stdout: Option<OwnedFd>,
 }
 
 impl Owned {
     /// Starts `command` with its stdout on a new pipe.
-    pub(super) fn piped(mut command: Command) -> io::Result<Self> {
+    pub(in crate::cockpit) fn piped(mut command: Command) -> io::Result<Self> {
         command.stdout(Stdio::piped());
         let mut child = rrx_spawn_hygiene::spawn_std(command)?;
         let stdout = child.stdout.take().map(OwnedFd::from);
@@ -162,7 +162,7 @@ impl Owned {
     /// calling thread, until `deadline` or until `stop` is set. On any
     /// failure the child is killed first. Either way the child has exited
     /// and been waited for when this returns.
-    pub(super) fn collect(
+    pub(in crate::cockpit) fn collect(
         mut self,
         limit: usize,
         deadline: Instant,

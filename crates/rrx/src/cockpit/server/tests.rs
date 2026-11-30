@@ -485,9 +485,9 @@ impl TerminalBackend for Fake {
         Ok(Box::new(move || self.spawn_delivery(pane, bytes)))
     }
 
-    fn ghostty_discover(&self) -> Result<(), Refusal> {
+    fn ghostty_discover(&self) -> Result<Discovery, DiscoverRefusal> {
         self.ghostty_calls.fetch_add(1, Ordering::SeqCst);
-        Err(Refusal::TerminalDisabled)
+        Err(Refusal::TerminalDisabled.into())
     }
     fn ghostty_focus(&self, _: TargetToken) -> Result<(), Refusal> {
         self.ghostty_calls.fetch_add(1, Ordering::SeqCst);

@@ -1,7 +1,7 @@
 use super::{
     super::tmux::Adapter,
-    Capture, DeliveryClient, Disabled, IssuedCode, Outcome, Pane, Refusal, Screen, SessionInfo,
-    TargetToken, TerminalBackend, Tmux,
+    Capture, DeliveryClient, IssuedCode, Outcome, Pane, Refusal, Screen, SessionInfo, TargetToken,
+    TerminalBackend, Terminals,
     auth::{self, Exchange, SessionSecrets, Sessions},
     limits::*,
 };
@@ -257,15 +257,22 @@ pub(super) struct FrameHook {
 impl State {
     #[cfg(test)]
     pub(crate) fn disabled() -> Arc<Self> {
-        Self::new(Arc::new(Disabled))
+        Self::new(Arc::new(super::Disabled))
     }
 
+    #[cfg(test)]
     pub(crate) fn with_tmux(adapter: Arc<Adapter>) -> Arc<Self> {
-        let backend: Arc<dyn TerminalBackend> = if adapter.has_pins() {
-            Arc::new(Tmux(adapter.clone()))
-        } else {
-            Arc::new(Disabled)
-        };
+        Self::with_terminals(adapter, None)
+    }
+
+    pub(crate) fn with_terminals(
+        adapter: Arc<Adapter>,
+        ghostty: Option<Arc<super::ghostty::Adapter<'static>>>,
+    ) -> Arc<Self> {
+        let backend = Arc::new(Terminals {
+            tmux: adapter.has_pins().then(|| adapter.clone()),
+            ghostty,
+        });
         Arc::new(Self::build(backend, Some(adapter)))
     }
 

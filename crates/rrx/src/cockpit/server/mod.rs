@@ -7,7 +7,11 @@ mod ws;
 #[cfg(test)]
 mod tests;
 
-use super::{limits, projection::OverviewClient};
+use super::{
+    ghostty::{self, DiscoverRefusal, Discovery},
+    limits,
+    projection::OverviewClient,
+};
 use serde::{Deserialize, Serialize};
 use std::{fmt, future::Future, pin::Pin, str::FromStr, sync::Arc};
 use uuid::Uuid;
@@ -41,6 +45,12 @@ pub(crate) enum Refusal {
     ExcludedForeign,
     AdmissionExpired,
     NotAdmitted,
+    NotRunning,
+    AmbiguousInstances,
+    AmbiguousTerminal,
+    Unobservable,
+    UnreadableCandidate,
+    ConsentRequired,
 }
 
 /// Local-only identity for the currently admitted generation of a pane.
@@ -153,7 +163,7 @@ trait TerminalBackend: Send + Sync {
         bytes: &'a [u8],
     ) -> Result<StartDelivery<'a>, Refusal>;
 
-    fn ghostty_discover(&self) -> Result<(), Refusal>;
+    fn ghostty_discover(&self) -> Result<Discovery, DiscoverRefusal>;
     fn ghostty_focus(&self, token: TargetToken) -> Result<(), Refusal>;
 }
 
@@ -172,8 +182,8 @@ impl TerminalBackend for Disabled {
         Err(Refusal::TerminalDisabled)
     }
 
-    fn ghostty_discover(&self) -> Result<(), Refusal> {
-        Err(Refusal::TerminalDisabled)
+    fn ghostty_discover(&self) -> Result<Discovery, DiscoverRefusal> {
+        Err(Refusal::TerminalDisabled.into())
     }
 
     fn ghostty_focus(&self, _: TargetToken) -> Result<(), Refusal> {
@@ -181,15 +191,24 @@ impl TerminalBackend for Disabled {
     }
 }
 
-struct Tmux(Arc<super::tmux::Adapter>);
+struct Terminals {
+    tmux: Option<Arc<super::tmux::Adapter>>,
+    ghostty: Option<Arc<ghostty::Adapter<'static>>>,
+}
 
-impl TerminalBackend for Tmux {
+impl TerminalBackend for Terminals {
     fn resolve_pane(&self, token: TargetToken) -> Result<Pane, Refusal> {
-        self.0.resolve_pane(token)
+        self.tmux
+            .as_ref()
+            .ok_or(Refusal::TerminalDisabled)?
+            .resolve_pane(token)
     }
 
     fn capture(&self, pane: Pane) -> BackendFuture<'_, Result<Capture, Refusal>> {
-        Box::pin(self.0.capture(pane))
+        match &self.tmux {
+            Some(tmux) => Box::pin(tmux.capture(pane)),
+            None => Disabled.capture(pane),
+        }
     }
 
     fn prepare_delivery<'a>(
@@ -197,15 +216,24 @@ impl TerminalBackend for Tmux {
         pane: Pane,
         bytes: &'a [u8],
     ) -> Result<StartDelivery<'a>, Refusal> {
-        self.0.prepare_input(pane, bytes)
+        self.tmux
+            .as_ref()
+            .ok_or(Refusal::TerminalDisabled)?
+            .prepare_input(pane, bytes)
     }
 
-    fn ghostty_discover(&self) -> Result<(), Refusal> {
-        Disabled.ghostty_discover()
+    fn ghostty_discover(&self) -> Result<Discovery, DiscoverRefusal> {
+        match &self.ghostty {
+            Some(ghostty) => ghostty.discover(),
+            None => Disabled.ghostty_discover(),
+        }
     }
 
     fn ghostty_focus(&self, token: TargetToken) -> Result<(), Refusal> {
-        Disabled.ghostty_focus(token)
+        match &self.ghostty {
+            Some(ghostty) => ghostty.focus(token),
+            None => Disabled.ghostty_focus(token),
+        }
     }
 }
 

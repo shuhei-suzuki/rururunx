@@ -69,6 +69,7 @@ pub(crate) const GRANT_IDLE: Duration = Duration::from_secs(30 * 60);
 pub(crate) const GRANT_ABSOLUTE: Duration = Duration::from_secs(2 * 60 * 60);
 pub(crate) const CANDIDATE_CODE_TTL: Duration = Duration::from_secs(10 * 60);
 pub(crate) const GHOSTTY_FOCUS_MIN_INTERVAL: Duration = Duration::from_secs(1);
+pub(crate) const GHOSTTY_SCRIPT_TIMEOUT: Duration = Duration::from_secs(45);
 pub(crate) const COCKPIT_API_BODY_BYTES: usize = 16 * 1024;
 pub(crate) const DELIVERY_RING: usize = 1024;
 pub(crate) const TMUX_RESTRICTED_INPUT_BYTES: std::ops::RangeInclusive<u8> = 0..=0x7e;

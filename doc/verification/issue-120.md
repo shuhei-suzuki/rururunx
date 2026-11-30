@@ -222,3 +222,87 @@ were detected (the test compiled, ran and failed).
 Not run as a one-line mutation: mapping a launch error to `unknown` (it
 needs a different control flow, not a substitution).
 
+## Step B — Ghostty adapter
+
+The adapter enumerates same-UID Ghostty bundle processes without scripting
+events. Eligibility counts verified, proven generations. A process whose
+executable identifies a plausible candidate but whose metadata or identity
+cannot be read consistently is omitted and counted as `unreadable_candidate`.
+If it is the only observation, Discover reports that reason in place of
+`not_running`. A failed libproc inventory reports `unobservable`. An executable
+path that libproc cannot read gives no basis for classifying that PID.
+
+The embedded JXA body goes through a pipe on stdin. The argv contains the
+fixed `-l JavaScript -` prefix, a validated PID and the validated terminal ID
+for Focus only. A generation change returns the server's `target_stale`
+status. The shipped proven-version list is empty. With an unproven version,
+the product reaches process detection and returns `unsupported_version`.
+Working directories come from each new List reply. Worktree association is
+part of #122.
+
+### Host tests and mutations
+
+Run `cargo test --locked -p rrx cockpit::ghostty` and the existing cockpit
+tests with `cargo test --locked -p rrx cockpit::`. Run the repository's
+`scripts/local-ci.sh` for the macOS and Linux checks on the host. On macOS,
+run the tracker status mapping unit test with the following command.
+
+```sh
+cargo test --locked -p rrx-process-tracker \
+  macos::automation::tests::automation_permission_status_mapping -- --exact
+```
+
+For each mutation, change one product condition, run the named test alone
+with `--exact`, and restore the source before the next mutation. Build,
+tests and mutations are **not run** in this implementation session.
+
+| Condition | Test | Mutation to detect |
+| --- | --- | --- |
+| T-GHOSTTY-CLOSED | `t_ghostty_closed_adapter` | Publish an invalid terminal ID, dispatch an unknown browser token, or pass display data in the Focus argv |
+| T-GHOSTTY-GEN | `t_ghostty_gen_adapter` | Skip either generation read, omit generation from the stored identity, or keep a token across a same-PID relaunch |
+| T-GHOSTTY-GEN | `t_ghostty_gen_adapter_discards_unstable_list` | Publish List results after a generation change |
+| T-GHOSTTY-GEN | `t_ghostty_gen_adapter_refuses_unproven_and_ambiguous` | Admit an unproven version or select the first of two proven instances |
+| Consent | `t_ghostty_consent_only_discover_may_run_without_consent` | Skip the permission preflight for a known token, send a Focus for an unknown token, or require prior consent for Discover |
+| Consent status | `automation_permission_status_mapping` | Map `-1744` to denied or an unknown status to granted |
+| L3 | `t_ghostty_l3_embedded_scripts_on_stdin` | Put a path or inline source in argv, or change the bytes in the script pipe |
+| L8 | `t_ghostty_l8_skips_unreadable_candidates` | Stop the scan at the unreadable candidate, omit its typed reason, or call an unreadable-only scan `not_running` |
+| Session limits | `t_ghostty_discover_and_focus_share_a_per_session_interval` | Bypass the route interval or share it across sessions |
+
+### Ghostty real-machine run
+
+Use the dedicated macOS GUI fixture and operator permissions described in
+[the #118 procedure](issue-118.md#runs). Run
+`/bin/bash scripts/test-outside.sh cockpit-ghostty-qualify` from the clean
+candidate commit. The harness now feeds the production stdin invocation and
+exercises the production adapter for P-G3 with a test-only version. Record the
+commit, OS build, executable and harness hashes, limits, counts and operator
+observations. Status for this step is **not proven**.
+
+- P-G3 covers Focus before Discover with unset consent, the Discover prompt
+  and denial, Focus while denied, and successful Discover and Focus after
+  granting consent. Verify no prompt outside Discover, including a retained
+  token after revoking the grant. The native preflight uses the macOS code in
+  `rrx-process-tracker` inside the `rrx` process. The event runs in the child.
+  Verify that macOS attributes both to the same caller and check consent
+  changes around dispatch. The preflight is a point-in-time check with a
+  gap before the child's event.
+- Observe B3 and P-G1–P-G7 with two synthetic windows, same-version relaunch,
+  a second bundle, the stale ID and the directory changes. P-G6 starts with
+  the exact-target positive control and then exercises the exited PID, foreign
+  reuse and same-PID Ghostty relaunch. Under R5-M3, watch launches, application
+  activation and focus throughout each call. Record raw script status,
+  generation-checked product status and observations separately. A missing
+  fixture, missed observation, wrong focus, launch or prompt outside Discover
+  leaves the gate unsatisfied. Silence from the observer still requires the
+  operator's observation.
+- On the shipped `rrx cockpit serve` path, verify that Discover with an
+  unproven instance shows `unsupported_version` and offers no Focus. Confirm
+  the per-session rate-limit and view-session checks in Chrome. On the
+  qualified fixture path, verify that the page shows the inferred title and
+  current directory, typed messages including Automation guidance, and the
+  skipped-candidate count when present. Check Console and Network and capture
+  a synthetic screenshot. Browser verification is **not run**.
+
+Keep `GHOSTTY_PROVEN_VERSIONS` empty until the applicable evidence meets B3
+and P-G1–P-G7. The headed product-path acceptance is part of #123.
+

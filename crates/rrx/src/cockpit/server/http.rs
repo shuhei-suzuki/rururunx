@@ -87,15 +87,21 @@ pub(super) fn error(status: StatusCode, code: &'static str) -> Reply {
     response(status, JSON, format!(r#"{{"error":"{code}"}}"#).into())
 }
 
-fn refusal(reason: Refusal) -> Reply {
-    let status = match reason {
+fn refusal_status(reason: Refusal) -> StatusCode {
+    match reason {
         Refusal::Unauthorized => StatusCode::UNAUTHORIZED,
         Refusal::TargetStale => StatusCode::CONFLICT,
         Refusal::RateLimited => StatusCode::TOO_MANY_REQUESTS,
         Refusal::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
         _ => StatusCode::SERVICE_UNAVAILABLE,
-    };
-    json(status, &serde_json::json!({ "error": reason }))
+    }
+}
+
+fn refusal(reason: Refusal) -> Reply {
+    json(
+        refusal_status(reason),
+        &serde_json::json!({ "error": reason }),
+    )
 }
 
 fn method(allowed: &'static str) -> Reply {
@@ -400,28 +406,42 @@ async fn execute(
         }
         Api::Discover => {
             let Empty {} = parse(bytes)?;
-            if let Err(reason) = server
-                .state
-                .permit_ghostty_request(session.expect("authenticated route"))
-            {
+            let session = session.expect("authenticated route");
+            if let Err(reason) = server.state.permit_ghostty_request(session) {
                 return Ok(refusal(reason));
             }
-            match server.state.backend.ghostty_discover() {
-                Ok(()) => json(StatusCode::OK, &serde_json::json!({ "terminals": [] })),
-                Err(reason) => refusal(reason),
+            let state = Arc::clone(&server.state);
+            match tokio::task::spawn_blocking(move || {
+                if !state.session_live(session) {
+                    return Err(Refusal::Unauthorized.into());
+                }
+                state.backend.ghostty_discover()
+            })
+            .await
+            {
+                Ok(Ok(discovery)) => json(StatusCode::OK, &discovery),
+                Ok(Err(failure)) => json(refusal_status(failure.error), &failure),
+                Err(_) => refusal(Refusal::Unavailable),
             }
         }
         Api::Focus => {
             let Focus { target_token } = parse(bytes)?;
-            if let Err(reason) = server
-                .state
-                .permit_ghostty_request(session.expect("authenticated route"))
-            {
+            let session = session.expect("authenticated route");
+            if let Err(reason) = server.state.permit_ghostty_request(session) {
                 return Ok(refusal(reason));
             }
-            match server.state.backend.ghostty_focus(target_token) {
-                Ok(()) => json(StatusCode::OK, &serde_json::json!({ "state": "focused" })),
-                Err(reason) => refusal(reason),
+            let state = Arc::clone(&server.state);
+            match tokio::task::spawn_blocking(move || {
+                if !state.session_live(session) {
+                    return Err(Refusal::Unauthorized);
+                }
+                state.backend.ghostty_focus(target_token)
+            })
+            .await
+            {
+                Ok(Ok(())) => json(StatusCode::OK, &serde_json::json!({ "state": "focused" })),
+                Ok(Err(reason)) => refusal(reason),
+                Err(_) => refusal(Refusal::Unavailable),
             }
         }
     };
