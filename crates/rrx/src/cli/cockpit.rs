@@ -189,7 +189,7 @@ async fn serve(rrxd_state: &Path, port: u16) -> Result<()> {
     let adapter =
         Adapter::product().map_err(|_| anyhow::anyhow!("could not initialise the tmux adapter"))?;
     let ghostty = crate::cockpit::ghostty::Adapter::product();
-    let state = State::with_terminals(adapter.clone(), Some(ghostty));
+    let state = State::with_terminals(adapter.clone(), ghostty);
     let (overview, start_sweep) = OverviewClient::channel();
     let sweep = start_sweep(rrxd_state.to_path_buf());
     println!("http://127.0.0.1:{port}/");

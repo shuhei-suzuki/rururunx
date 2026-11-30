@@ -320,6 +320,21 @@ verify caller attribution and consent transitions. The HTTP routes keep the
 per-session interval. The adapter serializes its operations independently of
 the server's Authority lock.
 
+Both HTTP routes check the session before the blocking call and again after
+it returns. A session revoked or expired in between receives `unauthorized`
+with no titles, directories or tokens. Focus also checks the session just
+before it starts the child; that check takes the Authority lock briefly and
+releases it before the child starts.
+
+Remaining risk: nothing stops a prompt inside the `osascript` event itself.
+The preflight is a point-in-time check, followed by a generation read and the
+child's start. If consent returns to unset in that gap (the operator resets
+it after the preflight passed), the Focus event can show the Automation
+prompt. The same holds if macOS attributes the preflight and the child's
+event to different callers, so that the preflight's answer does not describe
+the event. Qualification covers a kept token after consent was withdrawn
+before the Focus, not a change inside the gap.
+
 The shipped Ghostty proven-version list is empty pending B3 and P-G1–P-G7.
 An unproven instance reports `unsupported_version` from process detection.
 Terminal listing and focus require a proven version. Other platforms return

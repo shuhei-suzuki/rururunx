@@ -57,9 +57,51 @@ pub(crate) fn select(
     })
 }
 
+/// The process metadata one scan reads. Tests replace it to inject read
+/// failures behind a plausible candidate.
+#[cfg(target_os = "macos")]
+trait Metadata {
+    fn process_ids(&self) -> std::io::Result<Vec<u32>>;
+    fn identity(&self, pid: u32) -> std::io::Result<rrx_process_tracker::Identity>;
+    fn executable(&self, pid: u32) -> std::io::Result<PathBuf>;
+    fn canonical(&self, path: &std::path::Path) -> std::io::Result<PathBuf>;
+    /// The bundle identifier and version from `<contents>/Info.plist`.
+    fn bundle(&self, contents: &std::path::Path) -> Option<(String, String)>;
+}
+
+#[cfg(target_os = "macos")]
+struct Libproc;
+
+#[cfg(target_os = "macos")]
+impl Metadata for Libproc {
+    fn process_ids(&self) -> std::io::Result<Vec<u32>> {
+        rrx_process_tracker::macos_metadata::process_ids()
+    }
+
+    fn identity(&self, pid: u32) -> std::io::Result<rrx_process_tracker::Identity> {
+        rrx_process_tracker::macos_metadata::live_identity(pid)
+    }
+
+    fn executable(&self, pid: u32) -> std::io::Result<PathBuf> {
+        rrx_process_tracker::macos_metadata::executable(pid)
+    }
+
+    fn canonical(&self, path: &std::path::Path) -> std::io::Result<PathBuf> {
+        path.canonicalize()
+    }
+
+    fn bundle(&self, contents: &std::path::Path) -> Option<(String, String)> {
+        bundle_identity(contents)
+    }
+}
+
 #[cfg(target_os = "macos")]
 pub(super) fn scan() -> Result<Candidates, DiscoveryError> {
-    use rrx_process_tracker::macos_metadata::{executable, live_identity, process_ids};
+    scan_with(&Libproc, rustix::process::geteuid().as_raw())
+}
+
+#[cfg(target_os = "macos")]
+fn scan_with(metadata: &dyn Metadata, uid: u32) -> Result<Candidates, DiscoveryError> {
     use std::path::Path;
 
     fn bundle_contents(path: &Path) -> Option<&Path> {
@@ -70,36 +112,38 @@ pub(super) fn scan() -> Result<Candidates, DiscoveryError> {
         (contents.parent()?.extension()? == "app").then_some(contents)
     }
 
-    let uid = rustix::process::geteuid().as_raw();
-    let pids = process_ids().map_err(|_| DiscoveryError::Unobservable)?;
+    let pids = metadata
+        .process_ids()
+        .map_err(|_| DiscoveryError::Unobservable)?;
     Ok(pids
         .into_iter()
         .filter_map(|pid| {
-            let before = live_identity(pid);
+            let before = metadata.identity(pid);
             if before.as_ref().is_ok_and(|identity| identity.uid != uid) {
                 return None;
             }
-            let path = executable(pid).ok()?;
+            let path = metadata.executable(pid).ok()?;
             if !path.ends_with("Contents/MacOS/ghostty") {
                 return None;
             }
 
             let observe = || {
                 let before = before.map_err(|_| ())?;
-                let path = path.canonicalize().map_err(|_| ())?;
+                let path = metadata.canonical(&path).map_err(|_| ())?;
                 let Some(contents) = bundle_contents(&path) else {
                     return Ok(None);
                 };
-                let (identifier, version) = bundle_identity(contents).ok_or(())?;
+                let (identifier, version) = metadata.bundle(contents).ok_or(())?;
                 if identifier != "com.mitchellh.ghostty" {
                     return Ok(None);
                 }
                 // Recheck both birth and executable, including exec under the same PID.
-                if executable(pid)
-                    .and_then(|path| path.canonicalize())
+                if metadata
+                    .executable(pid)
+                    .and_then(|path| metadata.canonical(&path))
                     .map_err(|_| ())?
                     != path
-                    || live_identity(pid).map_err(|_| ())? != before
+                    || metadata.identity(pid).map_err(|_| ())? != before
                 {
                     return Err(());
                 }
@@ -146,6 +190,81 @@ fn bundle_identity(contents: &std::path::Path) -> Option<(String, String)> {
         return None;
     }
     rrx_process_tracker::macos_metadata::bundle_identity(&bytes)
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+    use rrx_process_tracker::Identity;
+    use std::{cell::Cell, io, path::Path};
+
+    const UID: u32 = 501;
+
+    /// Pid 10 is readable; pid 11 has an unreadable Info.plist; pid 12
+    /// changes its identity between the two reads; pid 13 is another
+    /// user's; pid 14 is not a Ghostty executable.
+    struct Fake {
+        reads_of_12: Cell<u32>,
+    }
+
+    fn bundle(pid: u32) -> PathBuf {
+        format!("/fixture/{pid}.app/Contents/MacOS/ghostty").into()
+    }
+
+    impl Metadata for Fake {
+        fn process_ids(&self) -> io::Result<Vec<u32>> {
+            Ok(vec![10, 11, 12, 13, 14])
+        }
+
+        fn identity(&self, pid: u32) -> io::Result<Identity> {
+            let mut birth: (u64, u64) = (pid.into(), 0);
+            if pid == 12 {
+                self.reads_of_12.set(self.reads_of_12.get() + 1);
+                birth.1 = self.reads_of_12.get().into();
+            }
+            let uid = if pid == 13 { UID + 1 } else { UID };
+            Ok(Identity { pid, uid, birth })
+        }
+
+        fn executable(&self, pid: u32) -> io::Result<PathBuf> {
+            Ok(if pid == 14 {
+                "/usr/bin/true".into()
+            } else {
+                bundle(pid)
+            })
+        }
+
+        fn canonical(&self, path: &Path) -> io::Result<PathBuf> {
+            Ok(path.into())
+        }
+
+        fn bundle(&self, contents: &Path) -> Option<(String, String)> {
+            (!contents.starts_with("/fixture/11.app"))
+                .then(|| ("com.mitchellh.ghostty".into(), "fixture-version".into()))
+        }
+    }
+
+    // L8 mutations: drop the failed observations in `scan_with` (for
+    // example `observe().ok().flatten().map(Ok)`), skip the identity
+    // recheck, stop the scan at the first failure, or count another user's
+    // process or a non-Ghostty executable.
+    #[test]
+    fn t_ghostty_l8_scan_counts_unreadable_candidates() {
+        let fake = Fake {
+            reads_of_12: Cell::new(0),
+        };
+        let scan = scan_with(&fake, UID).unwrap();
+        assert_eq!(scan.unreadable, 2);
+        assert_eq!(
+            scan.generations,
+            [Generation {
+                pid: 10,
+                start_time: (10, 0),
+                executable_path: bundle(10),
+                version: "fixture-version".into(),
+            }]
+        );
+    }
 }
 
 // The observer must watch every plausible generation for a negative case.

@@ -197,11 +197,15 @@ impl<'v> Adapter<'v> {
         })
     }
 
+    /// Run `script` between two generation reads. `live` is asked after the
+    /// first read, just before the child starts; when it says no, no child
+    /// starts and the call is `unauthorized`.
     fn run_checked(
         &self,
         script: Script<'_>,
         expected: &Generation,
         skipped: &mut usize,
+        live: &dyn Fn() -> bool,
     ) -> Result<Option<Vec<ListedTerminal>>, Refusal> {
         let invocation = script
             .invocation(expected.pid)
@@ -209,7 +213,12 @@ impl<'v> Adapter<'v> {
         let output = checked_call(
             expected,
             || self.current(skipped).ok(),
-            || self.scripts.run(invocation),
+            || {
+                if !live() {
+                    return Err(Refusal::Unauthorized);
+                }
+                self.scripts.run(invocation)
+            },
         )
         .map_err(|_| Refusal::TargetStale)??;
         let reply: ScriptReply =
@@ -234,7 +243,7 @@ impl<'v> Adapter<'v> {
         let mut inventory = self.enter()?;
         let generation = self.current(skipped)?;
         let listed = self
-            .run_checked(Script::List, &generation, skipped)?
+            .run_checked(Script::List, &generation, skipped, &|| true)?
             .ok_or(Refusal::Unavailable)?;
         let previous = inventory
             .as_ref()
@@ -266,7 +275,13 @@ impl<'v> Adapter<'v> {
         Ok(terminals)
     }
 
-    pub(in crate::cockpit) fn focus(&self, token: TargetToken) -> Result<(), Refusal> {
+    /// Focus the terminal of `token`. `live` is the caller's session check;
+    /// it runs again just before the Focus child starts.
+    pub(in crate::cockpit) fn focus(
+        &self,
+        token: TargetToken,
+        live: &dyn Fn() -> bool,
+    ) -> Result<(), Refusal> {
         let inventory = self.enter()?;
         let mut skipped = 0;
         let current = self.current(&mut skipped);
@@ -284,7 +299,7 @@ impl<'v> Adapter<'v> {
         // can run without both a successful Discover and a fresh preflight.
         self.processes.check_consent(current?.pid)?;
         let (expected, id) = target.ok_or(Refusal::TargetStale)?;
-        match self.run_checked(Script::Focus(id), expected, &mut skipped)? {
+        match self.run_checked(Script::Focus(id), expected, &mut skipped, live)? {
             None => Ok(()),
             Some(_) => Err(Refusal::Unavailable),
         }
@@ -292,4 +307,4 @@ impl<'v> Adapter<'v> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

@@ -98,6 +98,7 @@ pub(super) fn provenance(
             include_bytes!("limits.rs"),
             include_bytes!("tmux/spawn.rs"),
             include_bytes!("../../../rrx-process-tracker/src/macos/metadata.rs"),
+            include_bytes!("../../../rrx-process-tracker/src/macos/automation.rs"),
         ],
         _ => unreachable!(),
     };

@@ -59,9 +59,16 @@ pub(crate) struct Invocation {
 
 impl Invocation {
     pub(crate) fn command(&self) -> io::Result<Command> {
-        let mut command = Command::new(OSASCRIPT);
+        self.confined(OSASCRIPT, &self.argv)
+    }
+
+    /// `program` with `args` and the confinement of every invocation: the
+    /// root directory, two variables, the embedded script on stdin and no
+    /// stderr. Tests run a harmless program here to observe the stdin.
+    fn confined(&self, program: &str, args: &[OsString]) -> io::Result<Command> {
+        let mut command = Command::new(program);
         command
-            .args(&self.argv)
+            .args(args)
             .current_dir("/")
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
@@ -371,6 +378,49 @@ mod tests {
             Script::Focus("TERM-1").invocation(42).unwrap().argv,
             ["-l", "JavaScript", "-", "42", "TERM-1"].map(OsString::from)
         );
+    }
+
+    // L3 mutations: give the child `Stdio::null()` (or any other stdin) in
+    // `confined`, write only part of the script to the pipe, or build the
+    // product command without `confined`.
+    #[test]
+    fn t_ghostty_l3_child_reads_the_whole_script_on_stdin() {
+        use crate::cockpit::{limits::COCKPIT_LIST_BYTES, tmux::BoundedChild};
+        use std::{
+            collections::BTreeMap,
+            ffi::OsStr,
+            path::Path,
+            sync::atomic::AtomicBool,
+            time::{Duration, Instant},
+        };
+
+        for script in [Script::List, Script::Focus("TERM-1")] {
+            let invocation = script.invocation(42).unwrap();
+            let product = invocation.command().unwrap();
+            assert_eq!(product.get_program(), OsStr::new(OSASCRIPT));
+            assert_eq!(product.get_current_dir(), Some(Path::new("/")));
+            assert_eq!(
+                product.get_envs().collect::<BTreeMap<_, _>>(),
+                BTreeMap::from([
+                    (OsStr::new("LANG"), Some(OsStr::new("en_US.UTF-8"))),
+                    (OsStr::new("PATH"), Some(OsStr::new("/usr/bin:/bin"))),
+                ])
+            );
+            assert!(format!("{product:?}").contains("env -i "));
+
+            // The same confinement around a child that echoes its stdin.
+            let cat = invocation.confined("/bin/cat", &[]).unwrap();
+            let output = BoundedChild::piped(cat)
+                .unwrap()
+                .collect(
+                    COCKPIT_LIST_BYTES,
+                    Instant::now() + Duration::from_secs(10),
+                    &AtomicBool::new(false),
+                )
+                .unwrap();
+            assert!(output.success);
+            assert_eq!(output.stdout, script.source().as_bytes());
+        }
     }
 
     #[test]

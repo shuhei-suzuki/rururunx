@@ -489,7 +489,7 @@ impl TerminalBackend for Fake {
         self.ghostty_calls.fetch_add(1, Ordering::SeqCst);
         Err(Refusal::TerminalDisabled.into())
     }
-    fn ghostty_focus(&self, _: TargetToken) -> Result<(), Refusal> {
+    fn ghostty_focus(&self, _: TargetToken, _: &dyn Fn() -> bool) -> Result<(), Refusal> {
         self.ghostty_calls.fetch_add(1, Ordering::SeqCst);
         Err(Refusal::TerminalDisabled)
     }
@@ -710,6 +710,119 @@ async fn t_ghostty_discover_and_focus_share_a_per_session_interval() {
     let reply = dispatch(&server, focus(&first)).await;
     assert_eq!(reply.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(fake.ghostty_calls.load(Ordering::SeqCst), 3);
+}
+
+/// The state `serve` builds, over a Ghostty adapter with fake processes and
+/// scripts. The tmux adapter has no pins, as in the shipped build.
+fn ghostty_state(ghostty: &crate::cockpit::ghostty::Fixture) -> Arc<State> {
+    let tmux = crate::cockpit::tmux::Adapter::product().unwrap();
+    State::with_terminals(tmux, ghostty.adapter())
+}
+
+fn bearer(path: &str, params: Value, token: &str) -> Request<Full<Bytes>> {
+    let mut request = api(path, params);
+    request.headers_mut().insert(
+        header::AUTHORIZATION,
+        format!("Bearer {token}").parse().unwrap(),
+    );
+    request
+}
+
+// Wiring mutations: `with_terminals` drops the Ghostty adapter, the HTTP
+// route answers a successful Discover with no terminals or without
+// `skipped`, or Focus reaches another terminal than the listed one.
+#[tokio::test(start_paused = true)]
+async fn t_ghostty_http_discover_lists_and_focus_reaches_the_listed_terminal() {
+    use crate::cockpit::ghostty::{FOCUSED, Fixture, LISTED};
+    let ghostty = Fixture::proven(&[LISTED, FOCUSED]);
+    ghostty.unreadable(1);
+    let state = ghostty_state(&ghostty);
+    let token = new_token(&state, false);
+    let server = server(state);
+
+    let reply = dispatch(&server, bearer("/api/ghostty/discover", json!({}), &token)).await;
+    assert_eq!(reply.status(), StatusCode::OK);
+    let listed: Value = serde_json::from_slice(&body(reply).await).unwrap();
+    let target = listed["terminals"][0]["target_token"].clone();
+    assert_eq!(target.as_str().map(str::len), Some(64));
+    assert_eq!(
+        listed,
+        json!({
+            "terminals": [{
+                "target_token": target, "title": "Fixture",
+                "working_directory": "/fixture/first",
+            }],
+            "skipped": {"reason": "unreadable_candidate", "count": 1},
+        })
+    );
+
+    time::advance(GHOSTTY_FOCUS_MIN_INTERVAL).await;
+    let focus = json!({ "target_token": target });
+    let reply = dispatch(&server, bearer("/api/ghostty/focus", focus, &token)).await;
+    assert_eq!(reply.status(), StatusCode::OK);
+    assert_eq!(body(reply).await.as_ref(), br#"{"state":"focused"}"#);
+    let args: Vec<Vec<std::ffi::OsString>> = vec![
+        vec!["42".into()],
+        vec!["42".into(), "fixture-terminal".into()],
+    ];
+    assert_eq!(ghostty.script_args(), args);
+}
+
+// Session mutations: drop the session recheck after the blocking Discover
+// or Focus returns, or the check just before the Focus child starts.
+#[tokio::test(start_paused = true)]
+async fn t_ghostty_http_revoked_session_gets_no_terminal_data() {
+    use crate::cockpit::ghostty::{FOCUSED, Fixture, LISTED, Pause};
+    let ghostty = Fixture::proven(&[LISTED, LISTED, FOCUSED, LISTED, FOCUSED]);
+    let state = ghostty_state(&ghostty);
+    let server = server(state.clone());
+    let unauthorized: &[u8] = br#"{"error":"unauthorized"}"#;
+
+    // Each case revokes while the blocking call is stopped inside the fake.
+    let revoke_during = |request: Request<Full<Bytes>>, pause: Pause| {
+        let server = server.clone();
+        let state = state.clone();
+        async move {
+            let pending = tokio::spawn(async move { dispatch(&server, request).await });
+            pause.reached.await.unwrap();
+            state.revoke(None).await.unwrap();
+            pause.resume.send(()).unwrap();
+            pending.await.unwrap()
+        }
+    };
+
+    // Revoked while the List script runs: no titles, directories or tokens.
+    let token = new_token(&state, false);
+    let request = bearer("/api/ghostty/discover", json!({}), &token);
+    let reply = revoke_during(request, ghostty.pause_script()).await;
+    assert_eq!(reply.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(body(reply).await.as_ref(), unauthorized);
+    assert_eq!(ghostty.calls(), 1);
+
+    // Revoked while the Focus script runs.
+    let token = new_token(&state, false);
+    let reply = dispatch(&server, bearer("/api/ghostty/discover", json!({}), &token)).await;
+    let listed: Value = serde_json::from_slice(&body(reply).await).unwrap();
+    let focus = json!({ "target_token": listed["terminals"][0]["target_token"] });
+    time::advance(GHOSTTY_FOCUS_MIN_INTERVAL).await;
+    let request = bearer("/api/ghostty/focus", focus, &token);
+    let reply = revoke_during(request, ghostty.pause_script()).await;
+    assert_eq!(reply.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(body(reply).await.as_ref(), unauthorized);
+    assert_eq!(ghostty.calls(), 3);
+
+    // Revoked after the route's first check, before the Focus child: no
+    // child starts.
+    let token = new_token(&state, false);
+    let reply = dispatch(&server, bearer("/api/ghostty/discover", json!({}), &token)).await;
+    let listed: Value = serde_json::from_slice(&body(reply).await).unwrap();
+    let focus = json!({ "target_token": listed["terminals"][0]["target_token"] });
+    time::advance(GHOSTTY_FOCUS_MIN_INTERVAL).await;
+    let request = bearer("/api/ghostty/focus", focus, &token);
+    let reply = revoke_during(request, ghostty.pause_consent()).await;
+    assert_eq!(reply.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(body(reply).await.as_ref(), unauthorized);
+    assert_eq!(ghostty.calls(), 4);
 }
 
 // T-COMMIT mutation: return from revocation before the committed record resolves,

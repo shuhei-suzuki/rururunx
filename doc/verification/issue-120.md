@@ -252,21 +252,31 @@ cargo test --locked -p rrx-process-tracker \
   macos::automation::tests::automation_permission_status_mapping -- --exact
 ```
 
-For each mutation, change one product condition, run the named test alone
-with `--exact`, and restore the source before the next mutation. Build,
-tests and mutations are **not run** in this implementation session.
+For each mutation, change one product condition and run the named test alone
+by its full name with `--exact`, for example
+`cargo test --locked -p rrx cockpit::ghostty::adapter::tests::t_ghostty_closed_adapter -- --exact`.
+Record that the output says `running 1 test`, that the unmutated source
+passes and that the mutated source fails in the named test's check. Restore
+the source before the next mutation. Build, tests and mutations are **not
+run** in this implementation session.
 
-| Condition | Test | Mutation to detect |
+| Condition | Test (`rrx` unless noted) | Mutation to detect |
 | --- | --- | --- |
-| T-GHOSTTY-CLOSED | `t_ghostty_closed_adapter` | Publish an invalid terminal ID, dispatch an unknown browser token, or pass display data in the Focus argv |
-| T-GHOSTTY-GEN | `t_ghostty_gen_adapter` | Skip either generation read, omit generation from the stored identity, or keep a token across a same-PID relaunch |
-| T-GHOSTTY-GEN | `t_ghostty_gen_adapter_discards_unstable_list` | Publish List results after a generation change |
-| T-GHOSTTY-GEN | `t_ghostty_gen_adapter_refuses_unproven_and_ambiguous` | Admit an unproven version or select the first of two proven instances |
-| Consent | `t_ghostty_consent_only_discover_may_run_without_consent` | Skip the permission preflight for a known token, send a Focus for an unknown token, or require prior consent for Discover |
-| Consent status | `automation_permission_status_mapping` | Map `-1744` to denied or an unknown status to granted |
-| L3 | `t_ghostty_l3_embedded_scripts_on_stdin` | Put a path or inline source in argv, or change the bytes in the script pipe |
-| L8 | `t_ghostty_l8_skips_unreadable_candidates` | Stop the scan at the unreadable candidate, omit its typed reason, or call an unreadable-only scan `not_running` |
-| Session limits | `t_ghostty_discover_and_focus_share_a_per_session_interval` | Bypass the route interval or share it across sessions |
+| T-GHOSTTY-CLOSED | `cockpit::ghostty::adapter::tests::t_ghostty_closed_adapter` | Publish an invalid terminal ID, dispatch an unknown browser token, or pass display data in the Focus argv |
+| T-GHOSTTY-GEN | `cockpit::ghostty::adapter::tests::t_ghostty_gen_adapter` | Skip either generation read, omit generation from the stored identity, or keep a token across a same-PID relaunch |
+| T-GHOSTTY-GEN | `cockpit::ghostty::adapter::tests::t_ghostty_gen_adapter_discards_unstable_list` | Publish List results after a generation change |
+| T-GHOSTTY-GEN | `cockpit::ghostty::adapter::tests::t_ghostty_gen_adapter_refuses_unproven_and_ambiguous` | Admit an unproven version or select the first of two proven instances |
+| Consent | `cockpit::ghostty::adapter::tests::t_ghostty_consent_only_discover_may_run_without_consent` | Skip the permission preflight for a known token, send a Focus for an unknown token, or require prior consent for Discover |
+| Consent status | `macos::automation::tests::automation_permission_status_mapping` (`rrx-process-tracker`) | Map `-1744` to denied or an unknown status to granted |
+| L3 | `cockpit::ghostty::adapter::tests::t_ghostty_l3_embedded_scripts_on_stdin` | Put a path or inline source in argv, or change the bytes in the script pipe |
+| L3 | `cockpit::ghostty::scripts::tests::t_ghostty_l3_child_reads_the_whole_script_on_stdin` | Give the child `Stdio::null()` in `Invocation::confined`, write part of the script, or build `command()` without `confined` |
+| L8 | `cockpit::ghostty::adapter::tests::t_ghostty_l8_skips_unreadable_candidates` | Stop counting at the unreadable candidate, omit its typed reason, or call an unreadable-only scan `not_running` |
+| L8 | `cockpit::ghostty::process::tests::t_ghostty_l8_scan_counts_unreadable_candidates` | Drop failed observations in `scan_with` (`observe().ok().flatten().map(Ok)`), skip the identity recheck, or count another user's process |
+| Session limits | `cockpit::server::tests::t_ghostty_discover_and_focus_share_a_per_session_interval` | Bypass the route interval or share it across sessions |
+| Wiring | `cockpit::server::tests::t_ghostty_http_discover_lists_and_focus_reaches_the_listed_terminal` | `State::with_terminals` drops the Ghostty adapter, Discover answers with no terminals or no `skipped`, or Focus reaches another terminal |
+| Revocation | `cockpit::server::tests::t_ghostty_http_revoked_session_gets_no_terminal_data` | Drop the session recheck after the blocking Discover or Focus, or the check before the Focus child starts |
+| Qualification | `cockpit::qualify::ghostty::tests::t_ghostty_qualify_verdict_needs_a_closed_interval` | Record `needs_operator` or a positive control before the close, watch and count checks |
+| Qualification | `cockpit::qualify::ghostty::tests::t_ghostty_qualify_p_g7_is_never_passed` | Record P-G7 as `pass` after the cwd transition |
 
 ### Ghostty real-machine run
 
@@ -278,23 +288,37 @@ exercises the production adapter for P-G3 with a test-only version. Record the
 commit, OS build, executable and harness hashes, limits, counts and operator
 observations. Status for this step is **not proven**.
 
-- P-G3 covers Focus before Discover with unset consent, the Discover prompt
-  and denial, Focus while denied, and successful Discover and Focus after
-  granting consent. Verify no prompt outside Discover, including a retained
-  token after revoking the grant. The native preflight uses the macOS code in
-  `rrx-process-tracker` inside the `rrx` process. The event runs in the child.
-  Verify that macOS attributes both to the same caller and check consent
-  changes around dispatch. The preflight is a point-in-time check with a
-  gap before the child's event.
-- Observe B3 and P-G1–P-G7 with two synthetic windows, same-version relaunch,
-  a second bundle, the stale ID and the directory changes. P-G6 starts with
-  the exact-target positive control and then exercises the exited PID, foreign
-  reuse and same-PID Ghostty relaunch. Under R5-M3, watch launches, application
-  activation and focus throughout each call. Record raw script status,
-  generation-checked product status and observations separately. A missing
-  fixture, missed observation, wrong focus, launch or prompt outside Discover
-  leaves the gate unsatisfied. Silence from the observer still requires the
-  operator's observation.
+- P-G3 runs the product adapter: Focus with an unknown token and unset
+  consent, the Discover prompt and its denial, Focus with an unknown token
+  while denied, Discover and Focus after granting consent, and then Focus
+  with the token kept from that Discover after the operator resets consent to
+  unset (or, only if a reset is impossible, turns it off). Every Focus returns
+  `consent_required` without a prompt except the granted one, which succeeds
+  without a prompt. The operator grants consent again before the remaining
+  conditions. The record lists each adapter result under `adapter_results`.
+  The native preflight uses the macOS code in `rrx-process-tracker` inside the
+  `rrx` process and the event runs in the child. A consent change between
+  the preflight and the child's event, and a preflight attributed to another
+  caller than the event, are not exercised; the master design lists them as
+  remaining risk.
+- Observe B3 and P-G1–P-G6 with two synthetic windows, same-version relaunch,
+  a second bundle and the stale ID. P-G6 starts with the exact-target positive
+  control and then exercises the exited PID, foreign reuse and same-PID Ghostty
+  relaunch. Under R5-M3, watch launches, application activation and focus
+  throughout each call. These calls run the product invocation through the
+  harness runner, not the product adapter. Each `whole_call` record keeps the
+  JXA reply (`jxa_reply`), the harness's generation check
+  (`generation_check`, `not_run` when that path did not run it) and the
+  observations as separate fields. A call whose interval did not close with
+  every watch intact, every round trip answered and every count present is
+  recorded as `unobservable` and fails B3. Only an observable negative case
+  without detected movement is `needs_operator`. A missing fixture, missed
+  observation, wrong focus, launch or prompt outside Discover leaves the gate
+  unsatisfied. Silence from the observer still requires the operator's
+  observation.
+- P-G7: the harness records only the cwd transition in two List replies
+  (`cwd_transition`). The worktree reclassification after a product Discover
+  is part of #122, so the P-G7 record is always `not_proven`.
 - On the shipped `rrx cockpit serve` path, verify that Discover with an
   unproven instance shows `unsupported_version` and offers no Focus. Confirm
   the per-session rate-limit and view-session checks in Chrome. On the
@@ -305,4 +329,26 @@ observations. Status for this step is **not proven**.
 
 Keep `GHOSTTY_PROVEN_VERSIONS` empty until the applicable evidence meets B3
 and P-G1–P-G7. The headed product-path acceptance is part of #123.
+
+### Step B review round 1 (on `30562fd5`)
+
+Sol found 4 Medium and 6 Low findings; Opus found 7 Low findings and a nit.
+This round fixes all Sol findings and Opus L1 and L4 (the same as Sol M2 and
+M1). Opus L2, L3, L5–L7 and the nit are handled separately.
+
+| Finding | Fix | Test |
+| --- | --- | --- |
+| Sol M2 / Opus L1: a session revoked during Discover or Focus still got the result | Both routes check the session again after the blocking call and answer `unauthorized` without terminal data. Focus checks the session again just before the child starts (`live` in `Adapter::focus`) | `t_ghostty_http_revoked_session_gets_no_terminal_data` |
+| Sol M1 / Opus L4: gap between the consent preflight and the event | Nothing stops a prompt inside the `osascript` event, so the master design lists the gap and a caller mismatch as remaining risk. P-G3 adds Focus with a kept token after consent is reset to unset; the P-G3 text above follows the code | None (real machine, P-G3) |
+| Sol M3: P-G7 reported `pass` without the worktree reclassification | P-G7 records only the cwd transition and is always `not_proven` | `t_ghostty_qualify_p_g7_is_never_passed` |
+| Sol M4: the fake read stdin apart from the built command | `Invocation::command` builds through `confined`; a `/bin/cat` child under the same confinement echoes the List and Focus bodies in full | `t_ghostty_l3_child_reads_the_whole_script_on_stdin` |
+| Sol Low: P-G6 `product_result` named a harness path | Records `jxa_reply` and `generation_check` (or `not_run`); the product adapter results appear only in P-G3 under `adapter_results` | None (record fields) |
+| Sol Low: `needs_operator` before the close checks | The close, watch, round-trip and count checks decide first; a failure records `unobservable` | `t_ghostty_qualify_verdict_needs_a_closed_interval` |
+| Sol Low: L8 test injected results past the scan | `scan` reads metadata through `Metadata`; a fake injects an unreadable Info.plist and an unstable identity | `t_ghostty_l8_scan_counts_unreadable_candidates` |
+| Sol Low: HTTP tests did not cover the wiring or a successful reply | `State::with_terminals` takes the Ghostty adapter without an `Option`; the test runs Discover and Focus over HTTP through it | `t_ghostty_http_discover_lists_and_focus_reaches_the_listed_terminal` |
+| Sol Low: qualification hash lacked the FFI | `macos/automation.rs` is a Ghostty harness hash input | None |
+| Sol Low: short names in the mutation procedure | The table above uses full names and asks for `running 1 test` | None |
+
+Every new test names the mutations it must catch in its comment and in the
+table above. Their mutations, like the rest of the table, are **not run**.
 

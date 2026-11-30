@@ -164,7 +164,9 @@ trait TerminalBackend: Send + Sync {
     ) -> Result<StartDelivery<'a>, Refusal>;
 
     fn ghostty_discover(&self) -> Result<Discovery, DiscoverRefusal>;
-    fn ghostty_focus(&self, token: TargetToken) -> Result<(), Refusal>;
+    /// `live` is the session check the adapter repeats just before it
+    /// starts the Focus child.
+    fn ghostty_focus(&self, token: TargetToken, live: &dyn Fn() -> bool) -> Result<(), Refusal>;
 }
 
 struct Disabled;
@@ -186,7 +188,7 @@ impl TerminalBackend for Disabled {
         Err(Refusal::TerminalDisabled.into())
     }
 
-    fn ghostty_focus(&self, _: TargetToken) -> Result<(), Refusal> {
+    fn ghostty_focus(&self, _: TargetToken, _: &dyn Fn() -> bool) -> Result<(), Refusal> {
         Err(Refusal::TerminalDisabled)
     }
 }
@@ -229,10 +231,10 @@ impl TerminalBackend for Terminals {
         }
     }
 
-    fn ghostty_focus(&self, token: TargetToken) -> Result<(), Refusal> {
+    fn ghostty_focus(&self, token: TargetToken, live: &dyn Fn() -> bool) -> Result<(), Refusal> {
         match &self.ghostty {
-            Some(ghostty) => ghostty.focus(token),
-            None => Disabled.ghostty_focus(token),
+            Some(ghostty) => ghostty.focus(token, live),
+            None => Disabled.ghostty_focus(token, live),
         }
     }
 }

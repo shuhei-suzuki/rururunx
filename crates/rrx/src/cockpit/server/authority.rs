@@ -262,10 +262,18 @@ impl State {
 
     #[cfg(test)]
     pub(crate) fn with_tmux(adapter: Arc<Adapter>) -> Arc<Self> {
-        Self::with_terminals(adapter, None)
+        Self::assemble(adapter, None)
     }
 
+    /// The state `serve` runs: both terminal adapters, Ghostty always wired.
     pub(crate) fn with_terminals(
+        adapter: Arc<Adapter>,
+        ghostty: Arc<super::ghostty::Adapter<'static>>,
+    ) -> Arc<Self> {
+        Self::assemble(adapter, Some(ghostty))
+    }
+
+    fn assemble(
         adapter: Arc<Adapter>,
         ghostty: Option<Arc<super::ghostty::Adapter<'static>>>,
     ) -> Arc<Self> {

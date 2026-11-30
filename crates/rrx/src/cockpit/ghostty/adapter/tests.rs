@@ -1,13 +1,38 @@
 use super::*;
 use serde_json::json;
 use std::{collections::VecDeque, ffi::OsString, io::Read, sync::atomic::Ordering};
+use tokio::sync::oneshot;
 
 const VERSION: &str = "fixture-version";
-const LISTED: &[u8] = br#"{"status":"ok","terminals":[
+pub(in crate::cockpit) const LISTED: &[u8] = br#"{"status":"ok","terminals":[
   {"id":"fixture-terminal","title":"Fixture","cwd":"/fixture/first"},
   {"id":"unsafe;id","title":"Invalid row"}
 ]}"#;
-const FOCUSED: &[u8] = br#"{"status":"ok"}"#;
+pub(in crate::cockpit) const FOCUSED: &[u8] = br#"{"status":"ok"}"#;
+
+/// A one-time stop inside a fake: the fake reports `reached` and blocks
+/// until the test sends `resume`. It runs on the caller's blocking thread.
+pub(in crate::cockpit) struct Pause {
+    pub(in crate::cockpit) reached: oneshot::Receiver<()>,
+    pub(in crate::cockpit) resume: oneshot::Sender<()>,
+}
+
+type PauseSlot = Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>;
+
+fn arm(slot: &PauseSlot) -> Pause {
+    let (reached_tx, reached) = oneshot::channel();
+    let (resume, resume_rx) = oneshot::channel();
+    *slot.lock().unwrap() = Some((reached_tx, resume_rx));
+    Pause { reached, resume }
+}
+
+fn stop_at(slot: &PauseSlot) {
+    let pause = slot.lock().unwrap().take();
+    if let Some((reached, resume)) = pause {
+        let _ = reached.send(());
+        let _ = resume.blocking_recv();
+    }
+}
 
 fn generation() -> Generation {
     Generation {
@@ -24,6 +49,7 @@ struct FakeProcesses {
     present: Mutex<Observations>,
     next_scans: Mutex<VecDeque<Observations>>,
     consent: AtomicBool,
+    consent_pause: PauseSlot,
 }
 
 impl ProcessSource for FakeProcesses {
@@ -38,6 +64,7 @@ impl ProcessSource for FakeProcesses {
     }
 
     fn check_consent(&self, _: u32) -> Result<(), Refusal> {
+        stop_at(&self.consent_pause);
         if self.consent.load(Ordering::Relaxed) {
             Ok(())
         } else {
@@ -55,6 +82,7 @@ struct Call {
 struct FakeScripts {
     calls: Mutex<Vec<Call>>,
     replies: Mutex<VecDeque<&'static [u8]>>,
+    pause: PauseSlot,
 }
 
 impl ScriptRunner for FakeScripts {
@@ -67,12 +95,15 @@ impl ScriptRunner for FakeScripts {
             args: command.get_args().map(OsString::from).collect(),
             body,
         });
+        stop_at(&self.pause);
         Ok(self.replies.lock().unwrap().pop_front().unwrap().to_vec())
     }
 }
 
-struct Fixture {
-    adapter: Adapter<'static>,
+/// An adapter over fake processes and scripts. The server tests use it
+/// through `State::with_terminals`, the constructor `serve` uses.
+pub(in crate::cockpit) struct Fixture {
+    adapter: Arc<Adapter<'static>>,
     processes: Arc<FakeProcesses>,
     scripts: Arc<FakeScripts>,
 }
@@ -83,23 +114,61 @@ impl Fixture {
             present: Mutex::new(vec![Ok(generation())]),
             next_scans: Mutex::default(),
             consent: AtomicBool::new(true),
+            consent_pause: Mutex::default(),
         });
         let scripts = Arc::new(FakeScripts {
             calls: Mutex::default(),
             replies: Mutex::new(replies.iter().copied().collect()),
+            pause: Mutex::default(),
         });
         Self {
-            adapter: Adapter::new(processes.clone(), scripts.clone(), pins),
+            adapter: Arc::new(Adapter::new(processes.clone(), scripts.clone(), pins)),
             processes,
             scripts,
         }
+    }
+
+    /// One proven instance (pid 42) whose script runs return `replies` in order.
+    pub(in crate::cockpit) fn proven(replies: &[&'static [u8]]) -> Self {
+        Self::new(&[VERSION], replies)
+    }
+
+    pub(in crate::cockpit) fn adapter(&self) -> Arc<Adapter<'static>> {
+        self.adapter.clone()
+    }
+
+    /// Put `count` unreadable candidates before the proven instance.
+    pub(in crate::cockpit) fn unreadable(&self, count: usize) {
+        let mut present = vec![Err(()); count];
+        present.push(Ok(generation()));
+        *self.processes.present.lock().unwrap() = present;
+    }
+
+    /// Stop the next script run after it was recorded as started.
+    pub(in crate::cockpit) fn pause_script(&self) -> Pause {
+        arm(&self.scripts.pause)
+    }
+
+    /// Stop the next permission preflight, before any Focus child starts.
+    pub(in crate::cockpit) fn pause_consent(&self) -> Pause {
+        arm(&self.processes.consent_pause)
+    }
+
+    /// The arguments after `-l JavaScript -` of every started script.
+    pub(in crate::cockpit) fn script_args(&self) -> Vec<Vec<OsString>> {
+        let calls = self.scripts.calls.lock().unwrap();
+        calls.iter().map(|call| call.args[3..].to_vec()).collect()
+    }
+
+    fn focus(&self, token: TargetToken) -> Result<(), Refusal> {
+        self.adapter.focus(token, &|| true)
     }
 
     fn discover_token(&self) -> TargetToken {
         self.adapter.discover().unwrap().terminals[0].target_token
     }
 
-    fn calls(&self) -> usize {
+    pub(in crate::cockpit) fn calls(&self) -> usize {
         self.scripts.calls.lock().unwrap().len()
     }
 }
@@ -121,9 +190,9 @@ fn t_ghostty_closed_adapter() {
     );
     let mut unknown = token;
     unknown.0[0] ^= 1;
-    assert_eq!(fixture.adapter.focus(unknown), Err(Refusal::TargetStale));
+    assert_eq!(fixture.focus(unknown), Err(Refusal::TargetStale));
     assert_eq!(fixture.calls(), 1);
-    assert_eq!(fixture.adapter.focus(token), Ok(()));
+    assert_eq!(fixture.focus(token), Ok(()));
     let calls = fixture.scripts.calls.lock().unwrap();
     assert_eq!(calls.len(), 2);
     assert_eq!(&calls[0].args[3..], &["42"].map(OsString::from));
@@ -144,21 +213,21 @@ fn t_ghostty_gen_adapter() {
     let token = fixture.discover_token();
 
     *fixture.processes.present.lock().unwrap() = vec![Ok(restarted.clone())];
-    assert_eq!(fixture.adapter.focus(token), Err(Refusal::TargetStale));
+    assert_eq!(fixture.focus(token), Err(Refusal::TargetStale));
     assert_eq!(fixture.calls(), 1);
 
     // The generation changes after selecting the target but before dispatch.
     *fixture.processes.next_scans.lock().unwrap() =
         [vec![Ok(old.clone())], vec![Ok(restarted.clone())]].into();
-    assert_eq!(fixture.adapter.focus(token), Err(Refusal::TargetStale));
+    assert_eq!(fixture.focus(token), Err(Refusal::TargetStale));
     assert_eq!(fixture.calls(), 1);
 
     // The runner reports success before the post-run read sees the relaunch.
     *fixture.processes.next_scans.lock().unwrap() = [vec![Ok(old.clone())], vec![Ok(old)]].into();
-    assert_eq!(fixture.adapter.focus(token), Err(Refusal::TargetStale));
+    assert_eq!(fixture.focus(token), Err(Refusal::TargetStale));
     assert_eq!(fixture.calls(), 2);
     assert_ne!(fixture.discover_token(), token);
-    assert_eq!(fixture.adapter.focus(token), Err(Refusal::TargetStale));
+    assert_eq!(fixture.focus(token), Err(Refusal::TargetStale));
     assert_eq!(fixture.calls(), 3);
 }
 
@@ -192,7 +261,7 @@ fn t_ghostty_gen_adapter_refuses_unproven_and_ambiguous() {
         Refusal::UnsupportedVersion
     );
     assert_eq!(
-        unproven.adapter.focus(TargetToken([0; 32])),
+        unproven.focus(TargetToken([0; 32])),
         Err(Refusal::UnsupportedVersion)
     );
     assert_eq!(unproven.calls(), 0);
@@ -206,7 +275,7 @@ fn t_ghostty_gen_adapter_refuses_unproven_and_ambiguous() {
         Refusal::AmbiguousInstances
     );
     assert_eq!(
-        ambiguous.adapter.focus(TargetToken([0; 32])),
+        ambiguous.focus(TargetToken([0; 32])),
         Err(Refusal::AmbiguousInstances)
     );
     assert_eq!(ambiguous.calls(), 0);
@@ -220,25 +289,19 @@ fn t_ghostty_consent_only_discover_may_run_without_consent() {
     let fixture = Fixture::new(&[VERSION], &[br#"{"status":"consent_required"}"#, LISTED]);
     fixture.processes.consent.store(false, Ordering::Relaxed);
     let unknown = TargetToken([0; 32]);
-    assert_eq!(
-        fixture.adapter.focus(unknown),
-        Err(Refusal::ConsentRequired)
-    );
+    assert_eq!(fixture.focus(unknown), Err(Refusal::ConsentRequired));
     assert_eq!(fixture.calls(), 0);
     assert_eq!(
         fixture.adapter.discover().unwrap_err().error,
         Refusal::ConsentRequired
     );
-    assert_eq!(
-        fixture.adapter.focus(unknown),
-        Err(Refusal::ConsentRequired)
-    );
+    assert_eq!(fixture.focus(unknown), Err(Refusal::ConsentRequired));
     assert_eq!(fixture.calls(), 1);
 
     fixture.processes.consent.store(true, Ordering::Relaxed);
     let token = fixture.discover_token();
     fixture.processes.consent.store(false, Ordering::Relaxed);
-    assert_eq!(fixture.adapter.focus(token), Err(Refusal::ConsentRequired));
+    assert_eq!(fixture.focus(token), Err(Refusal::ConsentRequired));
     assert_eq!(fixture.calls(), 2);
 }
 
@@ -248,7 +311,7 @@ fn t_ghostty_consent_only_discover_may_run_without_consent() {
 fn t_ghostty_l3_embedded_scripts_on_stdin() {
     let fixture = Fixture::new(&[VERSION], &[LISTED, FOCUSED]);
     let token = fixture.discover_token();
-    fixture.adapter.focus(token).unwrap();
+    fixture.focus(token).unwrap();
     let calls = fixture.scripts.calls.lock().unwrap();
     assert_eq!(calls.len(), 2);
     for (call, body) in calls.iter().zip([

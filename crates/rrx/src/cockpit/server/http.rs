@@ -411,14 +411,18 @@ async fn execute(
                 return Ok(refusal(reason));
             }
             let state = Arc::clone(&server.state);
-            match tokio::task::spawn_blocking(move || {
+            let result = tokio::task::spawn_blocking(move || {
                 if !state.session_live(session) {
                     return Err(Refusal::Unauthorized.into());
                 }
                 state.backend.ghostty_discover()
             })
-            .await
-            {
+            .await;
+            // A session revoked while the backend ran receives no terminal data.
+            if !server.state.session_live(session) {
+                return Ok(refusal(Refusal::Unauthorized));
+            }
+            match result {
                 Ok(Ok(discovery)) => json(StatusCode::OK, &discovery),
                 Ok(Err(failure)) => json(refusal_status(failure.error), &failure),
                 Err(_) => refusal(Refusal::Unavailable),
@@ -431,14 +435,19 @@ async fn execute(
                 return Ok(refusal(reason));
             }
             let state = Arc::clone(&server.state);
-            match tokio::task::spawn_blocking(move || {
+            let result = tokio::task::spawn_blocking(move || {
                 if !state.session_live(session) {
                     return Err(Refusal::Unauthorized);
                 }
-                state.backend.ghostty_focus(target_token)
+                state
+                    .backend
+                    .ghostty_focus(target_token, &|| state.session_live(session))
             })
-            .await
-            {
+            .await;
+            if !server.state.session_live(session) {
+                return Ok(refusal(Refusal::Unauthorized));
+            }
+            match result {
                 Ok(Ok(())) => json(StatusCode::OK, &serde_json::json!({ "state": "focused" })),
                 Ok(Err(reason)) => refusal(reason),
                 Err(_) => refusal(Refusal::Unavailable),
