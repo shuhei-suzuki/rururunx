@@ -242,6 +242,12 @@ socket entry, plus the entry's birth time or, where birth time is
 unavailable, its ctime. On filesystems using the fallback, a ctime change
 expires the admission. Equal timestamps on inode reuse and replacement
 between the filesystem check and connection remain possible.
+A pane listing row that does not fit the call marker, field count or grammar
+makes the whole listing of that server `observation_unavailable`
+(fail-closed). Anyone who can create a directory whose name holds a newline
+or tab (the author of a cloned repository or an archive, for example) can
+therefore stop the observation of every pane of that server while the
+operator's shell sits in it; nothing is misrouted and the admission stays.
 A socket, directory or client executable change or a proven refusal of the
 generation guard expires the admission. A proven refusal of the pane guard
 stops only that snapshot, tail or input with `target_stale`; other panes of
