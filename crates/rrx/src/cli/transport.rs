@@ -5,11 +5,12 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{io::Write, path::PathBuf, time::Duration};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 
-// v15 adds the paged cockpit read projection.
-pub const PROTOCOL_VERSION: u32 = 15;
+// v16 adds terminal binding controls.
+pub const PROTOCOL_VERSION: u32 = 16;
 /// Protocols whose leftover descriptor (same canonical state, same strict
 /// shape) an exclusive owner may replace. Never a live-discovery range.
-pub const REPLACEABLE_PROTOCOLS: [u32; 15] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+pub const REPLACEABLE_PROTOCOLS: [u32; 16] =
+    [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
 pub const REQUEST_BYTES: usize = 1024 * 1024;
 pub const RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
@@ -172,7 +173,7 @@ mod tests {
         use crate::execution::RuntimeOwner;
         use serde_json::Value;
 
-        const COCKPIT_PROTOCOL: u32 = 15;
+        const COCKPIT_PROTOCOL: u32 = 16;
         assert_eq!(PROTOCOL_VERSION, COCKPIT_PROTOCOL);
         assert!((1..=PROTOCOL_VERSION).all(|protocol| REPLACEABLE_PROTOCOLS.contains(&protocol)));
         let dir = tempfile::tempdir().unwrap();
@@ -204,6 +205,78 @@ mod tests {
         );
         assert!(ControlEndpoint::bind(owner.clone()).is_err());
         drop(replacement);
+    }
+
+    // Protocol-16 mutations: rename a binding action, permit authority fields,
+    // or derive the stored target key from the caller's JSON field order.
+    #[tokio::test]
+    async fn t_protocol16_terminal_binding_frames() {
+        use crate::runtime::control::{ControlAction, ControlRequest};
+        use serde_json::{Value, json};
+
+        let project = uuid::Uuid::from_u128(1);
+        let goal = uuid::Uuid::from_u128(2);
+        let binding = uuid::Uuid::from_u128(3);
+        let mut request = json!({
+            "request_id": uuid::Uuid::from_u128(4),
+            "instance": uuid::Uuid::from_u128(5).to_string(),
+            "epoch": 6,
+            "action": {
+                "action": "terminal_binding_set",
+                "project": project,
+                "expected_project_version": 7,
+                "goal": {"id": goal, "expected_version": 8},
+                "issue": 9,
+                "target": {"kind": "ghostty", "generation": {
+                    "pid": 10, "start_time": [11, 12],
+                    "executable_path": "/example", "version": "1.0"
+                }, "terminal_id": "terminal-1"},
+                "worktree": {
+                    "common_dir": "/p/.git", "git_dir": "/p/.git", "worktree_root": "/p",
+                    "root_dev": 13, "root_ino": 14, "base_root_commits": ["a".repeat(40)]
+                },
+                "expected": {"kind": "record", "id": binding, "version": 15}
+            }
+        });
+        let source: ControlRequest = serde_json::from_value(request.clone()).unwrap();
+        let ControlAction::TerminalBindingSet { target, .. } = source.action else {
+            panic!("protocol 16 binding set");
+        };
+        let key = target.target_key().unwrap();
+        let reordered: Value = serde_json::from_str(&key).unwrap();
+        assert_eq!(request["action"]["target"], reordered);
+        assert_eq!(
+            serde_json::from_value::<crate::runtime::control::TerminalBindingTarget>(reordered)
+                .unwrap()
+                .target_key()
+                .unwrap(),
+            key
+        );
+        let actions = [
+            request["action"].clone(),
+            json!({
+                "action": "terminal_binding_clear", "id": binding,
+                "expected_version": 15, "expected_target_key": key,
+                "project": project, "expected_project_version": 7,
+                "goal": {"id": goal, "expected_version": 8}
+            }),
+            json!({
+                "action": "terminal_binding_list", "project": project,
+                "after": {"epoch": 6, "after": binding.to_string()}, "maximum": 1
+            }),
+        ];
+        for action in actions {
+            request["action"] = action;
+            let source: ControlRequest = serde_json::from_value(request.clone()).unwrap();
+            let (mut sender, receiver) = tokio::io::duplex(4096);
+            send(&mut sender, &source, REQUEST_BYTES).await.unwrap();
+            let decoded: ControlRequest = receive(&mut BufReader::new(receiver), REQUEST_BYTES)
+                .await
+                .unwrap();
+            assert_eq!(serde_json::to_value(decoded).unwrap(), request);
+            request["action"]["authority"] = json!("driver");
+            assert!(serde_json::from_value::<ControlRequest>(request.clone()).is_err());
+        }
     }
 
     /// Control framing rejects duplicate scope keys before typed maps can collapse them.
@@ -335,6 +408,7 @@ mod tests {
         assert_eq!(bytes, raw.len());
     }
 
+    // Protocol-16 mutation: accept a protocol 15 or 17 Hello.
     #[test]
     fn service_hello_checks_selected_state_and_current_epoch_before_actions() {
         let identity = ServiceIdentity {

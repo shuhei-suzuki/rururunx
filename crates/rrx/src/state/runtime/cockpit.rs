@@ -1061,7 +1061,7 @@ fn task_fields(
 mod tests {
     use super::*;
     use crate::cockpit::limits::COCKPIT_PAGE_MAXIMUM;
-    use crate::state::{SCHEMA_VERSION, Store};
+    use crate::state::Store;
     use rusqlite::Connection;
     use serde_json::{Value, json};
     use std::{
@@ -4224,18 +4224,19 @@ mod tests {
         allow_all_reads(db);
     }
 
-    // T-A-SCHEMA mutation: advance the Store version or change the installed layout.
+    // T-A-SCHEMA mutation: install a table specific to the cockpit projections.
     #[test]
-    fn t_a_schema_preserves_the_v17_catalog() {
-        const PRE_COCKPIT_SCHEMA: i64 = 17;
+    fn t_a_schema_has_no_cockpit_projection_tables() {
         let store = Store::memory().unwrap();
-        assert_eq!(SCHEMA_VERSION, PRE_COCKPIT_SCHEMA);
-        assert_eq!(store.schema_version().unwrap(), PRE_COCKPIT_SCHEMA);
         crate::state::managed_binding::schema::validate_current_layout(&store.connection).unwrap();
-        let added: usize = store.connection.query_row(
-            "SELECT count(*) FROM sqlite_schema WHERE name LIKE '%cockpit%' OR name LIKE 'terminal_binding%'",
-            [], |row| row.get(0),
-        ).unwrap();
+        let added: usize = store
+            .connection
+            .query_row(
+                "SELECT count(*) FROM sqlite_schema WHERE name LIKE '%cockpit%'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
         assert_eq!(added, 0);
     }
 

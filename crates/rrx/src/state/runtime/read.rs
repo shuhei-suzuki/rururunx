@@ -63,10 +63,10 @@ pub(crate) fn pack<T>(
     }
     Packed::Page(page, more_beyond)
 }
-fn fits(response: &ControlResponse) -> bool {
+pub(super) fn fits(response: &ControlResponse) -> bool {
     super::recorded::fits(response, READ_PAGE_BYTES)
 }
-fn maximum_valid(maximum: usize) -> Result<()> {
+pub(super) fn maximum_valid(maximum: usize) -> Result<()> {
     ensure!(
         (1..=READ_PAGE_MAXIMUM).contains(&maximum),
         "read page maximum must be 1..128"

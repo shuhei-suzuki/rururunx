@@ -94,8 +94,8 @@ The TUI must not become a proprietary replacement chat interface.
 
 ### Cockpit read projection
 
-rrxd serves the control protocol over a same-UID Unix socket and binds no TCP
-listener. Protocol 15 exposes the pure, bounded, paged readers
+rrxd serves control protocol 16 over a same-UID Unix socket and binds no TCP
+listener. The protocol exposes the pure, bounded, paged readers
 `CockpitProjects`, `CockpitGoals` and `CockpitTasks` to the cockpit. rrxd derives
 Goal and Task status from stored state and scope-matched pipeline runs within
 the reader's transaction.
@@ -133,6 +133,38 @@ failure makes statuses unknown before a chain completes. A parent refusal also
 clears stale child statuses and human-wait counts until a later successful
 read restores them. A change of rrxd instance or epoch clears the snapshot and
 starts the sweep at Projects.
+
+### Cockpit terminal bindings
+
+rrxd stores a terminal identity and its observed worktree together with the
+associated Project, optional Goal and optional Issue. The identity includes
+the tmux server and pane generation or the Ghostty process generation and
+terminal ID. The worktree key includes the Git common directory, Git directory,
+canonical root, device and inode, and sorted base root commits. The binding is
+association metadata. Input grants, admission, scheduling, occupancy, stop and
+settlement are independent of it.
+
+The same-UID control API accepts `TerminalBindingSet`, `TerminalBindingClear`
+and `TerminalBindingList`. Both writes require the current instance and epoch,
+a non-nil request ID and a current Store owner. rrxd trusts the peer's terminal
+and worktree observations and compares the repository identity against the
+stored Project. The cockpit HTTP surface has no binding mutation route.
+
+- Set checks the version of the Registered Project, the ownership and version
+  of the optional Goal, and equality of the common directory and base root
+  commits. `Absent` requires a free target. `Record` requires the exact live
+  binding ID, version, target key and Project.
+- Clear checks the exact live binding ID, version, target key and Project. It
+  checks the current Project version and the exact optional Goal and its
+  current version. Clear retains the row and its confirmation time and marks
+  it cleared. Every successful write advances the version of an existing row.
+- List seeks in binding ID order. It uses the Project index for scoped pages
+  and the primary key for the global page. The epoch and cursor must match
+  the scope. Pages include live and cleared records within bounded scan,
+  decode and response budgets.
+
+CAS failures return typed reasons and preserve the preimage. rrxd's writes
+run in one immediate transaction, with no terminal or filesystem probe.
 
 ### Cockpit listener and browser authority
 
@@ -882,12 +914,13 @@ retain the input file path. macOS/Linux source installation produces one release
 
 ## 13. Durable state implementation
 
-The Rust domain uses distinct UUID types for Project/Goal/Task/Session/Record. Issue
+The Rust domain uses distinct UUID types for Projects, Goals, Tasks, Sessions,
+records and terminal bindings. Issue
 numbers and PIDs are metadata, not global identity. Goal snapshots preserve explicit
 criteria/DAG data; task workflow and process state are separate from phase.
 
 SQLite (bundled via rusqlite) stores indexed ownership columns with JSON snapshots.
-`PRAGMA user_version = 12` marks the current snapshot format and
+`PRAGMA user_version = 18` marks the current snapshot format and
 `application_id = 0x52525831` identifies rrx databases. Tagged v1/v2 databases upgrade
 atomically through ordered v2/v3 markers; Project blocked_reason defaults to None,
 v3 adds authoritative Task Workflow records, and SQL
@@ -903,6 +936,15 @@ edges, duplicate ordered pairs and hard cycles; advisory cycles are permitted.
 TaskDag::hard_order returns deterministic hard ordering only. Managed readiness
 and verified completion authority remain pending.
 Snapshot revision checks reject stale writers.
+
+The `terminal_bindings` table uses UUID `id` as its primary key and
+`project_id` as a foreign key to `projects`. It stores a version, a state of
+`live` or `cleared`, the canonical JSON target key and a JSON snapshot. A
+partial unique index on `target_key` applies to live rows. The
+`terminal_bindings_by_project` index is ordered by `(project_id, id)`.
+A new binding after a clear receives a new UUID. The writer contract guards
+cover inserts, updates and deletes. Initialization and migration install the
+same catalog as the compiled layout reference, and publish it atomically.
 
 Pipeline storage has ten separate tables: `goal_execution_profiles`, `pipeline_task_bindings`,
 `pipeline_runs`, `pipeline_steps`, `pipeline_recoveries`, `pipeline_ref_journal`,

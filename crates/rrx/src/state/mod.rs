@@ -29,13 +29,14 @@ use serde_json::{Value, json};
 
 use crate::domain::*;
 
-pub const SCHEMA_VERSION: i64 = 17;
+pub const SCHEMA_VERSION: i64 = 18;
 pub(crate) const PIPELINE_LAYOUT_VERSION: i64 = 12;
 pub(crate) const PIPELINE_SLOT_INDEX_VERSION: i64 = 13;
 pub(crate) const PIPELINE_PUBLICATION_VERSION: i64 = 14;
 pub(crate) const PIPELINE_PR_DISPATCH_VERSION: i64 = 15;
 pub(crate) const PIPELINE_BRANCH_DISPATCH_VERSION: i64 = 16;
 pub(crate) const PIPELINE_ISSUE_DISPATCH_VERSION: i64 = 17;
+const TERMINAL_BINDING_LAYOUT_VERSION: i64 = 18;
 pub(crate) const READ_INDEX_LAYOUT_VERSION: i64 = 11;
 /// The managed-binding layout was introduced at 10 and is unchanged at 11.
 pub(crate) const BINDING_LAYOUT_VERSION: i64 = 10;
@@ -134,6 +135,15 @@ pub(in crate::state) fn install_read_indexes(tx: &Transaction<'_>) -> Result<()>
     Ok(())
 }
 
+fn read_supported_schema(connection: &Connection, supported: i64) -> Result<i64> {
+    let version = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    ensure!(
+        (0..=supported).contains(&version),
+        "unsupported state schema {version}, supported {supported}"
+    );
+    Ok(version)
+}
+
 fn register_writer_contract(
     connection: &Connection,
 ) -> Result<std::sync::Arc<managed_binding::PrivatePermitManager>> {
@@ -194,11 +204,7 @@ impl Store {
     ) -> Result<Self> {
         let binding_permits = register_writer_contract(&connection)?;
         connection.busy_timeout(Duration::from_secs(5))?;
-        let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        ensure!(
-            (0..=SCHEMA_VERSION).contains(&version),
-            "unsupported state schema {version}, supported {SCHEMA_VERSION}"
-        );
+        let version = read_supported_schema(&connection, SCHEMA_VERSION)?;
         after_read(version);
         let application: i64 =
             connection.pragma_query_value(None, "application_id", |row| row.get(0))?;
@@ -246,6 +252,7 @@ impl Store {
                     | PIPELINE_PUBLICATION_VERSION
                     | PIPELINE_PR_DISPATCH_VERSION
                     | PIPELINE_BRANCH_DISPATCH_VERSION
+                    | PIPELINE_ISSUE_DISPATCH_VERSION
             ) {
                 let application: i64 =
                     tx.pragma_query_value(None, "application_id", |row| row.get(0))?;
@@ -338,6 +345,9 @@ impl Store {
                     }
                     tx.pragma_update(None, "user_version", next)?;
                 }
+            }
+            if locked_version < TERMINAL_BINDING_LAYOUT_VERSION {
+                runtime::install_terminal_binding_schema(&tx, SCHEMA_VERSION)?;
             }
             if locked_version < BINDING_LAYOUT_VERSION {
                 managed_binding::install_retained_guards(&tx)?;

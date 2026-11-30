@@ -1,6 +1,8 @@
 //! Dedicated local controls. Public DTOs contain neither principal nor authority.
 use super::{Runtime, goal::GoalPlan};
-use crate::domain::{GoalId, GoalState, ProjectId, ProjectState, Scope, TaskId, TaskState};
+use crate::domain::{
+    BindingId, GoalId, GoalState, ProjectId, ProjectState, Scope, TaskId, TaskState,
+};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -12,11 +14,15 @@ mod issue;
 mod publication;
 mod read;
 mod recorded;
+mod terminal_bindings;
+#[cfg(test)]
+mod terminal_bindings_tests;
 pub use cockpit::*;
 pub use issue::*;
 pub use publication::*;
 pub use read::*;
 pub use recorded::*;
+pub use terminal_bindings::*;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -63,6 +69,28 @@ pub enum ControlAction {
         project: ProjectId,
         goal: GoalId,
         after: Option<CockpitTaskCursor>,
+        maximum: usize,
+    },
+    TerminalBindingSet {
+        project: ProjectId,
+        expected_project_version: u64,
+        goal: Option<TerminalBindingGoal>,
+        issue: Option<u64>,
+        target: TerminalBindingTarget,
+        worktree: WorktreeKey,
+        expected: TerminalBindingExpected,
+    },
+    TerminalBindingClear {
+        id: BindingId,
+        expected_version: u64,
+        expected_target_key: String,
+        project: ProjectId,
+        expected_project_version: u64,
+        goal: Option<TerminalBindingGoal>,
+    },
+    TerminalBindingList {
+        project: Option<ProjectId>,
+        after: Option<CockpitCursor>,
         maximum: usize,
     },
     PipelineIssueCreate {
@@ -310,6 +338,18 @@ pub enum ControlResponse {
         rows: Vec<CockpitTaskRow>,
         invalid_rows: u32,
         next: Option<CockpitTaskCursor>,
+    },
+    TerminalBindingChanged {
+        id: BindingId,
+        version: u64,
+        state: TerminalBindingState,
+    },
+    TerminalBindingPage {
+        project: Option<ProjectId>,
+        epoch: u64,
+        rows: Vec<TerminalBindingRow>,
+        invalid_rows: u32,
+        next: Option<CockpitCursor>,
     },
     PipelineIssueCreated {
         receipt: PipelineIssueReceipt,
@@ -607,6 +647,10 @@ pub enum UnavailableReason {
     ReadKeyUnrepresentable,
     /// S4 D3: a non-elidable projected item cannot fit one response.
     ReadProjectionTooLarge,
+    TerminalBindingProjectChanged,
+    TerminalBindingGoalChanged,
+    TerminalBindingRepositoryMismatch,
+    TerminalBindingPreimageChanged,
     /// S4 D4: stored Review/Approval rows are not a qualified decision.
     ReviewDecisionUnqualified,
     /// S4 D8: stored Usage is not a qualified metric.
@@ -831,6 +875,11 @@ impl Runtime {
                 after,
                 maximum,
             } => store()?.runtime_project_goals(ingress, *project, *after, *maximum)?,
+            ControlAction::TerminalBindingList {
+                project,
+                after,
+                maximum,
+            } => store()?.runtime_terminal_bindings(ingress, *project, after.as_ref(), *maximum)?,
             ControlAction::TaskReview {
                 scope,
                 after,
@@ -896,6 +945,17 @@ impl Runtime {
     ) -> Result<ControlResponse> {
         let ingress = HumanIngress::from_connection(self, accepted)?;
         ingress.check(&request)?;
+        if matches!(
+            request.action,
+            ControlAction::TerminalBindingSet { .. } | ControlAction::TerminalBindingClear { .. }
+        ) {
+            return self
+                .owner
+                .store
+                .lock()
+                .map_err(|_| anyhow::anyhow!("state poisoned"))?
+                .change_terminal_binding(&ingress, &request);
+        }
         if let ControlAction::PipelineIssueCreate {
             request: issue,
             reconcile_number,

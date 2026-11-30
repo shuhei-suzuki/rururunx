@@ -9,6 +9,7 @@ pub(crate) mod read;
 mod recorded;
 mod routing;
 mod service;
+mod terminal_bindings;
 mod waiting;
 
 use super::Store;
@@ -86,6 +87,14 @@ pub(super) fn install_schema(tx: &rusqlite::Transaction<'_>) -> anyhow::Result<(
     tx.execute_batch(include_str!("schema.sql"))?;
     Ok(())
 }
+pub(super) fn install_terminal_binding_schema(
+    tx: &rusqlite::Transaction<'_>,
+    version: i64,
+) -> anyhow::Result<()> {
+    tx.execute_batch(include_str!("terminal_bindings.sql"))?;
+    super::execution::install_table_writer_guards(tx, version, &["terminal_bindings"])
+}
+
 pub(super) fn validate_legacy_namespace(tx: &rusqlite::Transaction<'_>) -> anyhow::Result<()> {
     let reserved:u64=tx.query_row("SELECT count(*) FROM sqlite_schema WHERE name IN ('runtime_goal_no_replace','runtime_goal_definition','runtime_goal_no_delete')",[],|r|r.get(0))?;
     anyhow::ensure!(

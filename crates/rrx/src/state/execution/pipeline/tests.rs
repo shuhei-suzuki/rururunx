@@ -105,28 +105,36 @@ fn historical(path: &Path, version: i64) {
         return;
     }
     let tx = c.transaction().unwrap();
-    if version == 9 {
-        for sql in [
-            include_str!("../../schema.sql"),
-            include_str!("../../execution.sql"),
-            include_str!("../native_results.sql"),
-            include_str!("../source_recovery.sql"),
-            include_str!("../verification.sql"),
-            include_str!("../../runtime/schema.sql"),
+    if version < BINDING_LAYOUT_VERSION {
+        for (introduced, sql) in [
+            (1, include_str!("../../schema.sql")),
+            (4, include_str!("../../execution.sql")),
+            (6, include_str!("../native_results.sql")),
+            (7, include_str!("../source_recovery.sql")),
+            (8, include_str!("../verification.sql")),
+            (9, include_str!("../../runtime/schema.sql")),
         ] {
-            tx.execute_batch(sql).unwrap();
+            if version >= introduced {
+                tx.execute_batch(sql).unwrap();
+            }
         }
-        tx.execute(
-            "INSERT INTO runtime_epoch VALUES(1,?1,0)",
-            [Uuid::new_v4().to_string()],
-        )
-        .unwrap();
-        for table in MUTABLE_TABLES
-            .iter()
-            .filter(|t| !managed_binding::schema::TABLES.contains(t))
-        {
-            for action in ["INSERT", "UPDATE", "DELETE"] {
-                tx.execute_batch(&format!("CREATE TRIGGER writer_{table}_{action} BEFORE {action} ON {table} WHEN rrx_writer_contract_version()<>9 BEGIN SELECT RAISE(ABORT,'incompatible rrx writer contract'); END;")).unwrap();
+        if version >= 4 {
+            tx.execute(
+                "INSERT INTO runtime_epoch VALUES(1,?1,0)",
+                [Uuid::new_v4().to_string()],
+            )
+            .unwrap();
+            for table in MUTABLE_TABLES {
+                let exists: bool = tx
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
+                        [table],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                if exists {
+                    super::super::install_table_writer_guards(&tx, version, &[*table]).unwrap();
+                }
             }
         }
     } else {
@@ -196,6 +204,10 @@ fn upgrade(version: i64, fail: bool) {
                 index_name: "pipeline_occupied_slot",
                 ..
             } => Authorization::Deny,
+            AuthAction::CreateIndex {
+                index_name: "terminal_bindings_by_project",
+                ..
+            } if version == PIPELINE_ISSUE_DISPATCH_VERSION => Authorization::Deny,
             AuthAction::CreateTable {
                 table_name: "pipeline_pr_intents",
             } if version == PIPELINE_SLOT_INDEX_VERSION => Authorization::Deny,
@@ -246,6 +258,139 @@ fn upgrade(version: i64, fail: bool) {
                 0
             );
         }
+    }
+}
+
+// T-SCHEMA18 mutations: omit the reference index, omit a schema path,
+// rewrite a retained row, or publish a failed migration outside the transaction.
+#[test]
+fn t_schema18_all_versions_converge_and_preserve_rows() {
+    assert_eq!(SCHEMA_VERSION, 18);
+    let dir = tempfile::tempdir().unwrap();
+    let reference = Store::memory().unwrap();
+    let reference_catalog = catalog(&reference.connection);
+    reference
+        .connection
+        .prepare("SELECT id FROM terminal_bindings INDEXED BY terminal_bindings_by_project WHERE project_id=?1 ORDER BY id")
+        .unwrap();
+    for version in 0..SCHEMA_VERSION {
+        let path = dir.path().join(format!("v{version}.db"));
+        historical(&path, version);
+        let before = if version == 0 {
+            None
+        } else {
+            let old = Connection::open(&path).unwrap();
+            old.create_scalar_function(
+                "rrx_writer_contract_version",
+                0,
+                rusqlite::functions::FunctionFlags::SQLITE_UTF8
+                    | rusqlite::functions::FunctionFlags::SQLITE_INNOCUOUS,
+                move |_| Ok(version),
+            )
+            .unwrap();
+            let mut project = Project::new(
+                "retained".into(),
+                "/retained".into(),
+                "fixture".into(),
+                "main".into(),
+            );
+            project.version = 1;
+            let body = serde_json::to_string(&project).unwrap();
+            old.execute(
+                "INSERT INTO projects(id,root,version,body) VALUES(?1,'/retained',1,?2)",
+                params![project.id.to_string(), body],
+            )
+            .unwrap();
+            Some((project.id, body))
+        };
+        let store = Store::open(&path).unwrap_or_else(|error| panic!("v{version}: {error:#}"));
+        assert_eq!(
+            store.schema_version().unwrap(),
+            SCHEMA_VERSION,
+            "v{version}"
+        );
+        assert_eq!(catalog(&store.connection), reference_catalog, "v{version}");
+        managed_binding::validate_current_layout(&store.connection).unwrap();
+        if let Some((id, body)) = before {
+            let retained: (String, u64, String) = store
+                .connection
+                .query_row(
+                    "SELECT root,version,body FROM projects WHERE id=?1",
+                    [id.to_string()],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(retained, ("/retained".to_owned(), 1, body), "v{version}");
+        }
+    }
+    upgrade(PIPELINE_ISSUE_DISPATCH_VERSION, true);
+}
+
+// T-SCHEMA18 mutations: admit a higher schema or retain contract 17 on a writer guard.
+#[test]
+fn t_schema18_refuses_schema17_open_and_preopened_writer_contract() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    let old_version = PIPELINE_ISSUE_DISPATCH_VERSION;
+    historical(&path, old_version);
+    let old = Connection::open(&path).unwrap();
+    old.create_scalar_function(
+        "rrx_writer_contract_version",
+        0,
+        rusqlite::functions::FunctionFlags::SQLITE_UTF8
+            | rusqlite::functions::FunctionFlags::SQLITE_INNOCUOUS,
+        move |_| Ok(old_version),
+    )
+    .unwrap();
+    let mut cached = old
+        .prepare("UPDATE runtime_epoch SET epoch=epoch+1")
+        .unwrap();
+    cached.execute([]).unwrap();
+    assert_eq!(
+        read_supported_schema(&old, old_version).unwrap(),
+        old_version
+    );
+    let store = Store::open(&path).unwrap();
+    assert!(read_supported_schema(&old, old_version).is_err());
+    assert!(
+        cached
+            .execute([])
+            .unwrap_err()
+            .to_string()
+            .contains("incompatible rrx writer contract")
+    );
+    assert!(
+        old.execute(
+            "INSERT INTO terminal_bindings VALUES('b','p','target',1,'live','{}')",
+            [],
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("incompatible rrx writer contract")
+    );
+    // Seed through the current contract so UPDATE and DELETE reach their triggers.
+    store
+        .connection
+        .execute("INSERT INTO projects VALUES('p','/p',1,'{}')", [])
+        .unwrap();
+    store
+        .connection
+        .execute(
+            "INSERT INTO terminal_bindings VALUES('b','p','target',1,'live','{}')",
+            [],
+        )
+        .unwrap();
+    for sql in [
+        "UPDATE terminal_bindings SET version=version+1 WHERE id='b'",
+        "DELETE FROM terminal_bindings WHERE id='b'",
+    ] {
+        assert!(
+            old.execute(sql, [])
+                .unwrap_err()
+                .to_string()
+                .contains("incompatible rrx writer contract"),
+            "{sql}"
+        );
     }
 }
 /// Fresh databases publish the complete pipeline layout atomically.
