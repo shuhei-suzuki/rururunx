@@ -10,6 +10,7 @@ pub(crate) const GENFMT: &str = "#{socket_path}\t#{pid}\t#{start_time}\t#{versio
 pub(crate) const PANEFMT: &str = concat!(
     "#{session_id}\t#{window_id}\t#{pane_id}\t#{pane_pid}\t",
     "#{pane_dead}\t#{pane_dead_status}\t#{pane_last_output_time}\t#{session_created}\t",
+    "#{pane_in_mode}\t",
     "#{session_name}\t#{window_name}\t#{pane_title}\t#{pane_current_command}\t#{pane_current_path}",
 );
 pub(crate) const SIZEFMT: &str =
@@ -453,6 +454,7 @@ mod tests {
     const GENERATION_FIELDS: &str = "#{socket_path}\t#{pid}\t#{start_time}\t#{version}";
     const PANE_FIELDS: &str = "#{session_id}\t#{window_id}\t#{pane_id}\t#{pane_pid}\t\
         #{pane_dead}\t#{pane_dead_status}\t#{pane_last_output_time}\t#{session_created}\t\
+        #{pane_in_mode}\t\
         #{session_name}\t#{window_name}\t#{pane_title}\t#{pane_current_command}\t\
         #{pane_current_path}";
     const SIZE_FIELDS: &str =

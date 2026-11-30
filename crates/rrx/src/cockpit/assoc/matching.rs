@@ -1,24 +1,28 @@
 use super::{
     state::{self, Source},
-    worktree::{FileId, GitPoll, Location, WorktreeKey, directory_id},
+    worktree::{FileId, GitPoll, Location, Refs, WorktreeKey},
 };
 use crate::{
+    cockpit::limits::{COCKPIT_ASSOC_STATS, COCKPIT_ROOT_CACHE},
     domain::{GoalId, ProjectId, TaskId},
     runtime::control::{CockpitLocationSource, CockpitPhase, CockpitRepositoryIdentity, Shown},
 };
 use serde::Serialize;
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque, hash_map::Entry},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
+    time::Instant,
 };
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::cockpit) struct Project {
     pub id: ProjectId,
     pub base: String,
     pub repository: CockpitRepositoryIdentity,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::cockpit) struct Task {
     pub project: ProjectId,
     pub goal: GoalId,
@@ -30,11 +34,88 @@ pub(in crate::cockpit) struct Task {
     pub location_source: CockpitLocationSource,
 }
 
-#[derive(Default)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub(in crate::cockpit) struct Projection {
     pub projects: Vec<Project>,
     pub projects_complete: bool,
     pub tasks: Vec<Task>,
+}
+
+/// Root-commit sets by `(common_dir, base OID)`, for the server's lifetime
+/// and at most `COCKPIT_ROOT_CACHE` entries. The lock is held only to look
+/// up or insert, never across Git or the filesystem.
+#[derive(Default)]
+pub(super) struct RootCache(Mutex<RootEntries>);
+
+#[derive(Default)]
+struct RootEntries {
+    sets: HashMap<(PathBuf, String), Arc<Vec<String>>>,
+    order: VecDeque<(PathBuf, String)>,
+}
+
+impl RootCache {
+    fn get(&self, common_dir: &Path, oid: &str) -> Option<Arc<Vec<String>>> {
+        let entries = self.0.lock().expect("root cache mutex");
+        entries
+            .sets
+            .get(&(common_dir.to_path_buf(), oid.to_owned()))
+            .cloned()
+    }
+
+    fn insert(&self, common_dir: &Path, oid: &str, roots: Arc<Vec<String>>) {
+        let mut entries = self.0.lock().expect("root cache mutex");
+        let key = (common_dir.to_path_buf(), oid.to_owned());
+        if entries.sets.insert(key.clone(), roots).is_none() {
+            entries.order.push_back(key);
+        }
+        while entries.order.len() > COCKPIT_ROOT_CACHE {
+            if let Some(oldest) = entries.order.pop_front() {
+                entries.sets.remove(&oldest);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.0.lock().expect("root cache mutex").sets.len()
+    }
+}
+
+/// The Git work of one poll: its invocation budget and deadline, the shared
+/// root cache, and the ref listing of each common directory read so far.
+pub(super) struct Session<'a> {
+    pub git: GitPoll<'a>,
+    roots: &'a RootCache,
+    refs: HashMap<PathBuf, Option<Arc<Refs>>>,
+}
+
+impl<'a> Session<'a> {
+    pub(super) fn new(git: GitPoll<'a>, roots: &'a RootCache) -> Self {
+        Self {
+            git,
+            roots,
+            refs: HashMap::new(),
+        }
+    }
+
+    fn refs(&mut self, location: &Location, bases: &BTreeSet<&str>) -> Option<Arc<Refs>> {
+        if let Some(refs) = self.refs.get(&location.common_dir) {
+            return refs.clone();
+        }
+        let refs = self.git.refs(location, bases).map(Arc::new);
+        self.refs.insert(location.common_dir.clone(), refs.clone());
+        refs
+    }
+
+    fn history(&mut self, location: &Location, oid: &str) -> Option<Arc<Vec<String>>> {
+        if let Some(roots) = self.roots.get(&location.common_dir, oid) {
+            return Some(roots);
+        }
+        let roots = Arc::new(self.git.roots(location, oid)?);
+        self.roots
+            .insert(&location.common_dir, oid, Arc::clone(&roots));
+        Some(roots)
+    }
 }
 
 pub(super) struct Probe {
@@ -42,6 +123,8 @@ pub(super) struct Probe {
     histories: BTreeMap<ProjectId, Arc<Vec<String>>>,
     project: Source<ProjectId>,
     branch: Option<String>,
+    /// Every candidate base history was read: the key can be compared.
+    verified: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,9 +141,12 @@ impl WorktreeKey<'_> {
 }
 
 impl Probe {
-    pub(super) fn read(cwd: &Path, git: &mut GitPoll<'_>, projection: &Projection) -> Option<Self> {
-        let (location, branch) = git.location(cwd)?;
-        let mut base_histories = BTreeMap::new();
+    pub(super) fn read(
+        cwd: &Path,
+        session: &mut Session<'_>,
+        projection: &Projection,
+    ) -> Option<Self> {
+        let location = session.git.location(cwd)?;
         let candidates: Vec<_> = projection
             .projects
             .iter()
@@ -70,11 +156,15 @@ impl Probe {
             .iter()
             .map(|project| project.base.as_str())
             .collect();
-        if git.can_run(2 * bases.len()) {
-            for base in &bases {
-                if let Some(roots) = git.roots(&location, base) {
-                    base_histories.insert(*base, Arc::new(roots));
-                }
+        let refs = session.refs(&location, &bases);
+        let branch = refs.as_ref().and_then(|refs| refs.branch(&location.root));
+        let mut base_histories = BTreeMap::new();
+        for base in &bases {
+            let Some(oid) = refs.as_ref().and_then(|refs| refs.bases.get(*base)) else {
+                continue;
+            };
+            if let Some(roots) = session.history(&location, oid) {
+                base_histories.insert(*base, roots);
             }
         }
         let mut histories = BTreeMap::new();
@@ -91,12 +181,11 @@ impl Probe {
                 histories.insert(project.id, Arc::clone(roots));
             }
         }
+        let verified = base_histories.len() == bases.len();
         let project = match matches.as_slice() {
-            _ if base_histories.len() != bases.len() => Source::unknown("git_history_unavailable"),
+            _ if !verified => Source::unknown("git_history_unavailable"),
             _ if !projection.projects_complete => Source::unknown("projects_incomplete"),
-            [_, _, ..] => Source::Ambiguous {
-                candidates: matches,
-            },
+            [_, _, ..] => Source::ambiguous(matches),
             [id] => Source::inferred(*id, "git_common_dir_and_base_roots"),
             [] => Source::Unregistered {},
         };
@@ -105,11 +194,37 @@ impl Probe {
             histories,
             project,
             branch,
+            verified,
         })
+    }
+
+    /// A verified, unregistered probe of `root` without Git.
+    #[cfg(test)]
+    pub(super) fn fixture(root: PathBuf) -> Self {
+        Self {
+            location: Location {
+                common_dir: root.join(".git"),
+                git_dir: root.join(".git"),
+                root_id: super::worktree::directory_id(Path::new("/")).expect("root directory"),
+                root,
+            },
+            histories: BTreeMap::new(),
+            project: Source::Unregistered {},
+            branch: None,
+            verified: true,
+        }
     }
 
     pub(super) fn root_id(&self) -> FileId {
         self.location.root_id
+    }
+
+    pub(super) fn root(&self) -> &Path {
+        &self.location.root
+    }
+
+    pub(super) fn verified(&self) -> bool {
+        self.verified
     }
 
     pub(super) fn compare(&self, previous: &Self) -> Option<KeyChange> {
@@ -133,30 +248,68 @@ impl Probe {
     }
 }
 
+/// Paths whose stat has started and not returned, across all workers. A
+/// later poll skips them instead of waiting on the same path.
+#[derive(Default)]
+pub(super) struct Pending(Mutex<HashSet<PathBuf>>);
+
+pub(super) type Stat = dyn Fn(&Path) -> Option<FileId> + Send + Sync;
+
+/// The projected Tasks of each observed root, and whether every distinct
+/// projected path was resolved. A path that was skipped, not stat'ed before
+/// the deadline or beyond `COCKPIT_ASSOC_STATS` makes the result incomplete.
 pub(super) fn resolve_tasks(
-    tasks: Vec<Task>,
+    tasks: &[Task],
     roots: &BTreeSet<FileId>,
-) -> HashMap<FileId, Arc<Vec<Task>>> {
+    stat: &Stat,
+    pending: &Pending,
+    deadline: Instant,
+) -> (HashMap<FileId, Arc<Vec<Task>>>, bool) {
     if roots.is_empty() {
-        return HashMap::new();
+        return (HashMap::new(), true);
     }
-    let mut paths = HashMap::new();
+    let mut complete = true;
+    let mut paths: HashMap<PathBuf, Option<FileId>> = HashMap::new();
     let mut resolved: HashMap<_, Vec<_>> = HashMap::new();
     for task in tasks {
-        let root = *paths.entry(task.path.clone()).or_insert_with(|| {
-            task.path
-                .is_absolute()
-                .then(|| directory_id(&task.path))
-                .flatten()
-        });
+        let stats = paths.len();
+        let root = match paths.entry(task.path.clone()) {
+            Entry::Occupied(entry) => *entry.get(),
+            Entry::Vacant(entry) => {
+                let root = if !task.path.is_absolute() {
+                    None
+                } else if stats >= COCKPIT_ASSOC_STATS || Instant::now() >= deadline {
+                    complete = false;
+                    None
+                } else if pending
+                    .0
+                    .lock()
+                    .expect("pending stat mutex")
+                    .insert(task.path.clone())
+                {
+                    let root = stat(&task.path);
+                    pending
+                        .0
+                        .lock()
+                        .expect("pending stat mutex")
+                        .remove(&task.path);
+                    root
+                } else {
+                    complete = false;
+                    None
+                };
+                *entry.insert(root)
+            }
+        };
         if let Some(root) = root.filter(|root| roots.contains(root)) {
-            resolved.entry(root).or_default().push(task);
+            resolved.entry(root).or_default().push(task.clone());
         }
     }
-    resolved
+    let resolved = resolved
         .into_iter()
         .map(|(id, tasks)| (id, Arc::new(tasks)))
-        .collect()
+        .collect();
+    (resolved, complete)
 }
 
 // The caller may supply a verifying binding. The cockpit currently always
@@ -202,6 +355,18 @@ impl<'a> From<&'a Task> for TaskFields<'a> {
     }
 }
 
+/// The reason a terminal names, instead of the list, when its worktree has
+/// several Task candidates: they are sent once, on the worktree row.
+pub(super) const ON_WORKTREE_ROW: &str = "listed_on_worktree_row";
+pub(super) const BYTE_LIMIT: &str = "overview_byte_limit";
+
+/// The worktree's projected Tasks as an association can use them.
+#[derive(Clone, Copy)]
+pub(super) enum WorktreeTasks<'a> {
+    Known(&'a [Task]),
+    Unknown(&'static str),
+}
+
 #[derive(Serialize)]
 struct PhaseCandidate<'a> {
     task: TaskId,
@@ -220,14 +385,42 @@ pub(in crate::cockpit) struct Attribution<'a> {
     worktree_task: Source<TaskFields<'a>>,
 }
 
+impl Attribution<'_> {
+    /// Every field reduced to its label, reason and candidate count.
+    pub(super) fn summary(self) -> Self {
+        Self {
+            project: self.project.summary(BYTE_LIMIT),
+            worktree: self.worktree.summary(BYTE_LIMIT),
+            branch: self.branch.summary(BYTE_LIMIT),
+            goal: self.goal.summary(BYTE_LIMIT),
+            issue: self.issue.summary(BYTE_LIMIT),
+            task: self.task.summary(BYTE_LIMIT),
+            phase: self.phase.summary(BYTE_LIMIT),
+            worktree_task: self.worktree_task.summary(BYTE_LIMIT),
+        }
+    }
+}
+
+/// `probe` is `None` with the reason `missing`. `stale` names why the
+/// projection that the association used is no longer current: then no value
+/// that came from it is shown.
 pub(super) fn attribute<'a>(
     probe: Option<&'a Probe>,
-    tasks: &'a [Task],
+    missing: &'static str,
+    tasks: WorktreeTasks<'a>,
+    stale: Option<&'static str>,
     binding: Option<&Binding>,
-    worktree_details_fit: bool,
 ) -> Attribution<'a> {
+    let tasks = match (stale, tasks) {
+        (Some(reason), _) => WorktreeTasks::Unknown(reason),
+        (None, tasks) => tasks,
+    };
+    let task_list = match tasks {
+        WorktreeTasks::Known(tasks) => tasks,
+        WorktreeTasks::Unknown(_) => &[][..],
+    };
     let bound_tasks = || {
-        tasks.iter().filter(|task| {
+        task_list.iter().filter(|task| {
             binding.is_some_and(|binding| {
                 binding.project == task.project && binding.goal == Some(task.goal)
             })
@@ -240,15 +433,17 @@ pub(super) fn attribute<'a>(
             _ => None,
         },
     });
+    let unbound = stale.unwrap_or("no_verifying_binding");
     Attribution {
-        project: match (probe, binding) {
-            (Some(_), Some(binding)) => Source::OperatorConfirmed {
+        project: match (probe, binding, stale) {
+            (None, _, _) => Source::unknown(missing),
+            (Some(_), _, Some(reason)) => Source::unknown(reason),
+            (Some(_), Some(binding), None) => Source::OperatorConfirmed {
                 value: binding.project,
             },
-            (Some(probe), None) => probe.project.clone(),
-            (None, _) => Source::unknown("worktree_probe_unavailable"),
+            (Some(probe), None, None) => probe.project.clone(),
         },
-        worktree: probe.map_or(Source::unknown("worktree_probe_unavailable"), |probe| {
+        worktree: probe.map_or(Source::unknown(missing), |probe| {
             let value = probe.location.root.as_path();
             if binding.is_some() {
                 Source::OperatorConfirmed { value }
@@ -256,29 +451,57 @@ pub(super) fn attribute<'a>(
                 Source::inferred(value, "git_worktree_root")
             }
         }),
-        branch: probe
-            .and_then(|probe| probe.branch.as_deref())
-            .map_or(Source::unknown("worktree_head_unavailable"), |branch| {
-                Source::inferred(branch, "git_symbolic_head")
-            }),
+        branch: match probe {
+            None => Source::unknown(missing),
+            Some(probe) => probe
+                .branch
+                .as_deref()
+                .map_or(Source::unknown("worktree_head_unavailable"), |branch| {
+                    Source::inferred(branch, "git_symbolic_head")
+                }),
+        },
         goal: Source::confirmed(binding.and_then(|binding| binding.goal)),
         issue: Source::confirmed(binding.and_then(|binding| binding.issue)),
-        task: binding.map_or(Source::unknown("no_verifying_binding"), |_| {
+        task: binding.map_or(Source::unknown(unbound), |_| {
             Source::candidates(bound_tasks().map(|task| task.id))
         }),
-        phase: binding.map_or(
-            Source::unknown("no_verifying_binding"),
-            |_| match Source::candidates(terminal_phase) {
+        phase: binding.map_or(Source::unknown(unbound), |_| {
+            match Source::candidates(terminal_phase) {
                 Source::Runtime { value } if value.value.is_none() => {
                     Source::unknown("projected_phase_unavailable")
                 }
                 source => source,
+            }
+        }),
+        worktree_task: match tasks {
+            WorktreeTasks::Unknown(reason) => Source::unknown(reason),
+            WorktreeTasks::Known([]) => Source::unknown("no_projected_task"),
+            WorktreeTasks::Known([task]) => Source::Runtime {
+                value: TaskFields::from(task),
             },
-        ),
-        worktree_task: if worktree_details_fit {
-            Source::candidates(tasks.iter().map(TaskFields::from))
-        } else {
-            Source::unavailable("overview_byte_limit")
+            WorktreeTasks::Known(tasks) => Source::ambiguous_count(tasks.len(), ON_WORKTREE_ROW),
         },
+    }
+}
+
+/// The candidate Tasks of one worktree, sent once per worktree.
+#[derive(Serialize)]
+pub(super) struct WorktreeRow<'a> {
+    kind: &'static str,
+    worktree: &'a Path,
+    tasks: Source<TaskFields<'a>>,
+}
+
+impl<'a> WorktreeRow<'a> {
+    pub(super) fn new(root: &'a Path, tasks: &'a [Task], listed: bool) -> Self {
+        Self {
+            kind: "worktree",
+            worktree: root,
+            tasks: if listed {
+                Source::candidates(tasks.iter().map(TaskFields::from))
+            } else {
+                Source::ambiguous_count(tasks.len(), BYTE_LIMIT)
+            },
+        }
     }
 }

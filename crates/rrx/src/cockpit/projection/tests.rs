@@ -408,6 +408,40 @@ async fn t_attr_projection_uses_current_published_pipeline_locations() {
     assert!(sweep.snapshot.association_projection().tasks.is_empty());
 }
 
+// M2 mutations: bump the association epoch on every read of unchanged rows
+// (no association could show a runtime value), or keep it after rrxd fails
+// (an association from before the failure would still show its values).
+#[tokio::test(start_paused = true)]
+async fn t_attr_association_epoch_follows_its_input() {
+    let mut sweep = baseline().await;
+    let mut row = task_row(1);
+    let Shown::Value { value: fields } = &mut row.body else {
+        unreachable!();
+    };
+    fields.worktree = value(PathBuf::from("/synthetic/epoch/worktree"));
+    turn(&mut sweep, p1_tasks(), |call| {
+        call.tasks(VERSION, WAIT, vec![row.clone()], None)
+    })
+    .await;
+    let first = sweep.association_basis();
+    assert_eq!(first.projection.tasks.len(), 1);
+    turn(&mut sweep, p1_tasks(), |call| {
+        call.tasks(VERSION, WAIT, vec![row.clone()], None)
+    })
+    .await;
+    let again = sweep.association_basis();
+    assert_eq!(again.epoch, first.epoch);
+    assert_eq!(again.current.epoch, Some(first.epoch));
+
+    let mut fake = Fake::new(|_: &Call| anyhow::bail!("local fake transport error"));
+    tick().await;
+    sweep.run(&mut fake).await;
+    let failed = sweep.association_basis();
+    assert_ne!(failed.epoch, first.epoch);
+    assert!(failed.projection.tasks.is_empty());
+    assert_eq!(failed.current.reason, "rrxd_unreachable");
+}
+
 /// `turn`, against an rrxd whose identity (its state path) holds `private`.
 async fn private_turn(
     sweep: &mut Sweep,

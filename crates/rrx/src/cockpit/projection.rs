@@ -186,6 +186,16 @@ pub(crate) enum Banner {
     Unreachable,
 }
 
+impl Banner {
+    const fn reason(self) -> &'static str {
+        match self {
+            Self::Absent => "rrxd_absent",
+            Self::Unavailable => "rrxd_unavailable",
+            Self::Unreachable => "rrxd_unreachable",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum ScopeIssue {
@@ -923,6 +933,15 @@ pub(crate) struct Sweep {
     next_sweep: Option<Instant>,
     backoff_until: Option<Instant>,
     sequence: u64,
+    association: Option<AssociationInput>,
+}
+
+/// The association input of the snapshot at `revision`, numbered by an
+/// epoch that changes only when that input changes.
+struct AssociationInput {
+    revision: Uuid,
+    epoch: u64,
+    projection: Arc<assoc::Projection>,
 }
 
 impl Default for Sweep {
@@ -937,6 +956,7 @@ impl Default for Sweep {
             next_sweep: None,
             backoff_until: None,
             sequence: 0,
+            association: None,
         }
     }
 }
@@ -1012,6 +1032,7 @@ impl Sweep {
     fn reset_identity(&mut self, identity: ServiceIdentity) {
         self.identity = Some(identity);
         self.snapshot = Snapshot::default();
+        self.snapshot.revision = Uuid::new_v4();
         self.pending = VecDeque::from([Scope::Projects]);
         self.finished.clear();
         self.focus_next = false;
@@ -1664,6 +1685,43 @@ impl Sweep {
             .overview(cursor, Instant::now(), COCKPIT_OVERVIEW_PAGE_BYTES)
     }
 
+    /// The association input now. Its epoch changes when the input derived
+    /// from the snapshot changes (a row, a version, an invalidation, an rrxd
+    /// failure), not when an unchanged scope is read again.
+    fn association_basis(&mut self) -> assoc::Basis {
+        let revision = self.snapshot.revision;
+        if self
+            .association
+            .as_ref()
+            .is_none_or(|input| input.revision != revision)
+        {
+            let projection = self.snapshot.association_projection();
+            match &mut self.association {
+                Some(input) if *input.projection == projection => input.revision = revision,
+                previous => {
+                    let epoch = previous.as_ref().map_or(0, |input| input.epoch + 1);
+                    *previous = Some(AssociationInput {
+                        revision,
+                        epoch,
+                        projection: Arc::new(projection),
+                    });
+                }
+            }
+        }
+        let input = self.association.as_ref().expect("association input");
+        assoc::Basis {
+            epoch: input.epoch,
+            current: assoc::Current {
+                epoch: Some(input.epoch),
+                reason: self
+                    .snapshot
+                    .banner
+                    .map_or("projection_changed", Banner::reason),
+            },
+            projection: Arc::clone(&input.projection),
+        }
+    }
+
     fn answer_overview(&mut self, request: OverviewRequest) {
         let (cursor, focus, terminals, reply) = match request {
             OverviewRequest::Page {
@@ -1674,7 +1732,7 @@ impl Sweep {
             } => (cursor, focus, terminals, reply),
             OverviewRequest::Association(reply) => {
                 if !reply.is_closed() {
-                    let _ = reply.send(self.snapshot.association_projection());
+                    let _ = reply.send(self.association_basis());
                 }
                 return;
             }
@@ -1710,7 +1768,7 @@ enum OverviewRequest {
         terminals: Vec<serde_json::Value>,
         reply: oneshot::Sender<anyhow::Result<Vec<u8>>>,
     },
-    Association(oneshot::Sender<assoc::Projection>),
+    Association(oneshot::Sender<assoc::Basis>),
 }
 
 #[derive(Clone)]
@@ -1754,31 +1812,31 @@ impl OverviewClient {
         self
     }
 
+    /// Classify `targets`, or the typed reason why no classification ran.
+    /// `None` when this client has no association set up.
     pub(super) async fn associate(
         &self,
         kind: assoc::TerminalKind,
         targets: Vec<(super::server::TargetToken, PathBuf)>,
-    ) -> assoc::Observations {
-        let Some(classifier) = &self.classifier else {
-            return assoc::Observations::new();
-        };
-        let empty = targets.is_empty();
-        let projection = async {
-            if empty {
-                return assoc::Projection::default();
-            }
-            let (reply, received) = oneshot::channel();
-            if self
-                .requests
-                .try_send(OverviewRequest::Association(reply))
-                .is_ok()
-            {
-                received.await.unwrap_or_default()
-            } else {
-                assoc::Projection::default()
-            }
-        };
-        classifier.poll(kind, projection, targets).await
+    ) -> Option<Result<assoc::Observations, &'static str>> {
+        let classifier = self.classifier.as_ref()?;
+        Some(classifier.poll(kind, self.basis(), targets).await)
+    }
+
+    async fn basis(&self) -> Option<assoc::Basis> {
+        let (reply, received) = oneshot::channel();
+        self.requests
+            .try_send(OverviewRequest::Association(reply))
+            .ok()?;
+        received.await.ok()
+    }
+
+    /// The projection epoch that a terminal association must carry to show
+    /// values from the projection.
+    pub(super) async fn association_current(&self) -> assoc::Current {
+        self.basis()
+            .await
+            .map_or_else(assoc::Current::default, |basis| basis.current)
     }
 
     #[cfg(test)]

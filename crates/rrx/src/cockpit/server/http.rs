@@ -383,14 +383,14 @@ async fn execute(
                 cursor,
                 focus_project,
             } = parse(bytes)?;
-            let terminals = if cursor.is_none() {
-                server
-                    .state
-                    .tmux
-                    .as_ref()
-                    .map_or_else(Vec::new, |adapter| adapter.overview())
-            } else {
-                Vec::new()
+            let terminals = match server.state.tmux.as_ref() {
+                Some(adapter) if cursor.is_none() => {
+                    // Associations from an older projection epoch show none
+                    // of its values.
+                    let current = server.overview.association_current().await;
+                    adapter.overview_at(&current)
+                }
+                _ => Vec::new(),
             };
             let page = server
                 .overview

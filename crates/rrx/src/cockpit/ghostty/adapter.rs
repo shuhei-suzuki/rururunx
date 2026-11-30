@@ -4,7 +4,10 @@ use super::{
 };
 use crate::cockpit::{
     assoc::{self, TerminalKind},
-    limits::{COCKPIT_LIST_BYTES, GHOSTTY_PROVEN_VERSIONS, GHOSTTY_SCRIPT_TIMEOUT},
+    limits::{
+        COCKPIT_LIST_BYTES, COCKPIT_OVERVIEW_PAGE_BYTES, GHOSTTY_PROVEN_VERSIONS,
+        GHOSTTY_SCRIPT_TIMEOUT,
+    },
     projection::OverviewClient,
     server::{Refusal, TargetToken},
     tmux::{BoundedChild, ChildFailure},
@@ -74,11 +77,17 @@ impl ScriptRunner for System {
 #[derive(Debug, Serialize)]
 pub(in crate::cockpit) struct Discovery {
     terminals: Vec<Terminal>,
+    /// One entry per worktree with several candidate Tasks.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    worktrees: Vec<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     skipped: Option<Skipped>,
 }
 
 impl Discovery {
+    /// Attach every terminal's association: a summary for each first, then
+    /// the details that fit in `COCKPIT_OVERVIEW_PAGE_BYTES`. A poll that
+    /// could not run gives each terminal its typed reason.
     pub(in crate::cockpit) async fn associate(&mut self, overview: &OverviewClient) {
         let targets = self
             .terminals
@@ -88,18 +97,36 @@ impl Discovery {
                 Some((terminal.identity, cwd.into()))
             })
             .collect();
-        let associations = overview.associate(TerminalKind::Ghostty, targets).await;
-        let mut remaining = crate::cockpit::limits::COCKPIT_OVERVIEW_PAGE_BYTES;
-        for terminal in &mut self.terminals {
-            if let Some(observation) = associations.get(&terminal.identity) {
-                let association = assoc::browser_attribution(Some(observation), remaining);
-                let bytes = association.to_string().len();
-                if let Some(left) = remaining.checked_sub(bytes) {
-                    remaining = left;
-                    terminal.association = Some(association);
+        let Some(associations) = overview.associate(TerminalKind::Ghostty, targets).await else {
+            return;
+        };
+        // Checked after the poll: a projection that changed meanwhile shows
+        // none of its values.
+        let current = overview.association_current().await;
+        let lookups: Vec<_> = self
+            .terminals
+            .iter()
+            .map(|terminal| {
+                if terminal.working_directory.is_some() {
+                    assoc::Lookup::of(&associations, &terminal.identity)
+                } else {
+                    assoc::Lookup::Missing("working_directory_unavailable")
                 }
+            })
+            .collect();
+        let mut budget = COCKPIT_OVERVIEW_PAGE_BYTES;
+        for (terminal, lookup) in self.terminals.iter_mut().zip(&lookups) {
+            let summary = assoc::summary(*lookup, &current);
+            budget = budget.saturating_sub(summary.to_string().len());
+            terminal.association = Some(summary);
+        }
+        let (upgrades, worktrees) = assoc::details(&lookups, &current, &mut budget);
+        for (terminal, upgrade) in self.terminals.iter_mut().zip(upgrades) {
+            if let Some(association) = upgrade {
+                terminal.association = Some(association);
             }
         }
+        self.worktrees = worktrees;
     }
 }
 
@@ -334,7 +361,11 @@ impl<'v> Adapter<'v> {
             count: skipped,
         });
         match result {
-            Ok(terminals) => Ok(Discovery { terminals, skipped }),
+            Ok(terminals) => Ok(Discovery {
+                terminals,
+                worktrees: Vec::new(),
+                skipped,
+            }),
             Err(error) => Err(DiscoverRefusal { error, skipped }),
         }
     }

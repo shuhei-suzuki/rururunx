@@ -56,3 +56,83 @@ terminal adapters.
 The mutation runs and the full `scripts/local-ci.sh` run are pending.
 
 Browser verification: NOT RUN (the headed Chrome check belongs to #123).
+
+## Round 1 fixes (implementation)
+
+Base `fb0d14e2`. The review found several defects of the same kinds: state
+lost or kept too long, blocking work outside a deadline, and one shared
+budget that a single item could exhaust. The fix changes the structure
+instead of patching each case:
+
+- Each association poll runs in a worker thread of its own, with a deadline
+  for the caller and a bound on concurrent workers.
+- Shared state is touched only under short locks.
+- Every association records the projection epoch it read.
+- Each terminal keeps its last verified key.
+- Overview rows reserve a fixed-size summary before any detail.
+
+Opus M1, M3, L1, L4 and the nits are left to the second run.
+
+| Finding | Real | Change | Test | Mutation that must fail it |
+| --- | --- | --- | --- | --- |
+| Sol M1, Opus L2 (Git calls per poll, full history every poll) | Yes. Every cwd ran `check-ref-format` and `rev-list` for each base, so two Projects with 2 + 1 worktrees needed 9 calls against a cap of 8. Nothing was remembered between polls. | The location call no longer asks for HEAD. A poll lists `refs/heads/` once per common directory with `%(objectname) %(refname) %(worktreepath)`. That listing gives the base OIDs and the branch checked out in each worktree. Base names are compared with the listed refnames instead of being passed to Git, so `check-ref-format` is gone. `rev-list --max-parents=0 <OID>` results are cached by `(common_dir, OID)` for the server's lifetime (`COCKPIT_ROOT_CACHE`). The per-poll cap is unchanged. | `t_attr_classifies_two_projects_and_three_worktrees_in_one_poll`: all three classified with a budget of 7 (< 8), and the next poll with 5 (no history read). | List refs per terminal, read the history again for the second worktree, or drop the cache between polls. |
+| Sol M2 (stale projection values) | Yes. The association copied the projection, and the overview checked only the pane observation. | The sweep numbers its association input with an epoch that changes only when the input changes. The epoch is recomputed lazily per snapshot revision. Each association records its epoch. The overview fetches the current epoch first, and a Discover fetches it after its poll. Values from an older epoch show `unknown` with the current reason. | `t_attr_drops_values_from_a_projection_that_is_no_longer_current` (assoc). `t_attr_association_epoch_follows_its_input` (projection): the epoch is unchanged when the same rows are read again, and changes on an rrxd failure with reason `rrxd_unreachable`. | Ignore the epoch when attributing. Bump the epoch on every revision. Keep the epoch after a failure. |
+| Sol M3 (lost comparison base) | Yes. Every probe overwrote the kept key, and the pruning step dropped terminals that were missing from a listing. | Only a probe that read every candidate history replaces the kept key. Missing terminals are kept, evicted by recency beyond `COCKPIT_ASSOC_KEPT`. | `t_attr_compares_with_the_last_verified_key_across_failures`: verified, then location-only, then a listing without the terminal, then `mismatch`. Location-only at a moved path, then `moved`. | Keep an unverified probe as the base, or prune absent terminals. |
+| Sol M4 (HEAD failure drops the location) | Yes. `--symbolic-full-name HEAD` fails on an unborn branch, and the whole record was dropped. | Location and branch come from separate calls (rev-parse, and the `for-each-ref` worktree path). | `t_attr_unborn_branch_keeps_the_location_and_project` (`checkout --orphan` in a linked worktree). | Resolve HEAD in the location call. |
+| Sol M5 (hidden prompts, stale view header) | Yes. The Tail ran for panes in copy mode, and `openPane` fixed the header text. | `#{pane_in_mode}` is added to the fixed `PANEFMT` (no new template). A pane in a mode is not tailed. `renderTerminals` rewrites the open view's header (and the grant dialog fields) from each overview. A pane absent or expired in that overview shows no fields. | `t_infer_skips_a_pane_in_a_mode` (tmux). `t_tmux_cmdset` pins the new field. The header refresh was checked only with `node --check`; there is no automated JS test. | Tail a pane in a mode, or read the flag from another field. |
+| Sol M6, Opus L2, L3 (shared lock, filesystem work outside the deadline, empty result when busy) | Yes. `try_lock_owned` returned an empty map. `canonicalize` and the Task `metadata` calls ran without a deadline while holding the lock shared by both adapters. | A worker thread runs each poll, and the caller waits up to `COCKPIT_ASSOC_TIMEOUT`. At most `COCKPIT_ASSOC_WORKERS` workers run at once. Locks protect only the root cache, the pending-stat set and the per-adapter kept keys, and are never held across Git or the filesystem. A poll stats at most `COCKPIT_ASSOC_STATS` distinct Task paths before the Git deadline. It skips a path whose stat is still running in another worker and then reports `task_paths_incomplete`. The poll returns `association_busy` or `association_timeout`. tmux keeps each pane's previous result while the pane's cwd is unchanged. | `t_assoc_slow_path_does_not_stop_later_associations`: while one tmux poll is stuck in a Task stat, a later tmux poll and a Ghostty poll both classify, and the stuck one returns `association_timeout`. | Hold one lock across a worker, wait on a path that another worker is stat'ing, or wait without a deadline. |
+| Sol M7, Opus M2 (budget and candidates) | Yes. The association used the space left after the earlier rows, and the candidate list was repeated per pane and replaced by `unavailable` when it did not fit. | Each pane row reserves a summary (labels, reasons, counts) before any detail. Detail is capped at `COCKPIT_TERMINAL_ASSOC_BYTES` per terminal. Terminals name several worktree Tasks only as `ambiguous`, with the count and `listed_on_worktree_row`. One `worktree` row per worktree carries the list, or `ambiguous`, the count and `overview_byte_limit`. The full list stays reachable in the paged Goals and Tasks overview. Ghostty Discover uses the same functions. | `overview_keeps_every_row_and_the_ambiguity_of_a_large_worktree` (tmux, 2048 Tasks, above `COCKPIT_OVERVIEW_PAGE_BYTES`). `t_attr_uses_projected_worktree_candidates_without_linking_the_terminal` (the row lists both candidates; the summary keeps the count). | Attach the list to each terminal, size the association from the space left, or drop `ambiguous` and the count. |
+
+### Corrections of the frozen design
+
+- §8.2: the probe is `rev-parse --show-toplevel --git-common-dir --git-dir`.
+  One `for-each-ref --format=%(objectname) %(refname) %(worktreepath)
+  refs/heads/` per common directory and poll gives the base OIDs and the
+  checked-out branch. `rev-list --max-parents=0 <OID> --` runs once per
+  `(common_dir, OID)` for the server's lifetime. `git check-ref-format` is
+  not run: base names never reach Git argv and are matched by exact refname
+  equality, and a ref named `@{-1}` cannot exist. `%(worktreepath)` needs
+  Git 2.23 or later.
+- §8.1 and RC1: `ambiguous` always carries `count`. The candidate list goes
+  on the worktree row. When it does not fit, the row carries the count and
+  `overview_byte_limit`, and the list is in the paged Goals and Tasks
+  overview.
+- §8.4 and §10.7: `PANEFMT` also contains `pane_in_mode`. The visible-screen
+  template is unchanged and runs only for panes not in a mode. A pane that
+  enters a mode between the listing and the capture can still be captured
+  once.
+- §15: new constants `COCKPIT_ASSOC_TIMEOUT` (3 s), `COCKPIT_ASSOC_WORKERS`
+  (4), `COCKPIT_ASSOC_STATS` (1024), `COCKPIT_ROOT_CACHE` (64),
+  `COCKPIT_ASSOC_KEPT` (256) and `COCKPIT_TERMINAL_ASSOC_BYTES` (16 KiB). They
+  are included in the limits digest.
+- The step B1 statement above that four bases of one common directory need
+  nine invocations no longer holds. It is now one location call, one listing
+  and at most four history reads, and none after the first poll.
+
+### Accepted trade-offs
+
+- Any change to the association input (for example a phase change of an
+  unrelated Task) hides runtime values until the next association, at most
+  one `COCKPIT_OBSERVE_INTERVAL` for tmux.
+- A stat or Git call that never returns holds a worker slot. With all
+  `COCKPIT_ASSOC_WORKERS` slots held, polls report `association_busy`.
+- tmux shows a pane's previous association, labelled as before, during
+  `association_busy` or `association_timeout` while its cwd is unchanged.
+
+### Checks in the worktree
+
+`node --check crates/rrx/src/cockpit/assets/cockpit.js` and `git diff
+--check` passed. No Rust toolchain was available, so formatting, build,
+clippy and tests are for the host run.
+
+### Host results after the round 1 fixes (base `fb0d14e2` plus the fix diff)
+
+| Command | Result |
+| --- | --- |
+| `cargo fmt --all -- --check` | pass |
+| `cargo clippy --locked --workspace --all-targets -- -D warnings` | pass after one `explicit_auto_deref` correction by the orchestrator |
+| `cargo build --locked -p rrx --bins` | pass |
+| `cargo test --locked -p rrx --lib cockpit:: -- --test-threads=4` | 183 passed, 0 failed, 7 ignored |
+| `scripts/test-outside.sh cockpit-serve rrxd-endpoint` | 10 and 8 passed |
+
+The mutation runs and the full `scripts/local-ci.sh` run are pending.

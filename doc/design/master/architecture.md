@@ -358,43 +358,98 @@ Terminal listing and focus require a proven version. Other platforms return
 
 Association uses the pane working directories from the admitted tmux
 inventory and the working directories from each explicit Ghostty Discover.
-Each poll probes distinct working directories with fixed `/usr/bin/git`
+Each poll runs in a worker thread of its own. The caller waits at most
+`COCKPIT_ASSOC_TIMEOUT` and at most `COCKPIT_ASSOC_WORKERS` workers run at
+once, a stuck one included. A poll that cannot start reports
+`association_busy`, and one that is not answered in time reports
+`association_timeout`. A late worker's result is dropped. The workers share
+state only through short locks that are never held across Git or the
+filesystem, so neither adapter waits for the other. On a typed failure,
+tmux keeps each pane's previous association while the pane reports the
+working directory that association was computed for. Ghostty shows the
+reason on every terminal.
+
+The worker probes distinct working directories with fixed `/usr/bin/git`
 argv. The Git child has a cleared environment, the private cockpit directory
 as HOME, and explicit settings for PATH, optional locks, config, prompts and
 network protocols. The existing bounded child collector owns, kills on
-timeout and reaps each Git child. An association worker shares the poll
-deadline and invocation budget across the directories and base refs in the
-poll. A later poll starts at the next directory. A newer pane observation
-requires its own association result.
+timeout and reaps each Git child. One poll shares `COCKPIT_GIT_TIMEOUT` and
+`COCKPIT_GIT_PROBES_PER_POLL` invocations across its directories, and a later
+poll starts at the next directory. Each directory costs one
+`rev-parse --show-toplevel --git-common-dir --git-dir` call. It needs no
+HEAD, so an unborn or detached HEAD leaves the location known. Each common
+directory in a poll costs one `for-each-ref` listing of `refs/heads/` with
+each ref's OID and worktree path. The terminal branch is the branch checked
+out in the probed worktree; there is none for an unborn or detached HEAD.
+Projected base names are compared with the listed refnames and are never
+passed to Git. The root commits of a base come from `rev-list
+--max-parents=0 <OID>`. They are remembered for the server's lifetime by
+`(common_dir, base OID)`, for at most `COCKPIT_ROOT_CACHE` entries, so a
+history is read once per base commit and repository.
 
 A worktree observation records its canonical root, root device and inode,
 Git directory, common Git directory and the sorted root-commit set for each
 checked base branch. A Registered Project matches when its projected common
 directory and root-commit set both agree. A completed lookup with zero
 matches shows `unregistered`. Several matches show `ambiguous` with their
-Project IDs. An incomplete lookup shows `unknown`. Changes to the common
-directory or a checked base history yield `mismatch`. A change to the
-worktree root, its device and inode, or its Git directory yields `moved`.
+count and Project IDs. A lookup that could not read every candidate base
+history shows `unknown`. Each adapter keeps, per terminal, the last
+observation that read every candidate history. A failed or partial probe and
+a listing without the terminal leave it in place, for at most
+`COCKPIT_ASSOC_KEPT` terminals by recency. The next complete observation is
+compared with it. Changes to the common directory or a checked base history
+yield `mismatch`. A change to the worktree root, its device and inode, or its
+Git directory yields `moved`.
 
 Worktree attribution reads current published Task locations from the rrxd
 projection. A scope-equal pipeline run supplies its Task's location, branch
 and phase. A projected directory matches an observed root by device and
-inode, including paths that resolve through a symlink. One matching Task
-provides the worktree's runtime Goal, Phase, Issue and branch. Several Tasks
-produce an ambiguous set of candidates. If that set exceeds the terminal
-overview's remaining byte budget, its attribution shows
-`unavailable (overview_byte_limit)`. Terminal Goal, Issue, Task and Phase show
-`unknown`. The terminal branch is inferred from Git's symbolic HEAD.
+inode, including paths that resolve through a symlink. A poll stats at most
+`COCKPIT_ASSOC_STATS` distinct Task paths before the Git deadline and skips a
+path whose stat is still running in another worker. If any path is not
+resolved, the worktree's Tasks show `unknown (task_paths_incomplete)`. One
+matching Task provides the worktree's runtime Goal, Phase, Issue and branch.
+Several Tasks are `ambiguous` with their count. Terminal Goal, Issue, Task
+and Phase show `unknown`.
+
+The rrxd sweep numbers its association input with an epoch that changes only
+when that input changes: a Project, a Task location, field or version, an
+invalidation or an rrxd failure. Each association records the epoch it read.
+An overview, and a Discover after its poll, shows no value from an older
+epoch. Project and worktree Tasks then show `unknown` with the current reason
+(`rrxd_absent`, `rrxd_unavailable`, `rrxd_unreachable` or
+`projection_changed`). The Git-derived worktree and branch stay.
+
+A terminal row reserves its association summary before any association
+detail. The summary keeps each label, reason and candidate count but no value.
+The remaining terminal budget then replaces summaries with full associations
+of at most `COCKPIT_TERMINAL_ASSOC_BYTES` each. A terminal names several
+worktree Tasks only by count, with `listed_on_worktree_row`. The overview,
+or the Discover reply, carries one `worktree` row per worktree with several
+candidates and lists them there if they fit. Otherwise the row keeps
+`ambiguous`, the count and `overview_byte_limit`. Every projected Task, with
+its worktree, stays reachable in the paged Goals and Tasks overview. The
+page refreshes an open view's header from each overview. A pane that is
+missing or expired there shows no fields.
 
 Background tmux observation uses the guarded pane list and the guarded
-visible-screen template even when no pane view is open. Only the latest
-matching rule ID and observation time are kept. A later screen without a
-match clears that wait. A proven dead pane with an exit code is `stopped`
-or `failed`. A qualified recent output timestamp supports `active`. The
-page labels these terminal states and their rules as `inferred`. A missing,
-failed or expired observation yields `unknown`. Runtime waits stay in the
-rrxd projection and are counted there. Ghostty provides a working directory
-for association. Its agent, activity and elapsed time are `unavailable`.
+visible-screen template even when no pane view is open. The pane list
+includes `pane_in_mode`. A pane in a mode (copy mode or any other) shows the
+mode screen, so its screen is not captured and no wait is inferred from it.
+Only the latest matching rule ID and observation time are kept. A later
+screen without a match clears that wait. A proven dead pane with an exit code
+is `stopped` or `failed`. A qualified recent output timestamp supports
+`active`. The page labels these terminal states and their rules as
+`inferred`. A missing, failed or expired observation yields `unknown`.
+Runtime waits stay in the rrxd projection and are counted there. Ghostty
+provides a working directory for association. Its agent, activity and
+elapsed time are `unavailable`.
+
+Remaining limits: a stat or Git call that never returns keeps its worker
+slot. Once `COCKPIT_ASSOC_WORKERS` slots are held, every poll reports
+`association_busy`. A skipped path keeps the worktree's Tasks `unknown`
+while its stat runs. A pane that enters a mode between the listing and the
+capture can still be captured once.
 
 ### Cockpit page
 

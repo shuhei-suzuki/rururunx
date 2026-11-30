@@ -581,8 +581,15 @@
         const time = Number.isFinite(field.observed_at_ms) ? " · " + clock(field.observed_at_ms) : "";
         return format(field.value) + " (inferred · " + field.rule_id + time + ")";
       }
-      case "ambiguous":
-        return "ambiguous · " + field.candidates.map(format).join(", ");
+      case "ambiguous": {
+        // The count is always sent; the candidates are listed here or the
+        // reason says why and where they are not.
+        const count = Number.isSafeInteger(field.count) ? field.count + " candidates" : "several candidates";
+        if (Array.isArray(field.candidates)) {
+          return "ambiguous · " + count + ": " + field.candidates.map(format).join(", ");
+        }
+        return "ambiguous · " + count + (field.reason ? " (" + field.reason + ")" : "");
+      }
       case "unregistered":
         return "unregistered";
       case "unknown":
@@ -706,7 +713,8 @@
         goals.set(item.project + ":" + item.id, item);
       } else if (item.kind === "task") {
         tasks.push(item);
-      } else if (item.kind === "terminal" || item.kind === "tmux_server" || item.kind === "terminals_partial") {
+      } else if (item.kind === "terminal" || item.kind === "tmux_server" || item.kind === "terminals_partial" ||
+          item.kind === "worktree") {
         terminals.push(item);
       }
     }
@@ -899,18 +907,35 @@
     ];
   }
 
-  function associationGroup(groups, association, tag) {
-    const { project, worktree, worktree_task: tasks } = association || {};
+  // The worktree rows of one reply by root path. A worktree with several
+  // candidate Tasks sends them once, on its row, not on each terminal.
+  function worktreeRows(items) {
+    const rows = new Map();
+    for (const entry of Array.isArray(items) ? items : []) {
+      if (entry && entry.kind === "worktree" && typeof entry.worktree === "string") {
+        rows.set(entry.worktree, entry.tasks);
+      }
+    }
+    return rows;
+  }
+
+  function associationGroup(groups, association, tag, worktrees) {
+    const { project, worktree, worktree_task: terminalTasks } = association || {};
     const key = JSON.stringify([project, worktree]);
     if (groups.has(key)) {
       return groups.get(key);
     }
     const box = el(tag, "worktree");
     box.append(el("h4", "", "Project " + sourceText(project) + " · Worktree " + sourceText(worktree)));
-    if (tasks && (tasks.is === "runtime" || tasks.is === "ambiguous")) {
-      const candidates = tasks.is === "runtime" ? [tasks.value] : tasks.candidates;
+    const root = worktree && typeof worktree.value === "string" ? worktree.value : null;
+    const listed = terminalTasks && terminalTasks.is === "ambiguous" && root !== null ? worktrees.get(root) : undefined;
+    const tasks = listed || terminalTasks;
+    const candidates = !tasks ? null
+      : tasks.is === "runtime" ? [tasks.value]
+      : tasks.is === "ambiguous" && Array.isArray(tasks.candidates) ? tasks.candidates : null;
+    if (candidates !== null) {
       if (tasks.is === "ambiguous") {
-        box.append(el("p", "note", "Worktree attribution · ambiguous"));
+        box.append(el("p", "note", "Worktree attribution · ambiguous · " + candidates.length + " candidates; all are listed"));
       }
       const list = el("ul", "plain");
       for (const task of candidates) {
@@ -920,6 +945,11 @@
           " · Branch " + sourceText(task.branch) + " · Location " + task.location_source + " (runtime)"));
       }
       box.append(list);
+    } else if (tasks && tasks.is === "ambiguous") {
+      // The list did not fit in this reply. Every projected Task, with its
+      // worktree, is in the Goals and Tasks overview above (page through it).
+      box.append(el("p", "note", "Worktree attribution · " + sourceText(tasks) +
+        " · every candidate is listed with its worktree in the Goals and Tasks overview"));
     } else {
       box.append(el("p", "meta", "Worktree attribution · " + sourceText(tasks)));
     }
@@ -977,10 +1007,15 @@
   function renderTerminals(items) {
     const nodes = [];
     const groups = new Map();
+    const worktrees = worktreeRows(items);
     const now = Date.now();
     overview.terminals = items;
     overview.live = liveTerminals(items, now);
+    let openFields = null;
     for (const entry of items) {
+      if (entry.kind === "worktree") {
+        continue;
+      }
       if (entry.kind === "terminals_partial") {
         const omitted = Number.isInteger(entry.omitted) ? entry.omitted : "some";
         nodes.push(el("p", "note", "Partial: " + omitted + " tmux entries did not fit in the overview and are not shown."));
@@ -998,9 +1033,12 @@
         nodes.push(box);
         continue;
       }
-      associationGroup(groups, item.association, "div").items.append(box);
+      associationGroup(groups, item.association, "div", worktrees).items.append(box);
       if (typeof item.target_token !== "string" || !TARGET_TOKEN.test(item.target_token)) {
         continue;
+      }
+      if (item.target_token === pane.target) {
+        openFields = fields;
       }
       const open = el("button", "", "View");
       open.type = "button";
@@ -1018,6 +1056,20 @@
       nodes.push(el("p", "muted", "No tmux sockets or panes found."));
     }
     $("terminals").replaceChildren(...nodes);
+    // The open view's header follows each overview: a cleared wait or a
+    // changed Project, worktree or branch leaves it too. A pane missing from
+    // this overview, or expired in it, shows no fields.
+    if (pane.target !== null) {
+      setPaneFields(openFields || []);
+    }
+  }
+
+  function setPaneFields(fields) {
+    pane.fields = fields;
+    const shown = fields.length > 0
+      ? fields.map(([name, value]) => name + "=" + value).join(" ")
+      : "(not current in the latest overview; fields unknown)";
+    text($("pane-target"), "Target " + pane.target.slice(0, 12) + "… " + shown);
   }
 
   // ---- xterm.js palette ----
@@ -1232,8 +1284,7 @@
     const generation = pane.generation;
     const sessionGeneration = session.generation;
     pane.target = target;
-    pane.fields = fields;
-    text($("pane-target"), "Target " + target.slice(0, 12) + "… " + fields.map(([name, value]) => name + "=" + value).join(" "));
+    setPaneFields(fields);
     pane.terminal = newTerminal();
     let socket;
     try {
@@ -1828,6 +1879,7 @@
         return;
       }
       const groups = new Map();
+      const worktrees = worktreeRows(value.worktrees);
       let count = 0;
       for (const terminal of value.terminals) {
         if (!terminal || typeof terminal.target_token !== "string" || !TARGET_TOKEN.test(terminal.target_token)) {
@@ -1857,7 +1909,7 @@
           }
         });
         item.append(focus);
-        associationGroup(groups, terminal.association, "li").items.append(item);
+        associationGroup(groups, terminal.association, "li", worktrees).items.append(item);
         count += 1;
       }
       $("ghostty-list").replaceChildren(...[...groups.values()].map((group) => group.box));

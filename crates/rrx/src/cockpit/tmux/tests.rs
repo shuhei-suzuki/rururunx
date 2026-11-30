@@ -26,9 +26,9 @@ use tokio::sync::oneshot;
 
 const CLIENT: &str = "tmux 3.8";
 const SERVER: &str = "3.8";
-const ROW: &str = "$1\t@2\t%3\t40\t0\t\t\t10\tsession\twindow\ttitle\tcodex\t/tmp";
+const ROW: &str = "$1\t@2\t%3\t40\t0\t\t\t10\t0\tsession\twindow\ttitle\tcodex\t/tmp";
 // A second pane of the same server that is not tailed.
-const ROW_B: &str = "$1\t@2\t%4\t41\t0\t\t\t10\tsession\twindow\tother\tzsh\t/tmp";
+const ROW_B: &str = "$1\t@2\t%4\t41\t0\t\t\t10\t0\tsession\twindow\tother\tzsh\t/tmp";
 
 fn pin(client: &'static str, server: &'static str, restricted_input: bool) -> ProvenVersion {
     ProvenVersion {
@@ -1081,7 +1081,7 @@ async fn panefmt_one_bad_row_makes_the_whole_listing_unavailable() {
     let admission = fixture.adapter.registry.live().pop().unwrap();
     // A complete, well-formed row of a pane that does not exist. Its command
     // would be tailed if the row were adopted, and no reply is queued.
-    let forged = "$1\t@2\t%5\t99\t0\t\t\t10\tsession\twindow\tforged\tclaude\t/tmp";
+    let forged = "$1\t@2\t%5\t99\t0\t\t\t10\t0\tsession\twindow\tforged\tclaude\t/tmp";
     let other_call = format!("rrx cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd row\t{forged}");
     let cases = [
         ROW.replacen("/tmp", &format!("/tmp/x\n{forged}"), 1),
@@ -1156,7 +1156,7 @@ async fn panefmt_bad_first_listing_marks_the_server_unavailable() {
             .unwrap()
     };
     let count = fixture.fake.count();
-    let forged = "$1\t@2\t%5\t99\t0\t\t\t10\tsession\twindow\tforged\tclaude\t/tmp";
+    let forged = "$1\t@2\t%5\t99\t0\t\t\t10\t0\tsession\twindow\tforged\tclaude\t/tmp";
     fixture.fake.enqueue(Response::Rows(vec![
         ROW.replacen("/tmp", &format!("/tmp/x\n{forged}"), 1),
         ROW_B.into(),
@@ -1212,7 +1212,7 @@ async fn overview_marks_a_partial_terminal_list_and_carries_the_ttl() {
     let rows: Vec<String> = (0..64)
         .map(|i| {
             format!(
-                "$1\t@2\t%{i}\t{}\t0\t\t\t10\tsession\twindow\t{title}\tzsh\t/tmp",
+                "$1\t@2\t%{i}\t{}\t0\t\t\t10\t0\tsession\twindow\t{title}\tzsh\t/tmp",
                 100 + i
             )
         })
@@ -1229,6 +1229,110 @@ async fn overview_marks_a_partial_terminal_list_and_carries_the_ttl() {
     let last = overview.last().unwrap();
     assert_eq!(last["kind"], "terminals_partial");
     assert_eq!(last["omitted"], total - shown);
+    let bytes: usize = overview.iter().map(|item| item.to_string().len() + 1).sum();
+    assert!(bytes <= COCKPIT_OVERVIEW_PAGE_BYTES / 2);
+}
+
+// M5 mutations: tail a pane that is in a mode, or read the mode flag from
+// another PANEFMT field.
+#[tokio::test]
+async fn t_infer_skips_a_pane_in_a_mode() {
+    let fixture = Fixture::normal(false);
+    fixture.admit().await;
+    let prompt = "Would you like to run the following command?";
+    let in_mode = ROW.replacen("\t10\t0\t", "\t10\t1\t", 1);
+    let before = fixture.fake.count();
+    // A tail reply is queued, so a tail of the moded pane would infer the wait.
+    fixture.observe_rows(&[&in_mode], &[prompt]).await;
+    assert_eq!(fixture.fake.count(), before + 1);
+    let overview = fixture.adapter.overview();
+    let pane = overview
+        .iter()
+        .find(|item| item["kind"] == "terminal")
+        .unwrap();
+    assert!(pane["state"]["rule_id"].is_null(), "{pane}");
+    // The unused tail reply is dropped. Once the pane leaves the mode, the
+    // same screen infers the wait.
+    fixture.fake.trial.lock().unwrap().clear();
+    fixture.observe_rows(&[ROW], &[prompt]).await;
+    let overview = fixture.adapter.overview();
+    let pane = overview
+        .iter()
+        .find(|item| item["kind"] == "terminal")
+        .unwrap();
+    assert_eq!(pane["state"]["rule_id"], "codex_command_confirmation");
+}
+
+// M7 mutations: attach a worktree's candidate list to each terminal, size the
+// association from the space left after earlier rows, or drop `ambiguous`
+// and the count when the candidates do not fit.
+#[tokio::test]
+async fn overview_keeps_every_row_and_the_ambiguity_of_a_large_worktree() {
+    use crate::{
+        cockpit::assoc::{Current, Observation, Task},
+        domain::{GoalId, ProjectId, TaskId},
+        runtime::control::{CockpitLocationSource, Shown},
+    };
+    let fixture = Fixture::normal(false);
+    fixture.admit().await;
+    fixture
+        .observe_rows(&[ROW, ROW_B], &["ordinary output"])
+        .await;
+    let root = std::path::Path::new("/synthetic/large/worktree");
+    let project = ProjectId::new();
+    let tasks: Vec<_> = (0..2048)
+        .map(|_| Task {
+            project,
+            goal: GoalId::new(),
+            id: TaskId::new(),
+            issue: Some(7),
+            path: root.to_path_buf(),
+            phase: Shown::Absent {},
+            branch: Shown::Value {
+                value: "b".repeat(64),
+            },
+            location_source: CockpitLocationSource::TaskRecord,
+        })
+        .collect();
+    let count = tasks.len();
+    for row in [ROW, ROW_B] {
+        fixture.adapter.set_association(
+            fixture.pane(row).identity,
+            Observation::fixture(root, tasks.clone(), 0),
+        );
+    }
+    let current = Current {
+        epoch: Some(0),
+        reason: "projection_changed",
+    };
+    let overview = fixture.adapter.overview_at(&current);
+    let terminals: Vec<_> = overview
+        .iter()
+        .filter(|item| item["kind"] == "terminal")
+        .collect();
+    assert_eq!(terminals.len(), 2);
+    assert!(
+        overview
+            .iter()
+            .all(|item| item["kind"] != "terminals_partial")
+    );
+    for terminal in terminals {
+        let tasks = &terminal["association"]["worktree_task"];
+        assert_eq!(tasks["is"], "ambiguous", "{tasks}");
+        assert_eq!(tasks["count"], count);
+        assert!(tasks.get("candidates").is_none());
+    }
+    let worktrees: Vec<_> = overview
+        .iter()
+        .filter(|item| item["kind"] == "worktree")
+        .collect();
+    let [worktree] = worktrees.as_slice() else {
+        panic!("one worktree row: {worktrees:?}");
+    };
+    assert_eq!(
+        worktree["tasks"],
+        serde_json::json!({"is": "ambiguous", "count": count, "reason": "overview_byte_limit"})
+    );
     let bytes: usize = overview.iter().map(|item| item.to_string().len() + 1).sum();
     assert!(bytes <= COCKPIT_OVERVIEW_PAGE_BYTES / 2);
 }

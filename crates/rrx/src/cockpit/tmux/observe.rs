@@ -18,7 +18,7 @@ use futures_util::{StreamExt, future::join_all, stream};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
-    sync::{Arc, Weak},
+    sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 use tokio::time::{self, Instant};
@@ -37,7 +37,12 @@ pub(super) struct ObservedPane {
 pub(super) struct Inventory {
     sockets: Vec<(Socket, bool)>,
     servers: HashMap<Uuid, ServerObservation>,
-    associations: HashMap<TargetToken, (Weak<ObservedPane>, assoc::Observation)>,
+    /// The latest association of each pane and the working directory it
+    /// was computed for. A pane shows it only while it reports that cwd.
+    associations: HashMap<TargetToken, (String, assoc::Observation)>,
+    /// Why the latest association poll did not run; its previous results
+    /// stay in `associations`.
+    association_error: Option<&'static str>,
 }
 
 struct ServerObservation {
@@ -156,17 +161,36 @@ impl Adapter {
             .values()
             .map(|pane| (pane.token, pane.row.cwd.as_str().into()))
             .collect();
-        let observed = overview.associate(assoc::TerminalKind::Tmux, targets).await;
-        self.inventory
-            .lock()
-            .expect("tmux inventory mutex")
-            .associations = observed
-            .into_iter()
-            .filter_map(|(token, association)| {
-                let pane = panes.get(&token)?;
-                Some((token, (Arc::downgrade(pane), association)))
-            })
-            .collect();
+        let Some(observed) = overview.associate(assoc::TerminalKind::Tmux, targets).await else {
+            return;
+        };
+        let mut inventory = self.inventory.lock().expect("tmux inventory mutex");
+        match observed {
+            Ok(observed) => {
+                inventory.associations = observed
+                    .into_iter()
+                    .filter_map(|(token, association)| {
+                        let pane = panes.get(&token)?;
+                        Some((token, (pane.row.cwd.clone(), association)))
+                    })
+                    .collect();
+                inventory.association_error = None;
+            }
+            Err(reason) => inventory.association_error = Some(reason),
+        }
+    }
+
+    /// Record `association` for the pane `token` at its current cwd.
+    #[cfg(test)]
+    pub(super) fn set_association(&self, token: TargetToken, association: assoc::Observation) {
+        let mut inventory = self.inventory.lock().expect("tmux inventory mutex");
+        let cwd = inventory
+            .servers
+            .values()
+            .find_map(|server| server.panes.get(&token))
+            .map(|pane| pane.row.cwd.clone())
+            .expect("observed pane");
+        inventory.associations.insert(token, (cwd, association));
     }
 
     pub(super) async fn refresh(self: &Arc<Self>) {
@@ -229,7 +253,10 @@ impl Adapter {
 
         let mut remaining = COCKPIT_TAIL_PANES;
         let observations = stream::iter(rows.into_iter().map(|row| {
-            let do_tail = !row.dead && agent(&row.command).is_some() && remaining > 0;
+            // A pane in a mode shows the mode screen, so its program's
+            // screen is not what the operator sees: infer nothing from it.
+            let do_tail =
+                !row.dead && !row.in_mode && agent(&row.command).is_some() && remaining > 0;
             remaining -= usize::from(do_tail);
             let admission = admission.clone();
             async move {
@@ -337,7 +364,14 @@ impl Adapter {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn overview(&self) -> Vec<Value> {
+        self.overview_at(&assoc::Current::default())
+    }
+
+    /// The terminal entries of one overview. Associations computed from a
+    /// projection epoch other than `current` show no value from it.
+    pub(in crate::cockpit) fn overview_at(&self, current: &assoc::Current) -> Vec<Value> {
         let inventory = self.inventory.lock().expect("tmux inventory mutex");
         let now = Instant::now();
         // Reserve at least half the response budget for the rrxd projection,
@@ -351,8 +385,10 @@ impl Adapter {
             if let Some(left) = budget.checked_sub(bytes) {
                 *budget = left;
                 result.push(item);
+                Some(result.len() - 1)
             } else {
                 omitted += 1;
+                None
             }
         };
         for (socket, unconnectable) in &inventory.sockets {
@@ -393,20 +429,40 @@ impl Adapter {
         panes.sort_unstable_by(|(a, _), (b, _)| {
             (&a.admission.socket.name, a.token.0).cmp(&(&b.admission.socket.name, b.token.0))
         });
+        // Every pane row is reserved with its association summary before
+        // any association detail or worktree row takes bytes.
+        let mut shown = Vec::new();
         for (pane, failed) in panes {
-            let association = inventory
-                .associations
-                .get(&pane.token)
-                .filter(|(observed, _)| {
-                    !failed && pane.fresh(now) && observed.as_ptr() == Arc::as_ptr(pane)
-                })
-                .map(|(_, association)| association);
+            let lookup = if failed {
+                assoc::Lookup::Missing("observation_unavailable")
+            } else if !pane.fresh(now) {
+                assoc::Lookup::Missing("observation_stale")
+            } else {
+                match inventory.associations.get(&pane.token) {
+                    Some((cwd, association)) if *cwd == pane.row.cwd => {
+                        assoc::Lookup::Observed(association)
+                    }
+                    _ => assoc::Lookup::Missing(
+                        inventory
+                            .association_error
+                            .unwrap_or(assoc::PROBE_UNAVAILABLE),
+                    ),
+                }
+            };
             let mut item = pane.display(now, failed);
-            let room =
-                budget.saturating_sub(item.to_string().len() + r#","association":"#.len() + 1);
-            item["association"] = assoc::browser_attribution(association, room);
-            append(item, &mut budget);
+            item["association"] = assoc::summary(lookup, current);
+            if let Some(index) = append(item, &mut budget) {
+                shown.push((index, lookup));
+            }
         }
+        let lookups: Vec<_> = shown.iter().map(|(_, lookup)| *lookup).collect();
+        let (upgrades, worktrees) = assoc::details(&lookups, current, &mut budget);
+        for ((index, _), upgrade) in shown.iter().zip(upgrades) {
+            if let Some(association) = upgrade {
+                result[*index]["association"] = association;
+            }
+        }
+        result.extend(worktrees);
         if omitted > 0 {
             result.push(partial(omitted).0);
         }

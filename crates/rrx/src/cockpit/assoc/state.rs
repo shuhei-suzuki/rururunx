@@ -25,8 +25,14 @@ pub(in crate::cockpit) enum Source<T> {
     Unavailable {
         reason: &'static str,
     },
+    /// Several candidates. The count is always present; the candidates are
+    /// listed here, or the reason says why and where they are not.
     Ambiguous {
-        candidates: Vec<T>,
+        count: usize,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        candidates: Option<Vec<T>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reason: Option<&'static str>,
     },
     Unregistered {},
 }
@@ -54,6 +60,23 @@ impl<T> Source<T> {
         })
     }
 
+    pub(super) fn ambiguous(candidates: Vec<T>) -> Self {
+        Self::Ambiguous {
+            count: candidates.len(),
+            candidates: Some(candidates),
+            reason: None,
+        }
+    }
+
+    /// `count` candidates whose list is not carried here, for `reason`.
+    pub(super) fn ambiguous_count(count: usize, reason: &'static str) -> Self {
+        Self::Ambiguous {
+            count,
+            candidates: None,
+            reason: Some(reason),
+        }
+    }
+
     pub(super) fn candidates(values: impl IntoIterator<Item = T>) -> Self {
         let mut values = values.into_iter();
         let Some(first) = values.next() else {
@@ -61,9 +84,23 @@ impl<T> Source<T> {
         };
         match values.next() {
             None => Self::Runtime { value: first },
-            Some(second) => Self::Ambiguous {
-                candidates: [first, second].into_iter().chain(values).collect(),
-            },
+            Some(second) => Self::ambiguous([first, second].into_iter().chain(values).collect()),
+        }
+    }
+
+    /// The same label without values, so its size does not depend on them.
+    /// An ambiguous field keeps its count.
+    pub(super) fn summary(self, reason: &'static str) -> Self {
+        match self {
+            Self::Runtime { .. } | Self::OperatorConfirmed { .. } | Self::Inferred { .. } => {
+                Self::unavailable(reason)
+            }
+            Self::Ambiguous {
+                count,
+                candidates: Some(_),
+                ..
+            } => Self::ambiguous_count(count, reason),
+            source => source,
         }
     }
 
