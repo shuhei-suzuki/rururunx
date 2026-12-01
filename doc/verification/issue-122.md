@@ -146,3 +146,31 @@ Same-pattern checks:
   `native_phase/terminal.rs`, `managed_binding/snapshot.rs`) open a database
   the Store has already opened and checked, and do not read
   `terminal_bindings`.
+
+## Step A mutations observed at `6210740c`
+
+Each mutation was inserted alone into the product code or `terminal_bindings.sql`, the named tests were run with `cargo test --locked -p rrx --lib -- --exact --test-threads=2 <tests>`, and the original bytes were restored and compared. The unmutated baseline of every listed test passed.
+
+| Mutation | Tests run | Result |
+| --- | --- | --- |
+| Record matches the version without the id | `t_bind_cas_checks_confirmed_preimages` | detected |
+| Record skips the `target_key` comparison | `t_bind_cas_checks_confirmed_preimages` | detected |
+| Project list scans without `terminal_bindings_by_project` (`NOT INDEXED`) | `t_bind_cas_project_list_work_ignores_other_projects` | detected |
+| Clear skips the Project version check | `t_bind_cas_checks_confirmed_preimages` | detected |
+| Clear skips the Goal version check | `t_bind_cas_checks_confirmed_preimages` | detected |
+| Clear treats `goal: None` as a wildcard | `t_bind_cas_checks_confirmed_preimages` | detected |
+| Binding writes bypass `HumanIngress::check` | `t_bind_cas_writes_require_current_human_ingress` | detected |
+| Set skips the repository identity check | `t_bind_cas_checks_confirmed_preimages` | detected |
+| Schema omits `terminal_bindings_by_project` | `t_schema18_all_versions_converge_and_preserve_rows` | detected |
+| Set skips the listable bound | `t_bind_cas_set_bound_keeps_bindings_listable_and_clearable` | detected |
+| Set skips both size checks | `t_bind_cas_set_bound_keeps_bindings_listable_and_clearable` | detected |
+| `target_key` before `version` | `t_bind_cas_list_reads_no_overflow_page_of_a_long_target_key` | detected |
+| `id` before `version` | `t_bind_cas_list_reads_no_overflow_page_of_a_long_id` | detected |
+| `project_id` before `version` | `t_bind_cas_list_reads_no_overflow_page_of_a_long_project_id` | detected |
+| `body` before `version` | `t_bind_cas_list_reads_no_overflow_page_of_a_long_body` | detected |
+| `ensure_utf8` accepts any encoding | `t_bind_cas_store_refuses_a_non_utf8_database` | detected |
+| Stored text read with `String::from_utf8_lossy` | `t_bind_cas_list_withholds_invalid_utf8_rows_alone` | detected |
+| List checks the cursor epoch after the Project lookup | `t_bind_cas_stale_cursor_is_checked_before_any_row` | detected |
+| `version` CHECK without `typeof(version) = 'integer'` | the four `t_bind_cas_list_reads_no_overflow_page_of_a_long_*` tests and `t_schema18_all_versions_converge_and_preserve_rows` | **survived** |
+
+Result: 18 of 19 detected, 0 anchor mismatches. The survivor is a test gap, not an equivalent mutation: every listed test stores an integer `version`, so no test tries to store a text `version`. A test that tries to store a non-numeric text `version` and expects the CHECK to refuse it would detect this mutation; it is recorded as a follow-up Low.
