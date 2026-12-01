@@ -4,6 +4,7 @@ use super::{
 };
 use crate::cockpit::{
     assoc,
+    binding::{Candidates as BindingCandidates, Display},
     limits::{
         COCKPIT_LIST_BYTES, COCKPIT_OVERVIEW_PAGE_BYTES, GHOSTTY_PROVEN_VERSIONS,
         GHOSTTY_SCRIPT_TIMEOUT,
@@ -12,10 +13,12 @@ use crate::cockpit::{
     server::{Refusal, TargetToken},
     tmux::{BoundedChild, ChildFailure},
 };
+use crate::runtime::control::TerminalBindingTarget;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, hash_map::Entry},
+    collections::{HashMap, HashSet, hash_map::Entry},
+    path::PathBuf,
     sync::{Arc, Mutex, MutexGuard, TryLockError, atomic::AtomicBool, mpsc},
     thread,
     time::{Duration, Instant},
@@ -80,6 +83,8 @@ pub(in crate::cockpit) struct Discovery {
     /// One entry per worktree with several candidate Tasks.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     worktrees: Vec<serde_json::Value>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    stale_bindings: Vec<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     skipped: Option<Skipped>,
 }
@@ -88,7 +93,12 @@ impl Discovery {
     /// Attach every terminal's association: a summary for each first, then
     /// the details that fit in `COCKPIT_OVERVIEW_PAGE_BYTES`. A poll that
     /// could not run gives each terminal its typed reason.
-    pub(in crate::cockpit) async fn associate(&mut self, overview: &OverviewClient) {
+    pub(in crate::cockpit) async fn associate(
+        &mut self,
+        overview: &OverviewClient,
+        bindings: &Display,
+        candidates: &BindingCandidates,
+    ) {
         let targets = self
             .terminals
             .iter()
@@ -105,22 +115,42 @@ impl Discovery {
         // Checked after the poll: a projection that changed meanwhile shows
         // none of its values.
         let current = overview.association_current().await;
-        let lookups: Vec<_> = self
-            .terminals
-            .iter()
-            .map(|terminal| {
-                if terminal.working_directory.is_some() {
-                    assoc::Lookup::of(&associations, &terminal.identity)
-                } else {
-                    assoc::Lookup::Missing("working_directory_unavailable")
-                }
-            })
-            .collect();
+        let index = bindings.snapshot();
         let mut budget = COCKPIT_OVERVIEW_PAGE_BYTES;
-        for (terminal, lookup) in self.terminals.iter_mut().zip(&lookups) {
-            let summary = assoc::summary(*lookup, &current);
+        let mut lookups = Vec::new();
+        let mut binding_views = Vec::new();
+        let mut seen_bindings = HashSet::new();
+        for terminal in &mut self.terminals {
+            let lookup = if terminal.working_directory.is_some() {
+                assoc::Lookup::of(&associations, &terminal.identity)
+            } else {
+                assoc::Lookup::Missing("working_directory_unavailable")
+            };
+            let fresh = self.skipped.is_none() && terminal.binding_unique;
+            let (lookup, binding) =
+                index.associate(&terminal.binding_target, fresh, lookup, &current);
+            let summary = assoc::summary(lookup, &current);
             budget = budget.saturating_sub(summary.to_string().len());
             terminal.association = Some(summary);
+            lookups.push(lookup);
+            binding_views.push((fresh && !lookup.confirmed(), binding));
+        }
+        for (terminal, (needs_candidate, binding)) in self.terminals.iter_mut().zip(binding_views) {
+            if let Some((id, view)) = binding {
+                seen_bindings.insert(id);
+                let cost = view.to_string().len() + 12;
+                if let Some(left) = budget.checked_sub(cost) {
+                    budget = left;
+                    terminal.binding = Some(view);
+                }
+            }
+            if needs_candidate
+                && budget >= 32
+                && let Some(code) = candidates.issue(terminal.binding_target.clone())
+            {
+                budget -= 32;
+                terminal.candidate_code = Some(code);
+            }
         }
         let (upgrades, worktrees) = assoc::details(&lookups, &current, &mut budget);
         for (terminal, upgrade) in self.terminals.iter_mut().zip(upgrades) {
@@ -129,6 +159,7 @@ impl Discovery {
             }
         }
         self.worktrees = worktrees;
+        self.stale_bindings = index.stale_ghostty(&seen_bindings, budget);
     }
 }
 
@@ -137,6 +168,21 @@ pub(in crate::cockpit) struct DiscoverRefusal {
     pub(in crate::cockpit) error: Refusal,
     #[serde(skip_serializing_if = "Option::is_none")]
     skipped: Option<Skipped>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    stale_bindings: Vec<serde_json::Value>,
+}
+
+impl DiscoverRefusal {
+    pub(in crate::cockpit) fn show_stale_bindings(&mut self, bindings: &Display) {
+        if !matches!(
+            self.error,
+            Refusal::Unauthorized | Refusal::Busy | Refusal::RateLimited
+        ) {
+            self.stale_bindings = bindings
+                .snapshot()
+                .stale_ghostty(&HashSet::new(), COCKPIT_OVERVIEW_PAGE_BYTES);
+        }
+    }
 }
 
 impl From<Refusal> for DiscoverRefusal {
@@ -144,6 +190,7 @@ impl From<Refusal> for DiscoverRefusal {
         Self {
             error,
             skipped: None,
+            stale_bindings: Vec::new(),
         }
     }
 }
@@ -158,11 +205,19 @@ struct Skipped {
 struct Terminal {
     #[serde(skip)]
     identity: TargetToken,
+    #[serde(skip)]
+    binding_target: TerminalBindingTarget,
+    #[serde(skip)]
+    binding_unique: bool,
     target_token: TargetToken,
     title: Option<String>,
     working_directory: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     association: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    binding: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    candidate_code: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -366,9 +421,13 @@ impl<'v> Adapter<'v> {
             Ok(terminals) => Ok(Discovery {
                 terminals,
                 worktrees: Vec::new(),
+                stale_bindings: Vec::new(),
                 skipped,
             }),
-            Err(error) => Err(DiscoverRefusal { error, skipped }),
+            Err(error) => Err(DiscoverRefusal {
+                skipped,
+                ..error.into()
+            }),
         }
     }
 
@@ -388,12 +447,18 @@ impl<'v> Adapter<'v> {
             .filter(|old| old.generation == generation);
         let mut seeds = HashMap::new();
         let mut terminals = Vec::new();
+        let mut duplicates = HashSet::new();
         for row in listed.into_iter().filter(|row| valid_id(&row.id)) {
             // A duplicated id yields one row. The focus script still verifies
             // that exactly one terminal currently has that id.
             let old_seed = previous.and_then(|old| old.seeds.get(&row.id));
-            let Entry::Vacant(entry) = seeds.entry(row.id) else {
-                continue;
+            let entry = match seeds.entry(row.id) {
+                Entry::Occupied(entry) => {
+                    // Ambiguous IDs cannot verify a binding or name a candidate.
+                    duplicates.insert(TargetToken(*entry.get()));
+                    continue;
+                }
+                Entry::Vacant(entry) => entry,
             };
             let seed = if let Some(&seed) = old_seed {
                 seed
@@ -402,17 +467,71 @@ impl<'v> Adapter<'v> {
                 getrandom::fill(&mut bytes).map_err(|_| Refusal::Unavailable)?;
                 bytes
             };
+            let binding_target = generation.binding_target(entry.key());
             entry.insert(seed);
             terminals.push(Terminal {
                 identity: TargetToken(seed),
+                binding_target,
+                binding_unique: true,
                 target_token: session_token(session, &seed),
                 title: row.title,
                 working_directory: row.cwd,
                 association: None,
+                binding: None,
+                candidate_code: None,
             });
+        }
+        for terminal in &mut terminals {
+            terminal.binding_unique = !duplicates.contains(&terminal.identity);
         }
         inventory.listing = Some(Listing { generation, seeds });
         Ok(terminals)
+    }
+
+    /// Use only a freshly scanned generation to list. The saved target is
+    /// compared with the resulting rows and never becomes a script argument.
+    pub(in crate::cockpit) fn binding_observation(
+        &self,
+        target: &TerminalBindingTarget,
+    ) -> Result<Option<(TerminalBindingTarget, Option<PathBuf>)>, Refusal> {
+        let TerminalBindingTarget::Ghostty { generation, .. } = target else {
+            return Err(Refusal::TargetStale);
+        };
+        let inventory = self.enter()?;
+        let mut skipped = 0;
+        let current = match self.current(&mut skipped) {
+            Err(Refusal::NotRunning) => return Ok(None),
+            result => result?,
+        };
+        if skipped > 0 {
+            return Err(Refusal::UnreadableCandidate);
+        }
+        if current.binding_generation() != *generation {
+            return Ok(None);
+        }
+        // Discover must have already observed this generation in this process.
+        if !inventory
+            .listing
+            .as_ref()
+            .is_some_and(|listing| listing.generation == current)
+        {
+            return Err(Refusal::TargetStale);
+        }
+        let rows = self
+            .run_checked(Script::List, &current, &mut skipped, &|| true)?
+            .ok_or(Refusal::Unavailable)?;
+        if skipped > 0 {
+            return Err(Refusal::UnreadableCandidate);
+        }
+        let mut matches = rows.into_iter().filter_map(|row| {
+            let observed = current.binding_target(&row.id);
+            (&observed == target).then(|| (observed, row.cwd.map(PathBuf::from)))
+        });
+        let observed = matches.next();
+        if matches.next().is_some() {
+            return Err(Refusal::AmbiguousTerminal);
+        }
+        Ok(observed)
     }
 
     /// Focus the terminal of `token`. `live` is the caller's session check;

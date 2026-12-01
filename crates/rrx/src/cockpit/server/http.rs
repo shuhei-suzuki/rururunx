@@ -387,13 +387,20 @@ async fn execute(
             // this page, so an association from an older projection epoch
             // shows none of its values.
             let tmux = server.state.tmux.clone().filter(|_| cursor.is_none());
+            let state = Arc::clone(&server.state);
             let page = server
                 .overview
                 .page_with_terminals(
                     cursor,
                     focus_project,
                     Box::new(move |current: &crate::cockpit::assoc::Current| {
-                        tmux.map_or_else(Vec::new, |adapter| adapter.overview_at(current))
+                        tmux.map_or_else(Vec::new, |adapter| {
+                            let bindings = state.bindings.snapshot();
+                            adapter.overview_with_bindings(
+                                current,
+                                Some((&bindings, &state.candidates)),
+                            )
+                        })
                     }),
                 )
                 .await;
@@ -425,13 +432,22 @@ async fn execute(
             }
             match result {
                 Ok(Ok(mut discovery)) => {
-                    discovery.associate(&server.overview).await;
+                    discovery
+                        .associate(
+                            &server.overview,
+                            &server.state.bindings,
+                            &server.state.candidates,
+                        )
+                        .await;
                     if !server.state.session_live(session) {
                         return Ok(refusal(Refusal::Unauthorized));
                     }
                     json(StatusCode::OK, &discovery)
                 }
-                Ok(Err(failure)) => json(refusal_status(failure.error), &failure),
+                Ok(Err(mut failure)) => {
+                    failure.show_stale_bindings(&server.state.bindings);
+                    json(refusal_status(failure.error), &failure)
+                }
                 Err(_) => refusal(Refusal::Unavailable),
             }
         }

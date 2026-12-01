@@ -1,6 +1,37 @@
 use super::template::{PaneIdentity, ServerGeneration};
-use crate::cockpit::server::TargetToken;
+use crate::{
+    cockpit::server::TargetToken,
+    runtime::control::{TerminalBindingTarget, TmuxServerGeneration},
+};
 use sha2::{Digest, Sha256};
+
+impl ServerGeneration {
+    pub(super) fn binding_generation(&self) -> TmuxServerGeneration {
+        TmuxServerGeneration {
+            socket_path: self.socket_path.clone(),
+            server_pid: normalized_decimal(&self.server_pid).into(),
+            start_time: normalized_decimal(&self.start_time).into(),
+            version: self.version.clone(),
+        }
+    }
+}
+
+impl PaneIdentity {
+    pub(super) fn binding_target(&self) -> TerminalBindingTarget {
+        TerminalBindingTarget::Tmux {
+            generation: self.generation.binding_generation(),
+            session_id: format!("${}", normalized_decimal(&self.session_id[1..])),
+            window_id: format!("@{}", normalized_decimal(&self.window_id[1..])),
+            pane_id: format!("%{}", normalized_decimal(&self.pane_id[1..])),
+            pane_pid: normalized_decimal(&self.pane_pid).into(),
+        }
+    }
+}
+
+fn normalized_decimal(value: &str) -> &str {
+    let digits = value.trim_start_matches('0');
+    if digits.is_empty() { "0" } else { digits }
+}
 
 pub(super) fn token(key: &[u8; 32], pane: &PaneIdentity) -> TargetToken {
     // RFC 2104 HMAC-SHA256 with a 32-byte process-local key.

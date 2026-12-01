@@ -38,7 +38,7 @@ pub(super) struct Location {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(super) struct FileId(u64, u64);
+pub(super) struct FileId(pub(super) u64, pub(super) u64);
 
 impl FileId {
     /// The server-side identity of a worktree in the page: its root's device

@@ -1,10 +1,11 @@
 use crate::cockpit::{
     limits::{COCKPIT_VIEW_INTERVAL, LAUNCH_CODE_TTL},
-    local_socket::{self, AdmissionAnswer, LocalSocket, Reply, Request},
+    local_socket::{self, AdmissionAnswer, BindingAnswer, LocalSocket, Prompt, Reply, Request},
     projection::OverviewClient,
     server::{Listener, State},
     tmux::{self, Adapter},
 };
+use crate::domain::{BindingId, GoalId};
 use anyhow::{Context, Result, bail, ensure};
 use clap::Subcommand;
 use std::{
@@ -49,6 +50,22 @@ pub enum Command {
         #[arg(value_parser = parse_socket_name)]
         socket_name: String,
     },
+    /// Confirm a terminal's Project and optional Goal and Issue association.
+    Bind {
+        candidate: String,
+        #[arg(long)]
+        project: String,
+        #[arg(long)]
+        goal: Option<GoalId>,
+        #[arg(long)]
+        issue: Option<u64>,
+    },
+    /// Confirm clearing a terminal binding at the given version.
+    Unbind {
+        binding_id: BindingId,
+        #[arg(long)]
+        expected: u64,
+    },
 }
 
 const ADMIT_WARNING: &str = concat!(
@@ -71,6 +88,32 @@ fn confirm_admission(
         return Err(io::Error::other("admit requires terminal stdin and stderr"));
     }
     write!(output, "{ADMIT_WARNING}Admit {name}? [y/N] ")?;
+    output.flush()?;
+    let mut answer = String::new();
+    input.read_line(&mut answer)?;
+    Ok(answer.trim_end_matches(['\r', '\n']) == "y")
+}
+
+fn confirm_binding(
+    prompt: &Prompt,
+    mut input: impl BufRead,
+    mut output: impl Write,
+    stdin_is_terminal: bool,
+    stderr_is_terminal: bool,
+) -> io::Result<bool> {
+    if !stdin_is_terminal || !stderr_is_terminal {
+        return Err(io::Error::other(
+            "binding confirmation requires terminal stdin and stderr",
+        ));
+    }
+    if Prompt::digest_of(&prompt.text) != prompt.digest {
+        return Err(io::Error::other("invalid binding confirmation digest"));
+    }
+    write!(
+        output,
+        "{}SHA-256 {}\nConfirm binding change? [y/N] ",
+        prompt.text, prompt.digest
+    )?;
     output.flush()?;
     let mut answer = String::new();
     input.read_line(&mut answer)?;
@@ -104,12 +147,56 @@ pub async fn run(state: &Path, command: Command) -> Result<()> {
         Command::Sessions => Request::Sessions,
         Command::Admit { socket_name } => Request::Admit { name: socket_name },
         Command::Unadmit { socket_name } => Request::Unadmit { name: socket_name },
+        Command::Bind {
+            candidate,
+            project,
+            goal,
+            issue,
+        } => Request::Bind {
+            candidate,
+            selector: project,
+            goal,
+            issue,
+        },
+        Command::Unbind {
+            binding_id,
+            expected,
+        } => Request::Unbind {
+            id: binding_id,
+            expected,
+        },
         Command::Revoke { session, all } => {
             ensure!(session.is_some() != all, "select one session or --all");
             Request::Revoke { session }
         }
     };
     let mut peer = local_socket::connect(state, &request).await?;
+    if matches!(request, Request::Bind { .. } | Request::Unbind { .. }) {
+        let prompt = match local_socket::receive_binding(&mut peer).await? {
+            Reply::ConfirmBinding { prompt } => prompt,
+            reply => return binding_reply(reply),
+        };
+        let stdin = io::stdin();
+        let stderr = io::stderr();
+        ensure!(
+            confirm_binding(
+                &prompt,
+                stdin.lock(),
+                stderr.lock(),
+                stdin.is_terminal(),
+                stderr.is_terminal()
+            )?,
+            "binding change declined"
+        );
+        local_socket::send(
+            &mut peer,
+            &BindingAnswer {
+                digest: prompt.digest,
+            },
+        )
+        .await?;
+        return binding_reply(local_socket::receive_binding(&mut peer).await?);
+    }
     match (request, local_socket::receive(&mut peer).await?) {
         (Request::Open { .. }, Reply::Launch { port, code }) => {
             ensure!(
@@ -182,6 +269,27 @@ pub async fn run(state: &Path, command: Command) -> Result<()> {
     Ok(())
 }
 
+fn binding_reply(reply: Reply) -> Result<()> {
+    match reply {
+        Reply::BindingChanged { id, version, state } => {
+            println!(
+                "{}",
+                serde_json::json!({ "id": id, "version": version, "state": state })
+            );
+            Ok(())
+        }
+        Reply::BindingRefused { reason } => bail!(
+            "cockpit refused binding change: {}",
+            serde_json::to_string(&reason)?
+        ),
+        Reply::BindingRejected { reason } => bail!(
+            "rrxd refused binding change: {}",
+            serde_json::to_string(&reason)?
+        ),
+        _ => bail!("unexpected cockpit binding response"),
+    }
+}
+
 async fn serve(rrxd_state: &Path, port: u16) -> Result<()> {
     let listener = Listener::bind(port).await?;
     let port = listener.port()?;
@@ -197,6 +305,7 @@ async fn serve(rrxd_state: &Path, port: u16) -> Result<()> {
     let result = tokio::select! {
         result = listener.run(state.clone(), overview.clone()) => result.map_err(anyhow::Error::from),
         result = local.run(port, &state) => result,
+        _ = local.observe_bindings(&state) => unreachable!(),
         result = tokio::signal::ctrl_c() => result.map_err(anyhow::Error::from),
         _ = adapter.clone().observe(overview) => unreachable!(),
         _ = async {
@@ -219,6 +328,41 @@ async fn serve(rrxd_state: &Path, port: u16) -> Result<()> {
 mod tests {
     use super::*;
     use std::cell::RefCell;
+
+    // Mutations: accept piped stdin or hidden stderr, accept an answer other
+    // than y, skip checking the digest, or skip printing the digest.
+    #[test]
+    fn binding_confirmation_requires_terminal_y_and_the_displayed_digest() {
+        let text = "{\"operation\":\"unbind\"}\n".to_owned();
+        let prompt = Prompt {
+            digest: Prompt::digest_of(&text),
+            text,
+        };
+        for (stdin, stderr) in [(false, true), (true, false)] {
+            let mut input = io::Cursor::new(b"y\n");
+            let mut output = Vec::new();
+            assert!(confirm_binding(&prompt, &mut input, &mut output, stdin, stderr).is_err());
+            assert_eq!(input.position(), 0);
+            assert!(output.is_empty());
+        }
+        for (answer, expected) in [("y\n", true), ("yes\n", false), ("Y\n", false), ("", false)] {
+            let mut output = Vec::new();
+            assert_eq!(
+                confirm_binding(&prompt, answer.as_bytes(), &mut output, true, true).unwrap(),
+                expected
+            );
+            assert!(
+                String::from_utf8(output)
+                    .unwrap()
+                    .starts_with(&format!("{}SHA-256 {}\n", prompt.text, prompt.digest))
+            );
+        }
+        let wrong = Prompt {
+            digest: "bad".into(),
+            ..prompt
+        };
+        assert!(confirm_binding(&wrong, b"y\n".as_slice(), Vec::new(), true, true).is_err());
+    }
 
     // T-ADMIT mutation: read the answer before printing the complete warning.
     #[test]

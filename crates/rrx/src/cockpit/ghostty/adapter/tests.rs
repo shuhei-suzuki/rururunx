@@ -174,6 +174,43 @@ impl Fixture {
     }
 }
 
+// L3 mutations: use the saved pid/terminal ID as script arguments, skip the
+// Discover requirement, or accept the list across a generation change.
+#[test]
+fn binding_observes_ghostty_through_a_fresh_checked_list() {
+    let fixture = Fixture::proven(&[LISTED, LISTED, LISTED]);
+    let target = generation().binding_target("fixture-terminal");
+    assert_eq!(
+        fixture.adapter.binding_observation(&target),
+        Err(Refusal::TargetStale)
+    );
+    let mut old = generation();
+    old.pid += 1;
+    assert_eq!(
+        fixture
+            .adapter
+            .binding_observation(&old.binding_target("fixture-terminal")),
+        Ok(None)
+    );
+    assert_eq!(fixture.calls(), 0);
+
+    fixture.discover_token();
+    assert_eq!(
+        fixture.adapter.binding_observation(&target),
+        Ok(Some((target.clone(), Some("/fixture/first".into())))),
+    );
+    fixture.processes.next_scans.lock().unwrap().extend([
+        vec![Ok(generation())],
+        vec![Ok(generation())],
+        vec![Ok(old)],
+    ]);
+    assert_eq!(
+        fixture.adapter.binding_observation(&target),
+        Err(Refusal::TargetStale)
+    );
+    assert_eq!(fixture.script_args(), vec![vec![OsString::from("42")]; 3]);
+}
+
 // T-GHOSTTY-CLOSED mutations: publish the invalid id, dispatch an unknown
 // token, or use a request/display string in the focus argv.
 #[test]

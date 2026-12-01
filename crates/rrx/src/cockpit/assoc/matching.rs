@@ -6,7 +6,10 @@ use super::{
 use crate::{
     cockpit::limits::{COCKPIT_ASSOC_STATS, COCKPIT_PATH_BYTES},
     domain::{GoalId, ProjectId, TaskId},
-    runtime::control::{CockpitLocationSource, CockpitPhase, CockpitRepositoryIdentity, Shown},
+    runtime::control::{
+        CockpitLocationSource, CockpitPhase, CockpitRepositoryIdentity, Shown, TerminalBinding,
+        WorktreeKey,
+    },
 };
 use serde::Serialize;
 use std::{
@@ -199,19 +202,8 @@ pub(super) fn probe(
     found
 }
 
-/// The worktree key a binding stores: where the worktree was and the bound
-/// Project's base history. A binding is compared with this key, never with
-/// an earlier probe of the terminal.
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(not(test), allow(dead_code))]
-pub(super) struct StoredKey {
-    location: Location,
-    base_root_commits: Arc<Vec<String>>,
-}
-
 /// How a probe compares with the key a binding stored.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) enum KeyCheck {
     Same,
     Moved,
@@ -285,30 +277,32 @@ impl Probe {
 
     /// The key a binding of `project` stores, if this probe read its base
     /// history.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(super) fn key(&self, project: ProjectId) -> Option<StoredKey> {
-        Some(StoredKey {
-            location: self.location.clone(),
-            base_root_commits: Arc::clone(self.histories.get(&project)?),
+    pub(super) fn key(&self, project: ProjectId) -> Option<WorktreeKey> {
+        Some(WorktreeKey {
+            common_dir: self.location.common_dir.clone(),
+            git_dir: self.location.git_dir.clone(),
+            worktree_root: self.location.root.clone(),
+            root_dev: self.location.root_id.0,
+            root_ino: self.location.root_id.1,
+            base_root_commits: self.histories.get(&project)?.as_ref().clone(),
         })
     }
 
     /// Compare this probe with the key stored for `project`. A changed common
     /// directory or base history is a `Mismatch`; a changed root, root
     /// identity or Git directory is `Moved`.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(super) fn check(&self, stored: &StoredKey, project: ProjectId) -> KeyCheck {
-        if self.location.common_dir != stored.location.common_dir {
+    pub(super) fn check(&self, stored: &WorktreeKey, project: ProjectId) -> KeyCheck {
+        if self.location.common_dir != stored.common_dir {
             return KeyCheck::Mismatch;
         }
         let Some(roots) = self.histories.get(&project) else {
             return KeyCheck::Unverified;
         };
-        if roots != &stored.base_root_commits {
+        if roots.as_slice() != stored.base_root_commits.as_slice() {
             KeyCheck::Mismatch
-        } else if self.location.git_dir != stored.location.git_dir
-            || self.location.root != stored.location.root
-            || self.location.root_id != stored.location.root_id
+        } else if self.location.git_dir != stored.git_dir
+            || self.location.root != stored.worktree_root
+            || self.location.root_id != FileId(stored.root_dev, stored.root_ino)
         {
             KeyCheck::Moved
         } else {
@@ -364,14 +358,6 @@ pub(super) fn resolve_tasks(
         .map(|(id, tasks)| (id, Arc::new(tasks)))
         .collect();
     (resolved, complete)
-}
-
-// The caller may supply a verifying binding. The cockpit currently always
-// passes None. These values do not come from projected Tasks or from Git.
-pub(super) struct Binding {
-    project: ProjectId,
-    goal: Option<GoalId>,
-    issue: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -490,7 +476,7 @@ pub(super) fn attribute<'a>(
     seen: Seen<'a>,
     tasks: WorktreeTasks<'a>,
     stale: Option<&'static str>,
-    binding: Option<&Binding>,
+    binding: Option<&TerminalBinding>,
 ) -> Attribution<'a> {
     let tasks = match (stale, tasks) {
         (Some(reason), _) => WorktreeTasks::Unknown(reason),
@@ -503,7 +489,7 @@ pub(super) fn attribute<'a>(
     let bound_tasks = || {
         task_list.iter().filter(|task| {
             binding.is_some_and(|binding| {
-                binding.project == task.project && binding.goal == Some(task.goal)
+                binding.project_id == task.project && binding.goal == Some(task.goal)
             })
         })
     };
@@ -538,7 +524,7 @@ pub(super) fn attribute<'a>(
                 match (binding, stale) {
                     (_, Some(reason)) => Source::unknown(reason),
                     (Some(binding), None) => Source::OperatorConfirmed {
-                        value: binding.project,
+                        value: binding.project_id,
                     },
                     (None, None) => probe.project.clone(),
                 },
@@ -562,17 +548,23 @@ pub(super) fn attribute<'a>(
         branch,
         goal: Source::confirmed(binding.and_then(|binding| binding.goal)),
         issue: Source::confirmed(binding.and_then(|binding| binding.issue)),
-        task: binding.map_or(Source::unknown(unbound), |_| {
-            Source::candidates(bound_tasks().map(|task| task.id))
-        }),
-        phase: binding.map_or(Source::unknown(unbound), |_| {
-            match Source::candidates(terminal_phase) {
+        task: match (binding, tasks) {
+            (None, _) => Source::unknown(unbound),
+            (Some(_), WorktreeTasks::Unknown(reason)) => Source::unknown(reason),
+            (Some(_), WorktreeTasks::Known(_)) => {
+                Source::candidates(bound_tasks().map(|task| task.id))
+            }
+        },
+        phase: match (binding, tasks) {
+            (None, _) => Source::unknown(unbound),
+            (Some(_), WorktreeTasks::Unknown(reason)) => Source::unknown(reason),
+            (Some(_), WorktreeTasks::Known(_)) => match Source::candidates(terminal_phase) {
                 Source::Runtime { value } if value.value.is_none() => {
                     Source::unknown("projected_phase_unavailable")
                 }
                 source => source,
-            }
-        }),
+            },
+        },
         worktree_task: match tasks {
             WorktreeTasks::Unknown(reason) => Source::unknown(reason),
             WorktreeTasks::Known([]) => Source::unknown("no_projected_task"),

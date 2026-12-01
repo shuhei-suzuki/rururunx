@@ -150,6 +150,37 @@ a non-nil request ID and a current Store owner. rrxd trusts the peer's terminal
 and worktree observations and compares the repository identity against the
 stored Project. The cockpit HTTP surface has no binding mutation route.
 
+The browser shows an eight-character base32 candidate code for an observed
+terminal without a verifying binding. The cockpit draws the code from OS
+randomness and associates it with one observed identity for
+`CANDIDATE_CODE_TTL` (ten minutes). Codes are process-local and grant no
+terminal authority. Redisplay within the TTL uses the same code and deadline.
+The process keeps at most `COCKPIT_CANDIDATES` live codes and remembers up to
+`COCKPIT_ISSUED_CANDIDATE_CODES` issued codes to prevent reuse.
+
+`rrx cockpit bind <candidate> --project <name-or-id> [--goal <id>] [--issue <n>]`
+and `rrx cockpit unbind <binding-id> --expected <version>` use the private
+cockpit socket. The directory is mode 0700, the socket is mode 0600 and both
+peers check the other's UID. The cockpit reads fresh Project and Goal
+versions through `CockpitProjects` and `CockpitGoals`, and the binding
+preimage through `TerminalBindingList`. Those reads are bounded by time and
+bytes and tied to one rrxd service identity. The CLI prints the observed facts
+and the SHA-256 digest of that text, then reads an explicit `y` on terminal
+stdin with terminal stderr. The cockpit repeats the reads after the answer.
+A different digest or rrxd identity, or a failed re-check, returns
+`changed_while_confirming` before any write. Otherwise it sends the displayed
+versions to rrxd.
+
+tmux re-observation uses a guarded pane list through the adapter's current
+admission. Ghostty re-observation lists a freshly scanned generation that
+Discover previously observed, with the generation checked before and after
+the script. Native arguments come from adapter observations. Saved terminal
+and worktree identities serve as comparison data. In Clear, a terminal found
+gone at both observations can be cleared. The Project and optional Goal must
+still supply versions through the projection. A native change between the
+last observation and the rrxd transaction can still race a Clear. rrxd checks
+the stored preimage and versions within the transaction.
+
 - Set checks the version of the Registered Project, the ownership and version
   of the optional Goal, and equality of the common directory and base root
   commits. `Absent` requires a free target. `Record` requires the exact live
@@ -494,8 +525,21 @@ or Tasks scope clears the mark, and then every worktree's Tasks show
 distinct Task paths before the Git deadline. If any path is not resolved, the
 worktree's Tasks show `unknown (task_paths_incomplete)`. One matching Task
 provides the worktree's runtime Goal, Phase, Issue and branch. Several Tasks
-are `ambiguous` with their count. Terminal Goal, Issue, Task and Phase show
-`unknown`.
+are `ambiguous` with their count. For a terminal, a verifying Live binding
+supplies its Goal and Issue as `operator_confirmed`. A Task of that Project
+and Goal at the same verified worktree root supplies Task and Phase as
+`runtime` when it is the only match. Multiple matches yield `ambiguous`
+with candidates and zero matches yield `unknown`.
+
+The cockpit refreshes its Live binding display from `TerminalBindingList`.
+For attribution, it computes the key from the current raw terminal identity
+and checks the freshly probed WorktreeKey against the binding's stored key.
+A matching record with an unverified target or key shows `stale`, as does
+an unobserved record or the former binding of a reused terminal slot. The
+stale view carries the previous worktree, the available current values and
+the target comparison result. Native target identifiers stay out of the
+browser. tmux refreshes through the guarded overview poll and Ghostty through
+Discover.
 
 The rrxd sweep numbers its association input with an epoch that changes only
 when that input changes: a Project, a Task location, field or version, an

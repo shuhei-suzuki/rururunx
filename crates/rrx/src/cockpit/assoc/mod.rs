@@ -7,6 +7,10 @@ mod worktree;
 pub(super) use matching::{Project, Projection, Task};
 
 use super::{limits::*, server::TargetToken};
+use crate::{
+    domain::ProjectId,
+    runtime::control::{TerminalBinding, WorktreeKey},
+};
 use matching::{Attribution, Found, InFlight, RowDetail, Seen, Stat, WorktreeRow, WorktreeTasks};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -93,10 +97,59 @@ pub(super) type Observations = HashMap<TargetToken, Observation>;
 #[derive(Clone, Copy)]
 pub(super) enum Lookup<'a> {
     Observed(&'a Observation),
+    Bound(&'a Observation, &'a TerminalBinding),
     Missing(&'static str),
 }
 
 impl<'a> Lookup<'a> {
+    fn observation(self) -> Option<&'a Observation> {
+        match self {
+            Self::Observed(observation) | Self::Bound(observation, _) => Some(observation),
+            Self::Missing(_) => None,
+        }
+    }
+
+    pub(super) fn bind(
+        self,
+        current: &Current,
+        binding: &'a TerminalBinding,
+    ) -> (Self, &'static str) {
+        let Some(observation) = self.observation() else {
+            return (self, "worktree_unverified");
+        };
+        if observation.epoch.ok() != current.epoch || current.epoch.is_none() {
+            return (self, current.reason);
+        }
+        use matching::KeyCheck;
+        match &observation.found {
+            Found::Probe(probe) => match probe.check(&binding.worktree, binding.project_id) {
+                KeyCheck::Same => (Self::Bound(observation, binding), "verified"),
+                KeyCheck::Moved => (self, "moved"),
+                KeyCheck::Mismatch => (self, "mismatch"),
+                KeyCheck::Unverified => (self, "worktree_unverified"),
+            },
+            _ => (self, "worktree_unverified"),
+        }
+    }
+
+    pub(super) fn confirmed(self) -> bool {
+        matches!(self, Self::Bound(..))
+    }
+
+    pub(super) fn worktree_key(self, project: ProjectId) -> Option<WorktreeKey> {
+        match &self.observation()?.found {
+            Found::Probe(probe) => probe.key(project),
+            _ => None,
+        }
+    }
+
+    pub(super) fn worktree_root(self) -> Option<&'a Path> {
+        match &self.observation()?.found {
+            Found::Probe(probe) => Some(probe.root()),
+            _ => None,
+        }
+    }
+
     pub(super) fn of(result: &'a Result<Observations, &'static str>, token: &TargetToken) -> Self {
         match result {
             Ok(observations) => observations
@@ -109,9 +162,7 @@ impl<'a> Lookup<'a> {
     /// The probed worktree and its several candidate Tasks, if this
     /// association is from the current projection.
     fn candidates(self, current: &Current) -> Option<(FileId, &'a Path, &'a [Task])> {
-        let Self::Observed(observation) = self else {
-            return None;
-        };
+        let observation = self.observation()?;
         let (Found::Probe(probe), Ok(tasks)) = (&observation.found, &observation.tasks) else {
             return None;
         };
@@ -127,7 +178,7 @@ impl<'a> Lookup<'a> {
                 None,
                 None,
             ),
-            Self::Observed(observation) => {
+            Self::Observed(observation) | Self::Bound(observation, _) => {
                 let stale = match observation.epoch {
                     Err(reason) => Some(reason),
                     Ok(epoch) if current.epoch == Some(epoch) => None,
@@ -137,7 +188,10 @@ impl<'a> Lookup<'a> {
                     observation.found.seen(),
                     observation.worktree_tasks(),
                     stale,
-                    None,
+                    match self {
+                        Self::Bound(_, binding) if stale.is_none() => Some(binding),
+                        _ => None,
+                    },
                 )
             }
         }
@@ -392,6 +446,33 @@ pub(super) struct Classifier {
 impl Classifier {
     pub(super) fn new(home: PathBuf) -> Self {
         Self::with_stat(home, Box::new(worktree::directory_id))
+    }
+
+    /// Probe only the selected Project from the current confirmation read.
+    /// The directory comes from the adapter's fresh observation.
+    pub(super) async fn binding_key(
+        &self,
+        project: Project,
+        cwd: PathBuf,
+    ) -> Result<Option<WorktreeKey>, &'static str> {
+        let id = project.id;
+        let token = TargetToken([0; 32]);
+        let basis = Basis {
+            epoch: 0,
+            current: Current::default(),
+            projection: Arc::new(Projection {
+                projects: vec![project],
+                projects_complete: true,
+                ..Projection::default()
+            }),
+        };
+        let associations = self
+            .poll(std::future::ready(Some(basis)), vec![(token, cwd)])
+            .await;
+        match Lookup::of(&associations, &token) {
+            Lookup::Missing(reason) => Err(reason),
+            lookup => Ok(lookup.worktree_key(id)),
+        }
     }
 
     fn with_stat(home: PathBuf, stat: Box<Stat>) -> Self {

@@ -647,6 +647,23 @@ fn approved_overview_paths() -> BTreeSet<KeyPath> {
         .collect()
 }
 
+// T-SEP mutation: add a browser handler for either binding mutation.
+#[tokio::test]
+async fn binding_mutations_have_no_http_routes() {
+    let server = server(State::disabled());
+    let issued = server.state.issue(true).unwrap();
+    let session = server.state.exchange(&issued.code).unwrap();
+    for path in [
+        "/api/bind",
+        "/api/unbind",
+        "/api/terminal/bind",
+        "/api/terminal/unbind",
+    ] {
+        let reply = dispatch(&server, authorized(path, json!({}), &session.token)).await;
+        assert_eq!(reply.status(), StatusCode::NOT_FOUND, "{path}");
+    }
+}
+
 // Asset mutations: serve any path under `/assets/` (by prefix or from a
 // directory), give an asset another type, answer another method, keep the
 // connection of an asset reply, or route assets before the Host check.

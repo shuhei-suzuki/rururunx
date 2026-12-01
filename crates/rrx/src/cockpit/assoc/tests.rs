@@ -1,10 +1,12 @@
 use super::*;
 use crate::{
+    cockpit::binding::DisplayIndex,
     cockpit::limits::*,
     domain::{GoalId, ProjectId, TaskId},
     runtime::control::{
         CockpitLocationSource, CockpitPhase, CockpitPipelineStep, CockpitPipelineStepState,
-        CockpitRepositoryIdentity, Shown,
+        CockpitRepositoryIdentity, Shown, TerminalBinding, TerminalBindingState,
+        TerminalBindingTarget, TmuxServerGeneration,
     },
 };
 use matching::{KeyCheck, Probe};
@@ -273,6 +275,126 @@ fn task(project: ProjectId, path: PathBuf) -> Task {
             value: "projected-run-branch".into(),
         },
         location_source: CockpitLocationSource::PipelineRun,
+    }
+}
+
+// T-ATTR mutations: confirm on a reused target slot or a moved key,
+// ignore the Project or Goal when assigning Task/Phase, or expose the
+// stored tmux identity in the browser binding metadata.
+#[test]
+fn t_attr_live_binding_verifies_the_observed_target_and_worktree() {
+    let repo = Repo::new();
+    let worktree = repo.worktree("bound");
+    let bound_task = task(repo.project, worktree.clone());
+    let project = repo.project;
+    let goal = bound_task.goal;
+    let task_id = bound_task.id;
+    let mut foreign_task = task(ProjectId::new(), worktree.clone());
+    foreign_task.goal = goal;
+    let classifier = Classifier::new(repo.home.clone());
+    let mut projection = registered(
+        vec![repo.project()],
+        vec![
+            bound_task.clone(),
+            task(project, worktree.clone()),
+            foreign_task,
+        ],
+    );
+    let token = TargetToken([1; 32]);
+    let observe = |cwd: &Path, projection: &Projection| {
+        Ok(poll(
+            &classifier,
+            projection,
+            vec![(token, cwd.to_path_buf())],
+            COCKPIT_GIT_PROBES_PER_POLL,
+        ))
+    };
+    let observed = observe(&worktree, &projection);
+    let lookup = Lookup::of(&observed, &token);
+    let target = TerminalBindingTarget::Tmux {
+        generation: TmuxServerGeneration {
+            socket_path: "/fixture/private/terminal-socket".into(),
+            server_pid: "302201".into(),
+            start_time: "302202".into(),
+            version: "3.8".into(),
+        },
+        session_id: "$7".into(),
+        window_id: "@8".into(),
+        pane_id: "%9".into(),
+        pane_pid: "302203".into(),
+    };
+    let binding = TerminalBinding {
+        id: crate::domain::BindingId::new(),
+        version: 1,
+        project_id: project,
+        goal: Some(goal),
+        issue: Some(122),
+        target: target.clone(),
+        worktree: lookup.worktree_key(project).unwrap(),
+        state: TerminalBindingState::Live,
+        confirmed_at: 0,
+        updated_at: 0,
+    };
+    let mut index = DisplayIndex::default();
+    index.insert(binding).unwrap();
+    let (resolved, metadata) = index.associate(&target, true, lookup, &CURRENT);
+    let metadata = metadata.unwrap().1;
+    assert_eq!(metadata["state"], "operator_confirmed");
+    let value = detail(resolved, &CURRENT).unwrap();
+    assert_eq!(
+        value["goal"],
+        json!({ "is": "operator_confirmed", "value": goal })
+    );
+    assert_eq!(
+        value["issue"],
+        json!({ "is": "operator_confirmed", "value": 122 })
+    );
+    assert_eq!(value["task"], json!({ "is": "runtime", "value": task_id }));
+    assert_eq!(value["phase"]["is"], "runtime");
+
+    let mut second = bound_task;
+    second.id = TaskId::new();
+    let second_id = second.id;
+    projection.tasks.push(second);
+    let observed = observe(&worktree, &projection);
+    let (resolved, _) = index.associate(&target, true, Lookup::of(&observed, &token), &CURRENT);
+    let value = detail(resolved, &CURRENT).unwrap();
+    assert_eq!(value["task"]["is"], "ambiguous");
+    assert_eq!(value["task"]["candidates"], json!([task_id, second_id]));
+    assert_eq!(value["phase"]["is"], "ambiguous");
+
+    let moved = observe(&repo.root, &projection);
+    let (lookup, metadata) = index.associate(&target, true, Lookup::of(&moved, &token), &CURRENT);
+    let metadata = metadata.unwrap().1;
+    assert_eq!(metadata["state"], "stale");
+    assert_eq!(metadata["reason"], "moved");
+    assert_eq!(metadata["old"]["worktree"], json!(worktree));
+    assert_eq!(metadata["current"]["worktree"], json!(repo.root));
+    assert_eq!(detail(lookup, &CURRENT).unwrap()["goal"]["is"], "unknown");
+
+    let mut replacement = target.clone();
+    let TerminalBindingTarget::Tmux { pane_pid, .. } = &mut replacement else {
+        unreachable!()
+    };
+    *pane_pid = "302204".into();
+    let (lookup, metadata) =
+        index.associate(&replacement, true, Lookup::of(&observed, &token), &CURRENT);
+    assert!(!lookup.confirmed());
+    let metadata = metadata.unwrap().1;
+    assert_eq!(metadata["reason"], "target_changed");
+    assert_eq!(metadata["current"]["target"], "changed");
+    let browser = metadata.to_string();
+    for raw in [
+        "terminal-socket",
+        "302201",
+        "302202",
+        "302203",
+        "302204",
+        "$7",
+        "@8",
+        "%9",
+    ] {
+        assert!(!browser.contains(raw));
     }
 }
 

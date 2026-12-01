@@ -10,14 +10,17 @@ use crate::cockpit::{
         self,
         state::{InferredWait, PaneState, Source, agent},
     },
+    binding::{Candidates, DisplayIndex},
     limits::*,
     projection::OverviewClient,
     server::{Pane, Refusal, TargetToken},
 };
+use crate::runtime::control::TerminalBindingTarget;
 use futures_util::{StreamExt, future::join_all, stream};
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
+    path::PathBuf,
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -355,6 +358,48 @@ impl Adapter {
             .ok_or(Refusal::TargetStale)
     }
 
+    /// Re-observe using a current admission's own socket and generation.
+    /// A persisted target is used exclusively to compare observations.
+    pub(in crate::cockpit) async fn binding_observation(
+        self: &Arc<Self>,
+        target: &TerminalBindingTarget,
+    ) -> Result<Option<(TerminalBindingTarget, Option<PathBuf>)>, Refusal> {
+        let TerminalBindingTarget::Tmux { generation, .. } = target else {
+            return Err(Refusal::TargetStale);
+        };
+        let admitted = self
+            .registry
+            .live()
+            .into_iter()
+            .find(|admission| admission.generation.socket_path == generation.socket_path);
+        let Some(admission) = admitted else {
+            let directory = self.directory.clone();
+            let path = generation.socket_path.clone();
+            let present =
+                tokio::task::spawn_blocking(move || directory.binding_socket_present(&path))
+                    .await
+                    .map_err(|_| Refusal::Unavailable)??;
+            return if present {
+                Err(Refusal::NotAdmitted)
+            } else {
+                Ok(None)
+            };
+        };
+        let rows = self.read_panes(&admission).await?;
+        if !self.registry.current(admission.id) {
+            return Err(Refusal::TargetStale);
+        }
+        let mut matches = rows.into_iter().filter_map(|row| {
+            let current = row.identity.binding_target();
+            (&current == target).then(|| (current, Some(PathBuf::from(row.cwd))))
+        });
+        let observed = matches.next();
+        if matches.next().is_some() {
+            return Err(Refusal::AmbiguousTerminal);
+        }
+        Ok(observed)
+    }
+
     pub(super) fn resolve(&self, token: TargetToken) -> Result<Arc<ObservedPane>, Refusal> {
         let inventory = self.inventory.lock().expect("tmux inventory mutex");
         let now = Instant::now();
@@ -394,7 +439,16 @@ impl Adapter {
 
     /// The terminal entries of one overview. Associations computed from a
     /// projection epoch other than `current` show no value from it.
+    #[cfg(test)]
     pub(in crate::cockpit) fn overview_at(&self, current: &assoc::Current) -> Vec<Value> {
+        self.overview_with_bindings(current, None)
+    }
+
+    pub(in crate::cockpit) fn overview_with_bindings(
+        &self,
+        current: &assoc::Current,
+        bindings: Option<(&DisplayIndex, &Candidates)>,
+    ) -> Vec<Value> {
         let inventory = self.inventory.lock().expect("tmux inventory mutex");
         let now = Instant::now();
         // Reserve at least half the response budget for the rrxd projection,
@@ -455,6 +509,7 @@ impl Adapter {
         // Every pane row is reserved with its association summary before
         // any association detail or worktree row takes bytes.
         let mut shown = Vec::new();
+        let mut seen_bindings = HashSet::new();
         for (pane, failed) in panes {
             let lookup = if failed {
                 assoc::Lookup::Missing("observation_unavailable")
@@ -473,7 +528,28 @@ impl Adapter {
                 }
             };
             let mut item = pane.display(now, failed);
+            let (lookup, candidate) = if let Some((index, candidates)) = bindings {
+                let target = pane.row.identity.binding_target();
+                let fresh = !failed && pane.fresh(now);
+                let (lookup, binding) = index.associate(&target, fresh, lookup, current);
+                if let Some((id, binding)) = binding {
+                    seen_bindings.insert(id);
+                    item["binding"] = binding;
+                }
+                (
+                    lookup,
+                    (fresh && !lookup.confirmed()).then_some((target, candidates)),
+                )
+            } else {
+                (lookup, None)
+            };
             item["association"] = assoc::summary(lookup, current);
+            if let Some((target, candidates)) = candidate
+                && item.to_string().len() + 32 <= budget
+                && let Some(code) = candidates.issue(target)
+            {
+                item["candidate_code"] = json!(code);
+            }
             if let Some(index) = append(item, &mut budget) {
                 shown.push((index, lookup));
             }
@@ -486,6 +562,17 @@ impl Adapter {
             }
         }
         result.extend(worktrees);
+        if let Some((index, _)) = bindings {
+            for binding in index.unobserved(&seen_bindings, true) {
+                let item = json!({ "kind": "terminal_binding", "binding": binding });
+                if let Some(left) = budget.checked_sub(item.to_string().len() + 1) {
+                    budget = left;
+                    result.push(item);
+                } else {
+                    omitted += 1;
+                }
+            }
+        }
         if omitted > 0 {
             result.push(partial(omitted).0);
         }

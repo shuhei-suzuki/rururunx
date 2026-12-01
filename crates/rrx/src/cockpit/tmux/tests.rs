@@ -280,6 +280,59 @@ impl Fixture {
     }
 }
 
+// L2/L3 mutations: give padded IDs distinct keys, accept an unobserved
+// identity, use the persisted socket path as a connection target, or keep
+// the old cwd instead of reading a guarded list.
+#[tokio::test]
+async fn binding_observes_canonical_tmux_identity_through_admission() {
+    use crate::runtime::control::TerminalBindingTarget;
+
+    let fixture = Fixture::normal(false);
+    fixture.admit().await;
+    let admission = fixture.adapter.registry.live().pop().unwrap();
+    let parse = |row: &str| identity::Row::parse(&admission.generation, row.as_bytes()).unwrap();
+    let raw = parse(ROW);
+    let target = raw.identity.binding_target();
+    let padded = parse(&ROW.replacen("$1\t@2\t%3\t40", "$001\t@002\t%003\t0040", 1));
+    assert_eq!(
+        padded.identity.binding_target().target_key().unwrap(),
+        target.target_key().unwrap()
+    );
+    let actual = fixture.temp.path().canonicalize().unwrap().join("s");
+    let mut foreign = target.clone();
+    let TerminalBindingTarget::Tmux { generation, .. } = &mut foreign else {
+        unreachable!()
+    };
+    assert_eq!(std::path::Path::new(&generation.socket_path), actual);
+    generation.socket_path = fixture
+        .temp
+        .path()
+        .join("unadmitted")
+        .to_str()
+        .unwrap()
+        .into();
+    let _unadmitted = UnixListener::bind(&generation.socket_path).unwrap();
+    let before = fixture.fake.attempts();
+    assert_eq!(
+        fixture.adapter.binding_observation(&foreign).await,
+        Err(Refusal::NotAdmitted)
+    );
+    assert_eq!(fixture.fake.attempts(), before);
+
+    fixture.fake.enqueue(Response::Rows(vec![
+        ROW.replace("/tmp", "/fixture/new-cwd"),
+    ]));
+    assert_eq!(
+        fixture.adapter.binding_observation(&target).await.unwrap(),
+        Some((target.clone(), Some("/fixture/new-cwd".into()))),
+    );
+    fixture.fake.enqueue(Response::Rows(vec![ROW_B.into()]));
+    assert_eq!(
+        fixture.adapter.binding_observation(&target).await.unwrap(),
+        None
+    );
+}
+
 // T-SOCK mutation: accept the server's path without comparing it to the lstat path.
 #[tokio::test]
 async fn t_sock_foreign_bind_path_never_registers() {

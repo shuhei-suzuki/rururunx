@@ -1,3 +1,4 @@
+use crate::runtime::control::{GhosttyGeneration, TerminalBindingTarget};
 use std::path::PathBuf;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -6,6 +7,24 @@ pub(crate) struct Generation {
     pub start_time: (u64, u64),
     pub executable_path: PathBuf,
     pub version: String,
+}
+
+impl Generation {
+    pub(super) fn binding_generation(&self) -> GhosttyGeneration {
+        GhosttyGeneration {
+            pid: self.pid,
+            start_time: self.start_time,
+            executable_path: self.executable_path.clone(),
+            version: self.version.clone(),
+        }
+    }
+
+    pub(super) fn binding_target(&self, id: &str) -> TerminalBindingTarget {
+        TerminalBindingTarget::Ghostty {
+            generation: self.binding_generation(),
+            terminal_id: id.to_owned(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

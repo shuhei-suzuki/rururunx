@@ -458,3 +458,68 @@ file was restored and `git status` was clean afterwards.
   current argv. The two variables are defence in depth for argv the probe does not use.
 - Mutation 9 (byte-exact ref name) and mutation 15 (HEAD symlink refusal) have no detecting
   test; both are recorded as follow-up test gaps.
+
+## Step B2
+
+The overview and Ghostty Discover display process-local eight-character
+candidate codes. The same-UID cockpit socket supports interactive
+`rrx cockpit bind` and `rrx cockpit unbind`. Each confirmation prints the
+read preimage and its SHA-256 digest. After `y` the cockpit repeats the
+projection, binding and native observations and sends the displayed CAS
+versions only if the digest and service identity still match.
+
+The display joins Live bindings to keys computed from raw adapter
+observations. A verifying binding supplies terminal Goal and Issue. Task
+and Phase come from projected Tasks of that Project and Goal at the observed
+root. Moved, mismatched, replaced and unobserved bindings display as stale
+with the available previous and current worktree values. The browser shows
+the target comparison result and keeps native target identifiers private.
+Ghostty refreshes this information on Discover.
+
+The confirmation ends at the final native observation. The
+`T-BIND-CONFIRM` fixture changes facts before that observation returns and
+asserts that the write is never invoked. R5-M11 still has a race from that
+return through the rrxd transaction. An external terminal or filesystem
+change in this interval can occur before a Clear commits. rrxd checks the
+stored binding preimage and Project and Goal versions. This boundary also
+applies to the terminal and worktree sampled for a Set.
+
+`CockpitProjects` omits Removed Projects. A binding whose Project has been
+removed therefore cannot be cleared by the cockpit CLI, which requires the
+projected version for its confirmation. An unadmitted tmux socket that is
+still present, or a live Ghostty generation without a successful Discover,
+also leaves the target unverified. The cockpit aborts these confirmations.
+
+| Test | Property | Mutation that must fail |
+| --- | --- | --- |
+| `candidate_codes_name_one_target_until_the_original_expiry` | Codes are base32, resolve to one identity in one registry, keep the original deadline and skip an expired collision. | Issue a constant/non-base32 code, extend expiry on redisplay, reuse a code after expiry, or share registries. |
+| `t_bind_confirm_changes_send_no_write_and_keep_the_preimage` | Bind and Unbind reject changed target, worktree, Project version or Goal version after confirmation and leave the fake record untouched. | Skip the reread, omit a compared field, or send before the comparison. |
+| `t_unbind_confirm_gone_twice_sends_the_printed_clear` | Two gone observations reach the Clear send path with the displayed preimage. | Refuse gone, omit it from the text, or change Clear's CAS fields. |
+| `t_bind_confirm_unchanged_sends_the_printed_set` | A stable confirmation sends Set with its displayed target, worktree, record, versions and Issue. | Drop the current binding or change a displayed Set field. |
+| `unbind_socket_rechecks_and_clears_a_gone_terminal` | A Project version change in the private socket flow sends zero Clears to the real Store endpoint. Reconfirming a gone terminal clears the same row once. | Bypass the socket flow's re-read, use obsolete versions, or fail to Clear a gone target. |
+| `t_attr_live_binding_verifies_the_observed_target_and_worktree` | A Live binding attributes Goal and Issue and selects Tasks in its scope. A move or reused slot is stale. Native identity values stay private. | Confirm a moved or reused target, drop Project/Goal filtering, or serialize the raw tmux identity to the browser. |
+| `binding_observes_canonical_tmux_identity_through_admission` | The target key normalizes numeric IDs. Native re-observation uses an admitted socket and returns a fresh cwd or gone. | Distinguish padded IDs, use a saved socket as a connection target, accept a missing identity or reuse an old cwd. |
+| `binding_observes_ghostty_through_a_fresh_checked_list` | Re-observation requires Discover and invokes List with the current pid. A generation change discards the list. | Pass saved target fields to the script, skip Discover, or omit the post-list generation check. |
+| `binding_confirmation_requires_terminal_y_and_the_displayed_digest` | The CLI requires terminal stdin and stderr, prints the checked digest, and accepts only `y`. | Accept piped stdin, hidden stderr or a different answer, or skip digest checking or display. |
+| `binding_socket_requires_same_uid_on_both_ends` | Same-UID traffic reaches the candidate lookup, a simulated foreign UID is refused at each boundary, and a wider socket mode is refused. | Omit a peer check, accept the foreign UID or allow a socket wider than 0600. |
+| `binding_mutations_have_no_http_routes` | Authenticated POSTs to the binding mutation paths return 404. | Route one of the tested paths to a binding mutation handler. |
+
+Worktree checks passed for Rust formatting, JavaScript syntax, diff
+whitespace, and a JavaScript smoke check of candidate rendering, stale
+worktree values and full-width binding versions.
+
+host results: pending
+
+Browser verification: NOT RUN.
+
+### Step B2 host results (base `df997bb0` plus the step B2 diff)
+
+| Command | Result |
+| --- | --- |
+| `cargo fmt --all -- --check` | pass |
+| `cargo clippy --locked --workspace --all-targets -- -D warnings` | pass after orchestrator corrections (`overview_at` limited to tests, a type alias for the checked socket directory) |
+| `cargo build --locked -p rrx --bins` | pass |
+| `cargo test --locked -p rrx --lib -- --test-threads=4 cockpit:: cli::cockpit terminal_binding t_bind t_schema18 t_rrxd` | 228 passed, 0 failed, 7 ignored |
+| `scripts/test-outside.sh cockpit-serve rrxd-endpoint` | 10 and 8 passed |
+
+The mutation runs, the full `scripts/local-ci.sh` run and the headed browser check are pending.

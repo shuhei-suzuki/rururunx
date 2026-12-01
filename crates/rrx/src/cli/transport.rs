@@ -126,12 +126,21 @@ pub(crate) async fn receive_sized<T: DeserializeOwned>(
     profile_bytes: usize,
     maximum: usize,
 ) -> Result<(T, usize)> {
+    receive_sized_with_timeout(stream, profile_bytes, maximum, IO_TIMEOUT).await
+}
+
+pub(crate) async fn receive_sized_with_timeout<T: DeserializeOwned>(
+    stream: &mut (impl AsyncBufRead + Unpin),
+    profile_bytes: usize,
+    maximum: usize,
+    timeout: Duration,
+) -> Result<(T, usize)> {
     let profile = limits(profile_bytes)?;
     ensure!(
         maximum <= profile.frame_bytes,
         "control frame budget exceeds profile"
     );
-    let bytes = tokio::time::timeout(IO_TIMEOUT, async {
+    let bytes = tokio::time::timeout(timeout, async {
         let mut bytes = Vec::new();
         loop {
             let available = stream.fill_buf().await?;

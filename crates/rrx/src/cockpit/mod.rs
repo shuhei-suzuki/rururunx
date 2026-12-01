@@ -1,5 +1,6 @@
 mod accept;
 mod assoc;
+mod binding;
 pub(crate) mod ghostty;
 // The terminal adapters (#120) still leave some tmux and Ghostty limits unused.
 #[allow(dead_code)]

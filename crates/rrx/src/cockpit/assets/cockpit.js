@@ -923,6 +923,39 @@
     ];
   }
 
+  function showBinding(container, binding, candidate) {
+    if (typeof candidate === "string" && /^[A-Z2-7]{8}$/.test(candidate)) {
+      container.append(el("div", "meta", "Candidate code · " + candidate));
+    }
+    if (!binding || typeof binding.id !== "string" || typeof binding.version !== "string" ||
+        !/^[0-9]+$/.test(binding.version)) {
+      return;
+    }
+    container.append(el("div", "meta",
+      "Binding " + binding.id + " · version " + binding.version + " · " + binding.state));
+    if (binding.state === "stale") {
+      container.append(
+        el("div", "meta", binding.reason + " · target " + binding.current.target),
+        el("div", "meta", "Previous worktree · " + binding.old.worktree),
+        el("div", "meta", "Current worktree · " + (binding.current.worktree ?? "unknown")),
+        el("div", "meta", "Previous Project · " + binding.old.project),
+        el("div", "meta", "Previous Goal · " + (binding.old.goal ?? "none")),
+        el("div", "meta", "Previous Issue · " + (binding.old.issue ?? "none")),
+      );
+      if (binding.old.worktree_key || binding.current.worktree_key) {
+        const details = el("details");
+        details.append(
+          el("summary", "", "Worktree keys"),
+          el("pre", "meta", JSON.stringify({
+            previous: binding.old.worktree_key,
+            current: binding.current.worktree_key,
+          }, null, 2)),
+        );
+        container.append(details);
+      }
+    }
+  }
+
   // The worktree rows of one reply by worktree identity. A worktree with
   // several candidate Tasks sends them once, on its row, not on each terminal.
   function worktreeRows(items) {
@@ -1038,6 +1071,8 @@
     }
     return Object.assign({}, item, {
       association: null,
+      binding: null,
+      candidate_code: null,
       agent: { is: "unknown", reason: "observation_stale" },
       state: { is: "unknown", reason: "observation_stale" },
       last_activity: { is: "unavailable", reason: "observation_stale" },
@@ -1088,8 +1123,13 @@
         continue;
       }
       const item = entry.kind === "terminal" ? currentTerminal(entry, now) : entry;
-      const fields = terminalFields(item);
       const box = el("div", "terminal");
+      showBinding(box, item.binding, item.candidate_code);
+      if (item.kind === "terminal_binding") {
+        nodes.push(box);
+        continue;
+      }
+      const fields = terminalFields(item);
       for (const [name, value] of fields) {
         if (name !== "worktree") {
           box.append(el("div", "meta", name + " · " + value));
@@ -1928,6 +1968,14 @@
     setStatus("ghostty-status", message + ghosttySkipped(value));
   }
 
+  function ghosttyStaleBindings(value) {
+    return Array.isArray(value?.stale_bindings) ? value.stale_bindings.map((binding) => {
+      const item = el("li");
+      showBinding(item, binding);
+      return item;
+    }) : [];
+  }
+
   async function discoverGhostty() {
     const button = $("ghostty-discover");
     const at = started();
@@ -1939,7 +1987,7 @@
       }
       if (status !== 200 || !value || !Array.isArray(value.terminals)) {
         if (status !== 429 && reasonOf(value, status) !== "busy") {
-          $("ghostty-list").replaceChildren();
+          $("ghostty-list").replaceChildren(...ghosttyStaleBindings(value));
         }
         ghosttyRefusal(status, value);
         return;
@@ -1957,6 +2005,7 @@
           ? inferredText(terminal.working_directory, "ghostty_discover") : "unknown";
         item.append(el("div", "", title));
         item.append(el("div", "meta", "cwd · " + cwd));
+        showBinding(item, terminal.binding, terminal.candidate_code);
         for (const [name, field] of associatedFields(terminal.association)) {
           if (name !== "worktree") {
             item.append(el("div", "meta", name + " · " + field));
@@ -1980,7 +2029,9 @@
         associationGroup(groups, terminal.association, "li", worktrees, null).items.append(item);
         count += 1;
       }
-      $("ghostty-list").replaceChildren(...[...groups.values()].map((group) => group.box));
+      $("ghostty-list").replaceChildren(
+        ...[...groups.values()].map((group) => group.box), ...ghosttyStaleBindings(value),
+      );
       setStatus("ghostty-status", count + " Ghostty terminals." + ghosttySkipped(value));
     } finally {
       button.disabled = session.token === null;
