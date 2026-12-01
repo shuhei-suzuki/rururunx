@@ -383,18 +383,19 @@ async fn execute(
                 cursor,
                 focus_project,
             } = parse(bytes)?;
-            let terminals = match server.state.tmux.as_ref() {
-                Some(adapter) if cursor.is_none() => {
-                    // Associations from an older projection epoch show none
-                    // of its values.
-                    let current = server.overview.association_current().await;
-                    adapter.overview_at(&current)
-                }
-                _ => Vec::new(),
-            };
+            // The terminal rows are built in the sweep from the snapshot of
+            // this page, so an association from an older projection epoch
+            // shows none of its values.
+            let tmux = server.state.tmux.clone().filter(|_| cursor.is_none());
             let page = server
                 .overview
-                .page_with_terminals(cursor, focus_project, terminals)
+                .page_with_terminals(
+                    cursor,
+                    focus_project,
+                    Box::new(move |current: &crate::cockpit::assoc::Current| {
+                        tmux.map_or_else(Vec::new, |adapter| adapter.overview_at(current))
+                    }),
+                )
                 .await;
             if !session.is_some_and(|id| server.state.session_live(id)) {
                 return Ok(refusal(Refusal::Unauthorized));

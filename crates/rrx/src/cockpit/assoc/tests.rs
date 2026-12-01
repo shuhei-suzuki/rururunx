@@ -7,14 +7,14 @@ use crate::{
         CockpitRepositoryIdentity, Shown,
     },
 };
-use matching::{RootCache, Session};
+use matching::{KeyCheck, Probe};
 use serde_json::{Value, json};
 use std::{
     fs,
-    os::unix::fs::symlink,
+    os::unix::fs::{PermissionsExt, symlink},
     path::Path,
     process::Command,
-    sync::mpsc,
+    sync::{Mutex, mpsc},
     time::{Duration, Instant},
 };
 use worktree::{GitPoll, git_command};
@@ -72,6 +72,7 @@ impl Repo {
         roots.sort_unstable();
         Project {
             id: self.project,
+            root: self.root.clone(),
             base: "main".into(),
             repository: CockpitRepositoryIdentity {
                 common_dir: self.root.join(".git"),
@@ -80,8 +81,9 @@ impl Repo {
         }
     }
 
+    /// A linked worktree under the Project root, as rrx creates them.
     fn worktree(&self, branch: &str) -> PathBuf {
-        let path = self.root.parent().unwrap().join(branch);
+        let path = self.root.join("worktree").join(branch);
         self.git(&[
             "worktree",
             "add",
@@ -103,37 +105,54 @@ const CURRENT: Current = Current {
     reason: "projection_changed",
 };
 
-fn basis(projection: Projection) -> Basis {
-    Basis {
-        epoch: 0,
-        current: CURRENT,
-        projection: Arc::new(projection),
-    }
-}
-
 fn registered(projects: Vec<Project>, tasks: Vec<Task>) -> Projection {
     Projection {
         projects,
         projects_complete: true,
         tasks,
+        tasks_complete: true,
     }
 }
 
-fn probe(repo: &Repo, projection: &Projection, cwd: &Path) -> Value {
-    let cache = RootCache::default();
-    let mut session = Session::new(
-        GitPoll::new(&repo.home, COCKPIT_GIT_PROBES_PER_POLL, deadline()),
-        &cache,
-    );
-    let probe = Probe::read(cwd, &mut session, projection);
+/// One poll of `targets` on the calling thread, from projection epoch 0.
+fn poll(
+    classifier: &Classifier,
+    projection: &Projection,
+    targets: Vec<(TargetToken, PathBuf)>,
+    budget: usize,
+) -> Observations {
+    classifier.shared.work(projection, Ok(0), targets, budget)
+}
+
+fn probe_one(repo: &Repo, projection: &Projection, cwd: &Path, budget: usize) -> Found {
+    let mut git = GitPoll::new(&repo.home, budget, deadline());
+    matching::probe(
+        &[cwd.to_path_buf()],
+        projection,
+        &mut git,
+        &InFlight::default(),
+    )
+    .pop()
+    .unwrap()
+}
+
+fn shown(found: &Found) -> Value {
     serde_json::to_value(matching::attribute(
-        probe.as_ref(),
-        PROBE_UNAVAILABLE,
+        found.seen(),
         WorktreeTasks::Known(&[]),
         None,
         None,
     ))
     .unwrap()
+}
+
+fn probe(repo: &Repo, projection: &Projection, cwd: &Path) -> Value {
+    shown(&probe_one(
+        repo,
+        projection,
+        cwd,
+        COCKPIT_GIT_PROBES_PER_POLL,
+    ))
 }
 
 fn view(observations: &Observations, token: TargetToken, current: &Current) -> Value {
@@ -160,10 +179,6 @@ fn t_attr_requires_both_repository_facts_and_keeps_matching_projects() {
         probe(&repo, &projection, &other.root)["project"]["value"],
         json!(other.project)
     );
-    other.git(&["checkout", "--detach", "main"]);
-    let detached = probe(&repo, &projection, &other.root);
-    assert_eq!(detached["project"]["value"], json!(other.project));
-    assert_eq!(detached["branch"]["is"], "unknown");
 
     // Use identical recorded history on the other Project, whose common dir
     // still differs, and another valid hash for the Project at this path.
@@ -192,6 +207,55 @@ fn t_attr_requires_both_repository_facts_and_keeps_matching_projects() {
     assert_eq!(probe(&repo, &projection, &cwd)["project"]["is"], "unknown");
 }
 
+// M4 / rule 3 mutations: take the branch from a ref listing that names one
+// worktree per ref (the second worktree loses it), read HEAD through Git in
+// the location call (the unborn branch hides the location and Project), or
+// accept a detached HEAD as a branch.
+#[test]
+fn t_attr_branch_comes_from_each_worktree_head_file() {
+    let repo = Repo::new();
+    let projection = registered(vec![repo.project()], vec![]);
+    let first = repo.worktree("task-branch");
+    let second = repo.root.join("worktree").join("second");
+    repo.git(&[
+        "worktree",
+        "add",
+        "--detach",
+        second.to_str().unwrap(),
+        "main",
+    ]);
+    let second = second.canonicalize().unwrap();
+    let detached = probe(&repo, &projection, &second);
+    assert_eq!(detached["project"]["value"], json!(repo.project));
+    assert_eq!(
+        detached["branch"],
+        json!({"is": "unknown", "reason": "worktree_head_not_a_branch"})
+    );
+
+    // The same branch checked out in two worktrees.
+    git(
+        &repo.home,
+        &second,
+        &["switch", "--ignore-other-worktrees", "task-branch"],
+    );
+    for cwd in [&first, &second] {
+        let shown = probe(&repo, &projection, cwd);
+        assert_eq!(
+            shown["branch"],
+            json!({"is": "inferred", "value": "task-branch", "rule_id": "git_head_file"})
+        );
+        assert_eq!(shown["project"]["value"], json!(repo.project));
+        assert_eq!(shown["worktree"]["value"], json!(cwd));
+    }
+
+    // An unborn branch keeps the location and the Project.
+    git(&repo.home, &first, &["checkout", "--orphan", "unborn"]);
+    let unborn = probe(&repo, &projection, &first);
+    assert_eq!(unborn["project"]["value"], json!(repo.project));
+    assert_eq!(unborn["worktree"]["value"], json!(first));
+    assert_eq!(unborn["branch"]["value"], "unborn");
+}
+
 fn task(project: ProjectId, path: PathBuf) -> Task {
     Task {
         project,
@@ -215,12 +279,14 @@ fn task(project: ProjectId, path: PathBuf) -> Task {
 // T-ATTR mutations: take the first Task of several, compare path strings
 // instead of directory identity, copy worktree runtime fields to the pane,
 // repeat the candidate list on each terminal instead of the worktree row,
-// or drop the candidate count from the summary.
+// key the row by its path instead of the worktree identity, drop the
+// candidate count or the identity from the summary, or ignore the Task
+// completeness flag (Opus M3).
 #[test]
 fn t_attr_uses_projected_worktree_candidates_without_linking_the_terminal() {
     let repo = Repo::new();
     let worktree = repo.worktree("task-branch");
-    let alias = worktree.with_file_name("alias");
+    let alias = repo.root.join("worktree").join("alias");
     symlink(&worktree, &alias).unwrap();
     let cwd = worktree.join("nested");
     fs::create_dir(&cwd).unwrap();
@@ -231,12 +297,13 @@ fn t_attr_uses_projected_worktree_candidates_without_linking_the_terminal() {
     let goal = pipeline_task.goal;
     let id = pipeline_task.id;
     let classifier = Classifier::new(repo.home.clone());
-    let observations = classifier.shared.poll_now(
-        TerminalKind::Tmux,
-        &basis(registered(
-            vec![repo.project()],
-            vec![pipeline_task, task(repo.project, cwd)],
-        )),
+    let one = registered(
+        vec![repo.project()],
+        vec![pipeline_task, task(repo.project, cwd)],
+    );
+    let observations = poll(
+        &classifier,
+        &one,
         targets.clone(),
         COCKPIT_GIT_PROBES_PER_POLL,
     );
@@ -257,17 +324,32 @@ fn t_attr_uses_projected_worktree_candidates_without_linking_the_terminal() {
     );
     assert_eq!(candidate["branch"]["value"], "projected-run-branch");
     assert_eq!(candidate["location_source"], "pipeline_run");
+    let sibling_view = view(&observations, sibling, &CURRENT);
+    assert_eq!(sibling_view["worktree_task"]["is"], "unknown");
+    assert_ne!(sibling_view["worktree_id"], shown["worktree_id"]);
+
+    // A Task row was skipped: the single remaining Task is not runtime.
+    let incomplete = Projection {
+        tasks_complete: false,
+        ..registered(one.projects.clone(), one.tasks.clone())
+    };
+    let observations = poll(
+        &classifier,
+        &incomplete,
+        targets.clone(),
+        COCKPIT_GIT_PROBES_PER_POLL,
+    );
     assert_eq!(
-        view(&observations, sibling, &CURRENT)["worktree_task"]["is"],
-        "unknown",
+        view(&observations, pane, &CURRENT)["worktree_task"],
+        json!({"is": "unknown", "reason": "tasks_incomplete"})
     );
 
     let first = task(repo.project, alias);
     let second = task(repo.project, worktree.clone());
     let ids = [first.id, second.id];
-    let observations = classifier.shared.poll_now(
-        TerminalKind::Tmux,
-        &basis(registered(vec![repo.project()], vec![first, second])),
+    let observations = poll(
+        &classifier,
+        &registered(vec![repo.project()], vec![first, second]),
         targets,
         COCKPIT_GIT_PROBES_PER_POLL,
     );
@@ -283,6 +365,7 @@ fn t_attr_uses_projected_worktree_candidates_without_linking_the_terminal() {
         panic!("one worktree row: {rows:?}");
     };
     assert_eq!(row["kind"], "worktree");
+    assert_eq!(row["worktree_id"], shown["worktree_id"]);
     assert_eq!(row["worktree"], json!(worktree));
     assert_eq!(row["tasks"]["count"], 2);
     let candidates = row["tasks"]["candidates"].as_array().unwrap();
@@ -295,100 +378,184 @@ fn t_attr_uses_projected_worktree_candidates_without_linking_the_terminal() {
     );
     let limited = summary(lookups[0], &CURRENT);
     assert_eq!(limited["worktree_task"], shown["worktree_task"]);
+    assert_eq!(limited["worktree_id"], shown["worktree_id"]);
     assert_eq!(
         limited["worktree"],
         json!({"is": "unavailable", "reason": "overview_byte_limit"})
     );
 }
 
-// T-ATTR mutations: reuse the first cwd for this token, miss a physical
-// worktree move, or compare only paths after its base history changes.
+// Rule 1 / Sol r2 M1 mutation: remember root-commit sets by
+// `(common_dir, base OID)` between polls (the shallow boundary then hides
+// the changed history).
 #[test]
-fn t_attr_rederives_moved_and_mismatched_keys() {
+fn t_attr_reads_the_base_history_in_every_poll() {
     let repo = Repo::new();
-    let worktree = repo.worktree("task-branch");
+    let project = repo.project();
+    repo.git(&["commit", "--allow-empty", "-m", "second"]);
+    let head = repo.git(&["rev-parse", "main"]);
+    let projection = registered(vec![project], vec![]);
     let token = TargetToken([3; 32]);
     let classifier = Classifier::new(repo.home.clone());
-    let basis = basis(registered(vec![repo.project()], vec![]));
-    let observe = |cwd: &Path| {
-        classifier
-            .shared
-            .poll_now(
-                TerminalKind::Tmux,
-                &basis,
-                vec![(token, cwd.to_path_buf())],
+    let observe = || {
+        view(
+            &poll(
+                &classifier,
+                &projection,
+                vec![(token, repo.root.clone())],
                 COCKPIT_GIT_PROBES_PER_POLL,
-            )
-            .remove(&token)
-            .unwrap()
+            ),
+            token,
+            &CURRENT,
+        )
     };
-    assert_eq!(observe(&repo.root).change, None);
-    assert_eq!(observe(&worktree).change, Some(KeyChange::Moved));
-    let moved = worktree.with_file_name("moved");
+    assert_eq!(observe()["project"]["value"], json!(repo.project));
+    // Same base OID, different root set: the history is now shallow at HEAD.
+    let shallow = repo.root.join(".git").join("shallow");
+    fs::write(&shallow, format!("{head}\n")).unwrap();
+    assert_eq!(observe()["project"]["is"], "unregistered");
+    fs::remove_file(&shallow).unwrap();
+    assert_eq!(observe()["project"]["value"], json!(repo.project));
+}
+
+// Rule 1 mutations: compare only paths (no `Mismatch` after the base history
+// changes), miss a physical move, or treat an unread history as unchanged.
+#[test]
+fn t_attr_checks_a_probe_against_a_stored_key() {
+    let repo = Repo::new();
+    let worktree = repo.worktree("task-branch");
+    let projection = registered(vec![repo.project()], vec![]);
+    let read = |cwd: &Path, budget| match probe_one(&repo, &projection, cwd, budget) {
+        Found::Probe(probe) => probe,
+        _ => panic!("probe of {cwd:?}"),
+    };
+    let stored = read(&worktree, COCKPIT_GIT_PROBES_PER_POLL)
+        .key(repo.project)
+        .unwrap();
+    let check = |probe: Arc<Probe>| probe.check(&stored, repo.project);
+    assert_eq!(
+        check(read(&worktree, COCKPIT_GIT_PROBES_PER_POLL)),
+        KeyCheck::Same
+    );
+    assert_eq!(
+        check(read(&repo.root, COCKPIT_GIT_PROBES_PER_POLL)),
+        KeyCheck::Moved
+    );
+    let moved = repo.root.join("worktree").join("moved");
     repo.git(&[
         "worktree",
         "move",
         worktree.to_str().unwrap(),
         moved.to_str().unwrap(),
     ]);
-    assert_eq!(observe(&moved).change, Some(KeyChange::Moved));
-    assert_eq!(observe(&moved).change, None);
+    let moved = moved.canonicalize().unwrap();
+    assert_eq!(
+        check(read(&moved, COCKPIT_GIT_PROBES_PER_POLL)),
+        KeyCheck::Moved
+    );
+    // Location only: the base history was not read.
+    assert_eq!(check(read(&moved, 1)), KeyCheck::Unverified);
 
     let unrelated = repo.git(&["commit-tree", "HEAD^{tree}", "-m", "unrelated root"]);
     repo.git(&["update-ref", "refs/heads/main", &unrelated]);
-    let changed = observe(&moved);
-    assert_eq!(changed.change, Some(KeyChange::Mismatch));
     assert_eq!(
-        detail(Lookup::Observed(&changed), &CURRENT).unwrap()["project"]["is"],
-        "unregistered"
+        check(read(&moved, COCKPIT_GIT_PROBES_PER_POLL)),
+        KeyCheck::Mismatch
     );
 }
 
-// M1 mutations: list the refs once per terminal instead of once per common
-// directory, read a base history again for another worktree of the same
-// repository, or forget root commits between polls.
+// Sol r1 M1 mutations: read a base history again for another worktree of the
+// same repository, or probe one working directory twice.
 #[test]
 fn t_attr_classifies_two_projects_and_three_worktrees_in_one_poll() {
     let first = Repo::new();
     let second = Repo::new();
     let linked = first.worktree("task-branch");
     let classifier = Classifier::new(first.home.clone());
-    let basis = basis(registered(vec![first.project(), second.project()], vec![]));
+    let projection = registered(vec![first.project(), second.project()], vec![]);
     let targets = vec![
         (TargetToken([4; 32]), first.root.clone()),
         (TargetToken([5; 32]), linked.clone()),
+        (TargetToken([10; 32]), linked),
         (TargetToken([6; 32]), second.root.clone()),
     ];
-    let expect = [first.project, first.project, second.project];
-    let classified = |observations: &Observations| {
+    let expect = [first.project, first.project, first.project, second.project];
+    // Three locations and one history per `(common_dir, base)`: 5
+    // invocations, under COCKPIT_GIT_PROBES_PER_POLL, in every poll.
+    let needed = 5;
+    assert!(needed < COCKPIT_GIT_PROBES_PER_POLL);
+    for _ in 0..2 {
+        let observations = poll(&classifier, &projection, targets.clone(), needed);
         for ((token, _), project) in targets.iter().zip(expect) {
-            let shown = view(observations, *token, &CURRENT);
+            let shown = view(&observations, *token, &CURRENT);
             assert_eq!(shown["project"]["is"], "inferred", "{shown}");
             assert_eq!(shown["project"]["value"], json!(project));
             assert_eq!(shown["branch"]["is"], "inferred", "{shown}");
         }
-    };
-    // Three locations, one ref listing per repository and one history per
-    // repository: 7 invocations, under COCKPIT_GIT_PROBES_PER_POLL.
-    let needed = 7;
-    assert!(needed < COCKPIT_GIT_PROBES_PER_POLL);
-    classified(
-        &classifier
-            .shared
-            .poll_now(TerminalKind::Tmux, &basis, targets.clone(), needed),
-    );
-    assert_eq!(classifier.shared.roots.len(), 2);
-    // The next poll reads no history: three locations and two listings.
-    classified(&classifier.shared.poll_now(
-        TerminalKind::Tmux,
-        &basis,
-        targets.clone(),
-        needed - 2,
-    ));
+    }
 }
 
-// M2 mutations: ignore the projection epoch when attributing, keep the
-// Project of an old epoch, or still list its worktree candidates.
+// Opus M1 mutations: drop the Project-root check, check it after the Git
+// location call, accept a `..` component, or compare the root as a string
+// prefix of another name (`/repo2` inside `/repo`).
+#[test]
+fn t_assoc_runs_no_git_outside_project_roots() {
+    let repo = Repo::new();
+    let mut projection = registered(vec![repo.project()], vec![]);
+    let mut neighbour = repo.root.clone().into_os_string();
+    neighbour.push("2");
+    for outside in [
+        PathBuf::from("/net/cockpit-test.invalid/export"),
+        repo.root.parent().unwrap().join("home"),
+        repo.root.join("..").join("home"),
+        PathBuf::from(neighbour),
+        PathBuf::from("relative/path"),
+    ] {
+        let mut git = GitPoll::new(&repo.home, COCKPIT_GIT_PROBES_PER_POLL, deadline());
+        let found = matching::probe(
+            std::slice::from_ref(&outside),
+            &projection,
+            &mut git,
+            &InFlight::default(),
+        );
+        assert_eq!(git.started(), 0, "{outside:?}");
+        assert_eq!(
+            shown(&found[0])["project"],
+            json!({"is": "unregistered"}),
+            "{outside:?}"
+        );
+        assert_eq!(
+            shown(&found[0])["worktree"],
+            json!({"is": "unknown", "reason": "outside_project_roots"})
+        );
+    }
+    // Inside the root, the probe starts Git.
+    let mut git = GitPoll::new(&repo.home, COCKPIT_GIT_PROBES_PER_POLL, deadline());
+    matching::probe(
+        std::slice::from_ref(&repo.root),
+        &projection,
+        &mut git,
+        &InFlight::default(),
+    );
+    assert_eq!(git.started(), 2);
+    // With an incomplete Project list, outside is unknown, still without Git.
+    projection.projects_complete = false;
+    let mut git = GitPoll::new(&repo.home, COCKPIT_GIT_PROBES_PER_POLL, deadline());
+    let found = matching::probe(
+        &[PathBuf::from("/net/cockpit-test.invalid/export")],
+        &projection,
+        &mut git,
+        &InFlight::default(),
+    );
+    assert_eq!(git.started(), 0);
+    assert_eq!(
+        shown(&found[0])["project"],
+        json!({"is": "unknown", "reason": "projects_incomplete"})
+    );
+}
+
+// Sol r1 M2 / r2 M2 mutations: ignore the projection epoch when attributing,
+// keep the Project of an old epoch, or still list its worktree candidates.
 #[test]
 fn t_attr_drops_values_from_a_projection_that_is_no_longer_current() {
     let repo = Repo::new();
@@ -399,9 +566,9 @@ fn t_attr_drops_values_from_a_projection_that_is_no_longer_current() {
         task(repo.project, worktree.clone()),
         task(repo.project, worktree.clone()),
     ];
-    let observations = classifier.shared.poll_now(
-        TerminalKind::Tmux,
-        &basis(registered(vec![repo.project()], tasks)),
+    let observations = poll(
+        &classifier,
+        &registered(vec![repo.project()], tasks),
         vec![(token, worktree.clone())],
         COCKPIT_GIT_PROBES_PER_POLL,
     );
@@ -432,83 +599,50 @@ fn t_attr_drops_values_from_a_projection_that_is_no_longer_current() {
     assert!(rows.is_empty());
 }
 
-// M3 mutations: keep an unverified probe as the comparison base, or drop a
-// terminal's kept key when a listing does not include it.
+// Rule 5 / Sol r2 M6 mutation: deduplicate in-flight work by Task path only
+// (a stuck working directory is then probed again by every poll).
 #[test]
-fn t_attr_compares_with_the_last_verified_key_across_failures() {
+fn t_assoc_skips_a_working_directory_still_probed_by_another_worker() {
     let repo = Repo::new();
     let worktree = repo.worktree("task-branch");
-    let token = TargetToken([8; 32]);
     let classifier = Classifier::new(repo.home.clone());
-    let basis = basis(registered(vec![repo.project()], vec![]));
-    let poll = |cwd: &Path, budget| {
-        classifier.shared.poll_now(
-            TerminalKind::Tmux,
-            &basis,
-            vec![(token, cwd.to_path_buf())],
-            budget,
-        )
-    };
-    let full = |cwd: &Path| {
-        poll(cwd, COCKPIT_GIT_PROBES_PER_POLL)
-            .remove(&token)
-            .unwrap()
-    };
-    assert_eq!(full(&worktree).change, None);
-
-    // Location only: shown as unknown, not used as the comparison base.
-    let partial = poll(&worktree, 1);
-    assert_eq!(partial[&token].change, None);
-    assert_eq!(
-        view(&partial, token, &CURRENT)["project"],
-        json!({"is": "unknown", "reason": "git_history_unavailable"})
+    let projection = registered(vec![repo.project()], vec![]);
+    let stuck = TargetToken([11; 32]);
+    let free = TargetToken([12; 32]);
+    // Another worker is still in this directory's Git or filesystem call.
+    let held = classifier.shared.in_flight.claim(&repo.root).unwrap();
+    let observations = poll(
+        &classifier,
+        &projection,
+        vec![(stuck, repo.root.clone()), (free, worktree)],
+        COCKPIT_GIT_PROBES_PER_POLL,
     );
-    // A listing without the terminal.
-    assert!(
-        classifier
-            .shared
-            .poll_now(
-                TerminalKind::Tmux,
-                &basis,
-                vec![],
-                COCKPIT_GIT_PROBES_PER_POLL
-            )
-            .is_empty()
-    );
-
-    let unrelated = repo.git(&["commit-tree", "HEAD^{tree}", "-m", "unrelated root"]);
-    repo.git(&["update-ref", "refs/heads/main", &unrelated]);
-    assert_eq!(full(&worktree).change, Some(KeyChange::Mismatch));
-
-    let moved = worktree.with_file_name("moved");
-    repo.git(&[
-        "worktree",
-        "move",
-        worktree.to_str().unwrap(),
-        moved.to_str().unwrap(),
-    ]);
-    assert_eq!(poll(&moved, 1)[&token].change, None);
-    assert_eq!(full(&moved).change, Some(KeyChange::Moved));
-}
-
-// M4 mutation: resolve HEAD in the location call, so an unborn branch hides
-// the worktree and its Project.
-#[test]
-fn t_attr_unborn_branch_keeps_the_location_and_project() {
-    let repo = Repo::new();
-    let worktree = repo.worktree("task-branch");
-    git(&repo.home, &worktree, &["checkout", "--orphan", "unborn"]);
-    let shown = probe(&repo, &registered(vec![repo.project()], vec![]), &worktree);
-    assert_eq!(shown["project"]["value"], json!(repo.project));
-    assert_eq!(shown["worktree"]["value"], json!(worktree));
+    let busy = view(&observations, stuck, &CURRENT);
     assert_eq!(
-        shown["branch"],
-        json!({"is": "unknown", "reason": "worktree_head_unavailable"})
+        busy["project"],
+        json!({"is": "unknown", "reason": "association_busy"})
+    );
+    assert!(busy["worktree"].get("value").is_none());
+    assert_eq!(
+        view(&observations, free, &CURRENT)["project"]["value"],
+        json!(repo.project)
+    );
+    drop(held);
+    let observations = poll(
+        &classifier,
+        &projection,
+        vec![(stuck, repo.root.clone())],
+        COCKPIT_GIT_PROBES_PER_POLL,
+    );
+    assert_eq!(
+        view(&observations, stuck, &CURRENT)["project"]["value"],
+        json!(repo.project)
     );
 }
 
-// M6 mutations: hold one lock across a worker's Git or stat calls, wait for a
-// path another worker is stat'ing, or wait for the worker without a deadline.
+// Sol r1 M6 mutations: hold one lock across a worker's Git or stat calls,
+// wait for a path another worker is stat'ing, or wait for the worker without
+// a deadline.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t_assoc_slow_path_does_not_stop_later_associations() {
     let repo = Repo::new();
@@ -548,14 +682,11 @@ async fn t_assoc_slow_path_does_not_stop_later_associations() {
     let first = tokio::spawn({
         let classifier = Arc::clone(&classifier);
         let (basis, targets) = (basis.clone(), targets.clone());
-        async move { classifier.poll(TerminalKind::Tmux, basis(), targets).await }
+        async move { classifier.poll(basis(), targets).await }
     });
     stuck.recv().await.unwrap();
-    for kind in [TerminalKind::Tmux, TerminalKind::Ghostty] {
-        let observations = classifier
-            .poll(kind, basis(), targets.clone())
-            .await
-            .unwrap();
+    for _ in 0..2 {
+        let observations = classifier.poll(basis(), targets.clone()).await.unwrap();
         let shown = view(&observations, targets[0].0, &CURRENT);
         assert_eq!(shown["project"]["value"], json!(repo.project));
         assert_eq!(
@@ -578,7 +709,8 @@ async fn t_assoc_slow_path_does_not_stop_later_associations() {
 }
 
 // T-GIT-ENV mutation: remove env_clear, inherit GIT_DIR/GIT_WORK_TREE or
-// relax the fixed PATH, home, optional-lock, config, prompt or fetch settings.
+// relax the fixed PATH, home, global config, optional-lock, system config,
+// prompt or fetch settings.
 #[test]
 fn t_git_env_is_only_the_fixed_environment() {
     const CHILD: &str = "RRX_TEST_ASSOC_GIT_ENV_CHILD";
@@ -620,6 +752,7 @@ fn t_git_env_is_only_the_fixed_environment() {
         BTreeMap::from([
             ("PATH", "/usr/bin:/bin"),
             ("HOME", home.to_str().unwrap()),
+            ("GIT_CONFIG_GLOBAL", "/dev/null"),
             ("GIT_OPTIONAL_LOCKS", "0"),
             ("GIT_TERMINAL_PROMPT", "0"),
             ("GIT_CONFIG_NOSYSTEM", "1"),
@@ -630,9 +763,66 @@ fn t_git_env_is_only_the_fixed_environment() {
     let mut poll = GitPoll::new(&home, COCKPIT_GIT_PROBES_PER_POLL, deadline());
     let location = poll.location(&root).unwrap();
     assert_eq!(location.common_dir, root.join(".git"));
-    let refs = poll.refs(&location, &BTreeSet::from(["main"])).unwrap();
-    assert_eq!(refs.branch(&location.root).as_deref(), Some("main"));
-    assert!(refs.bases.contains_key("main"));
+    assert_eq!(
+        worktree::head_branch(&location.git_dir).as_deref(),
+        Ok("main")
+    );
+    assert_eq!(
+        poll.roots(&location, "main").map(|roots| roots.len()),
+        Some(1)
+    );
+}
+
+// Opus L1 mutations: drop `GIT_ALLOW_PROTOCOL=` and `GIT_NO_LAZY_FETCH=1`
+// (the lazy fetch of the missing commit runs the `ext::` command), or probe
+// with a command that reads the index or runs hooks (`status`, `checkout`).
+#[test]
+fn t_git_probe_runs_no_repository_program_and_fetches_nothing() {
+    let repo = Repo::new();
+    repo.git(&["commit", "--allow-empty", "-m", "second"]);
+    let projection = registered(vec![repo.project()], vec![]);
+    let marker = repo.root.parent().unwrap().join("marker");
+    let marker_text = marker.to_str().unwrap();
+    let script = repo.root.parent().unwrap().join("program");
+    fs::write(&script, format!("#!/bin/sh\ntouch '{marker_text}'\n")).unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    let hooks = repo.root.parent().unwrap().join("hooks");
+    fs::create_dir(&hooks).unwrap();
+    for hook in [
+        "post-checkout",
+        "post-index-change",
+        "reference-transaction",
+        "pre-auto-gc",
+        "fsmonitor-watchman",
+    ] {
+        symlink(&script, hooks.join(hook)).unwrap();
+    }
+    let script_text = script.to_str().unwrap();
+    let hooks_text = hooks.to_str().unwrap();
+    let fetch = format!("ext::sh -c touch% {marker_text}");
+    for (key, value) in [
+        ("core.fsmonitor", script_text),
+        ("core.hooksPath", hooks_text),
+        ("core.repositoryformatversion", "1"),
+        ("extensions.partialClone", "origin"),
+        ("remote.origin.url", fetch.as_str()),
+        ("remote.origin.promisor", "true"),
+        ("protocol.ext.allow", "always"),
+    ] {
+        repo.git(&["config", key, value]);
+    }
+    // The base history now needs a commit that is missing locally.
+    let initial = repo.git(&["rev-list", "--max-parents=0", "main"]);
+    let (directory, file) = initial.split_at(2);
+    fs::remove_file(repo.root.join(".git/objects").join(directory).join(file)).unwrap();
+
+    let found = probe(&repo, &projection, &repo.root);
+    assert_eq!(found["worktree"]["value"], json!(repo.root));
+    assert_eq!(
+        found["project"],
+        json!({"is": "unknown", "reason": "git_history_unavailable"})
+    );
+    assert!(!marker.exists(), "a repository program or fetch ran");
 }
 
 // Mutation: stop counting Git invocations or continue after the poll budget.
@@ -644,6 +834,21 @@ fn git_poll_limits_child_invocations() {
         assert!(poll.location(&repo.root).is_some());
     }
     assert!(poll.location(&repo.root).is_none());
+}
+
+// Mutation: pass a base name that Git would read as an option, a range or a
+// reflog expression.
+#[test]
+fn branch_names_reach_git_only_when_valid() {
+    for valid in ["main", "feature/issue-122", "release-1.2"] {
+        assert!(worktree::branch_name(valid), "{valid}");
+    }
+    for invalid in [
+        "", "-main", "a..b", "a@{1}", "@{-1}", "a b", "a~1", "a^", "a:b", "/a", "a/", "a//b", ".a",
+        "a/.b", "a.lock", "a.", "a\\b", "a*", "a?", "a[",
+    ] {
+        assert!(!worktree::branch_name(invalid), "{invalid:?}");
+    }
 }
 
 // T-INFER mutations: widen the agent list, inspect output beyond the byte or

@@ -39,9 +39,9 @@ Worktree checks passed for Rust formatting, JavaScript syntax, diff
 whitespace and a Node VM smoke check of source labels, ambiguity, escaping
 and observation expiry.
 
-Host verification covers the association tests, the projection and tmux
+Planned host verification: the association tests, the projection and tmux
 regressions, the named mutations, and the headed browser flow with qualified
-terminal adapters.
+terminal adapters. The results below say which of these ran.
 
 ### Host results (macOS, base `1c32f0ff` plus the uncommitted step B1 diff)
 
@@ -50,7 +50,7 @@ terminal adapters.
 | `cargo fmt --all -- --check` | pass |
 | `cargo clippy --locked --workspace --all-targets -- -D warnings` | pass |
 | `cargo build --locked -p rrx --bins` | pass |
-| `cargo test --locked -p rrx --lib cockpit:: -- --test-threads=4` | 175 passed, 0 failed, 7 ignored (7 `cockpit::assoc` tests) |
+| `cargo test --locked -p rrx --lib cockpit:: -- --test-threads=4` | 175 passed, 0 failed, 7 ignored. Every `cockpit::assoc` test ran and passed. The 7 ignored tests need a real tmux server or the macOS GUI and run through `scripts/test-outside.sh`: `qualify::ghostty::cockpit_ghostty_qualify`, `qualify::tmux::cockpit_tmux_qualify` and `tmux::outside::{p_t4_socket_path_and_restart, p_t7_input_bytes_and_restricted_set, p_t8_snapshot_modes_size_and_markers, p_t9_maximum_frame, p_t14_last_output_time}`. (Corrected in round 2: this row first said they were `cockpit::assoc` tests.) |
 | `scripts/test-outside.sh cockpit-serve rrxd-endpoint` | 10 and 8 passed |
 
 The mutation runs and the full `scripts/local-ci.sh` run are pending.
@@ -132,7 +132,121 @@ clippy and tests are for the host run.
 | `cargo fmt --all -- --check` | pass |
 | `cargo clippy --locked --workspace --all-targets -- -D warnings` | pass after one `explicit_auto_deref` correction by the orchestrator |
 | `cargo build --locked -p rrx --bins` | pass |
-| `cargo test --locked -p rrx --lib cockpit:: -- --test-threads=4` | 183 passed, 0 failed, 7 ignored |
+| `cargo test --locked -p rrx --lib cockpit:: -- --test-threads=4` | 183 passed, 0 failed, 7 ignored (the same 7 tests that need real tmux or the macOS GUI) |
+| `scripts/test-outside.sh cockpit-serve rrxd-endpoint` | 10 and 8 passed |
+
+The mutation runs and the full `scripts/local-ci.sh` run are pending.
+
+## Round 2 rebuild
+
+Base `f6ad8867`. Round 1 and Sol's re-review found the same kinds of defect
+each time: state carried across polls that goes stale or is lost, and work or
+budgets shared between items. Point fixes moved the hole. The association is
+rebuilt on these rules:
+
+1. No association state across polls. The root-commit cache, the per-terminal
+   kept probe and tmux's kept previous result are gone. Each poll computes
+   from scratch, with one `rev-list` per distinct `(common_dir, base)`. A
+   probe is compared only with a key a binding stores.
+2. One snapshot per overview. The sweep builds each `/api/overview` reply,
+   terminal rows included, from one snapshot and its epoch.
+3. Branch without Git: from the worktree's own `<git_dir>/HEAD` file.
+4. The mode is read in the same guarded tmux command as the visible-screen
+   capture, and `pane_in_mode` is a count.
+5. In-flight work is deduplicated by working directory as well as by Task
+   path. A poll that cannot finish leaves no older value.
+6. Worktrees are identified in the page by a server-side `worktree_id` from
+   their root's device and inode, never by path.
+7. Git runs only for a working directory inside a Registered Project root.
+8. The projection carries a Task completeness flag.
+
+### Findings
+
+| Finding | Real | Rule | Change | Test | Mutation that must fail it |
+| --- | --- | --- | --- | --- | --- |
+| Sol r2 M1 (cache hides a changed history) | Yes. `RootCache` returned the set for `(common_dir, OID)` without Git, so a shallow boundary change under the same OID kept the old match. | 1 | `RootCache` and `COCKPIT_ROOT_CACHE` removed. `rev-list` runs in every poll, once per `(common_dir, base)`. | `t_attr_reads_the_base_history_in_every_poll`: same OID, `.git/shallow` added then removed: inferred, `unregistered`, inferred. `t_attr_classifies_two_projects_and_three_worktrees_in_one_poll`: 2 Projects, 3 working directories (4 terminals) in 5 invocations, twice. | Remember root sets across polls; read a history again per worktree; probe one directory twice. |
+| Sol r2 M2 (two snapshots in one overview) | Yes. `http.rs` read the epoch with one request and built the page with another. | 2 | The page request carries a closure that builds the terminal rows. The sweep calls it with the `Current` of the snapshot it pages, then builds the page, in one step. `association_current` remains for Discover only. | `t_attr_overview_page_and_terminal_rows_share_one_snapshot` (projection): association from epoch E, rrxd fails, then the page: the terminal row shows `unknown (rrxd_unreachable)` for Project and worktree Tasks. | Build the rows with an epoch read before the page request, or with `Current::default()`. |
+| Sol r2 M3 (comparison base lost or overwritten) | Yes. With an empty projection, `0 == 0` made a probe `verified` and it replaced the kept key; a timed-out worker could still merge. | 1 | No per-terminal history. `Probe::key(project)` gives the key a binding stores; `Probe::check(stored, project)` returns `Same`, `Moved`, `Mismatch` or `Unverified`. Polls never change a stored key, so H1 → rrxd down → H2 is a `Mismatch` against the stored H1, and a probe without that history is `Unverified`. | `t_attr_checks_a_probe_against_a_stored_key`: same, main worktree (`Moved`), `git worktree move` (`Moved`), location only (`Unverified`), base replaced (`Mismatch`). | Compare paths only; treat an unread history as unchanged; miss a physical move. |
+| Sol r2 M4 (same branch in two worktrees) | Yes. `%(worktreepath)` names one worktree per ref. | 3 | `for-each-ref` removed. The branch is read from `<git_dir>/HEAD`, bounded to one branch name: `ref: refs/heads/<name>` gives the name; anything else is `unknown (worktree_head_not_a_branch)` for the branch only. | `t_attr_branch_comes_from_each_worktree_head_file`: detached (branch unknown, Project and location kept), `switch --ignore-other-worktrees` (both worktrees `task-branch`), orphan (`unborn`, Project and location kept). | Take the branch from a one-path-per-ref listing; read HEAD in the location call; accept a detached HEAD as a branch. |
+| Sol r2 M5 (mode count, mode entered after the listing) | Yes. `flag()` accepted only `0`/`1`, so `2` failed the whole listing; the capture was a separate command. `snapshot::parse` used the same `flag()` for `pane_in_mode` (same class, also fixed). | 4 | `identity::in_mode` reads a count (non-zero = in a mode). A non-number makes `Row.in_mode` `None` for that pane only. The visible-screen template is now `display-message -t <pane> -p '#{pane_in_mode}' ; capture-pane -p -t <pane>` inside the existing guard; `visible_screen` discards a capture whose first line is non-zero and fails one whose line is not a number (`tail_unavailable`). | `t_infer_skips_a_pane_in_a_mode`: count 2 with another pane listed, mode entered between listing and capture, non-number mode on one pane, then no mode. `t_tmux_cmdset` pins the template. | Accept only `1`; infer from a capture whose mode line is non-zero; fail other panes on a bad mode; drop the mode read or move it to another command. |
+| Sol r2 M6 (one stuck directory fills the workers; tmux showed old values) | Yes. Only Task paths were deduplicated; tmux kept previous results on `association_busy`/`timeout`. | 5 | One in-flight path set covers working directories (Git location, `canonicalize`, `metadata`, HEAD read) and Task paths. A directory in it gives its terminals `unknown (association_busy)`. tmux clears every association when a poll does not finish. | `t_assoc_skips_a_working_directory_still_probed_by_another_worker`; `overview_shows_the_reason_of_an_unfinished_association_poll` (tmux); `t_assoc_slow_path_does_not_stop_later_associations` kept. | Deduplicate by Task path only; keep previous associations on failure; wait without a deadline. |
+| Sol r2 M7 (grouping and navigation by path) | Yes. The page grouped terminals by `[project, worktree]` Sources and sent the operator to Tasks grouped by path string; cut details made terminals share a group and hid the later terminal's `ambiguous`. | 6 | `worktree_id` (`<dev>.<ino>` in hex) on every probed terminal, kept in the summary. Worktree rows are keyed by it and reserved first with the count; then upgraded to the full list, else to `task_ids` (`listed_by_task_id`), else they keep `overview_byte_limit`. The page groups by `worktree_id`, shows each terminal's own `worktree tasks` field, and describes Task IDs from the paged Goals and Tasks overview by ID. | `overview_keeps_every_row_and_the_ambiguity_of_a_large_worktree` (tmux): 2048 candidates listed by ID, 8192 by count, both terminals keep `ambiguous`, the count and the row's `worktree_id`. `t_attr_uses_projected_worktree_candidates_without_linking_the_terminal`: a symlink-alias Task path and the worktree path are both candidates of one row whose `worktree_id` equals the terminal's. | Key the row by path; drop the identity or count from the summary; skip the ID list. The page code was checked with `node --check` only; no automated JS test exists. |
+| Opus M1 (Ghostty OSC 7 directory as a Git input) | Yes. `Discovery::associate` passed `working_directory` unchecked. | 7 | `Projection::inside_root`: absolute, only root and normal components, component prefix of a Registered Project's canonical `root` (not `/`), before any filesystem or Git call. Outside: `unregistered`, or `unknown (projects_incomplete)`; worktree and branch `unknown (outside_project_roots)`. `assoc::Project` carries the projected `root`. | `t_assoc_runs_no_git_outside_project_roots`: `/net/...`, a sibling directory, `<root>/../home`, `<root>2` and a relative path start no Git child (`GitPoll::started() == 0`); inside the root starts 2. | Drop the root check; check after the location call; accept `..`; compare as a string prefix. |
+| Opus M3 (missing Task rows) | Yes. Skipped rows left no mark. | 8 | `Projection::tasks_complete` is false when the Projects scope is not whole, a readable Project's Goals or a Goal's Tasks scope is unread, truncated or invalidated, or a Task row or its location is withheld or invalidated. Then worktree Tasks are `unknown (tasks_incomplete)`. | `t_attr_projection_marks_skipped_task_rows` (projection); the `tasks_incomplete` case of `t_attr_uses_projected_worktree_candidates_without_linking_the_terminal`. | Keep the flag on a withheld row, a withheld location or an unread Goal; ignore the flag. |
+| Opus L1 (repository programs and fetches untested) | Verification gap, confirmed. | — | `GIT_CONFIG_GLOBAL=/dev/null` added. The master design states the minimum Git version and what the probe relies on. | `t_git_probe_runs_no_repository_program_and_fetches_nothing`: `core.fsmonitor` and `core.hooksPath` hooks pointing at a marker program, a partial clone whose promisor remote is an `ext::` command that writes the marker, and a missing base commit: the history is `unknown` and no marker appears. `t_git_env_is_only_the_fixed_environment` pins the environment. | Drop `GIT_ALLOW_PROTOCOL=` and `GIT_NO_LAZY_FETCH`; probe with a command that reads the index or runs hooks. |
+| Opus L4 (record wording) | Yes. | — | The ignored tests are named, and the planned host verification is no longer stated as done. | — | — |
+| Opus nit (`sourceText` with non-array `candidates`) | Partly. At `f6ad8867` `sourceText` already checked `Array.isArray`; a `null` candidate still reached the formatter, and the phase formatter read `.value` of it. | — | `null` candidates print `unknown`; the phase and Task formatters accept non-objects. | `node --check` only. | — |
+
+`branch_names_reach_git_only_when_valid` covers the Rust check of base
+names, which replaces both `git check-ref-format` and the round 1 refname
+comparison. Removed tests: `t_attr_rederives_moved_and_mismatched_keys` and
+`t_attr_compares_with_the_last_verified_key_across_failures` (per-terminal
+history no longer exists; replaced by `t_attr_checks_a_probe_against_a_stored_key`)
+and `t_attr_unborn_branch_keeps_the_location_and_project` (folded into
+`t_attr_branch_comes_from_each_worktree_head_file`). Every new test names its
+mutation in a comment beside it.
+
+### Corrections of the frozen design
+
+- §8.2: the probe is one `rev-parse` location call per working directory and
+  one `rev-list --max-parents=0 refs/heads/<base> --` per `(common_dir, base)`
+  in each poll, with nothing cached between polls. The base name is checked
+  against the `check-ref-format` branch rules in Rust. The branch comes from
+  `<git_dir>/HEAD`. Git runs only inside a Registered Project root. The Git
+  child also gets `GIT_CONFIG_GLOBAL=/dev/null`. The cockpit needs Git 2.35.2
+  or later. The round 1 corrections about `for-each-ref`,
+  `%(worktreepath)` and the root-commit cache no longer apply.
+- §8.1 and RC1: a matched worktree has a `worktree_id`. A worktree row lists
+  candidate fields, else candidate Task IDs, else its count with
+  `overview_byte_limit`. Each terminal shows its own worktree Task source.
+  `moved` and `mismatch` compare a probe with a binding's stored key.
+- §8.4 and §10.7: the visible-screen template reads `#{pane_in_mode}` with
+  `display-message` before `capture-pane` in the same guarded command.
+  `pane_in_mode` is a count in the pane list, the visible-screen reply and
+  the snapshot.
+- §6.4: the sweep builds each overview's terminal rows from the snapshot of
+  its page.
+- §12.2, §12.3 and §17: a Ghostty working directory is set by terminal output
+  (OSC 7). It is a Git input only inside a Registered Project root.
+- §15: `COCKPIT_ROOT_CACHE` and `COCKPIT_ASSOC_KEPT` are removed, which
+  changes the limits digest.
+
+### Accepted limits
+
+- Any change to the association input hides runtime values until the first
+  association computed from the current input; no time bound is claimed
+  (Sol r2 Low).
+- A Git or filesystem call that never returns holds one worker per stuck
+  directory or Task path. With `COCKPIT_ASSOC_WORKERS` stuck, every poll
+  reports `association_busy`.
+- One skipped Task row anywhere makes every worktree's Tasks `unknown
+  (tasks_incomplete)`.
+- A worktree outside its Project's root is `unregistered`. A symlink inside a
+  root is followed by Git.
+- A worktree whose candidate Task IDs exceed the reply's terminal budget
+  (about 3000 Tasks in one worktree) shows only the count.
+- A Task listed by ID that is outside the overview pages read shows its ID
+  only.
+- Without a cache, every poll reads each base history once; a large history
+  can reach `COCKPIT_GIT_TIMEOUT` and show `unknown`.
+- The per-terminal 16 KiB cap still has no test that fails when it is
+  replaced by the remaining budget (Sol r2 Low, follow-up).
+
+### Checks in the worktree
+
+`node --check crates/rrx/src/cockpit/assets/cockpit.js` and `git diff
+--check` were run in the worktree. No Rust toolchain or `rustfmt` was
+available, so formatting, build, clippy, the tests and the mutation runs are
+for the host run.
+
+### Host results after the round 2 rebuild (base `f6ad8867` plus the rebuild diff)
+
+| Command | Result |
+| --- | --- |
+| `cargo fmt --all -- --check` | pass after `cargo fmt` |
+| `cargo clippy --locked --workspace --all-targets -- -D warnings` | pass after orchestrator corrections (two visibility narrowings to `pub(in crate::cockpit)`, three `explicit_auto_deref`, two `cloned_ref_to_slice_refs`) |
+| `cargo build --locked -p rrx --bins` | pass |
+| `cargo test --locked -p rrx --lib cockpit:: -- --test-threads=4` | 190 passed, 0 failed, 7 ignored |
 | `scripts/test-outside.sh cockpit-serve rrxd-endpoint` | 10 and 8 passed |
 
 The mutation runs and the full `scripts/local-ci.sh` run are pending.

@@ -37,11 +37,12 @@ pub(super) struct ObservedPane {
 pub(super) struct Inventory {
     sockets: Vec<(Socket, bool)>,
     servers: HashMap<Uuid, ServerObservation>,
-    /// The latest association of each pane and the working directory it
-    /// was computed for. A pane shows it only while it reports that cwd.
+    /// The latest association poll's result for each pane and the working
+    /// directory it was computed for. A pane shows it only while it reports
+    /// that cwd.
     associations: HashMap<TargetToken, (String, assoc::Observation)>,
-    /// Why the latest association poll did not run; its previous results
-    /// stay in `associations`.
+    /// Why the latest association poll did not finish; `associations` is
+    /// then empty.
     association_error: Option<&'static str>,
 }
 
@@ -157,26 +158,43 @@ impl Adapter {
             .filter(|pane| pane.fresh(now))
             .map(|pane| (pane.token, Arc::clone(pane)))
             .collect();
-        let targets = panes
+        let cwds: HashMap<_, _> = panes
             .values()
-            .map(|pane| (pane.token, pane.row.cwd.as_str().into()))
+            .map(|pane| (pane.token, pane.row.cwd.clone()))
             .collect();
-        let Some(observed) = overview.associate(assoc::TerminalKind::Tmux, targets).await else {
+        let targets = cwds
+            .iter()
+            .map(|(token, cwd)| (*token, cwd.as_str().into()))
+            .collect();
+        let Some(observed) = overview.associate(targets).await else {
             return;
         };
+        self.record_associations(&cwds, observed);
+    }
+
+    /// Replace every association with one poll's result for the panes whose
+    /// working directories were `cwds`. A poll that could not finish leaves
+    /// none: its panes show the reason, never an older result.
+    pub(super) fn record_associations(
+        &self,
+        cwds: &HashMap<TargetToken, String>,
+        observed: Result<assoc::Observations, &'static str>,
+    ) {
         let mut inventory = self.inventory.lock().expect("tmux inventory mutex");
         match observed {
             Ok(observed) => {
                 inventory.associations = observed
                     .into_iter()
                     .filter_map(|(token, association)| {
-                        let pane = panes.get(&token)?;
-                        Some((token, (pane.row.cwd.clone(), association)))
+                        Some((token, (cwds.get(&token)?.clone(), association)))
                     })
                     .collect();
                 inventory.association_error = None;
             }
-            Err(reason) => inventory.association_error = Some(reason),
+            Err(reason) => {
+                inventory.associations.clear();
+                inventory.association_error = Some(reason);
+            }
         }
     }
 
@@ -255,8 +273,11 @@ impl Adapter {
         let observations = stream::iter(rows.into_iter().map(|row| {
             // A pane in a mode shows the mode screen, so its program's
             // screen is not what the operator sees: infer nothing from it.
-            let do_tail =
-                !row.dead && !row.in_mode && agent(&row.command).is_some() && remaining > 0;
+            // The capture command reads the mode again with the screen.
+            let do_tail = !row.dead
+                && row.in_mode != Some(true)
+                && agent(&row.command).is_some()
+                && remaining > 0;
             remaining -= usize::from(do_tail);
             let admission = admission.clone();
             async move {
@@ -267,15 +288,17 @@ impl Adapter {
                             .acquire()
                             .await
                             .expect("tail semaphore open");
-                        let visible = self
+                        let reply = self
                             .guarded(admission.clone(), Template::Tail(&row.identity))
                             .await
                             .map_err(|_| ())?;
-                        Ok(InferredWait::from_screen(
-                            &row.command,
-                            &visible,
-                            crate::domain::now_ms(),
-                        ))
+                        Ok(visible_screen(&reply)?.and_then(|visible| {
+                            InferredWait::from_screen(
+                                &row.command,
+                                visible,
+                                crate::domain::now_ms(),
+                            )
+                        }))
                     })
                     .await
                     .unwrap_or(Err(()))
@@ -467,6 +490,19 @@ impl Adapter {
             result.push(partial(omitted).0);
         }
         result
+    }
+}
+
+/// The program's screen of a visible-screen reply, or `None` when the pane
+/// was in a mode at the capture: the capture is then discarded. A mode line
+/// that is not a number makes the reply unusable.
+pub(super) fn visible_screen(reply: &[u8]) -> Result<Option<&[u8]>, ()> {
+    let end = reply.iter().position(|byte| *byte == b'\n').ok_or(())?;
+    let mode = std::str::from_utf8(&reply[..end]).map_err(|_| ())?;
+    match identity::in_mode(mode) {
+        Some(false) => Ok(Some(&reply[end + 1..])),
+        Some(true) => Ok(None),
+        None => Err(()),
     }
 }
 

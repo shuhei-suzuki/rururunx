@@ -1453,30 +1453,61 @@ fn task_status(
 }
 
 impl Snapshot {
+    /// The association input. `projects_complete` and `tasks_complete` say
+    /// whether every row that could match was read: a skipped or unread row
+    /// leaves its flag false.
     fn association_projection(&self) -> assoc::Projection {
+        fn whole<R>(read: &ReadScope<R>) -> Option<&Chain<R>> {
+            read.published.as_ref().filter(|chain| {
+                read.issue.is_none() && read.unknown(None).is_none() && chain.invalid_rows == 0
+            })
+        }
         let mut result = assoc::Projection::default();
-        if let Some(chain) = &self.projects.published {
-            result.projects_complete = self.projects.issue.is_none()
-                && self.projects.unknown(None).is_none()
-                && chain.invalid_rows == 0;
-            for row in &chain.rows {
-                let Some(fields) =
-                    shown(&row.value.body).filter(|_| self.projects.unknown(Some(row)).is_none())
-                else {
-                    result.projects_complete = false;
-                    continue;
-                };
-                if fields.state != ProjectState::Registered {
-                    continue;
-                }
-                match (shown(&fields.base_branch), shown(&fields.repository)) {
-                    (Some(base), Some(repository)) => result.projects.push(assoc::Project {
+        let projects = whole(&self.projects);
+        result.projects_complete = projects.is_some();
+        result.tasks_complete = projects.is_some();
+        for row in projects.map_or(&[][..], |chain| chain.rows.as_slice()) {
+            let Some(fields) =
+                shown(&row.value.body).filter(|_| self.projects.unknown(Some(row)).is_none())
+            else {
+                result.projects_complete = false;
+                result.tasks_complete = false;
+                continue;
+            };
+            if fields.state == ProjectState::Removed {
+                continue;
+            }
+            // Every Goal of a readable Project, and every Task of each Goal.
+            let goals = self
+                .goals
+                .get(&row.value.id)
+                .and_then(|read| whole(&read.scope));
+            let goals_read = goals.is_some_and(|chain| {
+                chain.rows.iter().all(|goal| {
+                    self.tasks
+                        .get(&(row.value.id, goal.value.id))
+                        .and_then(|read| whole(&read.scope))
+                        .is_some()
+                })
+            });
+            result.tasks_complete &= goals_read;
+            if fields.state != ProjectState::Registered {
+                continue;
+            }
+            match (
+                shown(&fields.root),
+                shown(&fields.base_branch),
+                shown(&fields.repository),
+            ) {
+                (Some(root), Some(base), Some(repository)) => {
+                    result.projects.push(assoc::Project {
                         id: row.value.id,
+                        root: root.clone(),
                         base: base.clone(),
                         repository: repository.clone(),
-                    }),
-                    _ => result.projects_complete = false,
+                    });
                 }
+                _ => result.projects_complete = false,
             }
         }
         for (&(project, goal), read) in &self.tasks {
@@ -1487,10 +1518,11 @@ impl Snapshot {
                 let Some(fields) =
                     shown(&row.value.body).filter(|_| read.scope.unknown(Some(row)).is_none())
                 else {
+                    result.tasks_complete = false;
                     continue;
                 };
-                if let Some(path) = shown(&fields.worktree) {
-                    result.tasks.push(assoc::Task {
+                match &fields.worktree {
+                    Shown::Value { value: path } => result.tasks.push(assoc::Task {
                         project,
                         goal,
                         id: row.value.id,
@@ -1499,7 +1531,10 @@ impl Snapshot {
                         phase: fields.phase.clone(),
                         branch: fields.branch.clone(),
                         location_source: fields.location_source,
-                    });
+                    }),
+                    // A Task without a location is in no worktree.
+                    Shown::Absent {} => {}
+                    Shown::Withheld { .. } => result.tasks_complete = false,
                 }
             }
         }
@@ -1741,6 +1776,10 @@ impl Sweep {
             return;
         }
         self.focus = focus;
+        // The terminal rows and the page come from this one snapshot: an
+        // association from another projection epoch shows none of its values.
+        let current = self.association_basis().current;
+        let terminals = terminals(&current);
         let page = (|| {
             let extra = if terminals.is_empty() {
                 0
@@ -1761,11 +1800,16 @@ impl Sweep {
     }
 }
 
+/// Builds the terminal entries of one overview page for the projection epoch
+/// of the snapshot that the page is built from.
+pub(in crate::cockpit) type TerminalRows =
+    Box<dyn FnOnce(&assoc::Current) -> Vec<serde_json::Value> + Send>;
+
 enum OverviewRequest {
     Page {
         cursor: Option<OverviewCursor>,
         focus: Option<ProjectId>,
-        terminals: Vec<serde_json::Value>,
+        terminals: TerminalRows,
         reply: oneshot::Sender<anyhow::Result<Vec<u8>>>,
     },
     Association(oneshot::Sender<assoc::Basis>),
@@ -1816,11 +1860,10 @@ impl OverviewClient {
     /// `None` when this client has no association set up.
     pub(super) async fn associate(
         &self,
-        kind: assoc::TerminalKind,
         targets: Vec<(super::server::TargetToken, PathBuf)>,
     ) -> Option<Result<assoc::Observations, &'static str>> {
         let classifier = self.classifier.as_ref()?;
-        Some(classifier.poll(kind, self.basis(), targets).await)
+        Some(classifier.poll(self.basis(), targets).await)
     }
 
     async fn basis(&self) -> Option<assoc::Basis> {
@@ -1845,14 +1888,17 @@ impl OverviewClient {
         cursor: Option<OverviewCursor>,
         focus: Option<ProjectId>,
     ) -> anyhow::Result<Vec<u8>> {
-        self.page_with_terminals(cursor, focus, Vec::new()).await
+        self.page_with_terminals(cursor, focus, Box::new(|_: &assoc::Current| Vec::new()))
+            .await
     }
 
-    pub(crate) async fn page_with_terminals(
+    /// One overview page. `terminals` runs in the sweep, against the same
+    /// snapshot as the page.
+    pub(in crate::cockpit) async fn page_with_terminals(
         &self,
         cursor: Option<OverviewCursor>,
         focus: Option<ProjectId>,
-        terminals: Vec<serde_json::Value>,
+        terminals: TerminalRows,
     ) -> anyhow::Result<Vec<u8>> {
         let (reply, received) = oneshot::channel();
         self.requests

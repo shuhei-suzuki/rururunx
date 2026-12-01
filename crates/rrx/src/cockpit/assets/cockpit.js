@@ -231,6 +231,7 @@
     overview.live = "";
     overview.focus = null;
     overview.last = null;
+    overview.tasks = new Map();
     $("overview").replaceChildren();
     $("terminals").replaceChildren();
     $("ghostty-list").replaceChildren();
@@ -436,8 +437,12 @@
   // drawn last and `live` how many of their rows were current when drawn;
   // the `expiry` interval redraws them when that number changes, so a row
   // past its TTL loses its inferred state and View even while reads are
-  // pending, failing or dropped.
-  const overview = { timer: 0, busy: false, focus: null, last: null, expiry: 0, terminals: null, live: "" };
+  // pending, failing or dropped. `tasks` are the Task items of the snapshot
+  // drawn last, by Task ID: a worktree that lists its candidates by Task ID
+  // shows them from there.
+  const overview = {
+    timer: 0, busy: false, focus: null, last: null, expiry: 0, terminals: null, live: "", tasks: new Map(),
+  };
 
   function scheduleOverview() {
     clearTimeout(overview.timer);
@@ -586,7 +591,8 @@
         // reason says why and where they are not.
         const count = Number.isSafeInteger(field.count) ? field.count + " candidates" : "several candidates";
         if (Array.isArray(field.candidates)) {
-          return "ambiguous · " + count + ": " + field.candidates.map(format).join(", ");
+          const shownCandidate = (candidate) => candidate === null || candidate === undefined ? "unknown" : format(candidate);
+          return "ambiguous · " + count + ": " + field.candidates.map(shownCandidate).join(", ");
         }
         return "ambiguous · " + count + (field.reason ? " (" + field.reason + ")" : "");
       }
@@ -731,6 +737,12 @@
     }
     $("overview").replaceChildren(...nodes);
     setStatus("overview-freshness", freshness(page, failure));
+    overview.tasks = new Map();
+    for (const task of tasks) {
+      if (typeof task.id === "string") {
+        overview.tasks.set(task.id, task);
+      }
+    }
     renderTerminals(terminals);
   }
 
@@ -873,10 +885,11 @@
   }
 
   function associatedFields(association) {
-    const value = association || {};
+    const value = association && typeof association === "object" ? association : {};
     const phase = sourceText(value.phase, (candidate) => {
-      const name = phaseText(candidate.value ? { is: "value", value: candidate.value } : null);
-      return value.phase.is === "ambiguous" ? "Task " + candidate.task + " · " + name : name;
+      const object = typeof candidate === "object" ? candidate : {};
+      const name = phaseText(object.value ? { is: "value", value: object.value } : null);
+      return value.phase.is === "ambiguous" ? "Task " + object.task + " · " + name : name;
     });
     return [
       ["project", sourceText(value.project)],
@@ -886,6 +899,9 @@
       ["phase", phase],
       ["issue", sourceText(value.issue, (issue) => "#" + issue)],
       ["branch", sourceText(value.branch)],
+      // Each terminal keeps its own worktree attribution, including the
+      // ambiguity and count, even when its group shows another terminal's.
+      ["worktree tasks", sourceText(value.worktree_task, (task) => "Task " + (typeof task === "object" ? task.id : task))],
     ];
   }
 
@@ -907,55 +923,99 @@
     ];
   }
 
-  // The worktree rows of one reply by root path. A worktree with several
-  // candidate Tasks sends them once, on its row, not on each terminal.
+  // The worktree rows of one reply by worktree identity. A worktree with
+  // several candidate Tasks sends them once, on its row, not on each terminal.
   function worktreeRows(items) {
     const rows = new Map();
     for (const entry of Array.isArray(items) ? items : []) {
-      if (entry && entry.kind === "worktree" && typeof entry.worktree === "string") {
-        rows.set(entry.worktree, entry.tasks);
+      if (entry && entry.kind === "worktree" && typeof entry.worktree_id === "string") {
+        rows.set(entry.worktree_id, entry);
       }
     }
     return rows;
   }
 
+  function candidateText(task) {
+    if (!task || typeof task !== "object") {
+      return "unknown";
+    }
+    const phase = sourceText(task.phase, (value) => phaseText({ is: "value", value }));
+    return "Task " + task.id + " (runtime) · Goal " + task.goal + " (runtime) · Phase " + phase +
+      " · Issue " + sourceText(task.issue, (issue) => "#" + issue) + " · Branch " + sourceText(task.branch) +
+      " · Location " + task.location_source + " (runtime)";
+  }
+
+  // A candidate named by its Task ID, described from the Task of the paged
+  // Goals and Tasks overview with that ID.
+  function taskIdText(id) {
+    const task = overview.tasks.get(id);
+    if (!task) {
+      return "Task " + id + " · not in the overview pages read";
+    }
+    const details = task.details || {};
+    const phase = details.phase ? phaseText(details.phase) : "unknown";
+    return "Task " + id + " (runtime) · Goal " + task.goal + " (runtime) · Phase " +
+      runtimeText({ ok: shown(details.phase).ok, text: phase }) +
+      " · Issue " + (typeof details.issue === "number" ? "#" + details.issue + " (runtime)" : "unknown") +
+      " · Branch " + runtimeText(shown(details.branch)) +
+      (details.location_source ? " · Location " + details.location_source + " (runtime)" : "");
+  }
+
+  // The group of terminals in one worktree, keyed by the worktree's
+  // server-side identity. Terminals without one are grouped by their labels
+  // and reasons, which carry no path.
   function associationGroup(groups, association, tag, worktrees) {
-    const { project, worktree, worktree_task: terminalTasks } = association || {};
-    const key = JSON.stringify([project, worktree]);
+    const value = association && typeof association === "object" ? association : {};
+    const id = typeof value.worktree_id === "string" ? value.worktree_id : null;
+    const key = id !== null ? "id:" + id : "none:" + JSON.stringify([value.worktree, value.worktree_task && value.worktree_task.is]);
+    const path = value.worktree && typeof value.worktree.value === "string" ? value.worktree.value : null;
     if (groups.has(key)) {
-      return groups.get(key);
+      const group = groups.get(key);
+      if (group.path === null && path !== null) {
+        group.path = path;
+        text(group.title, "Worktree " + sourceText(value.worktree));
+      }
+      return group;
     }
     const box = el(tag, "worktree");
-    box.append(el("h4", "", "Project " + sourceText(project) + " · Worktree " + sourceText(worktree)));
-    const root = worktree && typeof worktree.value === "string" ? worktree.value : null;
-    const listed = terminalTasks && terminalTasks.is === "ambiguous" && root !== null ? worktrees.get(root) : undefined;
-    const tasks = listed || terminalTasks;
-    const candidates = !tasks ? null
-      : tasks.is === "runtime" ? [tasks.value]
-      : tasks.is === "ambiguous" && Array.isArray(tasks.candidates) ? tasks.candidates : null;
-    if (candidates !== null) {
-      if (tasks.is === "ambiguous") {
-        box.append(el("p", "note", "Worktree attribution · ambiguous · " + candidates.length + " candidates; all are listed"));
-      }
+    const row = id !== null ? worktrees.get(id) : undefined;
+    const rowPath = row && typeof row.worktree === "string" ? row.worktree : null;
+    const title = el("h4", "", path !== null ? "Worktree " + sourceText(value.worktree)
+      : rowPath !== null ? "Worktree " + rowPath + " (inferred · git_worktree_root)"
+      : id !== null ? "Worktree " + id + " · path not in this reply (overview_byte_limit)"
+      : "Worktree " + sourceText(value.worktree));
+    box.append(title);
+    const tasks = row ? row.tasks : value.worktree_task;
+    if (tasks && tasks.is === "runtime") {
+      box.append(el("p", "meta", "Worktree attribution · runtime"));
       const list = el("ul", "plain");
-      for (const task of candidates) {
-        const phase = sourceText(task.phase, (value) => phaseText({ is: "value", value }));
-        list.append(el("li", "meta", "Task " + task.id + " (runtime) · Goal " + task.goal +
-          " (runtime) · Phase " + phase + " · Issue " + sourceText(task.issue, (issue) => "#" + issue) +
-          " · Branch " + sourceText(task.branch) + " · Location " + task.location_source + " (runtime)"));
+      list.append(el("li", "meta", candidateText(tasks.value)));
+      box.append(list);
+    } else if (tasks && tasks.is === "ambiguous" && Array.isArray(tasks.candidates)) {
+      box.append(el("p", "note", "Worktree attribution · ambiguous · " + tasks.candidates.length + " candidates; all are listed"));
+      const list = el("ul", "plain");
+      for (const task of tasks.candidates) {
+        list.append(el("li", "meta", candidateText(task)));
+      }
+      box.append(list);
+    } else if (row && Array.isArray(row.task_ids)) {
+      // The candidates are listed by Task ID; each is a Task of the paged
+      // Goals and Tasks overview.
+      box.append(el("p", "note", "Worktree attribution · " + sourceText(tasks) + " · all are listed by Task ID"));
+      const list = el("ul", "plain");
+      for (const taskId of row.task_ids) {
+        list.append(el("li", "meta", taskIdText(String(taskId))));
       }
       box.append(list);
     } else if (tasks && tasks.is === "ambiguous") {
-      // The list did not fit in this reply. Every projected Task, with its
-      // worktree, is in the Goals and Tasks overview above (page through it).
       box.append(el("p", "note", "Worktree attribution · " + sourceText(tasks) +
-        " · every candidate is listed with its worktree in the Goals and Tasks overview"));
+        " · the candidate list exceeds one overview reply; only the count is shown"));
     } else {
       box.append(el("p", "meta", "Worktree attribution · " + sourceText(tasks)));
     }
     const items = el(tag === "li" ? "ul" : "div", tag === "li" ? "plain" : "");
     box.append(items);
-    const group = { box, items };
+    const group = { box, items, title, path };
     groups.set(key, group);
     return group;
   }
@@ -1025,7 +1085,7 @@
       const fields = terminalFields(item);
       const box = el("div", "terminal");
       for (const [name, value] of fields) {
-        if (name !== "project" && name !== "worktree") {
+        if (name !== "worktree") {
           box.append(el("div", "meta", name + " · " + value));
         }
       }
@@ -1892,7 +1952,7 @@
         item.append(el("div", "", title));
         item.append(el("div", "meta", "cwd · " + cwd));
         for (const [name, field] of associatedFields(terminal.association)) {
-          if (name !== "project" && name !== "worktree") {
+          if (name !== "worktree") {
             item.append(el("div", "meta", name + " · " + field));
           }
         }

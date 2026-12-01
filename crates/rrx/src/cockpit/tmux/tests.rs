@@ -255,13 +255,14 @@ impl Fixture {
         self.adapter.confirm_admission(pending).await.unwrap();
     }
 
-    /// One observation pass over `rows`; `tails` answers the tailed agents.
+    /// One observation pass over `rows`; `tails` answers the tailed agents,
+    /// each with a pane that is in no mode at the capture.
     async fn observe_rows(&self, rows: &[&str], tails: &[&str]) {
         self.fake.enqueue(Response::Rows(
             rows.iter().map(|row| (*row).to_owned()).collect(),
         ));
         for tail in tails {
-            self.fake.enqueue(Response::Proven(format!("{tail}\n")));
+            self.fake.enqueue(Response::Proven(format!("0\n{tail}\n")));
         }
         self.adapter.refresh().await;
     }
@@ -686,7 +687,7 @@ async fn t_admit_restart_with_a_live_admission_sends_nothing() {
     fixture.fake.enqueue(Response::Rows(vec![ROW.into()]));
     fixture
         .fake
-        .enqueue(Response::Proven("ordinary output\n".into()));
+        .enqueue(Response::Proven("0\nordinary output\n".into()));
     restart.refresh().await;
     let admission = restart.registry.live().pop().unwrap();
     let row = identity::Row::parse(&admission.generation, ROW.as_bytes()).unwrap();
@@ -1233,39 +1234,73 @@ async fn overview_marks_a_partial_terminal_list_and_carries_the_ttl() {
     assert!(bytes <= COCKPIT_OVERVIEW_PAGE_BYTES / 2);
 }
 
-// M5 mutations: tail a pane that is in a mode, or read the mode flag from
-// another PANEFMT field.
+// M5 mutations: tail a pane that is in a mode, read the mode flag from
+// another PANEFMT field, accept only "1" as a mode (a count of 2 then fails
+// the whole listing or is tailed), infer from a capture whose own mode line
+// is non-zero, or let a non-number mode fail the other panes.
 #[tokio::test]
 async fn t_infer_skips_a_pane_in_a_mode() {
     let fixture = Fixture::normal(false);
     fixture.admit().await;
     let prompt = "Would you like to run the following command?";
-    let in_mode = ROW.replacen("\t10\t0\t", "\t10\t1\t", 1);
+    let state = |fixture: &Fixture, row: &str| {
+        let token = fixture.pane(row).identity;
+        fixture
+            .adapter
+            .overview()
+            .into_iter()
+            .find(|item| {
+                item["kind"] == "terminal" && item["target_token"] == serde_json::json!(token)
+            })
+            .map(|pane| pane["state"].clone())
+            .unwrap()
+    };
+    // tmux counts modes: 2 is a pane in two modes. The other pane is listed.
+    let two_modes = ROW.replacen("\t10\t0\t", "\t10\t2\t", 1);
     let before = fixture.fake.count();
     // A tail reply is queued, so a tail of the moded pane would infer the wait.
-    fixture.observe_rows(&[&in_mode], &[prompt]).await;
+    fixture.observe_rows(&[&two_modes, ROW_B], &[prompt]).await;
     assert_eq!(fixture.fake.count(), before + 1);
-    let overview = fixture.adapter.overview();
-    let pane = overview
-        .iter()
-        .find(|item| item["kind"] == "terminal")
-        .unwrap();
-    assert!(pane["state"]["rule_id"].is_null(), "{pane}");
-    // The unused tail reply is dropped. Once the pane leaves the mode, the
-    // same screen infers the wait.
+    assert!(state(&fixture, &two_modes)["rule_id"].is_null());
+    fixture.pane(ROW_B);
     fixture.fake.trial.lock().unwrap().clear();
+
+    // The pane enters a mode between the listing and the capture: the
+    // capture reads the mode with the screen and is discarded.
+    fixture.fake.enqueue(Response::Rows(vec![ROW.into()]));
+    fixture
+        .fake
+        .enqueue(Response::Proven(format!("1\n{prompt}\n")));
+    fixture.adapter.refresh().await;
+    assert!(state(&fixture, ROW)["rule_id"].is_null());
+
+    // A mode that is not a number affects only its own pane.
+    let odd = ROW.replacen("\t10\t0\t", "\t10\tx\t", 1);
+    fixture
+        .fake
+        .enqueue(Response::Rows(vec![odd.clone(), ROW_B.into()]));
+    fixture
+        .fake
+        .enqueue(Response::Proven(format!("x\n{prompt}\n")));
+    fixture.adapter.refresh().await;
+    assert_eq!(
+        state(&fixture, &odd),
+        serde_json::json!({"is": "unknown", "reason": "tail_unavailable"})
+    );
+    fixture.pane(ROW_B);
+
+    // Out of every mode, the same screen infers the wait.
     fixture.observe_rows(&[ROW], &[prompt]).await;
-    let overview = fixture.adapter.overview();
-    let pane = overview
-        .iter()
-        .find(|item| item["kind"] == "terminal")
-        .unwrap();
-    assert_eq!(pane["state"]["rule_id"], "codex_command_confirmation");
+    assert_eq!(
+        state(&fixture, ROW)["rule_id"],
+        "codex_command_confirmation"
+    );
 }
 
 // M7 mutations: attach a worktree's candidate list to each terminal, size the
-// association from the space left after earlier rows, or drop `ambiguous`
-// and the count when the candidates do not fit.
+// association from the space left after earlier rows, drop `ambiguous`, the
+// count or the worktree identity when the candidates do not fit, skip the
+// Task ID list, or key the worktree row by its path.
 #[tokio::test]
 async fn overview_keeps_every_row_and_the_ambiguity_of_a_large_worktree() {
     use crate::{
@@ -1280,61 +1315,125 @@ async fn overview_keeps_every_row_and_the_ambiguity_of_a_large_worktree() {
         .await;
     let root = std::path::Path::new("/synthetic/large/worktree");
     let project = ProjectId::new();
-    let tasks: Vec<_> = (0..2048)
-        .map(|_| Task {
-            project,
-            goal: GoalId::new(),
-            id: TaskId::new(),
-            issue: Some(7),
-            path: root.to_path_buf(),
-            phase: Shown::Absent {},
-            branch: Shown::Value {
-                value: "b".repeat(64),
-            },
-            location_source: CockpitLocationSource::TaskRecord,
-        })
-        .collect();
-    let count = tasks.len();
-    for row in [ROW, ROW_B] {
-        fixture.adapter.set_association(
-            fixture.pane(row).identity,
-            Observation::fixture(root, tasks.clone(), 0),
-        );
-    }
+    let tasks = |count: usize| -> Vec<_> {
+        (0..count)
+            .map(|_| Task {
+                project,
+                goal: GoalId::new(),
+                id: TaskId::new(),
+                issue: Some(7),
+                path: root.to_path_buf(),
+                phase: Shown::Absent {},
+                branch: Shown::Value {
+                    value: "b".repeat(64),
+                },
+                location_source: CockpitLocationSource::TaskRecord,
+            })
+            .collect()
+    };
     let current = Current {
         epoch: Some(0),
         reason: "projection_changed",
     };
-    let overview = fixture.adapter.overview_at(&current);
-    let terminals: Vec<_> = overview
-        .iter()
-        .filter(|item| item["kind"] == "terminal")
-        .collect();
-    assert_eq!(terminals.len(), 2);
-    assert!(
-        overview
+    // 2048 candidates do not fit as fields and are listed by Task ID; 8192
+    // do not fit as IDs either and keep their count.
+    for (count, ids) in [(2048, true), (8192, false)] {
+        let tasks = tasks(count);
+        for row in [ROW, ROW_B] {
+            fixture.adapter.set_association(
+                fixture.pane(row).identity,
+                Observation::fixture(root, tasks.clone(), 0),
+            );
+        }
+        let overview = fixture.adapter.overview_at(&current);
+        let terminals: Vec<_> = overview
             .iter()
-            .all(|item| item["kind"] != "terminals_partial")
-    );
-    for terminal in terminals {
-        let tasks = &terminal["association"]["worktree_task"];
-        assert_eq!(tasks["is"], "ambiguous", "{tasks}");
-        assert_eq!(tasks["count"], count);
-        assert!(tasks.get("candidates").is_none());
+            .filter(|item| item["kind"] == "terminal")
+            .collect();
+        assert_eq!(terminals.len(), 2);
+        assert!(
+            overview
+                .iter()
+                .all(|item| item["kind"] != "terminals_partial")
+        );
+        let worktrees: Vec<_> = overview
+            .iter()
+            .filter(|item| item["kind"] == "worktree")
+            .collect();
+        let [worktree] = worktrees.as_slice() else {
+            panic!("one worktree row: {worktrees:?}");
+        };
+        let id = &worktree["worktree_id"];
+        assert!(id.is_string());
+        for terminal in terminals {
+            assert_eq!(&terminal["association"]["worktree_id"], id);
+            let tasks = &terminal["association"]["worktree_task"];
+            assert_eq!(tasks["is"], "ambiguous", "{tasks}");
+            assert_eq!(tasks["count"], count);
+            assert!(tasks.get("candidates").is_none());
+        }
+        if ids {
+            assert_eq!(
+                worktree["tasks"],
+                serde_json::json!({"is": "ambiguous", "count": count, "reason": "listed_by_task_id"})
+            );
+            let listed: Vec<_> = worktree["task_ids"].as_array().unwrap().clone();
+            let expected: Vec<_> = tasks
+                .iter()
+                .map(|task| serde_json::json!(task.id))
+                .collect();
+            assert_eq!(listed, expected);
+        } else {
+            assert_eq!(
+                worktree["tasks"],
+                serde_json::json!({"is": "ambiguous", "count": count, "reason": "overview_byte_limit"})
+            );
+            assert!(worktree.get("task_ids").is_none());
+        }
+        let bytes: usize = overview.iter().map(|item| item.to_string().len() + 1).sum();
+        assert!(bytes <= COCKPIT_OVERVIEW_PAGE_BYTES / 2);
     }
-    let worktrees: Vec<_> = overview
-        .iter()
-        .filter(|item| item["kind"] == "worktree")
-        .collect();
-    let [worktree] = worktrees.as_slice() else {
-        panic!("one worktree row: {worktrees:?}");
+}
+
+// Rule 5 / Sol r2 M6 mutation: keep the previous associations when a poll
+// cannot finish (the pane then shows an older Project and worktree).
+#[tokio::test]
+async fn overview_shows_the_reason_of_an_unfinished_association_poll() {
+    use crate::cockpit::assoc::{Current, Observation};
+    let fixture = Fixture::normal(false);
+    fixture.admit().await;
+    fixture.observe(ROW, Some("ordinary output")).await;
+    let token = fixture.pane(ROW).identity;
+    let root = std::path::Path::new("/synthetic/kept/worktree");
+    fixture
+        .adapter
+        .set_association(token, Observation::fixture(root, Vec::new(), 0));
+    let current = Current {
+        epoch: Some(0),
+        reason: "projection_changed",
+    };
+    let association = |fixture: &Fixture| {
+        fixture
+            .adapter
+            .overview_at(&current)
+            .into_iter()
+            .find(|item| item["kind"] == "terminal")
+            .map(|pane| pane["association"].clone())
+            .unwrap()
     };
     assert_eq!(
-        worktree["tasks"],
-        serde_json::json!({"is": "ambiguous", "count": count, "reason": "overview_byte_limit"})
+        association(&fixture)["worktree"]["value"],
+        "/synthetic/kept/worktree"
     );
-    let bytes: usize = overview.iter().map(|item| item.to_string().len() + 1).sum();
-    assert!(bytes <= COCKPIT_OVERVIEW_PAGE_BYTES / 2);
+    let cwds = std::collections::HashMap::from([(token, "/tmp".to_owned())]);
+    fixture
+        .adapter
+        .record_associations(&cwds, Err("association_timeout"));
+    let shown = association(&fixture);
+    let reason = serde_json::json!({"is": "unknown", "reason": "association_timeout"});
+    assert_eq!(shown["project"], reason);
+    assert_eq!(shown["worktree"], reason);
+    assert!(shown.get("worktree_id").is_none());
 }
 
 // T-SANITIZE mutation: return the raw proven payload from the capture adapter.

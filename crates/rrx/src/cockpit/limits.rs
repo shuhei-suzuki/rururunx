@@ -68,10 +68,6 @@ pub(crate) const COCKPIT_ASSOC_TIMEOUT: Duration = Duration::from_secs(3);
 pub(crate) const COCKPIT_ASSOC_WORKERS: usize = 4;
 /// Distinct projected Task paths an association poll stats at most.
 pub(crate) const COCKPIT_ASSOC_STATS: usize = 1024;
-/// Root-commit sets remembered by `(common_dir, base OID)`.
-pub(crate) const COCKPIT_ROOT_CACHE: usize = 64;
-/// Terminals whose last verified worktree key is kept for comparison.
-pub(crate) const COCKPIT_ASSOC_KEPT: usize = 256;
 /// Encoded bytes of one terminal's association detail.
 pub(crate) const COCKPIT_TERMINAL_ASSOC_BYTES: usize = 16 * 1024;
 pub(crate) const LAUNCH_CODE_TTL: Duration = Duration::from_secs(30);
@@ -167,8 +163,6 @@ fn limits_inputs(restricted_input: bool) -> Vec<(&'static str, String)> {
         COCKPIT_ASSOC_TIMEOUT.as_nanos(),
         COCKPIT_ASSOC_WORKERS,
         COCKPIT_ASSOC_STATS,
-        COCKPIT_ROOT_CACHE,
-        COCKPIT_ASSOC_KEPT,
         COCKPIT_TERMINAL_ASSOC_BYTES,
         GHOSTTY_FOCUS_MIN_INTERVAL.as_nanos(),
         CANDIDATE_CODE_TTL.as_nanos(),

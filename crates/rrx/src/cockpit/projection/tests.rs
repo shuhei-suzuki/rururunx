@@ -442,6 +442,105 @@ async fn t_attr_association_epoch_follows_its_input() {
     assert_eq!(failed.current.reason, "rrxd_unreachable");
 }
 
+// Rule 2 / Sol r2 M2 mutations: build the terminal rows from an epoch read
+// before the page request, or give them `Current::default()`.
+#[tokio::test(start_paused = true)]
+async fn t_attr_overview_page_and_terminal_rows_share_one_snapshot() {
+    let mut sweep = baseline().await;
+    let root = PathBuf::from("/synthetic/snapshot/worktree");
+    let mut row = task_row(1);
+    let Shown::Value { value: fields } = &mut row.body else {
+        unreachable!();
+    };
+    fields.worktree = value(root.clone());
+    turn(&mut sweep, p1_tasks(), |call| {
+        call.tasks(VERSION, WAIT, vec![row.clone()], None)
+    })
+    .await;
+    let before = sweep.association_basis();
+    let observation =
+        assoc::Observation::fixture(&root, before.projection.tasks.clone(), before.epoch);
+    let fresh = assoc::summary(assoc::Lookup::Observed(&observation), &before.current);
+    assert_eq!(fresh["project"]["is"], "unregistered");
+    assert_eq!(fresh["worktree_task"]["is"], "unavailable");
+
+    // rrxd fails after the association read its projection and before the
+    // page is built.
+    let mut fake = Fake::new(|_: &Call| anyhow::bail!("local fake transport error"));
+    tick().await;
+    sweep.run(&mut fake).await;
+    let (reply, received) = oneshot::channel();
+    sweep.answer_overview(OverviewRequest::Page {
+        cursor: None,
+        focus: None,
+        terminals: Box::new(move |current: &assoc::Current| {
+            vec![serde_json::json!({
+                "kind": "terminal",
+                "association": assoc::summary(assoc::Lookup::Observed(&observation), current),
+            })]
+        }),
+        reply,
+    });
+    let page: serde_json::Value =
+        serde_json::from_slice(&received.await.unwrap().unwrap()).unwrap();
+    let association = &page["terminals"][0]["association"];
+    let stale = serde_json::json!({"is": "unknown", "reason": "rrxd_unreachable"});
+    assert_eq!(association["project"], stale);
+    assert_eq!(association["worktree_task"], stale);
+}
+
+// Opus M3 mutations: leave `tasks_complete` set when a Task row is withheld
+// or its location is withheld, or when a Goal's Tasks are not read.
+#[tokio::test(start_paused = true)]
+async fn t_attr_projection_marks_skipped_task_rows() {
+    let mut sweep = baseline().await;
+    let mut located = task_row(1);
+    let Shown::Value { value: fields } = &mut located.body else {
+        unreachable!();
+    };
+    fields.worktree = value(PathBuf::from("/synthetic/complete/worktree"));
+    turn(&mut sweep, p1_tasks(), |call| {
+        call.tasks(VERSION, WAIT, vec![located.clone()], None)
+    })
+    .await;
+    assert!(sweep.snapshot.association_projection().tasks_complete);
+
+    let withheld = CockpitTaskRow {
+        id: TaskId(uuid(2)),
+        version: VERSION,
+        body: Shown::Withheld {
+            reason: Withheld::TooLarge,
+        },
+    };
+    turn(&mut sweep, p1_tasks(), |call| {
+        call.tasks(VERSION, WAIT, vec![located.clone(), withheld.clone()], None)
+    })
+    .await;
+    let projection = sweep.snapshot.association_projection();
+    assert_eq!(projection.tasks.len(), 1);
+    assert!(!projection.tasks_complete);
+
+    let mut hidden = task_row(2);
+    let Shown::Value { value: fields } = &mut hidden.body else {
+        unreachable!();
+    };
+    fields.worktree = Shown::Withheld {
+        reason: Withheld::TooLarge,
+    };
+    turn(&mut sweep, p1_tasks(), |call| {
+        call.tasks(VERSION, WAIT, vec![located.clone(), hidden.clone()], None)
+    })
+    .await;
+    assert!(!sweep.snapshot.association_projection().tasks_complete);
+
+    // A second Goal whose Tasks have not been read.
+    turn(&mut sweep, p1_goals(), |call| {
+        call.goals(vec![goal_row(1, VERSION), goal_row(2, VERSION)], None)
+    })
+    .await;
+    assert!(!sweep.snapshot.association_projection().tasks_complete);
+}
+
 /// `turn`, against an rrxd whose identity (its state path) holds `private`.
 async fn private_turn(
     sweep: &mut Sweep,

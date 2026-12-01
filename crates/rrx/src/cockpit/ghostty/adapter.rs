@@ -3,7 +3,7 @@ use super::{
     scripts::{Invocation, Script, checked_call, valid_id},
 };
 use crate::cockpit::{
-    assoc::{self, TerminalKind},
+    assoc,
     limits::{
         COCKPIT_LIST_BYTES, COCKPIT_OVERVIEW_PAGE_BYTES, GHOSTTY_PROVEN_VERSIONS,
         GHOSTTY_SCRIPT_TIMEOUT,
@@ -97,7 +97,9 @@ impl Discovery {
                 Some((terminal.identity, cwd.into()))
             })
             .collect();
-        let Some(associations) = overview.associate(TerminalKind::Ghostty, targets).await else {
+        // The working directory is set by terminal output (OSC 7). The
+        // association runs Git only for one inside a Registered Project root.
+        let Some(associations) = overview.associate(targets).await else {
             return;
         };
         // Checked after the poll: a projection that changed meanwhile shows
