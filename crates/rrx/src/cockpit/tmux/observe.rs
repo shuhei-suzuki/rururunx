@@ -6,8 +6,12 @@ use super::{
     template::Template,
 };
 use crate::cockpit::{
+    assoc::{
+        self,
+        state::{InferredWait, PaneState, Source, agent},
+    },
     limits::*,
-    sanitize,
+    projection::OverviewClient,
     server::{Pane, Refusal, TargetToken},
 };
 use futures_util::{StreamExt, future::join_all, stream};
@@ -26,18 +30,20 @@ pub(super) struct ObservedPane {
     pub token: TargetToken,
     observed_at: Instant,
     observed_at_ms: i64,
-    wait: Option<InferredWait>,
-}
-
-struct InferredWait {
-    rule_id: &'static str,
-    observed_at_ms: i64,
+    wait: Result<Option<InferredWait>, ()>,
 }
 
 #[derive(Default)]
 pub(super) struct Inventory {
     sockets: Vec<(Socket, bool)>,
     servers: HashMap<Uuid, ServerObservation>,
+    /// The latest association poll's result for each pane and the working
+    /// directory it was computed for. A pane shows it only while it reports
+    /// that cwd.
+    associations: HashMap<TargetToken, (String, assoc::Observation)>,
+    /// Why the latest association poll did not finish; `associations` is
+    /// then empty.
+    association_error: Option<&'static str>,
 }
 
 struct ServerObservation {
@@ -61,64 +67,50 @@ impl ObservedPane {
     }
 
     fn display(&self, now: Instant, failed: bool) -> Value {
-        let agent = agent(&self.row.command);
-        let mut last_activity = json!("unavailable");
+        let fresh = !failed && self.fresh(now);
         let reason = if failed {
             "observation_unavailable"
         } else {
             "observation_stale"
         };
-        let mut state = json!({"is": "unknown", "reason": reason});
-        let mut elapsed = None;
-        let fresh = !failed && self.fresh(now);
+        let mut state = Source::unknown(reason);
+        let mut elapsed = Source::unknown(reason);
+        let mut agent_source = Source::unknown(reason);
+        let mut last_activity = Source::unavailable(reason);
         if fresh {
             let now_s = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .ok()
                 .map(|t| t.as_secs());
-            elapsed = now_s
-                .and_then(|now| now.checked_sub(self.row.session_created))
-                .map(|seconds| {
-                    json!({"is": "inferred", "value": seconds, "rule_id": "session_created",
-                    "observed_at_ms": self.observed_at_ms})
-                });
-            let last_output = self.row.last_output.filter(|_| {
-                TMUX_LAST_OUTPUT_PROVEN_VERSIONS
-                    .contains(&self.row.identity.generation.version.as_str())
-            });
-            if let Some(output) = last_output {
-                last_activity = json!({"is": "inferred", "value": output, "rule_id": "pane_last_output_time",
-                    "observed_at_ms": self.observed_at_ms});
-            }
-            let inferred = |state| {
-                json!({
-                    "is": "inferred", "value": state, "observed_at_ms": self.observed_at_ms,
-                })
+            let pane = PaneState {
+                dead: self.row.dead,
+                dead_status: self.row.dead_status,
+                last_output: self.row.last_output.filter(|_| {
+                    TMUX_LAST_OUTPUT_PROVEN_VERSIONS
+                        .contains(&self.row.identity.generation.version.as_str())
+                }),
+                session_created: self.row.session_created,
+                wait: self.wait.as_ref().ok().and_then(Option::as_ref),
+                observed_at_ms: self.observed_at_ms,
             };
-            state = if self.row.dead {
-                match self.row.dead_status {
-                    Some(0) => inferred("stopped"),
-                    Some(_) => inferred("failed"),
-                    None => json!({"is": "unknown", "reason": "exit_status_unavailable"}),
-                }
-            } else if let Some(wait) = &self.wait {
-                json!({"is": "inferred", "value": "waiting_for_human",
-                    "rule_id": wait.rule_id, "observed_at_ms": wait.observed_at_ms})
-            } else if last_output.zip(now_s).is_some_and(|(output, now)| {
-                now.checked_sub(output)
-                    .is_some_and(|age| age < COCKPIT_ACTIVE_WINDOW.as_secs())
-            }) {
-                inferred("active")
+            state = if self.wait.is_err() {
+                Source::unknown("tail_unavailable")
             } else {
-                json!({"is": "unknown", "reason": "no_current_evidence"})
+                pane.state(now_s)
             };
+            elapsed = pane.elapsed(now_s);
+            last_activity = pane.last_activity();
+            agent_source = agent(&self.row.command)
+                .map_or(Source::unknown("agent_command_unrecognized"), |agent| {
+                    Source::inferred(agent, "pane_current_command")
+                });
         }
         json!({
             "kind": "terminal", "server": self.admission.socket.name,
             "session": self.row.session, "window": self.row.window,
             "title": self.row.title, "cwd": self.row.cwd,
-            "agent": agent.map(|agent| json!({"is": "inferred", "value": agent, "rule_id": "pane_current_command"})),
-            "state": state, "last_activity": last_activity, "elapsed_seconds": elapsed,
+            "agent": agent_source, "state": state, "last_activity": last_activity,
+            "elapsed_seconds": elapsed,
             "target_token": (!self.row.dead && fresh).then_some(self.token),
             // The page applies the same TTL while it redraws a kept page.
             "observed_at_ms": self.observed_at_ms,
@@ -131,47 +123,92 @@ fn observation_ttl_ms() -> u64 {
     u64::try_from(COCKPIT_OBSERVATION_TTL.as_millis()).unwrap_or(u64::MAX)
 }
 
-fn agent(command: &str) -> Option<&'static str> {
-    match command {
-        "codex" => Some("codex"),
-        "claude" => Some("claude"),
-        _ => None,
-    }
-}
-
-pub(super) fn infer(command: &str, visible: &[u8]) -> Option<&'static str> {
-    let (prompt, footers, id): (&str, &[&str], &str) = match agent(command)? {
-        "codex" => (
-            "Would you like to run the following command?",
-            &["Press enter to confirm or esc to cancel"],
-            "codex_command_confirmation",
-        ),
-        "claude" => (
-            "Do you want to proceed?",
-            &["Esc to cancel", "Esc to cancel · Tab to amend"],
-            "claude_confirmation",
-        ),
-        _ => return None,
-    };
-    let visible = sanitize::plain(visible);
-    let mut lines = visible
-        .lines()
-        .rev()
-        .map(|line| line.trim().trim_matches('│').trim())
-        .filter(|line| !line.is_empty())
-        .take(COCKPIT_TAIL_LINES);
-    let last = lines.next()?;
-    (last == prompt || (footers.contains(&last) && lines.any(|line| line == prompt))).then_some(id)
-}
-
 impl Adapter {
-    pub(crate) async fn observe(self: Arc<Self>) {
-        let mut interval = time::interval(COCKPIT_OBSERVE_INTERVAL);
-        interval.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
-        loop {
-            interval.tick().await;
-            self.refresh().await;
+    pub(crate) async fn observe(self: Arc<Self>, overview: OverviewClient) {
+        let listed = tokio::sync::Notify::new();
+        tokio::join!(
+            async {
+                let mut interval = time::interval(COCKPIT_OBSERVE_INTERVAL);
+                interval.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+                loop {
+                    interval.tick().await;
+                    self.refresh().await;
+                    listed.notify_one();
+                }
+            },
+            async {
+                loop {
+                    listed.notified().await;
+                    self.associate(&overview).await;
+                }
+            },
+        );
+    }
+
+    async fn associate(&self, overview: &OverviewClient) {
+        let now = Instant::now();
+        let panes: HashMap<_, _> = self
+            .inventory
+            .lock()
+            .expect("tmux inventory mutex")
+            .servers
+            .iter()
+            .filter(|(id, server)| !server.failed && self.registry.current(**id))
+            .flat_map(|(_, server)| server.panes.values())
+            .filter(|pane| pane.fresh(now))
+            .map(|pane| (pane.token, Arc::clone(pane)))
+            .collect();
+        let cwds: HashMap<_, _> = panes
+            .values()
+            .map(|pane| (pane.token, pane.row.cwd.clone()))
+            .collect();
+        let targets = cwds
+            .iter()
+            .map(|(token, cwd)| (*token, cwd.as_str().into()))
+            .collect();
+        let Some(observed) = overview.associate(targets).await else {
+            return;
+        };
+        self.record_associations(&cwds, observed);
+    }
+
+    /// Replace every association with one poll's result for the panes whose
+    /// working directories were `cwds`. A poll that could not finish leaves
+    /// none: its panes show the reason, never an older result.
+    pub(super) fn record_associations(
+        &self,
+        cwds: &HashMap<TargetToken, String>,
+        observed: Result<assoc::Observations, &'static str>,
+    ) {
+        let mut inventory = self.inventory.lock().expect("tmux inventory mutex");
+        match observed {
+            Ok(observed) => {
+                inventory.associations = observed
+                    .into_iter()
+                    .filter_map(|(token, association)| {
+                        Some((token, (cwds.get(&token)?.clone(), association)))
+                    })
+                    .collect();
+                inventory.association_error = None;
+            }
+            Err(reason) => {
+                inventory.associations.clear();
+                inventory.association_error = Some(reason);
+            }
         }
+    }
+
+    /// Record `association` for the pane `token` at its current cwd.
+    #[cfg(test)]
+    pub(super) fn set_association(&self, token: TargetToken, association: assoc::Observation) {
+        let mut inventory = self.inventory.lock().expect("tmux inventory mutex");
+        let cwd = inventory
+            .servers
+            .values()
+            .find_map(|server| server.panes.get(&token))
+            .map(|pane| pane.row.cwd.clone())
+            .expect("observed pane");
+        inventory.associations.insert(token, (cwd, association));
     }
 
     pub(super) async fn refresh(self: &Arc<Self>) {
@@ -234,7 +271,13 @@ impl Adapter {
 
         let mut remaining = COCKPIT_TAIL_PANES;
         let observations = stream::iter(rows.into_iter().map(|row| {
-            let do_tail = !row.dead && agent(&row.command).is_some() && remaining > 0;
+            // A pane in a mode shows the mode screen, so its program's
+            // screen is not what the operator sees: infer nothing from it.
+            // The capture command reads the mode again with the screen.
+            let do_tail = !row.dead
+                && row.in_mode != Some(true)
+                && agent(&row.command).is_some()
+                && remaining > 0;
             remaining -= usize::from(do_tail);
             let admission = admission.clone();
             async move {
@@ -245,20 +288,22 @@ impl Adapter {
                             .acquire()
                             .await
                             .expect("tail semaphore open");
-                        let visible = self
+                        let reply = self
                             .guarded(admission.clone(), Template::Tail(&row.identity))
                             .await
-                            .ok()?;
-                        infer(&row.command, &visible).map(|rule_id| InferredWait {
-                            rule_id,
-                            observed_at_ms: crate::domain::now_ms(),
-                        })
+                            .map_err(|_| ())?;
+                        Ok(visible_screen(&reply)?.and_then(|visible| {
+                            InferredWait::from_screen(
+                                &row.command,
+                                visible,
+                                crate::domain::now_ms(),
+                            )
+                        }))
                     })
                     .await
-                    .ok()
-                    .flatten()
+                    .unwrap_or(Err(()))
                 } else {
-                    None
+                    Ok(None)
                 };
                 let token = identity::token(&self.key, &row.identity);
                 (
@@ -342,7 +387,14 @@ impl Adapter {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn overview(&self) -> Vec<Value> {
+        self.overview_at(&assoc::Current::default())
+    }
+
+    /// The terminal entries of one overview. Associations computed from a
+    /// projection epoch other than `current` show no value from it.
+    pub(in crate::cockpit) fn overview_at(&self, current: &assoc::Current) -> Vec<Value> {
         let inventory = self.inventory.lock().expect("tmux inventory mutex");
         let now = Instant::now();
         // Reserve at least half the response budget for the rrxd projection,
@@ -351,13 +403,15 @@ impl Adapter {
         let mut result = Vec::new();
         let mut omitted = 0;
         let mut inactive = self.registry.inactive_reasons();
-        let mut append = |item: Value| {
+        let mut append = |item: Value, budget: &mut usize| {
             let bytes = item.to_string().len() + 1;
             if let Some(left) = budget.checked_sub(bytes) {
-                budget = left;
+                *budget = left;
                 result.push(item);
+                Some(result.len() - 1)
             } else {
                 omitted += 1;
+                None
             }
         };
         for (socket, unconnectable) in &inventory.sockets {
@@ -380,13 +434,13 @@ impl Adapter {
             } else {
                 end.and_then(End::reason)
             };
-            append(server_row(&socket.name, state, reason));
+            append(server_row(&socket.name, state, reason), &mut budget);
         }
         // A confirmed first contact can fail because the socket disappeared.
         // Keep its outcome visible for as long as the slot retains it.
         for (name, end) in inactive {
             if matches!(end, End::AdmissionFailed) {
-                append(server_row(&name, "not_admitted", end.reason()));
+                append(server_row(&name, "not_admitted", end.reason()), &mut budget);
             }
         }
         let mut panes: Vec<_> = inventory
@@ -398,13 +452,57 @@ impl Adapter {
         panes.sort_unstable_by(|(a, _), (b, _)| {
             (&a.admission.socket.name, a.token.0).cmp(&(&b.admission.socket.name, b.token.0))
         });
+        // Every pane row is reserved with its association summary before
+        // any association detail or worktree row takes bytes.
+        let mut shown = Vec::new();
         for (pane, failed) in panes {
-            append(pane.display(now, failed));
+            let lookup = if failed {
+                assoc::Lookup::Missing("observation_unavailable")
+            } else if !pane.fresh(now) {
+                assoc::Lookup::Missing("observation_stale")
+            } else {
+                match inventory.associations.get(&pane.token) {
+                    Some((cwd, association)) if *cwd == pane.row.cwd => {
+                        assoc::Lookup::Observed(association)
+                    }
+                    _ => assoc::Lookup::Missing(
+                        inventory
+                            .association_error
+                            .unwrap_or(assoc::PROBE_UNAVAILABLE),
+                    ),
+                }
+            };
+            let mut item = pane.display(now, failed);
+            item["association"] = assoc::summary(lookup, current);
+            if let Some(index) = append(item, &mut budget) {
+                shown.push((index, lookup));
+            }
         }
+        let lookups: Vec<_> = shown.iter().map(|(_, lookup)| *lookup).collect();
+        let (upgrades, worktrees) = assoc::details(&lookups, current, &mut budget);
+        for ((index, _), upgrade) in shown.iter().zip(upgrades) {
+            if let Some(association) = upgrade {
+                result[*index]["association"] = association;
+            }
+        }
+        result.extend(worktrees);
         if omitted > 0 {
             result.push(partial(omitted).0);
         }
         result
+    }
+}
+
+/// The program's screen of a visible-screen reply, or `None` when the pane
+/// was in a mode at the capture: the capture is then discarded. A mode line
+/// that is not a number makes the reply unusable.
+pub(super) fn visible_screen(reply: &[u8]) -> Result<Option<&[u8]>, ()> {
+    let end = reply.iter().position(|byte| *byte == b'\n').ok_or(())?;
+    let mode = std::str::from_utf8(&reply[..end]).map_err(|_| ())?;
+    match identity::in_mode(mode) {
+        Some(false) => Ok(Some(&reply[end + 1..])),
+        Some(true) => Ok(None),
+        None => Err(()),
     }
 }
 

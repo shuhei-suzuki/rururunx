@@ -383,18 +383,19 @@ async fn execute(
                 cursor,
                 focus_project,
             } = parse(bytes)?;
-            let terminals = if cursor.is_none() {
-                server
-                    .state
-                    .tmux
-                    .as_ref()
-                    .map_or_else(Vec::new, |adapter| adapter.overview())
-            } else {
-                Vec::new()
-            };
+            // The terminal rows are built in the sweep from the snapshot of
+            // this page, so an association from an older projection epoch
+            // shows none of its values.
+            let tmux = server.state.tmux.clone().filter(|_| cursor.is_none());
             let page = server
                 .overview
-                .page_with_terminals(cursor, focus_project, terminals)
+                .page_with_terminals(
+                    cursor,
+                    focus_project,
+                    Box::new(move |current: &crate::cockpit::assoc::Current| {
+                        tmux.map_or_else(Vec::new, |adapter| adapter.overview_at(current))
+                    }),
+                )
                 .await;
             if !session.is_some_and(|id| server.state.session_live(id)) {
                 return Ok(refusal(Refusal::Unauthorized));
@@ -423,7 +424,13 @@ async fn execute(
                 return Ok(refusal(Refusal::Unauthorized));
             }
             match result {
-                Ok(Ok(discovery)) => json(StatusCode::OK, &discovery),
+                Ok(Ok(mut discovery)) => {
+                    discovery.associate(&server.overview).await;
+                    if !server.state.session_live(session) {
+                        return Ok(refusal(Refusal::Unauthorized));
+                    }
+                    json(StatusCode::OK, &discovery)
+                }
                 Ok(Err(failure)) => json(refusal_status(failure.error), &failure),
                 Err(_) => refusal(Refusal::Unavailable),
             }

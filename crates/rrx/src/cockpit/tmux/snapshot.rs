@@ -6,7 +6,7 @@ use crate::cockpit::{
 use std::sync::Arc;
 
 pub(super) fn parse(payload: &[u8]) -> Result<Screen, Refusal> {
-    use super::identity::{flag, number};
+    use super::identity::{flag, in_mode, number};
     let end = payload
         .iter()
         .position(|byte| *byte == b'\n')
@@ -24,7 +24,7 @@ pub(super) fn parse(payload: &[u8]) -> Result<Screen, Refusal> {
         let x = number::<u32>(x?)?;
         let y = number::<u32>(y?)?;
         let alternate_on = flag(alternate?)?;
-        let mode_on = flag(mode?)?;
+        let mode_on = in_mode(mode?)?;
         (width > 0 && height > 0).then_some((width, height, x, y, alternate_on, mode_on))
     };
     let (width, height, x, y, alternate_on, mode_on) = size().ok_or(Refusal::TargetStale)?;

@@ -10,10 +10,14 @@ pub(crate) const GENFMT: &str = "#{socket_path}\t#{pid}\t#{start_time}\t#{versio
 pub(crate) const PANEFMT: &str = concat!(
     "#{session_id}\t#{window_id}\t#{pane_id}\t#{pane_pid}\t",
     "#{pane_dead}\t#{pane_dead_status}\t#{pane_last_output_time}\t#{session_created}\t",
+    "#{pane_in_mode}\t",
     "#{session_name}\t#{window_name}\t#{pane_title}\t#{pane_current_command}\t#{pane_current_path}",
 );
 pub(crate) const SIZEFMT: &str =
     "#{pane_width}\t#{pane_height}\t#{cursor_x}\t#{cursor_y}\t#{alternate_on}\t#{pane_in_mode}";
+/// The first line of the visible-screen reply: the pane's mode count, read
+/// in the same command as the capture.
+pub(crate) const MODEFMT: &str = "#{pane_in_mode}";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ServerGeneration {
@@ -337,7 +341,10 @@ impl Template<'_> {
                 COCKPIT_FRAME_BYTES,
             ),
             Self::Tail(pane) => (
-                format!("capture-pane -p -t {}", pane.pane_id),
+                format!(
+                    "display-message -t {id} -p '{MODEFMT}' ; capture-pane -p -t {id}",
+                    id = pane.pane_id,
+                ),
                 COCKPIT_TAIL_BYTES,
             ),
             Self::Input(pane, bytes) => {
@@ -453,6 +460,7 @@ mod tests {
     const GENERATION_FIELDS: &str = "#{socket_path}\t#{pid}\t#{start_time}\t#{version}";
     const PANE_FIELDS: &str = "#{session_id}\t#{window_id}\t#{pane_id}\t#{pane_pid}\t\
         #{pane_dead}\t#{pane_dead_status}\t#{pane_last_output_time}\t#{session_created}\t\
+        #{pane_in_mode}\t\
         #{session_name}\t#{window_name}\t#{pane_title}\t#{pane_current_command}\t\
         #{pane_current_path}";
     const SIZE_FIELDS: &str =
@@ -504,8 +512,10 @@ mod tests {
                 COCKPIT_FRAME_BYTES,
             ),
             (
+                // M5 mutation: drop the mode read, or move it to another
+                // tmux command than the capture.
                 Template::Tail(&pane),
-                "capture-pane -p -t %9".into(),
+                "display-message -t %9 -p '#{pane_in_mode}' ; capture-pane -p -t %9".into(),
                 COCKPIT_TAIL_BYTES,
             ),
             (

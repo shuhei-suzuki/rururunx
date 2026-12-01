@@ -231,6 +231,7 @@
     overview.live = "";
     overview.focus = null;
     overview.last = null;
+    overview.tasks = new Map();
     $("overview").replaceChildren();
     $("terminals").replaceChildren();
     $("ghostty-list").replaceChildren();
@@ -436,8 +437,12 @@
   // drawn last and `live` how many of their rows were current when drawn;
   // the `expiry` interval redraws them when that number changes, so a row
   // past its TTL loses its inferred state and View even while reads are
-  // pending, failing or dropped.
-  const overview = { timer: 0, busy: false, focus: null, last: null, expiry: 0, terminals: null, live: "" };
+  // pending, failing or dropped. `tasks` are the Task items of the snapshot
+  // drawn last, by Task ID: a worktree that lists its candidates by Task ID
+  // shows them from there.
+  const overview = {
+    timer: 0, busy: false, focus: null, last: null, expiry: 0, terminals: null, live: "", tasks: new Map(),
+  };
 
   function scheduleOverview() {
     clearTimeout(overview.timer);
@@ -565,6 +570,46 @@
     return "unknown";
   }
 
+  function runtimeText(field) {
+    return field.ok ? field.text + " (runtime)" : field.text === "unknown" ? "unknown" : "unknown (" + field.text + ")";
+  }
+
+  function sourceText(field, format = String) {
+    if (!field) {
+      return "unknown";
+    }
+    switch (field.is) {
+      case "runtime":
+      case "operator_confirmed":
+        return format(field.value) + " (" + field.is + ")";
+      case "inferred": {
+        const time = Number.isFinite(field.observed_at_ms) ? " · " + clock(field.observed_at_ms) : "";
+        return format(field.value) + " (inferred · " + field.rule_id + time + ")";
+      }
+      case "ambiguous": {
+        // The count is always sent; the candidates are listed here or the
+        // reason says why and where they are not.
+        const count = Number.isSafeInteger(field.count) ? field.count + " candidates" : "several candidates";
+        if (Array.isArray(field.candidates)) {
+          const shownCandidate = (candidate) => candidate === null || candidate === undefined ? "unknown" : format(candidate);
+          return "ambiguous · " + count + ": " + field.candidates.map(shownCandidate).join(", ");
+        }
+        return "ambiguous · " + count + (field.reason ? " (" + field.reason + ")" : "");
+      }
+      case "unregistered":
+        return "unregistered";
+      case "unknown":
+      case "unavailable":
+        return field.is + (field.reason ? " (" + field.reason + ")" : "");
+      default:
+        return "unknown";
+    }
+  }
+
+  function inferredText(value, rule) {
+    return sourceText({ is: "inferred", value, rule_id: rule });
+  }
+
   function scopeKey(scope) {
     if (scope === "projects") {
       return "projects";
@@ -608,7 +653,9 @@
     }
     const name = typeof status.status === "string" ? status.status : "unknown";
     cell.append(el("span", Object.hasOwn(STATUS_CLASS, name) ? STATUS_CLASS[name] : "status-unknown", name));
-    cell.append(el("div", "source", "runtime · " + status.reason));
+    const source = ["not_read", "unreadable", "changed_since_observed", "read_failed"].includes(status.reason)
+      ? "unknown" : "runtime";
+    cell.append(el("div", "source", source + " · " + status.reason));
     if (typeof status.age_ms === "number") {
       cell.append(el("div", "source", observed(status.age_ms, status.observed_at_ms, received)));
     }
@@ -672,7 +719,8 @@
         goals.set(item.project + ":" + item.id, item);
       } else if (item.kind === "task") {
         tasks.push(item);
-      } else if (item.kind === "terminal" || item.kind === "tmux_server" || item.kind === "terminals_partial") {
+      } else if (item.kind === "terminal" || item.kind === "tmux_server" || item.kind === "terminals_partial" ||
+          item.kind === "worktree") {
         terminals.push(item);
       }
     }
@@ -689,6 +737,12 @@
     }
     $("overview").replaceChildren(...nodes);
     setStatus("overview-freshness", freshness(page, failure));
+    overview.tasks = new Map();
+    for (const task of tasks) {
+      if (typeof task.id === "string") {
+        overview.tasks.set(task.id, task);
+      }
+    }
     renderTerminals(terminals);
   }
 
@@ -697,8 +751,8 @@
     const details = project.details || {};
     const name = shown(details.name);
     const head = el("div", "project-head");
-    head.append(el("h3", "", name.ok ? name.text : "Project " + project.id + " (" + name.text + ")"));
-    head.append(el("span", "source", "state " + (project.state || "unknown")));
+    head.append(el("h3", "", name.ok ? runtimeText(name) : "Project " + project.id + " · " + runtimeText(name)));
+    head.append(el("span", "source", "state " + (project.state ? project.state + " (runtime)" : "unknown")));
     const focus = el("button", "", overview.focus === project.id ? "Reading first" : "Read first");
     focus.type = "button";
     focus.addEventListener("click", (event) => {
@@ -711,10 +765,10 @@
     });
     head.append(focus);
     box.append(head);
-    box.append(el("p", "meta", "root " + shown(details.root).text + " · base " + shown(details.base_branch).text));
+    box.append(el("p", "meta", "root " + runtimeText(shown(details.root)) + " · base " + runtimeText(shown(details.base_branch))));
     box.append(el("p", "meta", observed(project.age_ms, project.observed_at_ms, when.get(project))));
     if (project.blocked_reason) {
-      box.append(el("p", "note", "blocked: " + project.blocked_reason));
+      box.append(el("p", "note", "blocked (runtime) · " + project.blocked_reason));
     }
     if (project.withheld) {
       box.append(el("p", "note", "withheld (" + project.withheld + ")"));
@@ -734,10 +788,10 @@
       for (const goal of projectGoals) {
         const row = el("tr");
         const title = shown(goal.title);
-        const missing = goal.withheld ? "withheld (" + goal.withheld + ")" : title.text;
-        row.append(el("td", "", title.ok ? title.text : "Goal " + goal.id + " (" + missing + ")"));
+        const missing = goal.withheld ? "unknown (withheld " + goal.withheld + ")" : runtimeText(title);
+        row.append(el("td", "", title.ok ? runtimeText(title) : "Goal " + goal.id + " · " + missing));
         row.append(statusCell(goal.status, when.get(goal)));
-        row.append(el("td", "", typeof goal.human_waits === "number" ? String(goal.human_waits) : "unknown"));
+        row.append(el("td", "", typeof goal.human_waits === "number" ? goal.human_waits + " (runtime)" : "unknown"));
         table.append(row);
         const tasksNote = scopeNote(scopes.get("tasks:" + project.id + ":" + goal.id));
         if (tasksNote) {
@@ -787,7 +841,7 @@
   // several Tasks candidates for the same worktree.
   function renderWorktree(path, members, goals, when, known) {
     const box = el("div", "worktree");
-    box.append(el("h4", "", path));
+    box.append(el("h4", "", known ? path + " (runtime)" : path));
     if (!known) {
       box.append(el("p", "note", "The worktree of these Tasks is not known; they are not attributed to a worktree."));
     } else if (members.length > 1) {
@@ -801,25 +855,27 @@
       const goalTitle = goal ? shown(goal.title) : shown(null);
       const row = el("tr");
       const name = el("td");
-      name.append(el("div", "", goalTitle.ok ? goalTitle.text : "Goal " + task.goal + " (" + goalTitle.text + ")"));
+      name.append(el("div", "", goalTitle.ok ? runtimeText(goalTitle) : "Goal " + task.goal + " (runtime)"));
       const title = details ? shown(details.title) : shown(null);
-      name.append(el("div", "source", title.ok ? title.text : "Task " + task.id + " (" + (task.withheld ? "withheld (" + task.withheld + ")" : title.text) + ")"));
+      const missing = task.withheld ? "withheld " + task.withheld : title.text;
+      name.append(el("div", "source", title.ok ? runtimeText(title) : "Task " + task.id + " · unknown (" + missing + ")"));
       row.append(name);
-      row.append(el("td", "", details ? phaseText(details.phase) : "unknown"));
-      row.append(el("td", "", details && typeof details.issue === "number" ? "#" + details.issue : "unknown"));
-      row.append(el("td", "", details ? shown(details.branch).text : "unknown"));
+      const phase = details ? phaseText(details.phase) : "unknown";
+      row.append(el("td", "", runtimeText({ ok: shown(details && details.phase).ok, text: phase })));
+      row.append(el("td", "", details && typeof details.issue === "number" ? "#" + details.issue + " (runtime)" : "unknown"));
+      row.append(el("td", "", runtimeText(shown(details && details.branch))));
       row.append(statusCell(task.status, when.get(task)));
       row.append(el("td", "", "unavailable"));
       row.append(el("td", "", "unavailable"));
       row.append(el("td", "", "unavailable"));
       const updated = el("td");
       if (details && typeof details.updated_at === "number") {
-        updated.append(el("div", "", clock(details.updated_at)));
+        updated.append(el("div", "", clock(details.updated_at) + " (runtime)"));
       } else {
         updated.append(el("div", "", "unknown"));
       }
       if (details) {
-        updated.append(el("div", "source", "source runtime (" + details.location_source + ")"));
+        updated.append(el("div", "source", "location (runtime) · " + details.location_source));
       }
       row.append(updated);
       table.append(row);
@@ -828,28 +884,146 @@
     return box;
   }
 
-  const TERMINAL_FIELDS = ["server", "session", "window", "title", "cwd", "project", "worktree", "branch", "agent", "state", "last_activity", "elapsed_seconds"];
+  function associatedFields(association) {
+    const value = association && typeof association === "object" ? association : {};
+    const phase = sourceText(value.phase, (candidate) => {
+      const object = typeof candidate === "object" ? candidate : {};
+      const name = phaseText(object.value ? { is: "value", value: object.value } : null);
+      return value.phase.is === "ambiguous" ? "Task " + object.task + " · " + name : name;
+    });
+    return [
+      ["project", sourceText(value.project)],
+      ["worktree", sourceText(value.worktree)],
+      ["goal", sourceText(value.goal)],
+      ["task", sourceText(value.task)],
+      ["phase", phase],
+      ["issue", sourceText(value.issue, (issue) => "#" + issue)],
+      ["branch", sourceText(value.branch)],
+      // Each terminal keeps its own worktree attribution, including the
+      // ambiguity and count, even when its group shows another terminal's.
+      ["worktree tasks", sourceText(value.worktree_task, (task) => "Task " + (typeof task === "object" ? task.id : task))],
+    ];
+  }
 
   function terminalFields(item) {
-    const fields = [];
-    for (const name of TERMINAL_FIELDS) {
-      const value = item[name];
-      if (typeof value === "string" || typeof value === "number") {
-        const reason = name === "state" && item.kind === "tmux_server" && item.reason
-          ? " (" + item.reason + ")" : "";
-        fields.push([name, String(value) + reason]);
-      } else if (value && typeof value === "object" && value.is === "inferred") {
-        const rule = value.rule_id ? " · " + value.rule_id : "";
-        const observed = Number.isFinite(value.observed_at_ms)
-          ? " · " + new Date(value.observed_at_ms).toLocaleTimeString() : "";
-        fields.push([name, String(value.value) + " (inferred" + rule + observed + ")"]);
-      } else if (value && typeof value === "object" && value.is === "unknown") {
-        fields.push([name, "unknown (" + value.reason + ")"]);
-      } else if (value && typeof value === "object" && value.is) {
-        fields.push([name, shown(value).text]);
+    if (item.kind === "tmux_server") {
+      const state = inferredText(item.state, "tmux_socket_inventory");
+      return [
+        ["server", inferredText(item.server, "tmux_socket_inventory")],
+        ["state", item.reason ? state + " · " + item.reason : state],
+      ];
+    }
+    return [
+      ["server", inferredText(item.server, "tmux_socket_inventory")],
+      ...["session", "window", "title", "cwd"].map((name) => [name, inferredText(item[name], "tmux_list_panes")]),
+      ...associatedFields(item.association),
+      ...["agent", "state", "last_activity", "elapsed_seconds"].map((name) => [name, sourceText(item[name])]),
+      ["model", "unavailable"],
+      ["PR", "unavailable"],
+    ];
+  }
+
+  // The worktree rows of one reply by worktree identity. A worktree with
+  // several candidate Tasks sends them once, on its row, not on each terminal.
+  function worktreeRows(items) {
+    const rows = new Map();
+    for (const entry of Array.isArray(items) ? items : []) {
+      if (entry && entry.kind === "worktree" && typeof entry.worktree_id === "string") {
+        rows.set(entry.worktree_id, entry);
       }
     }
-    return fields;
+    return rows;
+  }
+
+  function candidateText(task) {
+    if (!task || typeof task !== "object") {
+      return "unknown";
+    }
+    const phase = sourceText(task.phase, (value) => phaseText({ is: "value", value }));
+    return "Task " + task.id + " (runtime) · Goal " + task.goal + " (runtime) · Phase " + phase +
+      " · Issue " + sourceText(task.issue, (issue) => "#" + issue) + " · Branch " + sourceText(task.branch) +
+      " · Location " + task.location_source + " (runtime)";
+  }
+
+  // A candidate named by its Task ID. `tasks` holds the Tasks of the same
+  // reply as the worktree row (the overview that carried it), or is null for
+  // a reply that carries no Tasks (Ghostty Discover): then only the ID is
+  // shown, never details from another reply.
+  function taskIdText(id, tasks) {
+    if (tasks === null) {
+      return "Task " + id + " · details not in this reply";
+    }
+    const task = tasks.get(id);
+    if (!task) {
+      return "Task " + id + " · not in the overview pages read";
+    }
+    const details = task.details || {};
+    const phase = details.phase ? phaseText(details.phase) : "unknown";
+    return "Task " + id + " (runtime) · Goal " + task.goal + " (runtime) · Phase " +
+      runtimeText({ ok: shown(details.phase).ok, text: phase }) +
+      " · Issue " + (typeof details.issue === "number" ? "#" + details.issue + " (runtime)" : "unknown") +
+      " · Branch " + runtimeText(shown(details.branch)) +
+      (details.location_source ? " · Location " + details.location_source + " (runtime)" : "");
+  }
+
+  // The group of terminals in one worktree, keyed by the worktree's
+  // server-side identity. Terminals without one are grouped by their labels
+  // and reasons, which carry no path. `replyTasks` is the `tasks` of
+  // taskIdText: the Tasks of the reply that carried `worktrees`, or null.
+  function associationGroup(groups, association, tag, worktrees, replyTasks) {
+    const value = association && typeof association === "object" ? association : {};
+    const id = typeof value.worktree_id === "string" ? value.worktree_id : null;
+    const key = id !== null ? "id:" + id : "none:" + JSON.stringify([value.worktree, value.worktree_task && value.worktree_task.is]);
+    const path = value.worktree && typeof value.worktree.value === "string" ? value.worktree.value : null;
+    if (groups.has(key)) {
+      const group = groups.get(key);
+      if (group.path === null && path !== null) {
+        group.path = path;
+        text(group.title, "Worktree " + sourceText(value.worktree));
+      }
+      return group;
+    }
+    const box = el(tag, "worktree");
+    const row = id !== null ? worktrees.get(id) : undefined;
+    const rowPath = row && typeof row.worktree === "string" ? row.worktree : null;
+    const title = el("h4", "", path !== null ? "Worktree " + sourceText(value.worktree)
+      : rowPath !== null ? "Worktree " + rowPath + " (inferred · git_worktree_root)"
+      : id !== null ? "Worktree " + id + " · path not in this reply (overview_byte_limit)"
+      : "Worktree " + sourceText(value.worktree));
+    box.append(title);
+    const tasks = row ? row.tasks : value.worktree_task;
+    if (tasks && tasks.is === "runtime") {
+      box.append(el("p", "meta", "Worktree attribution · runtime"));
+      const list = el("ul", "plain");
+      list.append(el("li", "meta", candidateText(tasks.value)));
+      box.append(list);
+    } else if (tasks && tasks.is === "ambiguous" && Array.isArray(tasks.candidates)) {
+      box.append(el("p", "note", "Worktree attribution · ambiguous · " + tasks.candidates.length + " candidates; all are listed"));
+      const list = el("ul", "plain");
+      for (const task of tasks.candidates) {
+        list.append(el("li", "meta", candidateText(task)));
+      }
+      box.append(list);
+    } else if (row && Array.isArray(row.task_ids)) {
+      // The candidates are listed by Task ID, described only from the Tasks
+      // of the same reply.
+      box.append(el("p", "note", "Worktree attribution · " + sourceText(tasks) + " · all are listed by Task ID"));
+      const list = el("ul", "plain");
+      for (const taskId of row.task_ids) {
+        list.append(el("li", "meta", taskIdText(String(taskId), replyTasks)));
+      }
+      box.append(list);
+    } else if (tasks && tasks.is === "ambiguous") {
+      box.append(el("p", "note", "Worktree attribution · " + sourceText(tasks) +
+        " · the candidate list exceeds one overview reply; only the count is shown"));
+    } else {
+      box.append(el("p", "meta", "Worktree attribution · " + sourceText(tasks)));
+    }
+    const items = el(tag === "li" ? "ul" : "div", tag === "li" ? "plain" : "");
+    box.append(items);
+    const group = { box, items, title, path };
+    groups.set(key, group);
+    return group;
   }
 
   // A terminal row is an observation: once its observation TTL has passed
@@ -863,9 +1037,11 @@
       return item;
     }
     return Object.assign({}, item, {
+      association: null,
+      agent: { is: "unknown", reason: "observation_stale" },
       state: { is: "unknown", reason: "observation_stale" },
-      last_activity: "unavailable",
-      elapsed_seconds: null,
+      last_activity: { is: "unavailable", reason: "observation_stale" },
+      elapsed_seconds: { is: "unknown", reason: "observation_stale" },
       target_token: null,
     });
   }
@@ -896,30 +1072,39 @@
 
   function renderTerminals(items) {
     const nodes = [];
+    const groups = new Map();
+    const worktrees = worktreeRows(items);
     const now = Date.now();
     overview.terminals = items;
     overview.live = liveTerminals(items, now);
+    let openFields = null;
     for (const entry of items) {
+      if (entry.kind === "worktree") {
+        continue;
+      }
       if (entry.kind === "terminals_partial") {
         const omitted = Number.isInteger(entry.omitted) ? entry.omitted : "some";
         nodes.push(el("p", "note", "Partial: " + omitted + " tmux entries did not fit in the overview and are not shown."));
         continue;
       }
       const item = entry.kind === "terminal" ? currentTerminal(entry, now) : entry;
-      const box = el("div", "terminal");
       const fields = terminalFields(item);
+      const box = el("div", "terminal");
       for (const [name, value] of fields) {
-        box.append(el("div", "meta", name + ": " + value));
+        if (name !== "worktree") {
+          box.append(el("div", "meta", name + " · " + value));
+        }
       }
-      nodes.push(box);
       if (item.kind !== "terminal") {
+        nodes.push(box);
         continue;
       }
-      const source = typeof item.source === "string" ? item.source : "unknown";
-      const inferred = item.inferred === true ? " · inferred" : "";
-      box.append(el("div", "source", "association " + source + inferred));
+      associationGroup(groups, item.association, "div", worktrees, overview.tasks).items.append(box);
       if (typeof item.target_token !== "string" || !TARGET_TOKEN.test(item.target_token)) {
         continue;
+      }
+      if (item.target_token === pane.target) {
+        openFields = fields;
       }
       const open = el("button", "", "View");
       open.type = "button";
@@ -932,10 +1117,25 @@
       });
       box.append(open);
     }
+    nodes.push(...[...groups.values()].map((group) => group.box));
     if (nodes.length === 0) {
       nodes.push(el("p", "muted", "No tmux sockets or panes found."));
     }
     $("terminals").replaceChildren(...nodes);
+    // The open view's header follows each overview: a cleared wait or a
+    // changed Project, worktree or branch leaves it too. A pane missing from
+    // this overview, or expired in it, shows no fields.
+    if (pane.target !== null) {
+      setPaneFields(openFields || []);
+    }
+  }
+
+  function setPaneFields(fields) {
+    pane.fields = fields;
+    const shown = fields.length > 0
+      ? fields.map(([name, value]) => name + "=" + value).join(" ")
+      : "(not current in the latest overview; fields unknown)";
+    text($("pane-target"), "Target " + pane.target.slice(0, 12) + "… " + shown);
   }
 
   // ---- xterm.js palette ----
@@ -1150,8 +1350,7 @@
     const generation = pane.generation;
     const sessionGeneration = session.generation;
     pane.target = target;
-    pane.fields = fields;
-    text($("pane-target"), "Target " + target.slice(0, 12) + "… " + fields.map(([name, value]) => name + "=" + value).join(" "));
+    setPaneFields(fields);
     pane.terminal = newTerminal();
     let socket;
     try {
@@ -1745,17 +1944,28 @@
         ghosttyRefusal(status, value);
         return;
       }
-      const nodes = [];
+      const groups = new Map();
+      const worktrees = worktreeRows(value.worktrees);
+      let count = 0;
       for (const terminal of value.terminals) {
         if (!terminal || typeof terminal.target_token !== "string" || !TARGET_TOKEN.test(terminal.target_token)) {
           continue;
         }
         const item = el("li");
-        item.append(el("div", "", typeof terminal.title === "string" ? terminal.title : "(no title)"));
-        if (typeof terminal.working_directory === "string") {
-          item.append(el("div", "meta", terminal.working_directory));
+        const title = typeof terminal.title === "string" ? inferredText(terminal.title, "ghostty_discover") : "unknown";
+        const cwd = typeof terminal.working_directory === "string"
+          ? inferredText(terminal.working_directory, "ghostty_discover") : "unknown";
+        item.append(el("div", "", title));
+        item.append(el("div", "meta", "cwd · " + cwd));
+        for (const [name, field] of associatedFields(terminal.association)) {
+          if (name !== "worktree") {
+            item.append(el("div", "meta", name + " · " + field));
+          }
         }
-        item.append(el("div", "source", "inferred"));
+        item.append(el("div", "meta", "state · unknown"));
+        for (const name of ["agent", "model", "PR", "last_activity", "elapsed_seconds"]) {
+          item.append(el("div", "meta", name + " · unavailable"));
+        }
         const focus = el("button", "", "Focus");
         focus.type = "button";
         const target = terminal.target_token;
@@ -1765,10 +1975,13 @@
           }
         });
         item.append(focus);
-        nodes.push(item);
+        // Discover carries no Tasks: its candidates show only what this
+        // reply carries, never Tasks of an earlier overview.
+        associationGroup(groups, terminal.association, "li", worktrees, null).items.append(item);
+        count += 1;
       }
-      $("ghostty-list").replaceChildren(...nodes);
-      setStatus("ghostty-status", nodes.length + " Ghostty terminals." + ghosttySkipped(value));
+      $("ghostty-list").replaceChildren(...[...groups.values()].map((group) => group.box));
+      setStatus("ghostty-status", count + " Ghostty terminals." + ghosttySkipped(value));
     } finally {
       button.disabled = session.token === null;
     }

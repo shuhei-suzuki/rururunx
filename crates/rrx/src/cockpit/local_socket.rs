@@ -180,6 +180,10 @@ impl LocalSocket {
         Ok(socket)
     }
 
+    pub(crate) fn directory(&self) -> &Path {
+        self.path.parent().expect("cockpit socket directory")
+    }
+
     pub(crate) async fn run(&self, port: u16, state: &Arc<State>) -> Result<()> {
         let permits = Arc::new(Semaphore::new(COCKPIT_CONNECTIONS));
         let mut peers = JoinSet::new();

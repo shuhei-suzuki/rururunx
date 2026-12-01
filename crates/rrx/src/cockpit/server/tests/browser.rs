@@ -967,6 +967,29 @@ fn t_overview_poll_reads_one_whole_snapshot() {
     }
 }
 
+// Sol r3 M4 mutations, each failing this test: describe a Ghostty Discover
+// candidate from `overview.tasks` (read it in `taskIdText` or
+// `associationGroup`, or pass it from `discoverGhostty`). The page then joins
+// a Discover reply with an earlier overview and shows its values as runtime.
+#[test]
+fn t_discover_candidates_join_no_other_reply() {
+    let script = std::str::from_utf8(served(APP_JS)).unwrap();
+    let code = code_only(script);
+    for name in ["discoverGhostty", "associationGroup", "taskIdText"] {
+        let body = function_body(&code, name);
+        assert!(
+            after_word(body, "overview").next().is_none(),
+            "{name} reads the overview state"
+        );
+    }
+    let body = function_body(&code, "discoverGhostty");
+    let compact: String = body.chars().filter(|c| !c.is_whitespace()).collect();
+    assert!(
+        compact.contains("associationGroup(groups,terminal.association,\"\",worktrees,null)"),
+        "discoverGhostty: {compact:.80}"
+    );
+}
+
 // Mutations: narrow PASTE_CONTROL to CR and LF, include tab, or bypass the
 // confirmation guard so dismissing it allows a delivery.
 // Add the `g` (or `y`) flag to PASTE_CONTROL: `.test()` would then keep

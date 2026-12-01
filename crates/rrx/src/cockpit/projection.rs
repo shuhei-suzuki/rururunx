@@ -1,5 +1,5 @@
 //! The same-UID cockpit's read-only rrxd projection.
-use super::limits::*;
+use super::{assoc, limits::*};
 use crate::{
     cli::{client, endpoint, transport::ServiceIdentity},
     domain::{self, GoalId, ProjectId, ProjectState, TaskId},
@@ -17,6 +17,7 @@ use std::{
     future::Future,
     io::{self, Write},
     path::PathBuf,
+    sync::Arc,
 };
 use tokio::{
     io::BufReader,
@@ -183,6 +184,16 @@ pub(crate) enum Banner {
     Unavailable,
     #[serde(rename = "rrxd_unreachable")]
     Unreachable,
+}
+
+impl Banner {
+    const fn reason(self) -> &'static str {
+        match self {
+            Self::Absent => "rrxd_absent",
+            Self::Unavailable => "rrxd_unavailable",
+            Self::Unreachable => "rrxd_unreachable",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -922,6 +933,15 @@ pub(crate) struct Sweep {
     next_sweep: Option<Instant>,
     backoff_until: Option<Instant>,
     sequence: u64,
+    association: Option<AssociationInput>,
+}
+
+/// The association input of the snapshot at `revision`, numbered by an
+/// epoch that changes only when that input changes.
+struct AssociationInput {
+    revision: Uuid,
+    epoch: u64,
+    projection: Arc<assoc::Projection>,
 }
 
 impl Default for Sweep {
@@ -936,6 +956,7 @@ impl Default for Sweep {
             next_sweep: None,
             backoff_until: None,
             sequence: 0,
+            association: None,
         }
     }
 }
@@ -1011,6 +1032,7 @@ impl Sweep {
     fn reset_identity(&mut self, identity: ServiceIdentity) {
         self.identity = Some(identity);
         self.snapshot = Snapshot::default();
+        self.snapshot.revision = Uuid::new_v4();
         self.pending = VecDeque::from([Scope::Projects]);
         self.finished.clear();
         self.focus_next = false;
@@ -1431,6 +1453,94 @@ fn task_status(
 }
 
 impl Snapshot {
+    /// The association input. `projects_complete` and `tasks_complete` say
+    /// whether every row that could match was read: a skipped or unread row
+    /// leaves its flag false.
+    fn association_projection(&self) -> assoc::Projection {
+        fn whole<R>(read: &ReadScope<R>) -> Option<&Chain<R>> {
+            read.published.as_ref().filter(|chain| {
+                read.issue.is_none() && read.unknown(None).is_none() && chain.invalid_rows == 0
+            })
+        }
+        let mut result = assoc::Projection::default();
+        let projects = whole(&self.projects);
+        result.projects_complete = projects.is_some();
+        result.tasks_complete = projects.is_some();
+        for row in projects.map_or(&[][..], |chain| chain.rows.as_slice()) {
+            let Some(fields) =
+                shown(&row.value.body).filter(|_| self.projects.unknown(Some(row)).is_none())
+            else {
+                result.projects_complete = false;
+                result.tasks_complete = false;
+                continue;
+            };
+            if fields.state == ProjectState::Removed {
+                continue;
+            }
+            // Every Goal of a readable Project, and every Task of each Goal.
+            let goals = self
+                .goals
+                .get(&row.value.id)
+                .and_then(|read| whole(&read.scope));
+            let goals_read = goals.is_some_and(|chain| {
+                chain.rows.iter().all(|goal| {
+                    self.tasks
+                        .get(&(row.value.id, goal.value.id))
+                        .and_then(|read| whole(&read.scope))
+                        .is_some()
+                })
+            });
+            result.tasks_complete &= goals_read;
+            if fields.state != ProjectState::Registered {
+                continue;
+            }
+            match (
+                shown(&fields.root),
+                shown(&fields.base_branch),
+                shown(&fields.repository),
+            ) {
+                (Some(root), Some(base), Some(repository)) => {
+                    result.projects.push(assoc::Project {
+                        id: row.value.id,
+                        root: root.clone(),
+                        base: base.clone(),
+                        repository: repository.clone(),
+                    });
+                }
+                _ => result.projects_complete = false,
+            }
+        }
+        for (&(project, goal), read) in &self.tasks {
+            let Some(chain) = &read.scope.published else {
+                continue;
+            };
+            for row in &chain.rows {
+                let Some(fields) =
+                    shown(&row.value.body).filter(|_| read.scope.unknown(Some(row)).is_none())
+                else {
+                    result.tasks_complete = false;
+                    continue;
+                };
+                match &fields.worktree {
+                    Shown::Value { value: path } => result.tasks.push(assoc::Task {
+                        project,
+                        goal,
+                        id: row.value.id,
+                        issue: fields.issue,
+                        path: path.clone(),
+                        phase: fields.phase.clone(),
+                        branch: fields.branch.clone(),
+                        location_source: fields.location_source,
+                    }),
+                    // A Task without a location is in no worktree.
+                    Shown::Absent {} => {}
+                    Shown::Withheld { .. } => result.tasks_complete = false,
+                }
+            }
+        }
+        result
+    }
+
     fn goal_status(
         &self,
         project: ProjectId,
@@ -1610,42 +1720,115 @@ impl Sweep {
             .overview(cursor, Instant::now(), COCKPIT_OVERVIEW_PAGE_BYTES)
     }
 
+    /// The association input now. Its epoch changes when the input derived
+    /// from the snapshot changes (a row, a version, an invalidation, an rrxd
+    /// failure), not when an unchanged scope is read again.
+    fn association_basis(&mut self) -> assoc::Basis {
+        let revision = self.snapshot.revision;
+        if self
+            .association
+            .as_ref()
+            .is_none_or(|input| input.revision != revision)
+        {
+            let projection = self.snapshot.association_projection();
+            match &mut self.association {
+                Some(input) if *input.projection == projection => input.revision = revision,
+                previous => {
+                    let epoch = previous.as_ref().map_or(0, |input| input.epoch + 1);
+                    *previous = Some(AssociationInput {
+                        revision,
+                        epoch,
+                        projection: Arc::new(projection),
+                    });
+                }
+            }
+        }
+        let input = self.association.as_ref().expect("association input");
+        assoc::Basis {
+            epoch: input.epoch,
+            current: assoc::Current {
+                epoch: Some(input.epoch),
+                reason: self
+                    .snapshot
+                    .banner
+                    .map_or("projection_changed", Banner::reason),
+            },
+            projection: Arc::clone(&input.projection),
+        }
+    }
+
     fn answer_overview(&mut self, request: OverviewRequest) {
-        if request.reply.is_closed() {
+        let (cursor, focus, terminals, reply) = match request {
+            OverviewRequest::Page {
+                cursor,
+                focus,
+                terminals,
+                reply,
+            } => (cursor, focus, terminals, reply),
+            OverviewRequest::Association(reply) => {
+                if !reply.is_closed() {
+                    let _ = reply.send(self.association_basis());
+                }
+                return;
+            }
+        };
+        if reply.is_closed() {
             return;
         }
-        self.focus = request.focus;
+        self.focus = focus;
+        // The terminal rows and the page come from this one snapshot: an
+        // association from another projection epoch shows none of its values.
+        let current = self.association_basis().current;
+        let terminals = terminals(&current);
         let page = (|| {
-            let extra = if request.terminals.is_empty() {
+            let extra = if terminals.is_empty() {
                 0
             } else {
-                r#","terminals":"#.len() + encoded_len(&request.terminals)?
+                r#","terminals":"#.len() + encoded_len(&terminals)?
             };
             let mut page = self.snapshot.overview(
-                request.cursor.as_ref(),
+                cursor.as_ref(),
                 Instant::now(),
                 COCKPIT_OVERVIEW_PAGE_BYTES
                     .checked_sub(extra)
                     .ok_or_else(|| anyhow::anyhow!("terminal overview exceeds page budget"))?,
             )?;
-            page.terminals = request.terminals;
+            page.terminals = terminals;
             Ok(serde_json::to_vec(&page)?)
         })();
-        let _ = request.reply.send(page);
+        let _ = reply.send(page);
     }
 }
 
-struct OverviewRequest {
-    cursor: Option<OverviewCursor>,
-    focus: Option<ProjectId>,
-    terminals: Vec<serde_json::Value>,
-    reply: oneshot::Sender<anyhow::Result<Vec<u8>>>,
+/// Builds the terminal entries of one overview page for the projection epoch
+/// of the snapshot that the page is built from.
+pub(in crate::cockpit) type TerminalRows =
+    Box<dyn FnOnce(&assoc::Current) -> Vec<serde_json::Value> + Send>;
+
+enum OverviewRequest {
+    Page {
+        cursor: Option<OverviewCursor>,
+        focus: Option<ProjectId>,
+        terminals: TerminalRows,
+        reply: oneshot::Sender<anyhow::Result<Vec<u8>>>,
+    },
+    Association(oneshot::Sender<assoc::Basis>),
 }
 
 #[derive(Clone)]
-pub(crate) struct OverviewClient(mpsc::Sender<OverviewRequest>);
+pub(crate) struct OverviewClient {
+    requests: mpsc::Sender<OverviewRequest>,
+    classifier: Option<Arc<assoc::Classifier>>,
+}
 
 impl OverviewClient {
+    fn new(requests: mpsc::Sender<OverviewRequest>) -> Self {
+        Self {
+            requests,
+            classifier: None,
+        }
+    }
+
     pub(crate) fn channel() -> (Self, impl FnOnce(PathBuf) -> tokio::task::JoinHandle<()>) {
         let (send, mut receive) = mpsc::channel(COCKPIT_CONNECTIONS);
         let start = move |state| {
@@ -1665,7 +1848,38 @@ impl OverviewClient {
                 }
             })
         };
-        (Self(send), start)
+        (Self::new(send), start)
+    }
+
+    pub(crate) fn with_git_home(mut self, home: PathBuf) -> Self {
+        self.classifier = Some(Arc::new(assoc::Classifier::new(home)));
+        self
+    }
+
+    /// Classify `targets`, or the typed reason why no classification ran.
+    /// `None` when this client has no association set up.
+    pub(super) async fn associate(
+        &self,
+        targets: Vec<(super::server::TargetToken, PathBuf)>,
+    ) -> Option<Result<assoc::Observations, &'static str>> {
+        let classifier = self.classifier.as_ref()?;
+        Some(classifier.poll(self.basis(), targets).await)
+    }
+
+    async fn basis(&self) -> Option<assoc::Basis> {
+        let (reply, received) = oneshot::channel();
+        self.requests
+            .try_send(OverviewRequest::Association(reply))
+            .ok()?;
+        received.await.ok()
+    }
+
+    /// The projection epoch that a terminal association must carry to show
+    /// values from the projection.
+    pub(super) async fn association_current(&self) -> assoc::Current {
+        self.basis()
+            .await
+            .map_or_else(assoc::Current::default, |basis| basis.current)
     }
 
     #[cfg(test)]
@@ -1674,18 +1888,21 @@ impl OverviewClient {
         cursor: Option<OverviewCursor>,
         focus: Option<ProjectId>,
     ) -> anyhow::Result<Vec<u8>> {
-        self.page_with_terminals(cursor, focus, Vec::new()).await
+        self.page_with_terminals(cursor, focus, Box::new(|_: &assoc::Current| Vec::new()))
+            .await
     }
 
-    pub(crate) async fn page_with_terminals(
+    /// One overview page. `terminals` runs in the sweep, against the same
+    /// snapshot as the page.
+    pub(in crate::cockpit) async fn page_with_terminals(
         &self,
         cursor: Option<OverviewCursor>,
         focus: Option<ProjectId>,
-        terminals: Vec<serde_json::Value>,
+        terminals: TerminalRows,
     ) -> anyhow::Result<Vec<u8>> {
         let (reply, received) = oneshot::channel();
-        self.0
-            .try_send(OverviewRequest {
+        self.requests
+            .try_send(OverviewRequest::Page {
                 cursor,
                 focus,
                 terminals,

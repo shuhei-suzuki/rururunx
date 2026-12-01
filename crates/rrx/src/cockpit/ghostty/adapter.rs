@@ -3,7 +3,12 @@ use super::{
     scripts::{Invocation, Script, checked_call, valid_id},
 };
 use crate::cockpit::{
-    limits::{COCKPIT_LIST_BYTES, GHOSTTY_PROVEN_VERSIONS, GHOSTTY_SCRIPT_TIMEOUT},
+    assoc,
+    limits::{
+        COCKPIT_LIST_BYTES, COCKPIT_OVERVIEW_PAGE_BYTES, GHOSTTY_PROVEN_VERSIONS,
+        GHOSTTY_SCRIPT_TIMEOUT,
+    },
+    projection::OverviewClient,
     server::{Refusal, TargetToken},
     tmux::{BoundedChild, ChildFailure},
 };
@@ -72,8 +77,59 @@ impl ScriptRunner for System {
 #[derive(Debug, Serialize)]
 pub(in crate::cockpit) struct Discovery {
     terminals: Vec<Terminal>,
+    /// One entry per worktree with several candidate Tasks.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    worktrees: Vec<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     skipped: Option<Skipped>,
+}
+
+impl Discovery {
+    /// Attach every terminal's association: a summary for each first, then
+    /// the details that fit in `COCKPIT_OVERVIEW_PAGE_BYTES`. A poll that
+    /// could not run gives each terminal its typed reason.
+    pub(in crate::cockpit) async fn associate(&mut self, overview: &OverviewClient) {
+        let targets = self
+            .terminals
+            .iter()
+            .filter_map(|terminal| {
+                let cwd = terminal.working_directory.as_deref()?;
+                Some((terminal.identity, cwd.into()))
+            })
+            .collect();
+        // The working directory is set by terminal output (OSC 7). The
+        // association runs Git only for one inside a Registered Project root.
+        let Some(associations) = overview.associate(targets).await else {
+            return;
+        };
+        // Checked after the poll: a projection that changed meanwhile shows
+        // none of its values.
+        let current = overview.association_current().await;
+        let lookups: Vec<_> = self
+            .terminals
+            .iter()
+            .map(|terminal| {
+                if terminal.working_directory.is_some() {
+                    assoc::Lookup::of(&associations, &terminal.identity)
+                } else {
+                    assoc::Lookup::Missing("working_directory_unavailable")
+                }
+            })
+            .collect();
+        let mut budget = COCKPIT_OVERVIEW_PAGE_BYTES;
+        for (terminal, lookup) in self.terminals.iter_mut().zip(&lookups) {
+            let summary = assoc::summary(*lookup, &current);
+            budget = budget.saturating_sub(summary.to_string().len());
+            terminal.association = Some(summary);
+        }
+        let (upgrades, worktrees) = assoc::details(&lookups, &current, &mut budget);
+        for (terminal, upgrade) in self.terminals.iter_mut().zip(upgrades) {
+            if let Some(association) = upgrade {
+                terminal.association = Some(association);
+            }
+        }
+        self.worktrees = worktrees;
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -100,9 +156,13 @@ struct Skipped {
 
 #[derive(Debug, Serialize)]
 struct Terminal {
+    #[serde(skip)]
+    identity: TargetToken,
     target_token: TargetToken,
     title: Option<String>,
     working_directory: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    association: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -303,7 +363,11 @@ impl<'v> Adapter<'v> {
             count: skipped,
         });
         match result {
-            Ok(terminals) => Ok(Discovery { terminals, skipped }),
+            Ok(terminals) => Ok(Discovery {
+                terminals,
+                worktrees: Vec::new(),
+                skipped,
+            }),
             Err(error) => Err(DiscoverRefusal { error, skipped }),
         }
     }
@@ -340,9 +404,11 @@ impl<'v> Adapter<'v> {
             };
             entry.insert(seed);
             terminals.push(Terminal {
+                identity: TargetToken(seed),
                 target_token: session_token(session, &seed),
                 title: row.title,
                 working_directory: row.cwd,
+                association: None,
             });
         }
         inventory.listing = Some(Listing { generation, seeds });

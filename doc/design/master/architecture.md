@@ -396,6 +396,189 @@ An unproven instance reports `unsupported_version` from process detection.
 Terminal listing and focus require a proven version. Other platforms return
 `terminal_disabled`.
 
+### Cockpit worktree association and terminal state
+
+Association uses the pane working directories from the admitted tmux
+inventory and the working directories from each explicit Ghostty Discover.
+Every poll computes its result from scratch: no Git result, key or
+association is kept for a later poll. Each poll runs in a worker thread of
+its own. The caller waits at most `COCKPIT_ASSOC_TIMEOUT` and at most
+`COCKPIT_ASSOC_WORKERS` workers run at once, a stuck one included. A poll
+that cannot start reports `association_busy`, and one that is not answered
+in time reports `association_timeout`. A late worker's result is dropped.
+tmux replaces every pane's association with each poll's result; after a
+poll that did not finish, every pane shows that reason and no older value.
+Ghostty shows the reason on every terminal.
+
+A working directory is a Git input only when it lies inside the canonical
+`root` of a Registered Project. The check compares path components of the
+reported directory with each root, before any filesystem or Git call; a
+relative path or a `..` component is never inside. A directory outside
+every root is `unregistered` (or `unknown (projects_incomplete)` when the
+Project list is incomplete), and its worktree and branch are
+`unknown (outside_project_roots)`. Ghostty terminal output can set the
+reported working directory through OSC 7.
+
+The location probe runs `git rev-parse`, canonicalizes the three paths Git
+prints and stats the canonical worktree root once for its device and inode.
+Immediately after the probe, one function checks all three canonical paths.
+The worktree root must lie inside a Registered Project root. The Git
+directory and common Git directory must each lie inside a Registered Project
+root, unless the common Git directory equals a Registered Project's stored
+`repository.common_dir`. That match allows repositories registered with
+`--separate-git-dir`. A failed check gives the same
+`outside_project_roots` result before further filesystem access, a HEAD or
+history read, or publication of the worktree path or ID.
+
+Workers share only the set of paths whose filesystem or Git work has started
+and not returned, and the worker count, through short locks never held across
+Git or the filesystem. A working directory or Task path in that set is
+skipped by other polls. The terminals of a skipped working directory show
+`unknown (association_busy)`, so one directory that never returns holds one
+worker at most.
+
+The worker probes distinct working directories with fixed `/usr/bin/git`
+argv. The Git child has a cleared environment, the private cockpit directory
+as HOME, `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_NOSYSTEM=1`, no optional
+locks, no prompts, `GIT_NO_LAZY_FETCH=1` and an empty `GIT_ALLOW_PROTOCOL`.
+The bounded child collector owns, kills on timeout and reaps each Git child.
+One poll shares `COCKPIT_GIT_TIMEOUT` and `COCKPIT_GIT_PROBES_PER_POLL`
+invocations across its directories, and a later poll starts at the next
+directory. Each directory costs one
+`rev-parse --show-toplevel --git-common-dir --git-dir` call. Each distinct
+`(common_dir, base)` among the candidate Projects costs two calls in the
+poll: `for-each-ref --format=%(refname)%00%(objectname) refs/heads/<base>`,
+which lists the stored ref names, and `rev-list --max-parents=0 <object ID>
+--` on the object ID of the one listed name that is byte for byte
+`refs/heads/<base>`. No other ref stands in for a missing branch: neither
+one that revision lookup would complete the name to (such as
+`refs/tags/refs/heads/<base>`) nor a branch whose name differs only in case,
+which a case-insensitive filesystem opens for the requested name. Its
+Project is then `unknown (git_history_unavailable)`. Two Projects in distinct
+repositories with three worktrees take seven invocations. A base name
+reaches Git only if it passes the `check-ref-format` branch rules, checked
+without Git, and only as the full `refs/heads/<base>`. The terminal branch is
+read from the worktree's own `<git_dir>/HEAD` file, at most one branch name
+long: `ref: refs/heads/<name>` gives that name; any other content, such as a
+detached HEAD, makes only the branch `unknown`. The location and the Project
+match never depend on HEAD.
+
+The probe relies on Git's repository owner check, which refuses a repository
+owned by another user because HOME holds no `safe.directory`, and on the
+empty `GIT_ALLOW_PROTOCOL`, which refuses every transport, including a lazy
+fetch from a promisor remote. The argv reads neither the index nor the work
+tree and runs no hook or `core.fsmonitor` program. The cockpit needs Git
+2.35.2 or later (the owner check); `GIT_NO_LAZY_FETCH` takes effect from Git
+2.44, and earlier Git relies on the empty protocol list alone.
+
+A worktree observation records its canonical root, root device and inode,
+Git directory, common Git directory and the sorted root-commit set for each
+read base branch. A Registered Project matches when its projected common
+directory and root-commit set both agree. A completed lookup with zero
+matches shows `unregistered`. Several matches show `ambiguous` with their
+count and Project IDs. A lookup that could not read every candidate base
+history shows `unknown`. A binding stores the worktree key of its Project
+(location and base root commits). A probe compared with a stored key is
+`mismatch` when the common directory or the base history differs, `moved`
+when the worktree root, its device and inode, or its Git directory differs,
+and unverified when it did not read that history.
+
+Worktree attribution reads current published Task locations from the rrxd
+projection. A scope-equal pipeline run supplies its Task's location, branch
+and phase. A projected directory matches an observed root by device and
+inode, including paths that resolve through a symlink. The projection marks
+whether every Task row of every readable Project's Goals was read; a withheld
+row, a withheld location, an invalidated row or an unread or truncated Goals
+or Tasks scope clears the mark, and then every worktree's Tasks show
+`unknown (tasks_incomplete)`. A poll stats at most `COCKPIT_ASSOC_STATS`
+distinct Task paths before the Git deadline. If any path is not resolved, the
+worktree's Tasks show `unknown (task_paths_incomplete)`. One matching Task
+provides the worktree's runtime Goal, Phase, Issue and branch. Several Tasks
+are `ambiguous` with their count. Terminal Goal, Issue, Task and Phase show
+`unknown`.
+
+The rrxd sweep numbers its association input with an epoch that changes only
+when that input changes: a Project, a Task location, field or version, an
+invalidation or an rrxd failure. Each association records the epoch it read.
+The sweep builds each `/api/overview` reply in one step from one snapshot: it
+takes that snapshot's epoch, builds the terminal rows with it, then builds
+the page. A Discover compares with the epoch read after its poll. An
+association from another epoch shows no value from it: Project and worktree
+Tasks show `unknown` with the current reason (`rrxd_absent`,
+`rrxd_unavailable`, `rrxd_unreachable` or `projection_changed`). The
+Git-derived worktree and branch stay. Values return with the first
+association computed from the current input.
+
+Each matched worktree has a server-side identity, `worktree_id`, derived
+from its root's device and inode. The page groups terminals and links them to
+their worktree's candidate row by this identity, never by a path string.
+Terminals without one are grouped by their labels and reasons. A terminal
+row reserves its association summary before any association detail. The
+summary keeps each label, reason, candidate count and the `worktree_id`, but
+no value. The remaining terminal budget is then taken in this order. First,
+one pass reserves one `worktree` row per worktree with several candidates,
+taking the worktrees in ascending size of their row with path and candidate
+Task IDs (`listed_by_task_id`), then by `worktree_id`. Each worktree takes
+that row whole if it fits, otherwise its row with identity, count and
+`overview_byte_limit` if that fits, otherwise no row. Then each terminal's
+full association of at most `COCKPIT_TERMINAL_ASSOC_BYTES`; then each row
+that carries Task IDs, with candidate fields instead. Rows are sent in
+`worktree_id` order. Because the lists are tried smallest first, once one
+does not fit no later one does, so every count-only row is reserved after
+every list that fits: neither a count-only row nor a terminal detail ever
+takes the room of a row's Task IDs. A list can still be cut when the
+smaller lists reserved before it use the room. A terminal names
+`listed_on_worktree_row` only when its worktree's row is in the same reply; when that row does not fit, it names
+`overview_byte_limit` with the count. In a tmux overview the page describes
+a Task listed by ID from the Task with that ID in the same overview read. A
+Ghostty Discover reply carries no Tasks, so the page shows its candidates
+listed by ID as the ID alone and never joins them with an overview. Each
+terminal shows its own `worktree tasks` field, including the ambiguity and
+count. The page refreshes an open view's header
+from each overview. A pane that is missing or expired there shows no fields.
+
+Background tmux observation uses the guarded pane list and the guarded
+visible-screen template even when no pane view is open. The pane list
+includes `pane_in_mode`, the number of modes the pane is in. The
+visible-screen template reads `#{pane_in_mode}` with `display-message` in
+the same guarded command as `capture-pane`, and its first reply line is that
+count. A pane that the list or the capture shows in a mode (any non-zero
+count: copy mode or another) shows the mode screen, so its capture is not
+used and no wait is inferred from it. A count that is not a number affects
+only its pane: the list keeps the pane, and a capture with such a line is
+`tail_unavailable`. Only the latest matching rule ID and observation time
+are kept. A later screen without a match clears that wait. A proven dead pane
+with an exit code is `stopped` or `failed`. A qualified recent output
+timestamp supports `active`. The page labels these terminal states and their
+rules as `inferred`. A missing, failed or expired observation yields
+`unknown`. Runtime waits stay in the rrxd projection and are counted there.
+Ghostty provides a working directory for association. Its agent, activity and
+elapsed time are `unavailable`.
+
+Stated bounds and remaining limits:
+
+- A stat, Git or filesystem call that never returns keeps its worker slot.
+  Once `COCKPIT_ASSOC_WORKERS` slots are held by distinct stuck directories,
+  every poll reports `association_busy`.
+- A skipped Task path keeps every worktree's Tasks `unknown` while its stat
+  runs; a skipped Task row keeps them `unknown` until it is read.
+- An existing outward symlink or gitfile inside a Registered Project root can
+  lead the location probe outside every root. Its `git rev-parse`, path
+  canonicalization and worktree root stat can trigger an automount. The
+  cockpit discards locations that fail the path checks before reading HEAD
+  or base history or publishing the worktree path or ID.
+- With a large history, each poll runs `rev-list --max-parents=0` once per
+  `(common_dir, base)` up to the shared Git deadline. When the history keeps
+  reaching that deadline, the Project stays `unknown (git_history_unavailable)`.
+- A worktree row whose candidate Task IDs exceed what is left of the reply
+  after the terminal rows and the smaller lists reserved before it (several
+  thousand Tasks in one worktree, or many crowded worktrees) shows only the
+  count and `overview_byte_limit`, or no row when that does not fit either.
+- Several distinct working directories each cost one location call, so a
+  poll with more than `COCKPIT_GIT_PROBES_PER_POLL` minus the two calls per
+  base history it needs shows `unknown (git_probe_budget)` for the rest; the
+  next poll starts elsewhere.
+
 ### Cockpit page
 
 `GET /` returns the page with the build identifier in a `meta` element. The

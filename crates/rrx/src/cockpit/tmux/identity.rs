@@ -39,6 +39,9 @@ pub(super) struct Row {
     pub dead_status: Option<u32>,
     pub last_output: Option<u64>,
     pub session_created: u64,
+    /// Whether the pane shows a mode screen (copy mode or another), not its
+    /// program. `None` when tmux reported something other than a number.
+    pub in_mode: Option<bool>,
     pub session: String,
     pub window: String,
     pub title: String,
@@ -65,6 +68,12 @@ pub(super) fn flag(field: &str) -> Option<bool> {
     }
 }
 
+/// `#{pane_in_mode}` is the number of modes the pane is in: any non-zero
+/// number means it shows a mode screen.
+pub(super) fn in_mode(field: &str) -> Option<bool> {
+    number::<u64>(field).map(|modes| modes != 0)
+}
+
 fn optional_number<T: std::str::FromStr>(field: &str) -> Option<Option<T>> {
     if field.is_empty() {
         Some(None)
@@ -86,6 +95,7 @@ impl Row {
             dead_status,
             last_output,
             created,
+            in_mode,
             session,
             window,
             title,
@@ -120,6 +130,8 @@ impl Row {
             dead_status: optional_number(dead_status?)?,
             last_output: optional_number(last_output?)?,
             session_created: number(created?)?,
+            // A value that is not a number affects this pane only.
+            in_mode: self::in_mode(in_mode?),
             session: session.into(),
             window: window.into(),
             title: title.into(),

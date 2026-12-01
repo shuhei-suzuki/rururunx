@@ -191,13 +191,14 @@ async fn serve(rrxd_state: &Path, port: u16) -> Result<()> {
     let ghostty = crate::cockpit::ghostty::Adapter::product();
     let state = State::with_terminals(adapter.clone(), ghostty);
     let (overview, start_sweep) = OverviewClient::channel();
+    let overview = overview.with_git_home(local.directory().to_path_buf());
     let sweep = start_sweep(rrxd_state.to_path_buf());
     println!("http://127.0.0.1:{port}/");
     let result = tokio::select! {
-        result = listener.run(state.clone(), overview) => result.map_err(anyhow::Error::from),
+        result = listener.run(state.clone(), overview.clone()) => result.map_err(anyhow::Error::from),
         result = local.run(port, &state) => result,
         result = tokio::signal::ctrl_c() => result.map_err(anyhow::Error::from),
-        _ = adapter.clone().observe() => unreachable!(),
+        _ = adapter.clone().observe(overview) => unreachable!(),
         _ = async {
             let mut interval = time::interval(COCKPIT_VIEW_INTERVAL);
             interval.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
