@@ -945,10 +945,15 @@
       " · Location " + task.location_source + " (runtime)";
   }
 
-  // A candidate named by its Task ID, described from the Task of the paged
-  // Goals and Tasks overview with that ID.
-  function taskIdText(id) {
-    const task = overview.tasks.get(id);
+  // A candidate named by its Task ID. `tasks` holds the Tasks of the same
+  // reply as the worktree row (the overview that carried it), or is null for
+  // a reply that carries no Tasks (Ghostty Discover): then only the ID is
+  // shown, never details from another reply.
+  function taskIdText(id, tasks) {
+    if (tasks === null) {
+      return "Task " + id + " · details not in this reply";
+    }
+    const task = tasks.get(id);
     if (!task) {
       return "Task " + id + " · not in the overview pages read";
     }
@@ -963,8 +968,9 @@
 
   // The group of terminals in one worktree, keyed by the worktree's
   // server-side identity. Terminals without one are grouped by their labels
-  // and reasons, which carry no path.
-  function associationGroup(groups, association, tag, worktrees) {
+  // and reasons, which carry no path. `replyTasks` is the `tasks` of
+  // taskIdText: the Tasks of the reply that carried `worktrees`, or null.
+  function associationGroup(groups, association, tag, worktrees, replyTasks) {
     const value = association && typeof association === "object" ? association : {};
     const id = typeof value.worktree_id === "string" ? value.worktree_id : null;
     const key = id !== null ? "id:" + id : "none:" + JSON.stringify([value.worktree, value.worktree_task && value.worktree_task.is]);
@@ -999,12 +1005,12 @@
       }
       box.append(list);
     } else if (row && Array.isArray(row.task_ids)) {
-      // The candidates are listed by Task ID; each is a Task of the paged
-      // Goals and Tasks overview.
+      // The candidates are listed by Task ID, described only from the Tasks
+      // of the same reply.
       box.append(el("p", "note", "Worktree attribution · " + sourceText(tasks) + " · all are listed by Task ID"));
       const list = el("ul", "plain");
       for (const taskId of row.task_ids) {
-        list.append(el("li", "meta", taskIdText(String(taskId))));
+        list.append(el("li", "meta", taskIdText(String(taskId), replyTasks)));
       }
       box.append(list);
     } else if (tasks && tasks.is === "ambiguous") {
@@ -1093,7 +1099,7 @@
         nodes.push(box);
         continue;
       }
-      associationGroup(groups, item.association, "div", worktrees).items.append(box);
+      associationGroup(groups, item.association, "div", worktrees, overview.tasks).items.append(box);
       if (typeof item.target_token !== "string" || !TARGET_TOKEN.test(item.target_token)) {
         continue;
       }
@@ -1969,7 +1975,9 @@
           }
         });
         item.append(focus);
-        associationGroup(groups, terminal.association, "li", worktrees).items.append(item);
+        // Discover carries no Tasks: its candidates show only what this
+        // reply carries, never Tasks of an earlier overview.
+        associationGroup(groups, terminal.association, "li", worktrees, null).items.append(item);
         count += 1;
       }
       $("ghostty-list").replaceChildren(...[...groups.values()].map((group) => group.box));

@@ -13,7 +13,8 @@ const GIT: &str = "/usr/bin/git";
 const LOCAL_HEAD: &str = "refs/heads/";
 const SYMBOLIC_HEAD: &str = "ref: refs/heads/";
 const LOCATION_BYTES: usize = 3 * (COCKPIT_PATH_BYTES + 1);
-const HISTORY_BYTES: usize = COCKPIT_ROOT_COMMITS * (64 + 1);
+const OBJECT_ID_BYTES: usize = 64 + 1;
+const HISTORY_BYTES: usize = COCKPIT_ROOT_COMMITS * OBJECT_ID_BYTES;
 /// The longest `HEAD` file that can name a branch the cockpit shows.
 const HEAD_BYTES: usize = SYMBOLIC_HEAD.len() + COCKPIT_BRANCH_BYTES + 1;
 pub(super) const HEAD_UNAVAILABLE: &str = "worktree_head_unavailable";
@@ -201,16 +202,30 @@ impl<'a> GitPoll<'a> {
     }
 
     /// The sorted root commits reachable from the local branch `base` of the
-    /// repository at `location`. `None` when the branch does not exist, the
-    /// name is not a branch name, or the budget or deadline is spent.
+    /// repository at `location`, in two Git invocations. The branch is read
+    /// only as the exact ref `refs/heads/<base>` (`show-ref --verify`); no
+    /// other ref that revision lookup would complete the name to (such as
+    /// `refs/tags/refs/heads/<base>`) stands in for it. Its object ID is then
+    /// the only revision `rev-list` gets. `None` when the branch does not
+    /// exist, the name is not a branch name, or the budget or deadline is
+    /// spent.
     pub(super) fn roots(&mut self, location: &Location, base: &str) -> Option<Vec<String>> {
-        if !branch_name(base) {
+        if !branch_name(base) || !self.can_run(2) {
             return None;
         }
         let reference = format!("{LOCAL_HEAD}{base}");
+        let tip = self.read(
+            &location.root,
+            &["show-ref", "--verify", "--hash", &reference],
+            OBJECT_ID_BYTES,
+        )?;
+        let tip = tip.strip_suffix('\n')?;
+        if !object_id(tip) {
+            return None;
+        }
         let output = self.read(
             &location.root,
-            &["rev-list", "--max-parents=0", &reference, "--"],
+            &["rev-list", "--max-parents=0", tip, "--"],
             HISTORY_BYTES,
         )?;
         let mut commits = Vec::new();

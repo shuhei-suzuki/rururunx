@@ -250,3 +250,39 @@ for the host run.
 | `scripts/test-outside.sh cockpit-serve rrxd-endpoint` | 10 and 8 passed |
 
 The mutation runs and the full `scripts/local-ci.sh` run are pending.
+
+## Round 3 fixes
+
+Base: `c9fa07c4`. Review: `.rrx/i122b/b1-r3-sol.md`. This ends the base
+review rounds, so only the three findings about acceptance or data below
+are fixed. The six rules of the round 2 rebuild are kept: no association
+state across polls, one snapshot per overview, branch from the HEAD file,
+mode check in the capture command, in-flight work deduplicated by working
+directory, worktree identity from `(dev, ino)`. Sol r3 M2 (the history read
+after the working directory claim is released) and the two Lows go to a
+follow-up Issue unchanged.
+
+### Findings
+
+| Finding | Real | Change | Test | Mutation that must fail it |
+| --- | --- | --- | --- | --- |
+| Sol r3 M1 (data: a missing base branch completed to another ref) | Yes. `roots` gave `rev-list` the revision `refs/heads/<base>`; Git's revision lookup tries `refs/tags/refs/heads/<base>` among other completions when the branch is missing. | `GitPoll::roots` reads the branch only as the exact ref (`show-ref --verify --hash refs/heads/<base>`), checks that the reply is one object ID, then runs `rev-list --max-parents=0 <object ID> --`. It needs two invocations and does not start the first unless both fit the poll budget. No cap is raised. | `t_attr_reads_the_base_only_as_the_exact_branch`: a Project with base `gone` is inferred; after `branch -D gone` and `update-ref refs/tags/refs/heads/gone <same commit>` it is `unknown (git_history_unavailable)`. `t_attr_classifies_two_projects_and_three_worktrees_in_one_poll` now runs in a budget of 7 (3 locations + 2 × 2), within `COCKPIT_GIT_PROBES_PER_POLL` = 8, twice. `t_assoc_runs_no_git_outside_project_roots` counts 3 Git children inside a root. | Pass `refs/heads/<base>` (or `rev-parse --verify refs/heads/<base>`) as the revision again. |
+| Sol r3 M3 (acceptance, RC1: crowded reply loses a two-candidate list) | Yes. After the count rows, every terminal detail took the budget before any row got its Task IDs, so a later row stayed at its count. A row that did not fit at all left its terminals pointing to `listed_on_worktree_row` with no row. | `assoc::details` takes the budget in this order after the terminal base rows: every row's count, every row's Task IDs, terminal details, then each row's candidate fields. A terminal whose worktree got no row names `overview_byte_limit` with its count instead of `listed_on_worktree_row` (a shorter value than the summary already reserved). The stated bound is unchanged: one worktree's Task IDs exceeding what is left of the page. | `t_attr_reserves_every_worktree_task_id_list_before_terminal_details`: three two-candidate worktrees (ours with a Task at a symlink alias and one at the real path), five terminals (one in the main worktree), and a budget of exactly every row's Task ID form. Every row is `listed_by_task_id`, ours keeps `ambiguous`, count 2 and both Task IDs under the terminal's `worktree_id`, no terminal detail is taken, and every terminal naming `listed_on_worktree_row` finds its row. With a budget of 0 no row is sent and no terminal names `listed_on_worktree_row`. | Take terminal details (or another row's candidate fields) before every row's Task IDs; keep `listed_on_worktree_row` on a terminal whose row did not fit. |
+| Sol r3 M4 (data: Discover candidates joined with an earlier overview) | Yes. `discoverGhostty` passed its rows to `associationGroup`, whose `taskIdText` described each Task ID from `overview.tasks` of the last overview and labelled it runtime. | `taskIdText` and `associationGroup` take the Tasks of the reply that carried the rows as a parameter and read no page state. The tmux overview passes the Tasks of the same overview read; `discoverGhostty` passes `null`, so a Discover candidate listed by ID shows `Task <id> · details not in this reply`. Candidates with fields (`runtime` or the full list) come from the Discover reply itself, which the server builds from one projection. | `t_discover_candidates_join_no_other_reply` (browser asset test): the code of `discoverGhostty`, `associationGroup` and `taskIdText` (comments and literals removed) names no `overview`, and Discover calls `associationGroup(…, worktrees, null)`. | Read `overview.tasks` in `taskIdText` or `associationGroup`, or pass it from `discoverGhostty`. No behavioural JS test exists; the page was checked with `node --check` only. |
+
+### Checks in the worktree
+
+`node --check crates/rrx/src/cockpit/assets/cockpit.js` and `git diff
+--check` pass in the worktree. Neither `cargo` nor `rustfmt` can run here, so
+formatting, build, clippy, the tests, the mutation runs and the Git ref
+behaviour the new M1 test relies on are for the host run.
+
+### Host results after the round 3 fixes (base `c9fa07c4` plus the fix diff)
+
+| Command | Result |
+| --- | --- |
+| `cargo fmt --all -- --check` | pass after `cargo fmt` |
+| `cargo clippy --locked --workspace --all-targets -- -D warnings` | pass |
+| `cargo build --locked -p rrx --bins` | pass |
+| `cargo test --locked -p rrx --lib cockpit:: -- --test-threads=4` | 193 passed, 0 failed, 7 ignored |
+| `scripts/test-outside.sh cockpit-serve rrxd-endpoint` | 10 and 8 passed |

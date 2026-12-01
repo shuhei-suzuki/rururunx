@@ -393,8 +393,13 @@ One poll shares `COCKPIT_GIT_TIMEOUT` and `COCKPIT_GIT_PROBES_PER_POLL`
 invocations across its directories, and a later poll starts at the next
 directory. Each directory costs one
 `rev-parse --show-toplevel --git-common-dir --git-dir` call. Each distinct
-`(common_dir, base)` among the candidate Projects costs one
-`rev-list --max-parents=0 refs/heads/<base> --` call in the poll. A base name
+`(common_dir, base)` among the candidate Projects costs two calls in the
+poll: `show-ref --verify --hash refs/heads/<base>`, which reads only that
+exact ref, and `rev-list --max-parents=0 <object ID> --` on the object ID it
+printed. No other ref that revision lookup would complete the name to (such
+as `refs/tags/refs/heads/<base>`) stands in for a missing branch; its Project
+is then `unknown (git_history_unavailable)`. Two Projects in distinct
+repositories with three worktrees take seven invocations. A base name
 reaches Git only if it passes the `check-ref-format` branch rules, checked
 without Git, and only as the full `refs/heads/<base>`. The terminal branch is
 read from the worktree's own `<git_dir>/HEAD` file, at most one branch name
@@ -454,15 +459,21 @@ their worktree's candidate row by this identity, never by a path string.
 Terminals without one are grouped by their labels and reasons. A terminal
 row reserves its association summary before any association detail. The
 summary keeps each label, reason, candidate count and the `worktree_id`, but
-no value. A `worktree` row per worktree with several candidates is reserved
-next with its identity and count. The remaining terminal budget then replaces
-summaries with full associations of at most `COCKPIT_TERMINAL_ASSOC_BYTES`
-each, and then upgrades each worktree row to its path and candidate fields,
-or else its path and candidate Task IDs (`listed_by_task_id`). The page shows
-a Task listed by ID from the Task with that ID in the paged Goals and Tasks
-overview. A row that fits neither keeps `ambiguous`, the count and
-`overview_byte_limit`. Each terminal shows its own `worktree tasks` field,
-including the ambiguity and count. The page refreshes an open view's header
+no value. The remaining terminal budget is then taken in this order: a
+`worktree` row per worktree with several candidates, with its identity and
+count; each such row with its path and candidate Task IDs
+(`listed_by_task_id`) instead; each terminal's full association of at most
+`COCKPIT_TERMINAL_ASSOC_BYTES`; and each row's candidate fields instead of
+its Task IDs. A terminal detail never takes the room of a row's Task IDs. A
+row whose Task IDs do not fit keeps `ambiguous`, the count and
+`overview_byte_limit`. A terminal names `listed_on_worktree_row` only when
+its worktree's row is in the same reply; when that row does not fit, it names
+`overview_byte_limit` with the count. In a tmux overview the page describes
+a Task listed by ID from the Task with that ID in the same overview read. A
+Ghostty Discover reply carries no Tasks, so the page shows its candidates
+listed by ID as the ID alone and never joins them with an overview. Each
+terminal shows its own `worktree tasks` field, including the ambiguity and
+count. The page refreshes an open view's header
 from each overview. A pane that is missing or expired there shows no fields.
 
 Background tmux observation uses the guarded pane list and the guarded
@@ -492,13 +503,14 @@ Stated bounds and remaining limits:
   runs; a skipped Task row keeps them `unknown` until it is read.
 - A worktree created outside its Project's root, and every directory under
   it, is `unregistered`. A symlink inside a root is followed by Git.
-- A worktree row whose candidate Task IDs exceed the reply's terminal budget
-  (several thousand Tasks in one worktree) shows only the count and
+- A worktree row whose candidate Task IDs exceed what is left of the reply
+  after the terminal rows and the other rows' counts and Task IDs (several
+  thousand Tasks in one worktree) shows only the count and
   `overview_byte_limit`.
 - Several distinct working directories each cost one location call, so a
-  poll with more than `COCKPIT_GIT_PROBES_PER_POLL` minus the histories it
-  needs shows `unknown (git_probe_budget)` for the rest; the next poll starts
-  elsewhere.
+  poll with more than `COCKPIT_GIT_PROBES_PER_POLL` minus the two calls per
+  base history it needs shows `unknown (git_probe_budget)` for the rest; the
+  next poll starts elsewhere.
 
 ### Cockpit page
 

@@ -385,6 +385,152 @@ fn t_attr_uses_projected_worktree_candidates_without_linking_the_terminal() {
     );
 }
 
+// Sol r3 M1 mutation: give `rev-list` (or `rev-parse --verify`) the revision
+// `refs/heads/<base>` instead of the object ID that `show-ref --verify` read
+// for that exact ref. Git then completes the missing branch to
+// `refs/tags/refs/heads/<base>`, whose root set is the registered one, and
+// the Project stays `inferred`.
+#[test]
+fn t_attr_reads_the_base_only_as_the_exact_branch() {
+    let repo = Repo::new();
+    let mut project = repo.project();
+    project.base = "gone".into();
+    let main = repo.git(&["rev-parse", "refs/heads/main"]);
+    repo.git(&["branch", "gone", &main]);
+    let projection = registered(vec![project], vec![]);
+    assert_eq!(
+        probe(&repo, &projection, &repo.root)["project"]["value"],
+        json!(repo.project)
+    );
+    // The branch is deleted; a tag whose full name ends in the branch ref
+    // points to the same history.
+    repo.git(&["branch", "-D", "gone"]);
+    repo.git(&["update-ref", "refs/tags/refs/heads/gone", &main]);
+    assert_eq!(
+        probe(&repo, &projection, &repo.root)["project"],
+        json!({"is": "unknown", "reason": "git_history_unavailable"})
+    );
+}
+
+/// Every terminal whose association names `listed_on_worktree_row` finds a
+/// worktree row with its `worktree_id`.
+fn assert_rows_found(lookups: &[Lookup<'_>], upgrades: &[Option<Value>], rows: &[Value]) -> usize {
+    let mut pointing = 0;
+    for (lookup, upgrade) in lookups.iter().zip(upgrades) {
+        let shown = upgrade
+            .clone()
+            .unwrap_or_else(|| summary(*lookup, &CURRENT));
+        if shown["worktree_task"]["reason"] == matching::ON_WORKTREE_ROW {
+            pointing += 1;
+            assert!(
+                rows.iter()
+                    .any(|row| row["worktree_id"] == shown["worktree_id"]),
+                "{shown}"
+            );
+        }
+    }
+    pointing
+}
+
+// Sol r3 M3 mutations: take terminal details (or another row's candidate
+// fields) from the budget before every row's Task ID list, so a crowded
+// reply leaves some two-candidate row at its count; or keep
+// `listed_on_worktree_row` on a terminal whose worktree row did not fit.
+#[test]
+fn t_attr_reserves_every_worktree_task_id_list_before_terminal_details() {
+    let repo = Repo::new();
+    let ours = repo.worktree("task-branch");
+    let alias = repo.root.join("worktree").join("alias");
+    symlink(&ours, &alias).unwrap();
+    let crowd_a = repo.worktree("crowd-a");
+    let crowd_b = repo.worktree("crowd-b");
+    let first = task(repo.project, alias.clone());
+    let second = task(repo.project, ours.clone());
+    let ids = json!([first.id, second.id]);
+    let tasks = vec![
+        first,
+        second,
+        task(repo.project, crowd_a.clone()),
+        task(repo.project, crowd_a.clone()),
+        task(repo.project, crowd_b.clone()),
+        task(repo.project, crowd_b.clone()),
+    ];
+    let ours_token = TargetToken([20; 32]);
+    let targets = vec![
+        (ours_token, alias),
+        (TargetToken([21; 32]), ours.clone()),
+        (TargetToken([22; 32]), crowd_a),
+        (TargetToken([23; 32]), crowd_b),
+        (TargetToken([24; 32]), repo.root.clone()),
+    ];
+    let classifier = Classifier::new(repo.home.clone());
+    let observations = poll(
+        &classifier,
+        &registered(vec![repo.project()], tasks),
+        targets.clone(),
+        COCKPIT_GIT_PROBES_PER_POLL,
+    );
+    let lookups: Vec<_> = targets
+        .iter()
+        .map(|(token, _)| Lookup::Observed(&observations[token]))
+        .collect();
+    let ours_view = view(&observations, ours_token, &CURRENT);
+    assert_eq!(
+        ours_view["worktree_task"],
+        json!({"is": "ambiguous", "count": 2, "reason": "listed_on_worktree_row"})
+    );
+
+    // Exactly the bytes of every worktree row with its Task IDs: nothing is
+    // left for any terminal detail or candidate fields.
+    let mut worktrees = BTreeMap::new();
+    for (id, root, tasks) in lookups.iter().filter_map(|l| l.candidates(&CURRENT)) {
+        worktrees.entry(id).or_insert((root, tasks));
+    }
+    assert_eq!(worktrees.len(), 3);
+    let exact: usize = worktrees
+        .iter()
+        .map(|(id, (root, tasks))| {
+            serde_json::to_value(WorktreeRow::new(*id, root, tasks, RowDetail::TaskIds))
+                .unwrap()
+                .to_string()
+                .len()
+                + 1
+        })
+        .sum();
+    let mut budget = exact;
+    let (upgrades, rows) = details(&lookups, &CURRENT, &mut budget);
+    assert_eq!(budget, 0);
+    assert_eq!(rows.len(), 3);
+    for row in &rows {
+        assert_eq!(row["tasks"]["reason"], "listed_by_task_id", "{row}");
+    }
+    let row = rows
+        .iter()
+        .find(|row| row["worktree_id"] == ours_view["worktree_id"])
+        .expect("our worktree row");
+    assert_eq!(
+        row["tasks"],
+        json!({"is": "ambiguous", "count": 2, "reason": "listed_by_task_id"})
+    );
+    assert_eq!(row["worktree"], json!(ours));
+    assert_eq!(row["task_ids"], ids);
+    assert!(upgrades.iter().all(Option::is_none));
+    // The two terminals in our worktree and one in each crowd worktree.
+    assert_eq!(assert_rows_found(&lookups, &upgrades, &rows), 4);
+
+    // No row fits: no terminal points to one.
+    let mut budget = 0;
+    let (upgrades, rows) = details(&lookups, &CURRENT, &mut budget);
+    assert!(rows.is_empty());
+    assert_eq!(assert_rows_found(&lookups, &upgrades, &rows), 0);
+    let ours_shown = upgrades[0].as_ref().expect("replaced summary");
+    assert_eq!(
+        ours_shown["worktree_task"],
+        json!({"is": "ambiguous", "count": 2, "reason": "overview_byte_limit"})
+    );
+    assert_eq!(ours_shown["worktree_id"], ours_view["worktree_id"]);
+}
+
 // Rule 1 / Sol r2 M1 mutation: remember root-commit sets by
 // `(common_dir, base OID)` between polls (the shallow boundary then hides
 // the changed history).
@@ -480,10 +626,11 @@ fn t_attr_classifies_two_projects_and_three_worktrees_in_one_poll() {
         (TargetToken([6; 32]), second.root.clone()),
     ];
     let expect = [first.project, first.project, first.project, second.project];
-    // Three locations and one history per `(common_dir, base)`: 5
-    // invocations, under COCKPIT_GIT_PROBES_PER_POLL, in every poll.
-    let needed = 5;
-    assert!(needed < COCKPIT_GIT_PROBES_PER_POLL);
+    // Three locations and, per `(common_dir, base)`, one exact branch read
+    // and one history read: 3 + 2 × 2 = 7 invocations, within
+    // COCKPIT_GIT_PROBES_PER_POLL, in every poll.
+    let needed = 7;
+    assert!(needed <= COCKPIT_GIT_PROBES_PER_POLL);
     for _ in 0..2 {
         let observations = poll(&classifier, &projection, targets.clone(), needed);
         for ((token, _), project) in targets.iter().zip(expect) {
@@ -529,7 +676,8 @@ fn t_assoc_runs_no_git_outside_project_roots() {
             json!({"is": "unknown", "reason": "outside_project_roots"})
         );
     }
-    // Inside the root, the probe starts Git.
+    // Inside the root, the probe starts Git: the location, the exact base
+    // branch and its history.
     let mut git = GitPoll::new(&repo.home, COCKPIT_GIT_PROBES_PER_POLL, deadline());
     matching::probe(
         std::slice::from_ref(&repo.root),
@@ -537,7 +685,7 @@ fn t_assoc_runs_no_git_outside_project_roots() {
         &mut git,
         &InFlight::default(),
     );
-    assert_eq!(git.started(), 2);
+    assert_eq!(git.started(), 3);
     // With an incomplete Project list, outside is unknown, still without Git.
     projection.projects_complete = false;
     let mut git = GitPoll::new(&repo.home, COCKPIT_GIT_PROBES_PER_POLL, deadline());

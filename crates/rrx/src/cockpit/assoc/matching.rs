@@ -126,8 +126,9 @@ pub(super) enum Found {
 /// The Git work of one poll over distinct working directories, in order.
 /// Each directory costs one location call, made only inside a Registered
 /// Project root and only while no other worker is still working on the same
-/// directory. Each distinct `(common_dir, base)` costs one history read in
-/// the poll. Nothing is kept for a later poll.
+/// directory. Each distinct `(common_dir, base)` costs two calls in the
+/// poll: the exact base branch and its history. Nothing is kept for a later
+/// poll.
 pub(super) fn probe(
     cwds: &[PathBuf],
     projection: &Projection,
