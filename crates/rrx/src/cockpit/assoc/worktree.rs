@@ -20,6 +20,11 @@ const HEAD_BYTES: usize = SYMBOLIC_HEAD.len() + COCKPIT_BRANCH_BYTES + 1;
 pub(super) const HEAD_UNAVAILABLE: &str = "worktree_head_unavailable";
 pub(super) const HEAD_NOT_A_BRANCH: &str = "worktree_head_not_a_branch";
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static HEAD_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Location {
     pub common_dir: PathBuf,
@@ -97,6 +102,8 @@ pub(super) fn branch_name(name: &str) -> bool {
 /// without Git. A detached or otherwise non-branch `HEAD` has none. Only the
 /// branch depends on this file: the location and the Project match do not.
 pub(super) fn head_branch(git_dir: &Path) -> Result<String, &'static str> {
+    #[cfg(test)]
+    HEAD_READS.with(|reads| reads.set(reads.get() + 1));
     let path = git_dir.join("HEAD");
     let metadata = fs::symlink_metadata(&path).map_err(|_| HEAD_UNAVAILABLE)?;
     if !metadata.is_file() {

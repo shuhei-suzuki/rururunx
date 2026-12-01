@@ -16,8 +16,7 @@ use std::{
     time::Instant,
 };
 
-/// The reason for a terminal whose working directory is outside every
-/// Registered Project root. No filesystem or Git call ran for it.
+/// The reason for rejecting a path outside every Registered Project root.
 pub(super) const OUTSIDE_ROOTS: &str = "outside_project_roots";
 const GIT_BUDGET: &str = "git_probe_budget";
 
@@ -52,19 +51,19 @@ pub(in crate::cockpit) struct Projection {
 }
 
 impl Projection {
-    /// Whether `cwd` lies inside a Registered Project's canonical root, from
+    /// Whether `path` lies inside a Registered Project's canonical root, from
     /// its path components alone: no filesystem or Git call. A `..` component
     /// or a relative path is never inside.
-    pub(super) fn inside_root(&self, cwd: &Path) -> bool {
-        cwd.is_absolute()
-            && cwd.as_os_str().len() <= COCKPIT_PATH_BYTES
-            && cwd
+    pub(super) fn inside_root(&self, path: &Path) -> bool {
+        path.is_absolute()
+            && path.as_os_str().len() <= COCKPIT_PATH_BYTES
+            && path
                 .components()
                 .all(|part| matches!(part, Component::RootDir | Component::Normal(_)))
             && self.projects.iter().any(|project| {
                 project.root.is_absolute()
                     && project.root.components().count() > 1
-                    && cwd.starts_with(&project.root)
+                    && path.starts_with(&project.root)
             })
     }
 }
@@ -115,7 +114,8 @@ pub(super) struct Probe {
 #[derive(Clone)]
 pub(super) enum Found {
     Probe(Arc<Probe>),
-    /// Outside every Registered Project root: nothing was probed.
+    /// The reported directory or resolved worktree root was outside every
+    /// Registered Project root.
     Outside {
         projects_complete: bool,
     },
@@ -124,11 +124,12 @@ pub(super) enum Found {
 }
 
 /// The Git work of one poll over distinct working directories, in order.
-/// Each directory costs one location call, made only inside a Registered
-/// Project root and only while no other worker is still working on the same
-/// directory. Each distinct `(common_dir, base)` costs two calls in the
-/// poll: the exact base branch and its history. Nothing is kept for a later
-/// poll.
+/// Each directory costs one location call, made only for paths lexically
+/// inside a Registered Project root and while no other worker is working on
+/// the same directory. The resolved root must also pass the check before
+/// reading HEAD or history. Each distinct `(common_dir, base)` costs two
+/// calls in the poll: the exact base branch and its history. Nothing is kept
+/// for a later poll.
 pub(super) fn probe(
     cwds: &[PathBuf],
     projection: &Projection,
@@ -156,6 +157,12 @@ pub(super) fn probe(
             found.push(Found::Missing(PROBE_UNAVAILABLE));
             continue;
         };
+        if !projection.inside_root(&location.root) {
+            found.push(Found::Outside {
+                projects_complete: projection.projects_complete,
+            });
+            continue;
+        }
         let branch = worktree::head_branch(&location.git_dir);
         drop(claim);
         let candidates: Vec<_> = projection

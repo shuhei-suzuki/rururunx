@@ -702,6 +702,25 @@ fn t_assoc_runs_no_git_outside_project_roots() {
     );
 }
 
+// Opus r2 L-1 mutation: remove the root check after the Git location probe.
+#[test]
+fn t_assoc_rejects_a_symlink_to_a_worktree_outside_project_roots() {
+    let repo = Repo::new();
+    let outside = Repo::new();
+    let link = repo.root.join("outside");
+    symlink(&outside.root, &link).unwrap();
+    let projection = registered(vec![repo.project()], vec![]);
+
+    let head_reads_before = worktree::HEAD_READS.get();
+    let shown = probe(&repo, &projection, &link);
+    assert_eq!(worktree::HEAD_READS.get(), head_reads_before);
+    assert_eq!(shown["project"], json!({"is": "unregistered"}));
+    let outside_roots = json!({"is": "unknown", "reason": "outside_project_roots"});
+    assert_eq!(shown["worktree"], outside_roots);
+    assert_eq!(shown["branch"], outside_roots);
+    assert!(shown.get("worktree_id").is_none());
+}
+
 // Sol r1 M2 / r2 M2 mutations: ignore the projection epoch when attributing,
 // keep the Project of an old epoch, or still list its worktree candidates.
 #[test]

@@ -286,3 +286,40 @@ behaviour the new M1 test relies on are for the host run.
 | `cargo build --locked -p rrx --bins` | pass |
 | `cargo test --locked -p rrx --lib cockpit:: -- --test-threads=4` | 193 passed, 0 failed, 7 ignored |
 | `scripts/test-outside.sh cockpit-serve rrxd-endpoint` | 10 and 8 passed |
+
+## Round 3 security fix
+
+Base `4484e6ea`. Opus security re-review findings L-1 and L-2.
+
+- **L-1 confirmed.** The component check accepted a reported working
+  directory through a symlink under a Registered Project root. The location
+  probe could resolve a worktree outside every root, and the cockpit would
+  read its HEAD and report an inferred worktree path and ID. The worker now
+  applies the same component check to the canonical worktree root immediately
+  after the location probe. A root outside every Registered Project root
+  takes the existing `outside_project_roots` path before the HEAD or history
+  reads. The master design records that the location probe can still trigger
+  an automount through an existing outward symlink.
+- **Test.** `t_assoc_rejects_a_symlink_to_a_worktree_outside_project_roots`
+  points a symlink inside a Registered Project root at a separate repository
+  outside it. It checks that the HEAD read count stays at zero for that
+  probe, Project is `unregistered`, worktree and branch are
+  `unknown (outside_project_roots)`, and the reply omits `worktree_id`.
+  Removing the check after the location probe must make the test fail by
+  allowing the HEAD read.
+- **L-2 confirmed.** Each poll reads base history once per `(common_dir, base)`
+  when the Git budget allows. The master design now records that a history
+  that keeps reaching the Git deadline leaves the Project
+  `unknown (git_history_unavailable)`.
+
+The host run still needs to build and test the change and run the regression
+with the post-location check removed to verify the mutation fails.
+
+### Host results after the round 3 security fix (base `4484e6ea` plus the fix diff)
+
+| Command | Result |
+| --- | --- |
+| `cargo fmt --all -- --check` | pass |
+| `cargo clippy --locked --workspace --all-targets -- -D warnings` | pass |
+| `cargo build --locked -p rrx --bins` | pass |
+| `cargo test --locked -p rrx --lib cockpit:: -- --test-threads=4` | 194 passed, 0 failed, 7 ignored |
