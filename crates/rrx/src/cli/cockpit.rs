@@ -299,7 +299,7 @@ async fn serve(rrxd_state: &Path, port: u16) -> Result<()> {
     let ghostty = crate::cockpit::ghostty::Adapter::product();
     let state = State::with_terminals(adapter.clone(), ghostty);
     let (overview, start_sweep) = OverviewClient::channel();
-    let overview = overview.with_git_home(local.directory().to_path_buf());
+    let overview = overview.with_classifier_of(&local);
     let sweep = start_sweep(rrxd_state.to_path_buf());
     println!("http://127.0.0.1:{port}/");
     let result = tokio::select! {

@@ -176,10 +176,24 @@ admission. Ghostty re-observation lists a freshly scanned generation that
 Discover previously observed, with the generation checked before and after
 the script. Native arguments come from adapter observations. Saved terminal
 and worktree identities serve as comparison data. In Clear, a terminal found
-gone at both observations can be cleared. The Project and optional Goal must
+gone at both observations can be cleared. `gone` needs positive evidence of
+absence. A tmux target is gone when its socket file is missing, or when the
+file remains and a connect proves that no server answers there. A Ghostty
+target is gone when its stored process generation has ended: the PID is
+absent, or it now belongs to another user, start time or executable. A PID
+whose executable or identity cannot be read is `target_unreadable`, not
+gone, and no Clear is sent. The Project and optional Goal must
 still supply versions through the projection. A native change between the
 last observation and the rrxd transaction can still race a Clear. rrxd checks
 the stored preimage and versions within the transaction.
+
+The bind and unbind confirmations resolve the terminal's worktree with the
+same association classifier as the terminal polls: the same worker cap, the
+same in-flight claim per working directory and the same Git home. The
+confirmation text names the observed WorktreeKey. When the key cannot be
+read, it names the typed reason, the reported working directory and either
+its canonical path or why that path could not be resolved. The cockpit
+canonicalizes a working directory only inside a Registered Project root.
 
 - Set checks the version of the Registered Project, the ownership and version
   of the optional Goal, and equality of the common directory and base root
@@ -195,6 +209,11 @@ the stored preimage and versions within the transaction.
   current version. A stored body that cannot be read or decoded refuses as a
   changed preimage. Clear retains the row and its confirmation time and marks
   it cleared. Every successful write advances the version of an existing row.
+- `ProjectRemove` soft-clears every Live binding of that Project in the same
+  transaction that marks the Project Removed: each row is marked cleared and
+  its version advances, its body and confirmation time are retained, and
+  List still returns it. A refused removal clears nothing. A later Set may
+  bind the same target again.
 - List seeks in binding ID order. It uses the Project index for scoped pages
   and the primary key for the global page. The cursor epoch is checked before
   any Project or binding row is read; the cursor key must exist in the scope.
@@ -541,6 +560,25 @@ the target comparison result. Native target identifiers stay out of the
 browser. tmux refreshes through the guarded overview poll and Ghostty through
 Discover.
 
+Each terminal shows exactly one binding state: `operator_confirmed` (target
+and worktree verified in this observation), `stale` (stored and current
+values) or `unknown` (a typed reason, with the stored values when a row was
+read). "No binding" is shown only when the last complete List had no row for
+the target and no commit changed it since. Before the first complete List
+every terminal is `unknown (binding_list_not_read)`. A List that fails or
+returns an unreadable row keeps the last complete rows, and every row and
+every terminal shows `unknown` (`binding_list_unavailable` or
+`binding_list_partial`) until a complete List. A bind or unbind commit
+marks only its target `unknown (binding_changed)`; a List that began before
+the commit does not replace that mark. Issue numbers go to the page as
+decimal strings, in the stored and current values. The page applies the
+same rule to tmux and Ghostty rows. Once a row's observation TTL has passed,
+or a later Discover is refused as `busy` or `rate_limited`, the page drops
+the row's association and shows its binding `stale` with that reason (or
+`unknown` when it had none); it never shows the binding as gone. A Ghostty
+Discover reply carries `observed_at_ms` and `observation_ttl_ms` when it
+carries associations.
+
 The rrxd sweep numbers its association input with an epoch that changes only
 when that input changes: a Project, a Task location, field or version, an
 invalidation or an rrxd failure. Each association records the epoch it read.
@@ -557,16 +595,25 @@ Each matched worktree has a server-side identity, `worktree_id`, derived
 from its root's device and inode. The page groups terminals and links them to
 their worktree's candidate row by this identity, never by a path string.
 Terminals without one are grouped by their labels and reasons. A terminal
-row reserves its association summary before any association detail. The
-summary keeps each label, reason, candidate count and the `worktree_id`, but
-no value. The remaining terminal budget is then taken in this order. First,
+row reserves its association summary and its brief binding before any
+association or binding detail. The summary keeps each label, reason,
+candidate count and the `worktree_id`, and the operator-confirmed Project,
+Goal and Issue values; it carries no path, Task or Phase value. The brief
+binding keeps the binding ID, version, state, reason and the stored Project,
+Goal and Issue, and names `overview_byte_limit` in `detail` when paths or
+keys are left out. The remaining terminal budget is then taken in this order. First,
 one pass reserves one `worktree` row per worktree with several candidates,
 taking the worktrees in ascending size of their row with path and candidate
 Task IDs (`listed_by_task_id`), then by `worktree_id`. Each worktree takes
 that row whole if it fits, otherwise its row with identity, count and
 `overview_byte_limit` if that fits, otherwise no row. Then each terminal's
-full association of at most `COCKPIT_TERMINAL_ASSOC_BYTES`; then each row
-that carries Task IDs, with candidate fields instead. Rows are sent in
+full association of at most `COCKPIT_TERMINAL_ASSOC_BYTES`, or else its
+summary with the prefix of its candidate Task IDs that fits, the cut list
+and Phase naming `overview_byte_limit`; then each row that carries Task
+IDs, with candidate fields instead; then each terminal's full binding view
+in place of its brief one, if the difference fits; then the bindings of no
+shown terminal, each full or else brief. A binding detail never takes the
+room of another terminal's row. Rows are sent in
 `worktree_id` order. Because the lists are tried smallest first, once one
 does not fit no later one does, so every count-only row is reserved after
 every list that fits: neither a count-only row nor a terminal detail ever

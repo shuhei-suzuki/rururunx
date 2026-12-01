@@ -1,9 +1,9 @@
 //! Confirmed association metadata over the private cockpit socket.
 use super::{
-    assoc::{self, Classifier, Current, Lookup},
+    assoc::{self, BindingWorktree, Canonical, Classifier, Current, Lookup},
     limits::*,
     projection::{Discovery, RrxdTransport, Transport},
-    server::State,
+    server::{Refusal, State},
 };
 use crate::{
     cli::transport::ServiceIdentity,
@@ -126,19 +126,80 @@ impl CandidateEntries {
     }
 }
 
-#[derive(Default)]
+/// No complete binding list has been read yet.
+const LIST_NOT_READ: &str = "binding_list_not_read";
+/// The last binding list read failed.
+const LIST_UNAVAILABLE: &str = "binding_list_unavailable";
+/// The last binding list read had rows that could not be read.
+const LIST_PARTIAL: &str = "binding_list_partial";
+/// A commit changed this binding after the list was read.
+const ROW_CHANGED: &str = "binding_changed";
+
+/// The binding list the overview and Discover show. A read that fails or is
+/// partial never replaces it: the last complete rows stay, marked with the
+/// reason, and every terminal then shows `unknown`, never "no binding".
 pub(super) struct Display {
     published: Mutex<(u64, Arc<DisplayIndex>)>,
 }
 
-#[derive(Default)]
+impl Default for Display {
+    fn default() -> Self {
+        Self {
+            published: Mutex::new((
+                0,
+                Arc::new(DisplayIndex {
+                    unavailable: Some(LIST_NOT_READ),
+                    ..DisplayIndex::default()
+                }),
+            )),
+        }
+    }
+}
+
+/// One complete binding list read, with what is known to have changed since.
+#[derive(Clone, Default)]
 pub(super) struct DisplayIndex {
     by_key: BTreeMap<String, TerminalBinding>,
     by_slot: HashMap<Slot, Option<String>>,
+    /// Why these rows may not be the current list: the last read failed or
+    /// was partial (or none was complete yet).
+    unavailable: Option<&'static str>,
+    /// Target keys that a commit changed after these rows were read.
+    changed: HashSet<String>,
+}
+
+/// A terminal's binding as the page shows it: `brief` keeps the state, its
+/// reason and the small stored values (Project, Goal, Issue) and is reserved
+/// with the terminal row; `full` adds paths and keys and replaces `brief`
+/// only when it fits after every terminal row.
+pub(super) struct BindingView {
+    pub id: Option<BindingId>,
+    pub brief: Value,
+    pub full: Value,
+}
+
+impl BindingView {
+    fn new(id: Option<BindingId>, full: Value) -> Self {
+        let mut brief = json!({});
+        for field in ["id", "version", "state", "reason"] {
+            if let Some(value) = full.get(field) {
+                brief[field] = value.clone();
+            }
+        }
+        if let Some(old) = full.get("old") {
+            brief["old"] = json!({
+                "project": old["project"], "goal": old["goal"], "issue": old["issue"],
+            });
+        }
+        if brief != full {
+            brief["detail"] = json!(assoc::BYTE_LIMIT);
+        }
+        Self { id, brief, full }
+    }
 }
 
 // A reused display slot may show a stale record, never a verifying one.
-#[derive(PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 enum Slot {
     Tmux(String, String),
     Ghostty(String),
@@ -168,6 +229,8 @@ impl Display {
         self.published.lock().expect("binding display mutex").0
     }
 
+    /// Publish a complete read that began at `generation`, unless a commit
+    /// came after it began.
     fn publish(&self, generation: u64, index: DisplayIndex) {
         let mut published = self.published.lock().expect("binding display mutex");
         if generation == published.0 {
@@ -175,14 +238,49 @@ impl Display {
         }
     }
 
-    fn invalidate(&self) {
+    /// Keep the published rows, marked unavailable for `reason`.
+    fn fail(&self, reason: &'static str) {
+        let mut published = self.published.lock().expect("binding display mutex");
+        let mut index = (*published.1).clone();
+        index.unavailable = Some(reason);
+        published.1 = Arc::new(index);
+    }
+
+    /// A commit may have changed the binding of `target_key`: that row alone
+    /// shows `unknown` until a complete read that began after the commit.
+    fn invalidate(&self, target_key: String) {
         let mut published = self.published.lock().expect("binding display mutex");
         published.0 += 1;
-        published.1 = Arc::default();
+        let mut index = (*published.1).clone();
+        index.changed.insert(target_key);
+        published.1 = Arc::new(index);
     }
 }
 
 impl DisplayIndex {
+    /// Read the binding list of one `Reader` into an index: complete, or
+    /// the typed reason it is not.
+    async fn read(mut reader: Reader<'_>) -> std::result::Result<Self, &'static str> {
+        let mut index = Self::default();
+        let mut partial = false;
+        reader
+            .scan::<()>(Scope::Bindings, |row| {
+                match row {
+                    Row::Binding(row) => partial |= index.insert(row).is_err(),
+                    Row::Unreadable => partial = true,
+                    _ => {}
+                }
+                Ok(ControlFlow::Continue(()))
+            })
+            .await
+            .map_err(|_| LIST_UNAVAILABLE)?;
+        if partial {
+            Err(LIST_PARTIAL)
+        } else {
+            Ok(index)
+        }
+    }
+
     pub(super) fn insert(&mut self, binding: TerminalBinding) -> Result<()> {
         if binding.state != TerminalBindingState::Live {
             return Ok(());
@@ -200,35 +298,70 @@ impl DisplayIndex {
         Ok(())
     }
 
+    /// Why a stored row cannot be shown as verified or stale now: a commit
+    /// changed it, or the list it came from is not complete.
+    fn unknown_reason(&self, key: &str) -> Option<&'static str> {
+        if self.changed.contains(key) {
+            Some(ROW_CHANGED)
+        } else {
+            self.unavailable
+        }
+    }
+
+    /// The binding display of one observed terminal, exactly one of
+    /// `operator_confirmed` (target and worktree verified in this
+    /// observation), `stale` (old and current values), `unknown` (typed
+    /// reason) or none, which only a complete list with no row for the
+    /// target and no change since gives.
     pub(super) fn associate<'a>(
         &'a self,
         target: &TerminalBindingTarget,
         fresh: bool,
         lookup: Lookup<'a>,
         current: &Current,
-    ) -> (Lookup<'a>, Option<(BindingId, Value)>) {
+    ) -> (Lookup<'a>, Option<BindingView>) {
+        let unknown = |binding: Option<&TerminalBinding>, reason: &'static str| {
+            Some(BindingView::new(
+                binding.map(|binding| binding.id),
+                unknown_view(binding, reason),
+            ))
+        };
         let Ok(key) = target.target_key() else {
-            return (lookup, None);
+            return (lookup, unknown(None, READ_FAILED));
         };
-        let (binding, exact) = if let Some(binding) = self.by_key.get(&key) {
-            (binding, true)
-        } else if let Some(binding) = self
-            .by_slot
-            .get(&Slot::from(target))
-            .and_then(Option::as_ref)
-            .and_then(|key| self.by_key.get(key))
-        {
-            (binding, false)
+        let found = if let Some(binding) = self.by_key.get(&key) {
+            Some((key.as_str(), binding, true))
         } else {
-            return (lookup, None);
+            self.by_slot
+                .get(&Slot::from(target))
+                .and_then(Option::as_ref)
+                .and_then(|key| Some((key.as_str(), self.by_key.get(key)?, false)))
         };
+        let Some((bound_key, binding, exact)) = found else {
+            // No row: "no binding" only from a complete list with no change
+            // to this target since.
+            return (
+                lookup,
+                self.unknown_reason(&key)
+                    .and_then(|reason| unknown(None, reason)),
+            );
+        };
+        if let Some(reason) = self
+            .unknown_reason(&key)
+            .or_else(|| self.unknown_reason(bound_key))
+        {
+            return (lookup, unknown(Some(binding), reason));
+        }
         let (lookup, reason) = match (fresh, exact) {
             (false, _) => (lookup, "target_unverified"),
             (true, false) => (lookup, "target_changed"),
             (true, true) => lookup.bind(current, binding),
         };
         let view = if lookup.confirmed() {
-            json!({ "id": binding.id, "version": binding.version.to_string(), "state": "operator_confirmed" })
+            json!({
+                "id": binding.id, "version": binding.version.to_string(),
+                "state": "operator_confirmed", "old": old_values(binding),
+            })
         } else {
             stale_view(
                 binding,
@@ -243,56 +376,88 @@ impl DisplayIndex {
                 lookup,
             )
         };
-        (lookup, Some((binding.id, view)))
+        (lookup, Some(BindingView::new(Some(binding.id), view)))
     }
 
+    /// The rows of one terminal kind that no shown terminal took: `stale`
+    /// (terminal not observed), or `unknown` when the row cannot be shown.
     pub(super) fn unobserved<'a>(
         &'a self,
         seen: &'a HashSet<BindingId>,
         tmux: bool,
-    ) -> impl Iterator<Item = Value> + 'a {
+    ) -> impl Iterator<Item = BindingView> + 'a {
         self.by_key
-            .values()
-            .filter(move |binding| {
+            .iter()
+            .filter(move |(_, binding)| {
                 matches!(binding.target, TerminalBindingTarget::Tmux { .. }) == tmux
                     && !seen.contains(&binding.id)
             })
-            .map(|binding| {
-                stale_view(
-                    binding,
-                    "target_not_observed",
-                    "not_observed",
-                    Lookup::Missing("target_not_observed"),
-                )
+            .map(|(key, binding)| {
+                let view = match self.unknown_reason(key) {
+                    Some(reason) => unknown_view(Some(binding), reason),
+                    None => stale_view(
+                        binding,
+                        "target_not_observed",
+                        "not_observed",
+                        Lookup::Missing("target_not_observed"),
+                    ),
+                };
+                BindingView::new(Some(binding.id), view)
             })
     }
 
+    /// The unobserved Ghostty rows that fit in `budget`, each in full when
+    /// it fits and otherwise brief.
     pub(super) fn stale_ghostty(&self, seen: &HashSet<BindingId>, mut budget: usize) -> Vec<Value> {
-        self.unobserved(seen, false)
-            .take_while(|view| {
-                let Some(left) = budget.checked_sub(view.to_string().len() + 1) else {
-                    return false;
-                };
-                budget = left;
-                true
-            })
-            .collect()
+        let mut shown = Vec::new();
+        for view in self.unobserved(seen, false) {
+            let Some(view) = [view.full, view.brief].into_iter().find(|view| {
+                budget
+                    .checked_sub(view.to_string().len() + 1)
+                    .is_some_and(|left| {
+                        budget = left;
+                        true
+                    })
+            }) else {
+                break;
+            };
+            shown.push(view);
+        }
+        shown
     }
+}
+
+/// The stored values of a binding, with its Issue as a decimal string.
+fn old_values(binding: &TerminalBinding) -> Value {
+    json!({
+        "target": "bound", "worktree": binding.worktree.worktree_root.to_string_lossy(),
+        "worktree_key": display_key(&binding.worktree),
+        "project": binding.project_id, "goal": binding.goal,
+        "issue": binding.issue.map(|issue| issue.to_string()),
+    })
 }
 
 fn stale_view(binding: &TerminalBinding, reason: &str, target: &str, lookup: Lookup<'_>) -> Value {
     json!({
         "id": binding.id, "version": binding.version.to_string(), "state": "stale", "reason": reason,
-        "old": {
-            "target": "bound", "worktree": binding.worktree.worktree_root.to_string_lossy(),
-            "worktree_key": display_key(&binding.worktree),
-            "project": binding.project_id, "goal": binding.goal, "issue": binding.issue,
-        },
+        "old": old_values(binding),
         "current": {
             "target": target, "worktree": lookup.worktree_root().map(|path| path.to_string_lossy()),
             "worktree_key": lookup.worktree_key(binding.project_id).as_ref().and_then(display_key),
         },
     })
+}
+
+/// A binding whose state is not known now, for `reason`, with the last
+/// stored values when a row was read.
+fn unknown_view(binding: Option<&TerminalBinding>, reason: &str) -> Value {
+    let mut view = json!({ "state": "unknown", "reason": reason });
+    if let Some(binding) = binding {
+        view["id"] = json!(binding.id);
+        view["version"] = json!(binding.version.to_string());
+        view["old"] = old_values(binding);
+    }
+    view
 }
 
 fn display_key(key: &WorktreeKey) -> Option<Value> {
@@ -366,8 +531,10 @@ enum Confirmation {
         goal: Option<TerminalBindingGoal>,
         #[serde(serialize_with = "gone")]
         target: Option<TerminalBindingTarget>,
+        /// The key, or why it is unknown with the reported and canonical
+        /// working directory; `unknown` only when the target is gone.
         #[serde(serialize_with = "unknown")]
-        worktree: Option<WorktreeKey>,
+        worktree: Option<BindingWorktree>,
     },
 }
 
@@ -762,7 +929,8 @@ impl<'a> Reader<'a> {
 
 pub(super) struct Control {
     state_path: PathBuf,
-    classifier: Classifier,
+    /// Shared with the terminal polls (`OverviewClient::with_classifier_of`).
+    classifier: Arc<Classifier>,
     transport: tokio::sync::Mutex<RrxdTransport>,
 }
 
@@ -771,8 +939,12 @@ impl Control {
         Self {
             transport: tokio::sync::Mutex::new(RrxdTransport::new(state.clone())),
             state_path: state,
-            classifier: Classifier::new(home),
+            classifier: Arc::new(Classifier::new(home)),
         }
+    }
+
+    pub(super) fn classifier(&self) -> Arc<Classifier> {
+        Arc::clone(&self.classifier)
     }
 
     pub(super) async fn observe(&self, state: &State) {
@@ -782,19 +954,10 @@ impl Control {
         loop {
             interval.tick().await;
             let generation = state.bindings.begin();
-            let mut index = DisplayIndex::default();
-            let read = Reader::new(&mut transport, None)
-                .scan::<()>(Scope::Bindings, |row| {
-                    if let Row::Binding(row) = row {
-                        index.insert(row)?;
-                    }
-                    Ok(ControlFlow::Continue(()))
-                })
-                .await;
-            state.bindings.publish(
-                generation,
-                read.map_or_else(|_| DisplayIndex::default(), |_| index),
-            );
+            match DisplayIndex::read(Reader::new(&mut transport, None)).await {
+                Ok(index) => state.bindings.publish(generation, index),
+                Err(reason) => state.bindings.fail(reason),
+            }
         }
     }
 
@@ -821,7 +984,9 @@ impl Control {
                     .transpose()?;
                 let (observed, worktree) = self.observe_target(state, &target, &project).await?;
                 let target = observed.ok_or("target_gone")?;
-                let worktree = worktree.ok_or("worktree_unverified")?;
+                let Some(BindingWorktree::Key(worktree)) = worktree else {
+                    return Err("worktree_unverified");
+                };
                 let registered = registered(&project).ok_or("project_unavailable")?;
                 if worktree.common_dir != registered.repository.common_dir
                     || worktree.base_root_commits != registered.repository.base_root_commits
@@ -861,12 +1026,14 @@ impl Control {
         Prepared::new(confirmation, reader.identity.ok_or(READ_FAILED)?)
     }
 
+    /// The target as observed now, and its worktree: `(None, None)` only
+    /// when the adapter has positive evidence that the target is gone.
     async fn observe_target(
         &self,
         state: &State,
         target: &TerminalBindingTarget,
         project: &CockpitProjectRow,
-    ) -> Result<(Option<TerminalBindingTarget>, Option<WorktreeKey>)> {
+    ) -> Result<(Option<TerminalBindingTarget>, Option<BindingWorktree>)> {
         let observed = match target {
             TerminalBindingTarget::Tmux { .. } => {
                 let tmux = state.tmux.as_ref().ok_or("target_unavailable")?;
@@ -889,15 +1056,24 @@ impl Control {
                 .map_err(|_| "target_unavailable")?
             }
         }
-        .map_err(|_| "target_unavailable")?;
+        .map_err(|refusal| match refusal {
+            Refusal::UnreadableCandidate => "target_unreadable",
+            _ => "target_unavailable",
+        })?;
         let Some((target, cwd)) = observed else {
             return Ok((None, None));
         };
-        let key = match (registered(project), cwd) {
-            (Some(project), Some(cwd)) => self.classifier.binding_key(project, cwd).await?,
-            _ => None,
+        let worktree = match registered(project) {
+            Some(project) => self.classifier.binding_key(project, cwd).await?,
+            None => BindingWorktree::Unknown {
+                unknown: "project_not_registered",
+                cwd: Canonical::Unreadable {
+                    unreadable: "project_not_registered",
+                },
+                reported_cwd: cwd,
+            },
         };
-        Ok((Some(target), key))
+        Ok((Some(target), Some(worktree)))
     }
 
     pub(super) async fn prompt(
@@ -932,11 +1108,22 @@ impl Pending<'_> {
                 control.prepare(state, &self.operation),
                 async |identity, action| {
                     let mut transport = control.transport.try_lock().map_err(|_| "binding_busy")?;
-                    // Even on a lost reply, the write may already have committed.
+                    let changed = match &action {
+                        ControlAction::TerminalBindingSet { target, .. } => {
+                            target.target_key().map_err(|_| READ_FAILED)?
+                        }
+                        ControlAction::TerminalBindingClear {
+                            expected_target_key,
+                            ..
+                        } => expected_target_key.clone(),
+                        _ => return Err(READ_FAILED),
+                    };
+                    // Even on a lost reply, the write may already have
+                    // committed: only this target's row becomes unknown.
                     let result = Reader::new(&mut transport, Some(identity))
                         .request(action)
                         .await;
-                    state.bindings.invalidate();
+                    state.bindings.invalidate(changed);
                     result.map_err(|_| "binding_commit_unconfirmed")
                 },
             )
@@ -1049,6 +1236,97 @@ mod tests {
         );
     }
 
+    fn live_binding(terminal_id: &str, version: u64) -> TerminalBinding {
+        TerminalBinding {
+            id: BindingId::new(),
+            version,
+            project_id: ProjectId::new(),
+            goal: None,
+            issue: Some(u64::MAX),
+            target: target(terminal_id),
+            worktree: Facts::live().worktree.unwrap(),
+            state: TerminalBindingState::Live,
+            confirmed_at: 0,
+            updated_at: 0,
+        }
+    }
+
+    /// The state and reason one terminal shows from the published index.
+    fn shown(display: &Display, terminal_id: &str) -> Option<(String, String)> {
+        let index = display.snapshot();
+        let missing = Lookup::Missing("target_not_observed");
+        let (_, view) = index.associate(&target(terminal_id), false, missing, &Current::default());
+        view.map(|view| {
+            let brief = view.brief;
+            (
+                brief["state"].as_str().unwrap().to_owned(),
+                brief["reason"].as_str().unwrap_or_default().to_owned(),
+            )
+        })
+    }
+
+    fn pair(state: &str, reason: &str) -> Option<(String, String)> {
+        Some((state.to_owned(), reason.to_owned()))
+    }
+
+    // B2 r1 M4/M5 mutations, each failing this test: start from an index
+    // that reads as complete; publish an empty index when a read fails
+    // (`fail` replacing the rows) or show a row of an unavailable list as
+    // none or stale; empty every row on a commit instead of marking the
+    // changed one, or mark none; let a read that began before a commit
+    // replace it. B2 r1 M8 mutation: send the stored Issue as a number.
+    #[test]
+    fn a_failed_read_or_a_commit_shows_unknown_never_none() {
+        let display = Display::default();
+        assert_eq!(shown(&display, "first"), pair("unknown", LIST_NOT_READ));
+
+        let complete = || {
+            let mut index = DisplayIndex::default();
+            index.insert(live_binding("first", 3)).unwrap();
+            index.insert(live_binding("second", 4)).unwrap();
+            index
+        };
+        display.publish(display.begin(), complete());
+        assert_eq!(shown(&display, "first"), pair("stale", "target_unverified"));
+        assert_eq!(shown(&display, "third"), None);
+        let index = display.snapshot();
+        let missing = Lookup::Missing("target_not_observed");
+        let view = index
+            .associate(&target("first"), false, missing, &Current::default())
+            .1
+            .unwrap();
+        // An Issue keeps every digit of a u64 in both views.
+        assert_eq!(view.brief["old"]["issue"], u64::MAX.to_string());
+        assert_eq!(view.full["old"]["issue"], u64::MAX.to_string());
+        assert_eq!(view.brief["detail"], assoc::BYTE_LIMIT);
+
+        display.fail(LIST_UNAVAILABLE);
+        assert_eq!(shown(&display, "first"), pair("unknown", LIST_UNAVAILABLE));
+        assert_eq!(shown(&display, "third"), pair("unknown", LIST_UNAVAILABLE));
+        let index = display.snapshot();
+        let rows: Vec<_> = index.unobserved(&HashSet::new(), false).collect();
+        assert_eq!(rows.len(), 2);
+        for row in rows {
+            assert_eq!(row.full["state"], "unknown");
+            assert_eq!(row.full["old"]["issue"], u64::MAX.to_string());
+        }
+
+        display.publish(display.begin(), complete());
+        let began = display.begin();
+        display.invalidate(target("first").target_key().unwrap());
+        assert_eq!(shown(&display, "first"), pair("unknown", ROW_CHANGED));
+        assert_eq!(
+            shown(&display, "second"),
+            pair("stale", "target_unverified")
+        );
+        assert_eq!(shown(&display, "third"), None);
+        // A read that began before the commit does not replace its mark.
+        display.publish(began, complete());
+        assert_eq!(shown(&display, "first"), pair("unknown", ROW_CHANGED));
+        display.publish(display.begin(), complete());
+        assert_eq!(shown(&display, "first"), pair("stale", "target_unverified"));
+    }
+
     struct Facts {
         project: ProjectId,
         project_version: u64,
@@ -1056,6 +1334,8 @@ mod tests {
         binding_id: BindingId,
         target: Option<TerminalBindingTarget>,
         worktree: Option<WorktreeKey>,
+        /// What an Unbind shows instead of `worktree` when its key is unknown.
+        unknown: Option<BindingWorktree>,
         identity: ServiceIdentity,
     }
 
@@ -1078,6 +1358,7 @@ mod tests {
                     root_ino: 2,
                     base_root_commits: vec!["1".repeat(40)],
                 }),
+                unknown: None,
                 identity: ServiceIdentity {
                     state: "/fixture/store".into(),
                     instance: Uuid::new_v4().to_string(),
@@ -1099,7 +1380,10 @@ mod tests {
                     project_version: self.project_version,
                     goal: Some(self.goal),
                     target: self.target.clone(),
-                    worktree: self.worktree.clone(),
+                    worktree: self
+                        .unknown
+                        .clone()
+                        .or_else(|| self.worktree.clone().map(BindingWorktree::Key)),
                 }
             } else {
                 Confirmation::Bind {
@@ -1199,6 +1483,52 @@ mod tests {
         assert_eq!(goal, Some(facts.goal));
     }
 
+    // Rule 1 mutations: print a bare "unknown" for a live target's unknown
+    // worktree, or leave the reported or the canonical working directory out
+    // of the text. A move between two directories whose key is unknown then
+    // keeps the digest and the Clear goes out.
+    #[tokio::test]
+    async fn unbind_confirm_unknown_worktree_carries_the_observed_directory() {
+        let unknown = |reported: &str, canonical: Option<&str>| BindingWorktree::Unknown {
+            unknown: assoc::BUSY,
+            reported_cwd: Some(reported.into()),
+            cwd: canonical.map_or(
+                Canonical::Unreadable {
+                    unreadable: assoc::BUSY,
+                },
+                |path| Canonical::Path(path.into()),
+            ),
+        };
+        let cases = [
+            (unknown("/a", None), unknown("/b", None), true),
+            (
+                unknown("/alias", Some("/a")),
+                unknown("/alias", Some("/b")),
+                true,
+            ),
+            (unknown("/a", Some("/a")), unknown("/a", Some("/a")), false),
+        ];
+        for (shown, observed, changed) in cases {
+            let mut facts = Facts::live();
+            facts.unknown = Some(shown);
+            let before = facts.prepare(true);
+            let text = before.prompt.text.clone();
+            assert!(text.contains("\"reported_cwd\": "), "{text}");
+            assert!(!text.contains("\"worktree\": \"unknown\""), "{text}");
+            let digest = before.prompt.digest.clone();
+            facts.unknown = Some(observed);
+            let sent = Cell::new(0);
+            let result = before
+                .confirmed(&digest, async { Ok(facts.prepare(true)) }, async |_, _| {
+                    sent.set(sent.get() + 1);
+                    Ok(())
+                })
+                .await;
+            assert_eq!(result.is_err(), changed, "{text}");
+            assert_eq!(sent.get(), usize::from(!changed));
+        }
+    }
+
     // Mutations: send a Set with an absent preimage instead of the printed
     // record, use another Project or Goal version, or omit Issue/worktree.
     #[tokio::test]
@@ -1245,157 +1575,290 @@ mod tests {
     // versions to the Store, or fail to send the Clear of a gone terminal.
     #[tokio::test]
     async fn unbind_socket_rechecks_and_clears_a_gone_terminal() {
-        use crate::{
-            cli::{client, endpoint::ControlEndpoint, transport},
-            cockpit::{
-                ghostty,
-                local_socket::{self, BindingAnswer, LocalSocket, Reply, Request},
-                tmux,
-            },
-            config::Config,
-            domain::Project,
-            execution::RuntimeOwner,
-            runtime::{Runtime, control::ControlRequest},
+        use super::rrxd_fixture::Rrxd;
+        use crate::cockpit::{ghostty, local_socket::Reply, tmux};
+
+        let mut rrxd = Rrxd::start().await;
+        let mut target = target("fixture-terminal");
+        let TerminalBindingTarget::Ghostty { generation, .. } = &mut target else {
+            unreachable!()
         };
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use tokio::io::BufReader;
+        generation.pid = 7; // The fake process scan sees only the newer generation.
+        let (id, version) = rrxd.set(target).await;
+        let fixture = ghostty::Fixture::proven(&[]);
+        rrxd.serve(State::with_terminals(
+            tmux::Adapter::product().unwrap(),
+            fixture.adapter(),
+        ))
+        .await;
+
+        let reply = rrxd
+            .unbind(id, version, |prompt| {
+                assert!(prompt.text.contains("\"target\": \"gone\""));
+                rrxd.rename();
+            })
+            .await;
+        assert!(matches!(reply, Reply::BindingRefused { reason } if reason == CHANGED));
+        assert_eq!(rrxd.clears(), 0);
+
+        // The same binding ID/version is still Live. A new confirmation now
+        // prints the new Project version and permits the same record to clear.
+        let reply = rrxd
+            .unbind(id, version, |prompt| {
+                let printed: Value = serde_json::from_str(&prompt.text).unwrap();
+                assert_eq!(printed["project_version"], rrxd.project_version());
+            })
+            .await;
+        assert!(matches!(
+            reply,
+            Reply::BindingChanged { id: cleared, version: bumped, state: TerminalBindingState::Cleared }
+                if cleared == id && bumped == version + 1
+        ));
+        assert_eq!(rrxd.clears(), 1);
+        assert_eq!(fixture.calls(), 0);
+    }
+
+    // Rule 2 mutations (Ghostty): report gone when the scan omits a live
+    // generation whose executable it could not read, so a Clear goes out;
+    // or refuse a generation whose process really ended, so none does.
+    #[tokio::test]
+    async fn unbind_clears_a_ghostty_target_only_when_its_process_ended() {
+        use super::rrxd_fixture::Rrxd;
+        use crate::cockpit::{ghostty, local_socket::Reply, tmux};
+
+        let mut rrxd = Rrxd::start().await;
+        let fixture = ghostty::Fixture::proven(&[]);
+        let (id, version) = rrxd.set(fixture.binding_target("fixture-terminal")).await;
+        rrxd.serve(State::with_terminals(
+            tmux::Adapter::product().unwrap(),
+            fixture.adapter(),
+        ))
+        .await;
+        // The scan lists no Ghostty: its executable could not be read.
+        fixture.scans(Vec::new());
+        fixture.stored_process(Ok(true));
+        for _ in 0..2 {
+            let reply = rrxd.unbind(id, version, |_| {}).await;
+            assert!(matches!(
+                &reply,
+                Reply::BindingRefused { reason } if reason == "target_unreadable"
+            ));
+        }
+        assert_eq!(rrxd.clears(), 0);
+
+        // Control: the process ended. Both observations say gone.
+        fixture.stored_process(Ok(false));
+        let reply = rrxd
+            .unbind(id, version, |prompt| {
+                assert!(prompt.text.contains("\"target\": \"gone\""));
+            })
+            .await;
+        assert!(matches!(reply, Reply::BindingChanged { id: cleared, .. } if cleared == id));
+        assert_eq!(rrxd.clears(), 1);
+        assert_eq!(fixture.calls(), 0);
+    }
+
+    // Rule 6 mutation: give bind/unbind a classifier of their own instead
+    // of the one the terminal polls use.
+    #[tokio::test]
+    async fn confirmations_share_the_terminal_polls_classifier() {
+        use crate::cockpit::{local_socket::LocalSocket, projection::OverviewClient};
 
         let directory = tempfile::Builder::new()
             .prefix("c")
             .rand_bytes(3)
             .tempdir()
             .unwrap();
-        let path = directory.path().join("r");
-        let owner = RuntimeOwner::open(&path).unwrap();
-        let root = directory.path().canonicalize().unwrap();
-        let worktree = WorktreeKey {
-            common_dir: root.join(".git"),
-            git_dir: root.join(".git"),
-            worktree_root: root.clone(),
-            root_dev: 1,
-            root_ino: 2,
-            base_root_commits: vec!["a".repeat(40)],
-        };
-        let mut project = Project::new(
-            "fixture".into(),
-            root,
-            serde_json::to_string(&(&worktree.common_dir, &worktree.base_root_commits)).unwrap(),
-            "main".into(),
-        );
-        let store = owner.store();
-        store.lock().unwrap().put_project(&mut project).unwrap();
-        let endpoint = ControlEndpoint::bind(owner.clone()).unwrap();
-        let runtime = Runtime::new(owner, Config::default()).unwrap();
-        let clears = Arc::new(AtomicUsize::new(0));
-        let rrxd = tokio::spawn({
-            let clears = clears.clone();
-            async move {
-                loop {
-                    let mut peer = BufReader::new(endpoint.accept().await.unwrap());
-                    let request: ControlRequest =
-                        transport::receive(&mut peer, transport::REQUEST_BYTES)
+        let local = LocalSocket::bind(&directory.path().join("r"))
+            .await
+            .unwrap();
+        let overview = OverviewClient::channel().0.with_classifier_of(&local);
+        assert!(overview.classifier_is(&local.classifier()));
+        let other = Control::new(directory.path().join("r"), directory.path().into());
+        assert!(!overview.classifier_is(&other.classifier()));
+    }
+}
+
+#[cfg(test)]
+pub(in crate::cockpit) mod rrxd_fixture {
+    use super::*;
+    use crate::{
+        adapter::SharedStore,
+        cli::{client, endpoint::ControlEndpoint, transport},
+        cockpit::local_socket::{self, BindingAnswer, LocalSocket, Reply, Request},
+        config::Config,
+        domain::Project,
+        execution::RuntimeOwner,
+        runtime::{Runtime, control::ControlRequest},
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::{io::BufReader, task::JoinHandle};
+
+    /// A Store with one Registered Project, an rrxd that answers for it and
+    /// counts every Clear it receives, and the cockpit's local socket.
+    pub(in crate::cockpit) struct Rrxd {
+        _directory: tempfile::TempDir,
+        path: PathBuf,
+        project: Mutex<Project>,
+        store: SharedStore,
+        worktree: WorktreeKey,
+        clears: Arc<AtomicUsize>,
+        tasks: Vec<JoinHandle<()>>,
+    }
+
+    impl Rrxd {
+        pub(in crate::cockpit) async fn start() -> Self {
+            let directory = tempfile::Builder::new()
+                .prefix("c")
+                .rand_bytes(3)
+                .tempdir()
+                .unwrap();
+            let path = directory.path().join("r");
+            let owner = RuntimeOwner::open(&path).unwrap();
+            let root = directory.path().canonicalize().unwrap();
+            let worktree = WorktreeKey {
+                common_dir: root.join(".git"),
+                git_dir: root.join(".git"),
+                worktree_root: root.clone(),
+                root_dev: 1,
+                root_ino: 2,
+                base_root_commits: vec!["a".repeat(40)],
+            };
+            let mut project = Project::new(
+                "fixture".into(),
+                root,
+                serde_json::to_string(&(&worktree.common_dir, &worktree.base_root_commits))
+                    .unwrap(),
+                "main".into(),
+            );
+            let store = owner.store();
+            store.lock().unwrap().put_project(&mut project).unwrap();
+            let endpoint = ControlEndpoint::bind(owner.clone()).unwrap();
+            let runtime = Runtime::new(owner, Config::default()).unwrap();
+            let clears = Arc::new(AtomicUsize::new(0));
+            let rrxd = tokio::spawn({
+                let clears = clears.clone();
+                async move {
+                    loop {
+                        let mut peer = BufReader::new(endpoint.accept().await.unwrap());
+                        let request: ControlRequest =
+                            transport::receive(&mut peer, transport::REQUEST_BYTES)
+                                .await
+                                .unwrap();
+                        if matches!(request.action, ControlAction::TerminalBindingClear { .. }) {
+                            clears.fetch_add(1, Ordering::SeqCst);
+                        }
+                        let response = runtime
+                            .handle_control(peer.get_ref().stream(), request)
                             .await
                             .unwrap();
-                    if matches!(request.action, ControlAction::TerminalBindingClear { .. }) {
-                        clears.fetch_add(1, Ordering::SeqCst);
+                        transport::send(peer.get_mut(), &response, transport::RESPONSE_BYTES)
+                            .await
+                            .unwrap();
                     }
-                    let response = runtime
-                        .handle_control(peer.get_ref().stream(), request)
-                        .await
-                        .unwrap();
-                    transport::send(peer.get_mut(), &response, transport::RESPONSE_BYTES)
-                        .await
-                        .unwrap();
                 }
-            }
-        });
-        let mut target = target("fixture-terminal");
-        let TerminalBindingTarget::Ghostty { generation, .. } = &mut target else {
-            unreachable!()
-        };
-        generation.pid = 7; // The fake process scan sees only the newer generation.
-        let ControlResponse::TerminalBindingChanged {
-            id,
-            version,
-            state: TerminalBindingState::Live,
-        } = client::request(
-            &path,
-            ControlAction::TerminalBindingSet {
-                project: project.id,
-                expected_project_version: project.version,
-                goal: None,
-                issue: None,
-                target,
+            });
+            Self {
+                _directory: directory,
+                path,
+                project: Mutex::new(project),
+                store,
                 worktree,
-                expected: TerminalBindingExpected::Absent {},
-            },
-        )
-        .await
-        .unwrap()
-        else {
-            panic!("fixture binding must be Live");
-        };
-        let fixture = ghostty::Fixture::proven(&[]);
-        let state = State::with_terminals(tmux::Adapter::product().unwrap(), fixture.adapter());
-        let socket = LocalSocket::bind(&path).await.unwrap();
-        let cockpit = tokio::spawn(async move { socket.run(0, &state).await });
-        let unbind = Request::Unbind {
-            id,
-            expected: version,
-        };
+                clears,
+                tasks: vec![rrxd],
+            }
+        }
 
-        let mut peer = local_socket::connect(&path, &unbind).await.unwrap();
-        let Reply::ConfirmBinding { prompt } =
+        /// A Live binding of the Project for `target`.
+        pub(in crate::cockpit) async fn set(
+            &self,
+            target: TerminalBindingTarget,
+        ) -> (BindingId, u64) {
+            let project = self.project.lock().unwrap().clone();
+            let ControlResponse::TerminalBindingChanged {
+                id,
+                version,
+                state: TerminalBindingState::Live,
+            } = client::request(
+                &self.path,
+                ControlAction::TerminalBindingSet {
+                    project: project.id,
+                    expected_project_version: project.version,
+                    goal: None,
+                    issue: None,
+                    target,
+                    worktree: self.worktree.clone(),
+                    expected: TerminalBindingExpected::Absent {},
+                },
+            )
+            .await
+            .unwrap()
+            else {
+                panic!("fixture binding must be Live");
+            };
+            (id, version)
+        }
+
+        /// Serve the cockpit's local socket over `state`.
+        pub(in crate::cockpit) async fn serve(&mut self, state: Arc<State>) {
+            let socket = LocalSocket::bind(&self.path).await.unwrap();
+            self.tasks.push(tokio::spawn(async move {
+                let _ = socket.run(0, &state).await;
+            }));
+        }
+
+        pub(in crate::cockpit) fn clears(&self) -> usize {
+            self.clears.load(Ordering::SeqCst)
+        }
+
+        pub(in crate::cockpit) fn project_version(&self) -> u64 {
+            self.project.lock().unwrap().version
+        }
+
+        /// Change the Project, which bumps its version.
+        pub(in crate::cockpit) fn rename(&self) {
+            let mut project = self.project.lock().unwrap();
+            project.name = format!("{}-renamed", project.name);
+            self.store
+                .lock()
+                .unwrap()
+                .put_project(&mut project)
+                .unwrap();
+        }
+
+        /// One `rrx cockpit unbind`: the reply to the request, or, after a
+        /// confirmation, `between` runs and the reply to its digest follows.
+        pub(in crate::cockpit) async fn unbind(
+            &self,
+            id: BindingId,
+            expected: u64,
+            between: impl FnOnce(&Prompt),
+        ) -> Reply {
+            let mut peer = local_socket::connect(&self.path, &Request::Unbind { id, expected })
+                .await
+                .unwrap();
+            let prompt = match local_socket::receive_binding(&mut peer).await.unwrap() {
+                Reply::ConfirmBinding { prompt } => prompt,
+                reply => return reply,
+            };
+            between(&prompt);
+            local_socket::send(
+                &mut peer,
+                &BindingAnswer {
+                    digest: prompt.digest,
+                },
+            )
+            .await
+            .unwrap();
             local_socket::receive_binding(&mut peer).await.unwrap()
-        else {
-            panic!("confirmation expected");
-        };
-        assert!(prompt.text.contains("\"target\": \"gone\""));
-        project.name = "renamed-during-confirmation".into();
-        store.lock().unwrap().put_project(&mut project).unwrap();
-        local_socket::send(
-            &mut peer,
-            &BindingAnswer {
-                digest: prompt.digest,
-            },
-        )
-        .await
-        .unwrap();
-        assert!(matches!(
-            local_socket::receive_binding(&mut peer).await.unwrap(),
-            Reply::BindingRefused { reason } if reason == CHANGED
-        ));
-        assert_eq!(clears.load(Ordering::SeqCst), 0);
+        }
+    }
 
-        // The same binding ID/version is still Live. A new confirmation now
-        // prints the new Project version and permits the same record to clear.
-        let mut peer = local_socket::connect(&path, &unbind).await.unwrap();
-        let Reply::ConfirmBinding { prompt } =
-            local_socket::receive_binding(&mut peer).await.unwrap()
-        else {
-            panic!("confirmation of the retained preimage expected");
-        };
-        let printed: Value = serde_json::from_str(&prompt.text).unwrap();
-        assert_eq!(printed["project_version"], project.version);
-        local_socket::send(
-            &mut peer,
-            &BindingAnswer {
-                digest: prompt.digest,
-            },
-        )
-        .await
-        .unwrap();
-        assert!(matches!(
-            local_socket::receive_binding(&mut peer).await.unwrap(),
-            Reply::BindingChanged { id: cleared, version: bumped, state: TerminalBindingState::Cleared }
-                if cleared == id && bumped == version + 1
-        ));
-        assert_eq!(clears.load(Ordering::SeqCst), 1);
-        assert_eq!(fixture.calls(), 0);
-
-        cockpit.abort();
-        rrxd.abort();
-        assert!(cockpit.await.unwrap_err().is_cancelled());
-        assert!(rrxd.await.unwrap_err().is_cancelled());
+    impl Drop for Rrxd {
+        fn drop(&mut self) {
+            for task in &self.tasks {
+                task.abort();
+            }
+        }
     }
 }

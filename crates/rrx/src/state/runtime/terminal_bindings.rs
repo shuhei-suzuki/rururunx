@@ -310,6 +310,59 @@ fn clear(tx: &Transaction<'_>, action: &ControlAction) -> Result<ReadAnswer> {
     Ok(Ok(changed(&binding)))
 }
 
+/// Soft-clear every Live binding of `project` in the transaction that removes
+/// it: each row becomes Cleared, at the next version when its version is
+/// readable, so its target can be bound again and no Live row names a
+/// removed Project. A body is rewritten only when it is within the List bound
+/// and decodes to the same Live row; any other body stays as stored and the
+/// row stays withheld as before.
+pub(in crate::state) fn clear_removed_project(
+    tx: &Transaction<'_>,
+    project: ProjectId,
+) -> Result<()> {
+    let rows: Vec<(i64, Option<u64>, Option<String>)> = {
+        let mut statement = tx.prepare(
+            "SELECT rowid, CASE WHEN typeof(version)='integer' AND version>0 THEN version END,
+                    CASE WHEN typeof(body)='text' AND octet_length(body)<=?2 THEN body END
+             FROM terminal_bindings INDEXED BY terminal_bindings_by_project
+             WHERE project_id=?1 AND state='live'",
+        )?;
+        statement
+            .query_map(
+                params![project.to_string(), TERMINAL_BINDING_BODY_BYTES as i64],
+                |row| Ok((row.get(0)?, row.get(1)?, text(row, 2)?)),
+            )?
+            .collect::<rusqlite::Result<_>>()?
+    };
+    let now = now_ms();
+    for (rowid, version, body) in rows {
+        let next = version.and_then(|version| next_version(version).ok());
+        let body = match (
+            next,
+            body.and_then(|body| decode::<TerminalBinding>(body).ok()),
+        ) {
+            (Some(next), Some(mut binding))
+                if Some(binding.version) == version
+                    && binding.project_id == project
+                    && binding.state == TerminalBindingState::Live =>
+            {
+                binding.version = next;
+                binding.state = TerminalBindingState::Cleared;
+                binding.updated_at = now;
+                Some(serde_json::to_string(&binding)?)
+            }
+            _ => None,
+        };
+        tx.execute(
+            "UPDATE terminal_bindings
+             SET version=COALESCE(?2,version), state='cleared', body=COALESCE(?3,body)
+             WHERE rowid=?1",
+            params![rowid, next, body],
+        )?;
+    }
+    Ok(())
+}
+
 fn update(tx: &Transaction<'_>, binding: &TerminalBinding, body: String) -> Result<()> {
     // The preimage is fixed by the same Immediate transaction.
     ensure!(
@@ -897,6 +950,63 @@ mod tests {
         );
         same_target.state = TerminalBindingState::Cleared;
         insert(&store, &same_target).unwrap();
+    }
+
+    // Mutations: drop the Clear from the removal transaction, keep the
+    // version, leave the body Live, clear another Project's row, or commit
+    // the Clear when the removal itself is refused.
+    #[test]
+    fn project_remove_soft_clears_its_live_bindings_with_a_version_bump() {
+        let mut store = Store::memory().unwrap();
+        let removed = project(&mut store, "removed");
+        let kept = project(&mut store, "kept");
+        let live = binding(removed, 1, TerminalBindingState::Live);
+        let mut cleared = binding(removed, 2, TerminalBindingState::Cleared);
+        cleared.version = 4;
+        let other = binding(kept, 3, TerminalBindingState::Live);
+        for row in [&live, &cleared, &other] {
+            insert(&store, row).unwrap();
+        }
+        let rows = |store: &Store| list_all(store, None, COCKPIT_PAGE_MAXIMUM).unwrap();
+        let before = rows(&store);
+
+        // A refused removal (here: the root changes) commits no Clear.
+        let mut project = store
+            .projects()
+            .unwrap()
+            .into_iter()
+            .find(|row| row.id == removed)
+            .unwrap();
+        let mut moved = project.clone();
+        moved.state = ProjectState::Removed;
+        moved.root = "/elsewhere".into();
+        assert!(store.put_project(&mut moved).is_err());
+        assert_eq!(rows(&store), before);
+
+        project.state = ProjectState::Removed;
+        store.put_project(&mut project).unwrap();
+        let after = rows(&store);
+        let row = |id: u128| {
+            after
+                .iter()
+                .find(|row| row.id == BindingId(Uuid::from_u128(id)))
+                .unwrap()
+        };
+        let Shown::Value { value } = &row(1).body else {
+            panic!("the cleared row stays listable");
+        };
+        assert_eq!(row(1).version, 2);
+        assert_eq!(value.version, 2);
+        assert_eq!(value.state, TerminalBindingState::Cleared);
+        assert_eq!(row(2).version, 4);
+        assert_eq!(row(3), &shown(&other));
+        // The target is free: a new Live row for it fits the unique index.
+        let rebound = TerminalBinding {
+            id: BindingId(Uuid::from_u128(4)),
+            project_id: kept,
+            ..live
+        };
+        insert(&store, &rebound).unwrap();
     }
 
     /// Over-limit sizes of a stored value: just above the List bound, and

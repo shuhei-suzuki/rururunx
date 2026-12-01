@@ -142,16 +142,24 @@ impl Directory {
         self.entry(&self.check()?, name)
     }
 
-    /// An absent directory entry can prove a stored target is gone. Walk the
-    /// adapter's fixed directory. The stored path is only an equality operand.
+    /// Whether a server may still answer at a stored socket path. Only
+    /// positive evidence says no: the entry is absent from the adapter's
+    /// fixed directory, or it is a checked socket entry that the existing
+    /// connect check proves no server answers. Every other entry may still
+    /// answer. The stored path is only an equality operand.
     pub(super) fn binding_socket_present(&self, observed_path: &str) -> Result<bool, Refusal> {
-        let Some((dir, _)) = self.checked_directory()? else {
+        let Some(dir) = self.checked_directory()? else {
             return Ok(false);
         };
-        for entry in fs::read_dir(dir).map_err(|_| Refusal::SocketUnavailable)? {
+        for entry in fs::read_dir(&dir.0).map_err(|_| Refusal::SocketUnavailable)? {
             let entry = entry.map_err(|_| Refusal::SocketUnavailable)?;
             if entry.path() == Path::new(observed_path) {
-                return Ok(true);
+                let dead = entry
+                    .file_name()
+                    .to_str()
+                    .and_then(|name| self.entry(&dir, name).ok())
+                    .is_some_and(|socket| socket.unconnectable());
+                return Ok(!dead);
             }
         }
         Ok(false)

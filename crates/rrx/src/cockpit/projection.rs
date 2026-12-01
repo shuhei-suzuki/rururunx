@@ -1851,9 +1851,20 @@ impl OverviewClient {
         (Self::new(send), start)
     }
 
-    pub(crate) fn with_git_home(mut self, home: PathBuf) -> Self {
-        self.classifier = Some(Arc::new(assoc::Classifier::new(home)));
+    /// Classify terminals with the local socket's classifier, the one that
+    /// bind and unbind confirmations use: one set of in-flight working
+    /// directories and one worker cap for every association.
+    pub(crate) fn with_classifier_of(mut self, local: &super::local_socket::LocalSocket) -> Self {
+        self.classifier = Some(local.classifier());
         self
+    }
+
+    /// Whether this client classifies with `classifier`'s shared state.
+    #[cfg(test)]
+    pub(super) fn classifier_is(&self, classifier: &assoc::Classifier) -> bool {
+        self.classifier
+            .as_ref()
+            .is_some_and(|own| own.same(classifier))
     }
 
     /// Classify `targets`, or the typed reason why no classification ran.

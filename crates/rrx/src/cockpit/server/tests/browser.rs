@@ -986,13 +986,20 @@ fn t_overview_poll_reads_one_whole_snapshot() {
 
 // Sol r3 M4 mutations, each failing this test: describe a Ghostty Discover
 // candidate from `overview.tasks` (read it in `taskIdText` or
-// `associationGroup`, or pass it from `discoverGhostty`). The page then joins
-// a Discover reply with an earlier overview and shows its values as runtime.
+// `associationGroup`, or pass it from `discoverGhostty` or `renderGhostty`).
+// The page then joins a Discover reply with an earlier overview and shows its
+// values as runtime. B2 r1 M4 mutation: draw an expired or refused reply with
+// its associations (`const association = terminal.association`).
 #[test]
 fn t_discover_candidates_join_no_other_reply() {
     let script = std::str::from_utf8(served(APP_JS)).unwrap();
     let code = code_only(script);
-    for name in ["discoverGhostty", "associationGroup", "taskIdText"] {
+    for name in [
+        "discoverGhostty",
+        "renderGhostty",
+        "associationGroup",
+        "taskIdText",
+    ] {
         let body = function_body(&code, name);
         assert!(
             after_word(body, "overview").next().is_none(),
@@ -1002,8 +1009,69 @@ fn t_discover_candidates_join_no_other_reply() {
     let body = function_body(&code, "discoverGhostty");
     let compact: String = body.chars().filter(|c| !c.is_whitespace()).collect();
     assert!(
-        compact.contains("associationGroup(groups,terminal.association,\"\",worktrees,null)"),
+        compact.contains("renderGhostty(value,null)"),
         "discoverGhostty: {compact:.80}"
+    );
+    let body = function_body(&code, "renderGhostty");
+    let compact: String = body.chars().filter(|c| !c.is_whitespace()).collect();
+    assert!(
+        compact.contains("constassociation=live?terminal.association:null;")
+            && compact.contains("associationGroup(groups,association,\"\",worktrees,null)"),
+        "renderGhostty: {compact:.80}"
+    );
+}
+
+// B2 r1 M4 mutations, each failing this test: let an expired tmux row drop
+// its binding (`binding: null`); let an expired or refused Ghostty row draw
+// its binding as current (`showBinding(item, terminal.binding, …)` alone);
+// stop redrawing the last Ghostty list on a busy or rate-limited Discover.
+// B2 r1 M8 mutations: show an Issue that is not a decimal string, or show the
+// stored Issue without `bindingIssue`.
+#[test]
+fn t_binding_display_is_never_none_after_a_failed_or_expired_read() {
+    let script = std::str::from_utf8(served(APP_JS)).unwrap();
+    let code = code_only(script);
+    let compact = |name: &str| -> String {
+        function_body(&code, name)
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect()
+    };
+    assert!(
+        compact("currentTerminal").contains("binding:expiredBinding(item.binding),"),
+        "an expired tmux row keeps a binding state"
+    );
+    let expired = compact("expiredBinding");
+    assert!(
+        expired.starts_with("{if(!binding||typeofbinding!==\"\"){return{state:\"\",reason};}"),
+        "no binding becomes unknown: {expired:.80}"
+    );
+    let render = compact("renderGhostty");
+    assert!(
+        render.contains("if(live){showBinding(item,terminal.binding,terminal.candidate_code);}else{showBinding(item,expiredBinding(terminal.binding,reason));}"),
+        "renderGhostty: {render:.80}"
+    );
+    let discover = compact("discoverGhostty");
+    assert!(
+        discover.contains("renderGhostty(ghosttyShown.value,status===429?\"\":reason);"),
+        "a busy or rate-limited Discover redraws the last list: {discover:.80}"
+    );
+    assert!(
+        compact("checkTerminals").contains("renderGhostty(ghosttyShown.value,null);"),
+        "the expiry timer redraws the Ghostty list"
+    );
+    assert!(
+        script.contains(r##"return typeof issue === "string" && /^[0-9]+$/.test(issue) ? "#" + issue : "unknown";"##),
+        "an Issue is shown only as a decimal string"
+    );
+    let show = compact("showBinding");
+    assert!(
+        show.contains("bindingIssue(old.issue)"),
+        "showBinding: {show:.80}"
+    );
+    assert!(
+        !show.contains(".issue??"),
+        "showBinding shows a raw Issue value"
     );
 }
 

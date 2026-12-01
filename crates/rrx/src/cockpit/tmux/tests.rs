@@ -333,6 +333,59 @@ async fn binding_observes_canonical_tmux_identity_through_admission() {
     );
 }
 
+// Rule 2 mutations (tmux): call a socket file that remains after its server
+// ended "present" without the connect check, so it can never be cleared;
+// call a socket that still answers "gone"; or send a tmux command to an
+// unadmitted socket. Control: really gone twice sends exactly one Clear.
+#[tokio::test]
+async fn unbind_clears_a_tmux_target_only_when_no_server_answers() {
+    use crate::cockpit::{binding::rrxd_fixture::Rrxd, local_socket::Reply};
+    use crate::runtime::control::TerminalBindingTarget;
+
+    let fixture = Fixture::normal(false);
+    fixture.admit().await;
+    let admission = fixture.adapter.registry.live().pop().unwrap();
+    let mut target = identity::Row::parse(&admission.generation, ROW.as_bytes())
+        .unwrap()
+        .identity
+        .binding_target();
+    let path = fixture.temp.path().join("ended");
+    let TerminalBindingTarget::Tmux { generation, .. } = &mut target else {
+        unreachable!()
+    };
+    generation.socket_path = path.to_str().unwrap().into();
+    let server = UnixListener::bind(&path).unwrap();
+    let before = fixture.fake.attempts();
+    assert_eq!(
+        fixture.adapter.binding_observation(&target).await,
+        Err(Refusal::NotAdmitted)
+    );
+
+    let mut rrxd = Rrxd::start().await;
+    let (id, version) = rrxd.set(target.clone()).await;
+    rrxd.serve(State::with_tmux(fixture.adapter.clone())).await;
+    let reply = rrxd.unbind(id, version, |_| {}).await;
+    assert!(matches!(
+        &reply,
+        Reply::BindingRefused { reason } if reason == "target_unavailable"
+    ));
+
+    // The server ends; its socket file stays and answers no connection.
+    drop(server);
+    assert!(path.symlink_metadata().is_ok());
+    for _ in 0..2 {
+        assert_eq!(fixture.adapter.binding_observation(&target).await, Ok(None));
+    }
+    let reply = rrxd
+        .unbind(id, version, |prompt| {
+            assert!(prompt.text.contains("\"target\": \"gone\""));
+        })
+        .await;
+    assert!(matches!(reply, Reply::BindingChanged { id: cleared, .. } if cleared == id));
+    assert_eq!(rrxd.clears(), 1);
+    assert_eq!(fixture.fake.attempts(), before);
+}
+
 // T-SOCK mutation: accept the server's path without comparing it to the lstat path.
 #[tokio::test]
 async fn t_sock_foreign_bind_path_never_registers() {
@@ -1283,6 +1336,100 @@ async fn overview_marks_a_partial_terminal_list_and_carries_the_ttl() {
     let last = overview.last().unwrap();
     assert_eq!(last["kind"], "terminals_partial");
     assert_eq!(last["omitted"], total - shown);
+    let bytes: usize = overview.iter().map(|item| item.to_string().len() + 1).sum();
+    assert!(bytes <= COCKPIT_OVERVIEW_PAGE_BYTES / 2);
+}
+
+// B2 r1 M7 mutations: put a binding's full view in its terminal row before
+// the other rows are reserved, or upgrade it to the full view when that does
+// not fit what is left. A long stale binding then pushes other terminals'
+// rows off the page. B2 r1 M8 mutation: send the stored Issue as a number.
+#[tokio::test]
+async fn a_long_binding_detail_never_displaces_another_terminal_row() {
+    use crate::{
+        cockpit::{
+            assoc::Current,
+            binding::{Candidates, DisplayIndex},
+        },
+        domain::{BindingId, ProjectId},
+        runtime::control::{TerminalBinding, TerminalBindingState, WorktreeKey},
+    };
+    let fixture = Fixture::normal(false);
+    fixture.admit().await;
+    let admission = fixture.adapter.registry.live().pop().unwrap();
+    let title = "x".repeat(4096);
+    let rows: Vec<String> = (0..64)
+        .map(|i| {
+            format!(
+                "$1\t@2\t%{i}\t{}\t0\t\t\t10\t0\tsession\twindow\t{title}\tzsh\t/tmp",
+                100 + i
+            )
+        })
+        .collect();
+    fixture.fake.enqueue(Response::Rows(rows.clone()));
+    fixture.adapter.refresh().await;
+    // Each stored worktree path is longer than a whole terminal row.
+    let root = std::path::PathBuf::from(format!("/synthetic/{}", "w".repeat(8192)));
+    let mut index = DisplayIndex::default();
+    for row in &rows {
+        let target = identity::Row::parse(&admission.generation, row.as_bytes())
+            .unwrap()
+            .identity
+            .binding_target();
+        index
+            .insert(TerminalBinding {
+                id: BindingId::new(),
+                version: 1,
+                project_id: ProjectId::new(),
+                goal: None,
+                issue: Some(u64::MAX),
+                target,
+                worktree: WorktreeKey {
+                    common_dir: root.join(".git"),
+                    git_dir: root.join(".git"),
+                    worktree_root: root.clone(),
+                    root_dev: 1,
+                    root_ino: 2,
+                    base_root_commits: Vec::new(),
+                },
+                state: TerminalBindingState::Live,
+                confirmed_at: 0,
+                updated_at: 0,
+            })
+            .unwrap();
+    }
+    let candidates = Candidates::default();
+    let current = Current::default();
+    let terminals = |overview: &[serde_json::Value]| -> Vec<serde_json::Value> {
+        overview
+            .iter()
+            .filter(|item| item["kind"] == "terminal")
+            .cloned()
+            .collect()
+    };
+    let unbound = DisplayIndex::default();
+    let before = terminals(
+        &fixture
+            .adapter
+            .overview_with_bindings(&current, Some((&unbound, &candidates))),
+    );
+    let overview = fixture
+        .adapter
+        .overview_with_bindings(&current, Some((&index, &candidates)));
+    let after = terminals(&overview);
+    assert!(before.len() > 8 && before.len() < rows.len());
+    // A brief binding costs a few hundred bytes per row, never a row of its
+    // own: at most a few of the rows shown without bindings drop off.
+    assert!(
+        after.len() + 4 >= before.len(),
+        "{} rows with bindings, {} without",
+        after.len(),
+        before.len()
+    );
+    for row in &after {
+        assert_eq!(row["binding"]["detail"], "overview_byte_limit");
+        assert_eq!(row["binding"]["old"]["issue"], u64::MAX.to_string());
+    }
     let bytes: usize = overview.iter().map(|item| item.to_string().len() + 1).sum();
     assert!(bytes <= COCKPIT_OVERVIEW_PAGE_BYTES / 2);
 }

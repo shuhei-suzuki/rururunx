@@ -398,7 +398,7 @@ impl<'a> From<&'a Task> for TaskFields<'a> {
 /// The reason a terminal names, instead of the list, when its worktree has
 /// several Task candidates: they are sent once, on the worktree row.
 pub(super) const ON_WORKTREE_ROW: &str = "listed_on_worktree_row";
-pub(super) const BYTE_LIMIT: &str = "overview_byte_limit";
+pub(in crate::cockpit) const BYTE_LIMIT: &str = "overview_byte_limit";
 /// A worktree row that lists its candidates by Task ID only. Each ID is a
 /// Task of the paged Goals and Tasks overview.
 pub(super) const BY_TASK_ID: &str = "listed_by_task_id";
@@ -446,26 +446,75 @@ pub(in crate::cockpit) struct Attribution<'a> {
     worktree: Source<&'a Path>,
     branch: Source<&'a str>,
     goal: Source<GoalId>,
-    issue: Source<u64>,
+    /// A decimal string, so a browser whose Number is f64 shows the exact
+    /// digits the CLI printed.
+    issue: Source<String>,
     task: Source<TaskId>,
     phase: Source<PhaseCandidate<'a>>,
     worktree_task: Source<TaskFields<'a>>,
 }
 
+/// `source` without its value, unless it is an operator-confirmed ID or
+/// Issue: those are small and bounded (a UUID, or at most the 20 digits of
+/// `u64::MAX`), so a terminal keeps them in its summary, before any path,
+/// Task or Phase detail.
+fn keep_confirmed<T>(source: Source<T>) -> Source<T> {
+    match source {
+        Source::OperatorConfirmed { .. } => source,
+        source => source.summary(BYTE_LIMIT),
+    }
+}
+
 impl Attribution<'_> {
-    /// Every field reduced to its label, reason and candidate count. The
-    /// worktree identity stays: its size is fixed.
+    /// Every field reduced to its label, reason and candidate count, except
+    /// the operator-confirmed Project, Goal and Issue, which keep their
+    /// values. The worktree identity stays: its size is fixed too.
     pub(super) fn summary(self) -> Self {
         Self {
             worktree_id: self.worktree_id,
-            project: self.project.summary(BYTE_LIMIT),
+            project: keep_confirmed(self.project),
             worktree: self.worktree.summary(BYTE_LIMIT),
             branch: self.branch.summary(BYTE_LIMIT),
-            goal: self.goal.summary(BYTE_LIMIT),
-            issue: self.issue.summary(BYTE_LIMIT),
+            goal: keep_confirmed(self.goal),
+            issue: keep_confirmed(self.issue),
             task: self.task.summary(BYTE_LIMIT),
             phase: self.phase.summary(BYTE_LIMIT),
             worktree_task: self.worktree_task.summary(BYTE_LIMIT),
+        }
+    }
+
+    /// The summary with the terminal's first `keep` candidate Task IDs. A
+    /// list cut short keeps its full count and names `overview_byte_limit`;
+    /// the Phase and every other detail are cut with that reason.
+    pub(super) fn with_task_ids(mut self, keep: usize) -> Self {
+        let task = std::mem::replace(&mut self.task, Source::unknown(BYTE_LIMIT));
+        let task = match task {
+            Source::Ambiguous {
+                count,
+                candidates: Some(ids),
+                ..
+            } => Source::Ambiguous {
+                count,
+                candidates: Some(ids.into_iter().take(keep).collect()),
+                reason: (keep < count).then_some(BYTE_LIMIT),
+            },
+            Source::Runtime { value } if keep > 0 => Source::Runtime { value },
+            task => task.summary(BYTE_LIMIT),
+        };
+        let mut summary = self.summary();
+        summary.task = task;
+        summary
+    }
+
+    /// How many candidate Task IDs this terminal names.
+    pub(super) fn task_count(&self) -> usize {
+        match &self.task {
+            Source::Ambiguous {
+                candidates: Some(ids),
+                ..
+            } => ids.len(),
+            Source::Runtime { .. } => 1,
+            _ => 0,
         }
     }
 }
@@ -547,7 +596,11 @@ pub(super) fn attribute<'a>(
         worktree,
         branch,
         goal: Source::confirmed(binding.and_then(|binding| binding.goal)),
-        issue: Source::confirmed(binding.and_then(|binding| binding.issue)),
+        issue: Source::confirmed(
+            binding
+                .and_then(|binding| binding.issue)
+                .map(|issue| issue.to_string()),
+        ),
         task: match (binding, tasks) {
             (None, _) => Source::unknown(unbound),
             (Some(_), WorktreeTasks::Unknown(reason)) => Source::unknown(reason),

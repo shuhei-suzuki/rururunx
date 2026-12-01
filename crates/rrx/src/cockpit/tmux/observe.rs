@@ -506,9 +506,11 @@ impl Adapter {
         panes.sort_unstable_by(|(a, _), (b, _)| {
             (&a.admission.socket.name, a.token.0).cmp(&(&b.admission.socket.name, b.token.0))
         });
-        // Every pane row is reserved with its association summary before
-        // any association detail or worktree row takes bytes.
+        // Every pane row is reserved with its association summary and its
+        // brief binding before any association detail, worktree row or
+        // binding detail takes bytes.
         let mut shown = Vec::new();
+        let mut binding_details = Vec::new();
         let mut seen_bindings = HashSet::new();
         for (pane, failed) in panes {
             let lookup = if failed {
@@ -528,13 +530,17 @@ impl Adapter {
                 }
             };
             let mut item = pane.display(now, failed);
+            let mut detail = None;
             let (lookup, candidate) = if let Some((index, candidates)) = bindings {
                 let target = pane.row.identity.binding_target();
                 let fresh = !failed && pane.fresh(now);
                 let (lookup, binding) = index.associate(&target, fresh, lookup, current);
-                if let Some((id, binding)) = binding {
-                    seen_bindings.insert(id);
-                    item["binding"] = binding;
+                if let Some(view) = binding {
+                    if let Some(id) = view.id {
+                        seen_bindings.insert(id);
+                    }
+                    item["binding"] = view.brief;
+                    detail = Some(view.full);
                 }
                 (
                     lookup,
@@ -552,6 +558,7 @@ impl Adapter {
             }
             if let Some(index) = append(item, &mut budget) {
                 shown.push((index, lookup));
+                binding_details.extend(detail.map(|detail| (index, detail)));
             }
         }
         let lookups: Vec<_> = shown.iter().map(|(_, lookup)| *lookup).collect();
@@ -561,15 +568,27 @@ impl Adapter {
                 result[*index]["association"] = association;
             }
         }
+        // A binding's paths and keys replace its brief view only in what is
+        // left after every terminal row and association detail.
+        for (index, detail) in binding_details {
+            let held = result[index]["binding"].to_string().len();
+            if let Some(left) = (budget + held).checked_sub(detail.to_string().len()) {
+                budget = left;
+                result[index]["binding"] = detail;
+            }
+        }
         result.extend(worktrees);
         if let Some((index, _)) = bindings {
-            for binding in index.unobserved(&seen_bindings, true) {
-                let item = json!({ "kind": "terminal_binding", "binding": binding });
-                if let Some(left) = budget.checked_sub(item.to_string().len() + 1) {
+            for view in index.unobserved(&seen_bindings, true) {
+                let fitted = [view.full, view.brief].into_iter().find_map(|binding| {
+                    let item = json!({ "kind": "terminal_binding", "binding": binding });
+                    let left = budget.checked_sub(item.to_string().len() + 1)?;
                     budget = left;
-                    result.push(item);
-                } else {
-                    omitted += 1;
+                    Some(item)
+                });
+                match fitted {
+                    Some(item) => result.push(item),
+                    None => omitted += 1,
                 }
             }
         }

@@ -260,8 +260,10 @@ impl LocalSocket {
         Ok(socket)
     }
 
-    pub(crate) fn directory(&self) -> &Path {
-        self.path.parent().expect("cockpit socket directory")
+    /// The association classifier of bind and unbind confirmations, for the
+    /// terminal polls to share.
+    pub(super) fn classifier(&self) -> Arc<super::assoc::Classifier> {
+        self.bindings.classifier()
     }
 
     pub(crate) async fn observe_bindings(&self, state: &State) {

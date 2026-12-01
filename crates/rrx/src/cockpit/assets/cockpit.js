@@ -232,6 +232,7 @@
     overview.focus = null;
     overview.last = null;
     overview.tasks = new Map();
+    ghosttyShown.value = null;
     $("overview").replaceChildren();
     $("terminals").replaceChildren();
     $("ghostty-list").replaceChildren();
@@ -444,6 +445,10 @@
     timer: 0, busy: false, focus: null, last: null, expiry: 0, terminals: null, live: "", tasks: new Map(),
   };
 
+  // The Ghostty Discover reply drawn last, apart from the overview state: a
+  // Discover reply is never joined with an overview.
+  const ghosttyShown = { value: null, refusal: null, live: false, count: 0 };
+
   function scheduleOverview() {
     clearTimeout(overview.timer);
     overview.timer = setTimeout(pollOverview, document.hidden ? OVERVIEW_HIDDEN_INTERVAL_MS : OVERVIEW_INTERVAL_MS);
@@ -592,7 +597,10 @@
         const count = Number.isSafeInteger(field.count) ? field.count + " candidates" : "several candidates";
         if (Array.isArray(field.candidates)) {
           const shownCandidate = (candidate) => candidate === null || candidate === undefined ? "unknown" : format(candidate);
-          return "ambiguous · " + count + ": " + field.candidates.map(shownCandidate).join(", ");
+          // A list cut by the byte limit shows the candidates that fit,
+          // the full count and the reason.
+          const cut = field.candidates.length < field.count && field.reason ? " (" + field.reason + ")" : "";
+          return "ambiguous · " + count + ": " + field.candidates.map(shownCandidate).join(", ") + cut;
         }
         return "ambiguous · " + count + (field.reason ? " (" + field.reason + ")" : "");
       }
@@ -923,36 +931,91 @@
     ];
   }
 
+  // An Issue number arrives as a decimal string, so a browser whose Number
+  // is f64 shows every u64 exactly.
+  function bindingIssue(issue) {
+    if (issue === null || issue === undefined) {
+      return "none";
+    }
+    return typeof issue === "string" && /^[0-9]+$/.test(issue) ? "#" + issue : "unknown";
+  }
+
+  function bindingText(value) {
+    return value === null || value === undefined ? "none" : String(value);
+  }
+
+  // The display of a terminal whose observation has expired: what it showed
+  // is no longer verified, so a binding becomes stale (or stays unknown) and
+  // no binding becomes unknown; it is never shown as having none.
+  function expiredBinding(binding, reason = "observation_stale") {
+    if (!binding || typeof binding !== "object") {
+      return { state: "unknown", reason };
+    }
+    if (binding.state !== "operator_confirmed" && binding.state !== "stale") {
+      return binding;
+    }
+    return Object.assign({}, binding, {
+      state: "stale",
+      reason,
+      current: { target: "unverified", worktree: null, worktree_key: null },
+    });
+  }
+
+  // A binding is shown in exactly one state: operator_confirmed, stale (with
+  // the stored and current values) or unknown (with its reason). No binding
+  // object means a complete list had none for this terminal.
   function showBinding(container, binding, candidate) {
     if (typeof candidate === "string" && /^[A-Z2-7]{8}$/.test(candidate)) {
       container.append(el("div", "meta", "Candidate code · " + candidate));
     }
-    if (!binding || typeof binding.id !== "string" || typeof binding.version !== "string" ||
-        !/^[0-9]+$/.test(binding.version)) {
+    if (!binding || typeof binding !== "object") {
       return;
     }
-    container.append(el("div", "meta",
-      "Binding " + binding.id + " · version " + binding.version + " · " + binding.state));
-    if (binding.state === "stale") {
+    const known = typeof binding.id === "string" && typeof binding.version === "string" &&
+      /^[0-9]+$/.test(binding.version);
+    const head = known ? "Binding " + binding.id + " · version " + binding.version : "Binding";
+    const reason = typeof binding.reason === "string" ? binding.reason : "unknown";
+    const old = binding.old && typeof binding.old === "object" ? binding.old : null;
+    const current = binding.current && typeof binding.current === "object" ? binding.current : null;
+    if (binding.state === "operator_confirmed" && known) {
+      container.append(el("div", "meta", head + " · operator_confirmed"));
+    } else if (binding.state === "stale" && known) {
       container.append(
-        el("div", "meta", binding.reason + " · target " + binding.current.target),
-        el("div", "meta", "Previous worktree · " + binding.old.worktree),
-        el("div", "meta", "Current worktree · " + (binding.current.worktree ?? "unknown")),
-        el("div", "meta", "Previous Project · " + binding.old.project),
-        el("div", "meta", "Previous Goal · " + (binding.old.goal ?? "none")),
-        el("div", "meta", "Previous Issue · " + (binding.old.issue ?? "none")),
+        el("div", "meta", head + " · stale"),
+        el("div", "meta", reason + " · target " + bindingText(current?.target ?? "unknown")),
       );
-      if (binding.old.worktree_key || binding.current.worktree_key) {
-        const details = el("details");
-        details.append(
-          el("summary", "", "Worktree keys"),
-          el("pre", "meta", JSON.stringify({
-            previous: binding.old.worktree_key,
-            current: binding.current.worktree_key,
-          }, null, 2)),
-        );
-        container.append(details);
+    } else {
+      // An unknown state, or a row that does not read as one of the states.
+      const why = binding.state === "unknown" ? reason : "unrecognized_binding";
+      container.append(el("div", "meta", head + " · unknown (" + why + ")"));
+    }
+    if (old) {
+      const prefix = binding.state === "operator_confirmed" ? "Bound " : "Previous ";
+      if (typeof old.worktree === "string") {
+        container.append(el("div", "meta", prefix + "worktree · " + old.worktree));
       }
+      if (binding.state === "stale") {
+        container.append(el("div", "meta", "Current worktree · " + bindingText(current?.worktree ?? "unknown")));
+      }
+      container.append(
+        el("div", "meta", prefix + "Project · " + bindingText(old.project)),
+        el("div", "meta", prefix + "Goal · " + bindingText(old.goal)),
+        el("div", "meta", prefix + "Issue · " + bindingIssue(old.issue)),
+      );
+    }
+    if (binding.detail === "overview_byte_limit") {
+      container.append(el("div", "meta", "Binding paths and keys · not in this reply (overview_byte_limit)"));
+    }
+    if (old?.worktree_key || current?.worktree_key) {
+      const details = el("details");
+      details.append(
+        el("summary", "", "Worktree keys"),
+        el("pre", "meta", JSON.stringify({
+          previous: old?.worktree_key,
+          current: current?.worktree_key,
+        }, null, 2)),
+      );
+      container.append(details);
     }
   }
 
@@ -1061,8 +1124,9 @@
 
   // A terminal row is an observation: once its observation TTL has passed
   // (for example while overview reads keep failing and the last page is
-  // drawn again), its inferred values are no longer shown and it cannot be
-  // opened. A row without a usable time or TTL is treated as expired.
+  // drawn again), its inferred values are no longer shown, its binding is
+  // shown stale or unknown (expiredBinding) and it cannot be opened. A row
+  // without a usable time or TTL is treated as expired.
   function currentTerminal(item, now) {
     const age = now - item.observed_at_ms;
     if (Number.isFinite(item.observed_at_ms) && Number.isFinite(item.observation_ttl_ms) &&
@@ -1071,7 +1135,7 @@
     }
     return Object.assign({}, item, {
       association: null,
-      binding: null,
+      binding: expiredBinding(item.binding),
       candidate_code: null,
       agent: { is: "unknown", reason: "observation_stale" },
       state: { is: "unknown", reason: "observation_stale" },
@@ -1094,14 +1158,19 @@
     return live;
   }
 
-  // Redraws the shown terminal rows once one of them has expired (or, after
-  // a clock change, become current again), without waiting for a read.
+  // Redraws the shown terminal rows (tmux and the last Ghostty Discover)
+  // once one of them has expired (or, after a clock change, become current
+  // again), without waiting for a read.
   function checkTerminals() {
-    if (session.token === null || overview.terminals === null) {
+    if (session.token === null) {
       return;
     }
-    if (liveTerminals(overview.terminals, Date.now()) !== overview.live) {
+    if (overview.terminals !== null && liveTerminals(overview.terminals, Date.now()) !== overview.live) {
       renderTerminals(overview.terminals);
+    }
+    if (ghosttyShown.value !== null && ghosttyShown.refusal === null &&
+        ghosttyLive(ghosttyShown.value, Date.now()) !== ghosttyShown.live) {
+      renderGhostty(ghosttyShown.value, null);
     }
   }
 
@@ -1986,56 +2055,91 @@
         return;
       }
       if (status !== 200 || !value || !Array.isArray(value.terminals)) {
-        if (status !== 429 && reasonOf(value, status) !== "busy") {
+        const reason = reasonOf(value, status);
+        if (status === 429 || reason === "busy" || reason === "rate_limited") {
+          // Nothing was read: the last list stays, its bindings no longer
+          // verified, for this reason.
+          if (ghosttyShown.value !== null) {
+            renderGhostty(ghosttyShown.value, status === 429 ? "rate_limited" : reason);
+          }
+        } else {
+          ghosttyShown.value = null;
           $("ghostty-list").replaceChildren(...ghosttyStaleBindings(value));
         }
         ghosttyRefusal(status, value);
         return;
       }
-      const groups = new Map();
-      const worktrees = worktreeRows(value.worktrees);
-      let count = 0;
-      for (const terminal of value.terminals) {
-        if (!terminal || typeof terminal.target_token !== "string" || !TARGET_TOKEN.test(terminal.target_token)) {
-          continue;
-        }
-        const item = el("li");
-        const title = typeof terminal.title === "string" ? inferredText(terminal.title, "ghostty_discover") : "unknown";
-        const cwd = typeof terminal.working_directory === "string"
-          ? inferredText(terminal.working_directory, "ghostty_discover") : "unknown";
-        item.append(el("div", "", title));
-        item.append(el("div", "meta", "cwd · " + cwd));
-        showBinding(item, terminal.binding, terminal.candidate_code);
-        for (const [name, field] of associatedFields(terminal.association)) {
-          if (name !== "worktree") {
-            item.append(el("div", "meta", name + " · " + field));
-          }
-        }
-        item.append(el("div", "meta", "state · unknown"));
-        for (const name of ["agent", "model", "PR", "last_activity", "elapsed_seconds"]) {
-          item.append(el("div", "meta", name + " · unavailable"));
-        }
-        const focus = el("button", "", "Focus");
-        focus.type = "button";
-        const target = terminal.target_token;
-        focus.addEventListener("click", (event) => {
-          if (event.isTrusted) {
-            focusGhostty(target);
-          }
-        });
-        item.append(focus);
-        // Discover carries no Tasks: its candidates show only what this
-        // reply carries, never Tasks of an earlier overview.
-        associationGroup(groups, terminal.association, "li", worktrees, null).items.append(item);
-        count += 1;
-      }
-      $("ghostty-list").replaceChildren(
-        ...[...groups.values()].map((group) => group.box), ...ghosttyStaleBindings(value),
-      );
-      setStatus("ghostty-status", count + " Ghostty terminals." + ghosttySkipped(value));
+      renderGhostty(value, null);
+      setStatus("ghostty-status", ghosttyShown.count + " Ghostty terminals." + ghosttySkipped(value));
     } finally {
       button.disabled = session.token === null;
     }
+  }
+
+  // Whether the associations and bindings of a Discover reply are current
+  // at `now`. A reply without a usable time or TTL is not.
+  function ghosttyLive(value, now) {
+    const age = now - value.observed_at_ms;
+    return Number.isFinite(value.observed_at_ms) && Number.isFinite(value.observation_ttl_ms) &&
+      age >= 0 && age < value.observation_ttl_ms;
+  }
+
+  // Draws one Discover reply. Once its observation has expired, or when a
+  // later Discover was refused (`refusal`), its associations are no longer
+  // shown and each binding is stale or unknown, never none.
+  function renderGhostty(value, refusal) {
+    const live = refusal === null && ghosttyLive(value, Date.now());
+    const reason = refusal !== null ? refusal
+      : Number.isFinite(value.observed_at_ms) ? "observation_stale" : "observation_unavailable";
+    const groups = new Map();
+    const worktrees = live ? worktreeRows(value.worktrees) : new Map();
+    let count = 0;
+    for (const terminal of value.terminals) {
+      if (!terminal || typeof terminal.target_token !== "string" || !TARGET_TOKEN.test(terminal.target_token)) {
+        continue;
+      }
+      const association = live ? terminal.association : null;
+      const item = el("li");
+      const title = typeof terminal.title === "string" ? inferredText(terminal.title, "ghostty_discover") : "unknown";
+      const cwd = typeof terminal.working_directory === "string"
+        ? inferredText(terminal.working_directory, "ghostty_discover") : "unknown";
+      item.append(el("div", "", title));
+      item.append(el("div", "meta", "cwd · " + cwd));
+      if (live) {
+        showBinding(item, terminal.binding, terminal.candidate_code);
+      } else {
+        showBinding(item, expiredBinding(terminal.binding, reason));
+      }
+      for (const [name, field] of associatedFields(association)) {
+        if (name !== "worktree") {
+          item.append(el("div", "meta", name + " · " + field));
+        }
+      }
+      item.append(el("div", "meta", "state · unknown"));
+      for (const name of ["agent", "model", "PR", "last_activity", "elapsed_seconds"]) {
+        item.append(el("div", "meta", name + " · unavailable"));
+      }
+      const focus = el("button", "", "Focus");
+      focus.type = "button";
+      const target = terminal.target_token;
+      focus.addEventListener("click", (event) => {
+        if (event.isTrusted) {
+          focusGhostty(target);
+        }
+      });
+      item.append(focus);
+      // Discover carries no Tasks: its candidates show only what this
+      // reply carries, never Tasks of an earlier overview.
+      associationGroup(groups, association, "li", worktrees, null).items.append(item);
+      count += 1;
+    }
+    $("ghostty-list").replaceChildren(
+      ...[...groups.values()].map((group) => group.box), ...ghosttyStaleBindings(value),
+    );
+    ghosttyShown.value = value;
+    ghosttyShown.refusal = refusal;
+    ghosttyShown.live = live;
+    ghosttyShown.count = count;
   }
 
   async function focusGhostty(target) {

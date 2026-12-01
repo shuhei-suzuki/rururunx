@@ -487,6 +487,8 @@ impl Store {
         )?;
         if project.state == ProjectState::Removed {
             ensure_project_idle(&tx, project.id)?;
+            // The removal commits only together with its bindings' Clear.
+            runtime::clear_removed_project(&tx, project.id)?;
         }
         if let Some(previous) = read_tx::<Project>(&tx, "projects", &project.id.to_string())? {
             ensure!(

@@ -523,3 +523,66 @@ Browser verification: NOT RUN.
 | `scripts/test-outside.sh cockpit-serve rrxd-endpoint` | 10 and 8 passed |
 
 The mutation runs, the full `scripts/local-ci.sh` run and the headed browser check are pending.
+
+## Step B2 round 1 fixes
+
+Base `3a34ccd1`. The rule for this round is that no conclusion is shown or
+acted on without positive evidence. Sol's eight Medium findings
+(`.rrx/i122c/b2-r1-sol.md`) and Opus L-3 (`.rrx/i122c/b2-r1-opus.md`, the
+same as Sol M5) were each confirmed in the code before the fix. Opus L-1,
+L-2 and T-1 are left for a separate run. The six B1 rules are kept: no
+association state across polls, one projection snapshot per overview, the
+branch from the HEAD file, the mode check in the capture command, in-flight
+work deduplicated by cwd, and worktree identity from `(dev, ino)`.
+
+| Finding | Confirmed in the code | Fix |
+| --- | --- | --- |
+| M1 | `binding_key` returned `Option`; Unbind printed the bare word `unknown`. | The confirmation carries the WorktreeKey or `{unknown, reported_cwd, cwd}`, where `cwd` is the canonical path or why it could not be resolved. The cockpit canonicalizes only inside a Registered root, under the in-flight claim. |
+| M2 | `CockpitProjects` omits Removed Projects, so their Live bindings could not be cleared; a tmux socket file left after its server ended counted as present. | `ProjectRemove` soft-clears the Project's Live bindings with a version bump in the same transaction. A remaining socket file is gone only when a connect proves no server answers. |
+| M3 | `executable(pid).ok()?` dropped an unreadable Ghostty PID, so the target read as gone. | Re-observation asks whether the stored generation is still present; an unreadable PID refuses as `target_unreadable`. |
+| M4 / L-3 | The page set an expired row's binding to `null`; a failed Discover dropped the list. | An expired or refused row shows its binding `stale` with the reason, or `unknown` when it had none. A busy or rate-limited Discover redraws the last Ghostty list that way; the expiry timer also redraws the Ghostty list. |
+| M5 | A failed List published an empty index; a commit emptied every row. | A failed or partial List keeps the last complete rows, marked unavailable (`unknown`). A commit marks only its target `unknown (binding_changed)`. |
+| M6 | `Control` built its own `Classifier`. | `serve` hands the local socket's classifier to the overview, so the polls and the confirmations share one worker cap, in-flight set and Git home. |
+| M7 | The summary dropped confirmed values; a full binding was reserved with the row. | The summary keeps confirmed Project, Goal and Issue. A terminal whose full association does not fit shows the Task IDs that fit. A brief binding is reserved with the row and the full view is an upgrade after every row and association detail. |
+| M8 | The Issue went to the page as a JSON number. | Issue numbers are decimal strings in the stored and current values. |
+
+| Test | Mutation that must make it fail |
+| --- | --- |
+| `project_remove_soft_clears_its_live_bindings_with_a_version_bump` (state) | Skip the clear in `put_project_checked`, clear on a refused removal, keep the version, clear another Project's row, or delete the row. |
+| `unbind_clears_a_tmux_target_only_when_no_server_answers` (tmux) | Call a remaining socket file present without the connect check, call an answering socket gone, or send a tmux command to an unadmitted socket. Control: gone twice sends exactly one Clear. |
+| `generation_present_needs_positive_evidence_of_absence` (Ghostty process) | Map an unreadable executable or identity to absent, or ignore uid, birth or executable. |
+| `binding_gone_needs_the_stored_process_to_end` (Ghostty adapter) | Conclude gone from a scan without the stored process check, or treat an unreadable answer as gone. |
+| `unbind_clears_a_ghostty_target_only_when_its_process_ended` (binding) | Clear while the stored process is unreadable; control: an ended process sends exactly one Clear. |
+| `unbind_confirm_unknown_worktree_carries_the_observed_directory` (binding) | Print a bare `unknown`, drop the reported or canonical directory, or drop the typed reason. |
+| `confirmations_share_the_terminal_polls_classifier` (binding) | Build a separate `Classifier` in `Control`, or not hand it to the overview. |
+| `a_failed_read_or_a_commit_shows_unknown_never_none` (binding) | Start from a complete-looking index; empty the index on failure; show an unavailable row as none or stale; empty every row on a commit; let an older read replace a commit's mark; send the Issue as a number. |
+| `t_attr_live_binding_verifies_the_observed_target_and_worktree` (assoc, extended) | Reduce a confirmed value in the summary; drop the Task ID fallback or keep more IDs than fit; send the Issue as a number. |
+| `a_long_binding_detail_never_displaces_another_terminal_row` (tmux) | Put the full binding in the base row, or upgrade it when it does not fit. |
+| `t_discover_candidates_join_no_other_reply` (browser, extended) | Draw an expired or refused Ghostty reply with its associations, or read the overview state while drawing Discover. |
+| `t_binding_display_is_never_none_after_a_failed_or_expired_read` (browser) | Set an expired binding to `null`, draw an expired Ghostty binding as current, skip the redraw on busy or rate-limited replies or on expiry, or show an Issue that is not a decimal string. |
+
+Existing tests adjusted for the new types: the assoc attribution test reads
+`BindingView::full` and expects the Issue as a string; the Discover
+rendering test checks `renderGhostty`.
+
+Residual risks: `TerminalBindingList` scans cleared history too. If it keeps
+exceeding its limits the display stays `unknown (binding_list_partial)`
+rather than showing none; bounding that growth is a separate Issue. The
+projected Task Issue (`TaskFields.issue`, overview `details.issue`) is still
+a JSON number; it is outside the binding display and is a separate Issue.
+
+### Checks in the worktree (round 1 fixes)
+
+cargo, node and the browser were not run in the writing worktree. Formatting,
+clippy, build, the tests above and the mutation runs are left to the
+orchestrator on the host.
+
+### Step B2 round 1 fix host results (base `3a34ccd1` plus the fix diff)
+
+| Command | Result |
+| --- | --- |
+| `cargo fmt --all -- --check` | pass |
+| `cargo clippy --locked --workspace --all-targets -- -D warnings` | pass after orchestrator corrections (a raw-string delimiter in a browser test, an unused `LocalSocket::directory`, one `explicit_auto_deref`) |
+| `cargo build --locked -p rrx --bins` | pass |
+| `cargo test --locked -p rrx --lib -- --test-threads=4 cockpit:: cli::cockpit terminal_binding t_bind t_schema18 t_rrxd state::runtime runtime::project_control project_remove` | 266 passed, 0 failed, 7 ignored |
+| `scripts/test-outside.sh cockpit-serve rrxd-endpoint` | 10 and 8 passed |

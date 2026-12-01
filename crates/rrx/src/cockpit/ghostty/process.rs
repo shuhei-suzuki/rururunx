@@ -184,6 +184,40 @@ fn scan_with(metadata: &dyn Metadata, uid: u32) -> Result<Candidates, DiscoveryE
         .collect())
 }
 
+/// Whether the process of a stored generation is still that generation.
+/// `Ok(false)` needs positive evidence: no process has the PID, or the
+/// process at the PID is another user's, was born at another time, or runs
+/// another readable executable. A process whose identity or executable
+/// cannot be read is `Err`, never gone.
+#[cfg(target_os = "macos")]
+pub(super) fn generation_present(generation: &GhosttyGeneration) -> Result<bool, ()> {
+    present_with(&Libproc, rustix::process::geteuid().as_raw(), generation)
+}
+
+#[cfg(target_os = "macos")]
+fn present_with(
+    metadata: &dyn Metadata,
+    uid: u32,
+    generation: &GhosttyGeneration,
+) -> Result<bool, ()> {
+    use rustix::io::Errno;
+
+    let identity = match metadata.identity(generation.pid) {
+        Err(error) if error.raw_os_error() == Some(Errno::SRCH.raw_os_error()) => {
+            return Ok(false);
+        }
+        result => result.map_err(|_| ())?,
+    };
+    if identity.uid != uid || identity.birth != generation.start_time {
+        return Ok(false);
+    }
+    let path = metadata
+        .executable(generation.pid)
+        .and_then(|path| metadata.canonical(&path))
+        .map_err(|_| ())?;
+    Ok(path == generation.executable_path)
+}
+
 #[cfg(target_os = "macos")]
 fn bundle_identity(contents: &std::path::Path) -> Option<(String, String)> {
     use std::{fs, io::Read};
@@ -227,7 +261,8 @@ mod tests {
 
     /// Pid 10 is readable; pid 11 has an unreadable Info.plist; pid 12
     /// changes its identity between the two reads; pid 13 is another
-    /// user's; pid 14 is not a Ghostty executable.
+    /// user's; pid 14 is not a Ghostty executable; pid 18 is alive with an
+    /// unreadable executable.
     struct Fake {
         pids: &'static [u32],
         reads_of_12: Cell<u32>,
@@ -261,11 +296,11 @@ mod tests {
         }
 
         fn executable(&self, pid: u32) -> io::Result<PathBuf> {
-            Ok(if pid == 14 {
-                "/usr/bin/true".into()
-            } else {
-                bundle(pid)
-            })
+            match pid {
+                14 => Ok("/usr/bin/true".into()),
+                18 => Err(rustix::io::Errno::ACCESS.into()),
+                _ => Ok(bundle(pid)),
+            }
         }
 
         fn canonical(&self, path: &Path) -> io::Result<PathBuf> {
@@ -317,6 +352,34 @@ mod tests {
             .unwrap();
             assert_eq!(scan.unreadable, unreadable);
             assert!(scan.generations.is_empty());
+        }
+    }
+
+    // Mutations: report gone for an unreadable executable (pid 18) or an
+    // unreadable identity (EACCES, EPERM), or report present for a PID that
+    // no longer exists, another birth, another user or another executable.
+    #[test]
+    fn generation_present_needs_positive_evidence_of_absence() {
+        let fake = Fake {
+            pids: &[],
+            reads_of_12: Cell::new(0),
+        };
+        let stored = |pid: u32| GhosttyGeneration {
+            pid,
+            start_time: (pid.into(), 0),
+            executable_path: bundle(pid),
+            version: "fixture-version".into(),
+        };
+        assert_eq!(present_with(&fake, UID, &stored(10)), Ok(true));
+        for unreadable in [18, 17, 15] {
+            assert_eq!(present_with(&fake, UID, &stored(unreadable)), Err(()));
+        }
+        let mut reborn = stored(10);
+        reborn.start_time.1 += 1;
+        let mut replaced = stored(10);
+        replaced.executable_path = bundle(11);
+        for gone in [stored(16), stored(13), reborn, replaced] {
+            assert_eq!(present_with(&fake, UID, &gone), Ok(false));
         }
     }
 }

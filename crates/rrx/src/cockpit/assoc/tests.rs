@@ -281,6 +281,10 @@ fn task(project: ProjectId, path: PathBuf) -> Task {
 // T-ATTR mutations: confirm on a reused target slot or a moved key,
 // ignore the Project or Goal when assigning Task/Phase, or expose the
 // stored tmux identity in the browser binding metadata.
+// B2 r1 M7 mutations: reduce a confirmed Goal, Issue or Project in the
+// summary (`keep_confirmed` calling `summary` for every source); drop the
+// Task ID fallback in `details` (no `task_ids`), or keep more IDs than fit
+// or none when one fits. B2 r1 M8 mutation: send the Issue as a number.
 #[test]
 fn t_attr_live_binding_verifies_the_observed_target_and_worktree() {
     let repo = Repo::new();
@@ -328,7 +332,7 @@ fn t_attr_live_binding_verifies_the_observed_target_and_worktree() {
         version: 1,
         project_id: project,
         goal: Some(goal),
-        issue: Some(122),
+        issue: Some(u64::MAX),
         target: target.clone(),
         worktree: lookup.worktree_key(project).unwrap(),
         state: TerminalBindingState::Live,
@@ -338,8 +342,9 @@ fn t_attr_live_binding_verifies_the_observed_target_and_worktree() {
     let mut index = DisplayIndex::default();
     index.insert(binding).unwrap();
     let (resolved, metadata) = index.associate(&target, true, lookup, &CURRENT);
-    let metadata = metadata.unwrap().1;
+    let metadata = metadata.unwrap().full;
     assert_eq!(metadata["state"], "operator_confirmed");
+    assert_eq!(metadata["old"]["issue"], u64::MAX.to_string());
     let value = detail(resolved, &CURRENT).unwrap();
     assert_eq!(
         value["goal"],
@@ -347,7 +352,21 @@ fn t_attr_live_binding_verifies_the_observed_target_and_worktree() {
     );
     assert_eq!(
         value["issue"],
-        json!({ "is": "operator_confirmed", "value": 122 })
+        json!({ "is": "operator_confirmed", "value": u64::MAX.to_string() })
+    );
+    // The summary a terminal row reserves keeps the confirmed values.
+    let reserved = summary(resolved, &CURRENT);
+    assert_eq!(
+        reserved["goal"],
+        json!({ "is": "operator_confirmed", "value": goal })
+    );
+    assert_eq!(
+        reserved["issue"],
+        json!({ "is": "operator_confirmed", "value": u64::MAX.to_string() })
+    );
+    assert_eq!(
+        reserved["project"],
+        json!({ "is": "operator_confirmed", "value": project })
     );
     assert_eq!(value["task"], json!({ "is": "runtime", "value": task_id }));
     assert_eq!(value["phase"]["is"], "runtime");
@@ -362,10 +381,27 @@ fn t_attr_live_binding_verifies_the_observed_target_and_worktree() {
     assert_eq!(value["task"]["is"], "ambiguous");
     assert_eq!(value["task"]["candidates"], json!([task_id, second_id]));
     assert_eq!(value["phase"]["is"], "ambiguous");
+    // When the full association does not fit, the candidate Task IDs that
+    // fit are shown, the cut list and Phase name the byte limit, and the
+    // confirmed values stay.
+    let reserved = summary(resolved, &CURRENT).to_string().len();
+    let one = bounded(&resolved.attribution(&CURRENT).with_task_ids(1), usize::MAX).unwrap();
+    let mut budget = one.to_string().len() - reserved;
+    let cut = task_ids(resolved, &CURRENT, reserved, &mut budget).unwrap();
+    assert_eq!(budget, 0);
+    assert_eq!(cut["task"]["is"], "ambiguous");
+    assert_eq!(cut["task"]["count"], 2);
+    assert_eq!(cut["task"]["candidates"], json!([task_id]));
+    assert_eq!(cut["task"]["reason"], BYTE_LIMIT);
+    assert_eq!(cut["phase"]["reason"], BYTE_LIMIT);
+    assert_eq!(cut["goal"]["value"], json!(goal));
+    assert_eq!(cut["issue"]["value"], u64::MAX.to_string());
+    let mut none = 0;
+    assert_eq!(task_ids(resolved, &CURRENT, reserved, &mut none), None);
 
     let moved = observe(&repo.root, &projection);
     let (lookup, metadata) = index.associate(&target, true, Lookup::of(&moved, &token), &CURRENT);
-    let metadata = metadata.unwrap().1;
+    let metadata = metadata.unwrap().full;
     assert_eq!(metadata["state"], "stale");
     assert_eq!(metadata["reason"], "moved");
     assert_eq!(metadata["old"]["worktree"], json!(worktree));
@@ -380,7 +416,7 @@ fn t_attr_live_binding_verifies_the_observed_target_and_worktree() {
     let (lookup, metadata) =
         index.associate(&replacement, true, Lookup::of(&observed, &token), &CURRENT);
     assert!(!lookup.confirmed());
-    let metadata = metadata.unwrap().1;
+    let metadata = metadata.unwrap().full;
     assert_eq!(metadata["reason"], "target_changed");
     assert_eq!(metadata["current"]["target"], "changed");
     let browser = metadata.to_string();
