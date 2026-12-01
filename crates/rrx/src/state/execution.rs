@@ -126,12 +126,19 @@ pub(super) fn install_schema(tx: &Transaction<'_>) -> Result<()> {
 pub(super) fn install_writer_guards(tx: &Transaction<'_>) -> Result<()> {
     install_writer_guards_at(tx, SCHEMA_VERSION)
 }
-/// The guards of one writer contract `version`; the v10 layout reference
-/// (S4 D6-R3 R8) is the only caller with an older version.
+/// The guards of one writer contract `version`, including historical references.
 pub(super) fn install_writer_guards_at(tx: &Transaction<'_>, version: i64) -> Result<()> {
+    install_table_writer_guards(tx, version, MUTABLE_TABLES)
+}
+
+pub(super) fn install_table_writer_guards(
+    tx: &Transaction<'_>,
+    version: i64,
+    tables: &[&str],
+) -> Result<()> {
     // Replace only contract guards; retain all append-only and identity triggers.
     // The function is connection-local, not a persisted flag inherited by old writers.
-    for table in MUTABLE_TABLES {
+    for table in tables {
         for action in ["INSERT", "UPDATE", "DELETE"] {
             tx.execute_batch(&format!(
                 "DROP TRIGGER IF EXISTS writer_{table}_{action}; \

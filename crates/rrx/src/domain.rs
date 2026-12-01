@@ -45,6 +45,7 @@ identity!(GoalId);
 identity!(TaskId);
 identity!(SessionId);
 identity!(RecordId);
+identity!(BindingId);
 
 pub fn now_ms() -> i64 {
     SystemTime::now()
