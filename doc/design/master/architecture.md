@@ -374,11 +374,19 @@ reported directory with each root, before any filesystem or Git call; a
 relative path or a `..` component is never inside. A directory outside
 every root is `unregistered` (or `unknown (projects_incomplete)` when the
 Project list is incomplete), and its worktree and branch are
-`unknown (outside_project_roots)`. This bounds where terminal output can
-point Git: a Ghostty working directory is set by output (OSC 7).
-After the location probe, the worker applies the same check to the canonical
-worktree root. A root outside every Registered Project root gets the same
-result before the worker reads HEAD or base history.
+`unknown (outside_project_roots)`. Ghostty terminal output can set the
+reported working directory through OSC 7.
+
+The location probe runs `git rev-parse`, canonicalizes the three paths Git
+prints and stats the canonical worktree root once for its device and inode.
+Immediately after the probe, one function checks all three canonical paths.
+The worktree root must lie inside a Registered Project root. The Git
+directory and common Git directory must each lie inside a Registered Project
+root, unless the common Git directory equals a Registered Project's stored
+`repository.common_dir`. That match allows repositories registered with
+`--separate-git-dir`. A failed check gives the same
+`outside_project_roots` result before further filesystem access, a HEAD or
+history read, or publication of the worktree path or ID.
 
 Workers share only the set of paths whose filesystem or Git work has started
 and not returned, and the worker count, through short locks never held across
@@ -512,10 +520,11 @@ Stated bounds and remaining limits:
   every poll reports `association_busy`.
 - A skipped Task path keeps every worktree's Tasks `unknown` while its stat
   runs; a skipped Task row keeps them `unknown` until it is read.
-- An existing outward symlink inside a Registered Project root lets terminal
-  output trigger one `git rev-parse` outside every root for that directory
-  per poll, which can trigger an automount. The cockpit discards the resolved
-  location before reading HEAD or base history or publishing its path or ID.
+- An existing outward symlink or gitfile inside a Registered Project root can
+  lead the location probe outside every root. Its `git rev-parse`, path
+  canonicalization and worktree root stat can trigger an automount. The
+  cockpit discards locations that fail the path checks before reading HEAD
+  or base history or publishing the worktree path or ID.
 - With a large history, each poll runs `rev-list --max-parents=0` once per
   `(common_dir, base)` up to the shared Git deadline. When the history keeps
   reaching that deadline, the Project stays `unknown (git_history_unavailable)`.

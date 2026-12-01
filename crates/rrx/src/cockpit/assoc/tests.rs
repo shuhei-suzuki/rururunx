@@ -856,9 +856,18 @@ fn t_assoc_runs_no_git_outside_project_roots() {
 #[test]
 fn t_assoc_rejects_a_symlink_to_a_worktree_outside_project_roots() {
     let repo = Repo::new();
-    let outside = Repo::new();
+    // Keep Git metadata within the registered root to exercise the root check.
+    let outside = repo.root.with_file_name("outside-worktree");
+    repo.git(&[
+        "worktree",
+        "add",
+        "-b",
+        "outside-branch",
+        outside.to_str().unwrap(),
+        "main",
+    ]);
     let link = repo.root.join("outside");
-    symlink(&outside.root, &link).unwrap();
+    symlink(&outside, &link).unwrap();
     let projection = registered(vec![repo.project()], vec![]);
 
     let head_reads_before = worktree::HEAD_READS.get();
@@ -869,6 +878,62 @@ fn t_assoc_rejects_a_symlink_to_a_worktree_outside_project_roots() {
     assert_eq!(shown["worktree"], outside_roots);
     assert_eq!(shown["branch"], outside_roots);
     assert!(shown.get("worktree_id").is_none());
+}
+
+// Opus L-A mutation: drop the git_dir check. The second probe must fail
+// under that mutation because its common_dir already passes the root check.
+#[test]
+fn t_assoc_rejects_a_gitfile_pointing_outside_project_roots() {
+    let repo = Repo::new();
+    let outside = Repo::new();
+    let git_dir = outside.root.join(".git");
+    let cwd = repo.root.join("gitfile-worktree");
+    fs::create_dir(&cwd).unwrap();
+    fs::write(cwd.join(".git"), format!("gitdir: {}\n", git_dir.display())).unwrap();
+    let projection = registered(vec![repo.project()], vec![]);
+
+    let assert_outside = || {
+        let head_reads_before = worktree::HEAD_READS.get();
+        let shown = probe(&repo, &projection, &cwd);
+        assert_eq!(worktree::HEAD_READS.get(), head_reads_before);
+        let outside_roots = json!({"is": "unknown", "reason": "outside_project_roots"});
+        assert_eq!(shown["worktree"], outside_roots);
+        assert_eq!(shown["branch"], outside_roots);
+        assert!(shown.get("worktree_id").is_none());
+    };
+    assert_outside();
+
+    // Use an in-root common directory distinct from the registered one.
+    let nested = repo.root.join("nested");
+    fs::create_dir(&nested).unwrap();
+    git(&repo.home, &nested, &["init", "--initial-branch=main"]);
+    fs::write(
+        git_dir.join("commondir"),
+        format!("{}\n", nested.join(".git").display()),
+    )
+    .unwrap();
+    assert_outside();
+}
+
+// Opus L-A mutation: drop the registered common_dir equality allowance.
+#[test]
+fn t_assoc_accepts_a_registered_separate_git_dir() {
+    let repo = Repo::new();
+    let mut project = repo.project();
+    let git_dir = repo.root.with_file_name("separate-git-dir");
+    repo.git(&["init", "--separate-git-dir", git_dir.to_str().unwrap()]);
+    project.repository.common_dir = git_dir.canonicalize().unwrap();
+    let projection = registered(vec![project], vec![]);
+
+    let shown = probe(&repo, &projection, &repo.root);
+    assert_eq!(
+        shown["project"],
+        json!({"is": "inferred", "value": repo.project, "rule_id": "git_common_dir_and_base_roots"}),
+    );
+    assert_eq!(
+        shown["branch"],
+        json!({"is": "inferred", "value": "main", "rule_id": "git_head_file"}),
+    );
 }
 
 // Sol r1 M2 / r2 M2 mutations: ignore the projection epoch when attributing,

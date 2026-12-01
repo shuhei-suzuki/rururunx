@@ -354,3 +354,45 @@ for the host run.
 | `cargo clippy --locked --workspace --all-targets -- -D warnings` | pass |
 | `cargo build --locked -p rrx --bins` | pass |
 | `cargo test --locked -p rrx --lib cockpit:: -- --test-threads=4` | 196 passed, 0 failed, 7 ignored |
+
+## Round 4 security fix
+
+Base `07a2ec38`. Opus security re-review finding L-A in `.rrx/i122b/b1-r3-opus.md`.
+
+- **L-A confirmed.** A gitfile in a Registered Project root can resolve to
+  a worktree root inside the registered root and a Git directory outside it.
+  The old post-probe check accepted the worktree root and then read HEAD from
+  the external Git directory, potentially reporting its branch name.
+- **Change.** `Projection::allows_location` checks all three canonical
+  paths at once immediately after the location probe. The worktree root
+  must be inside a Registered Project root. Both Git directories must be
+  inside registered roots or the common Git directory must match a Registered
+  Project's stored `repository.common_dir`. Rejection returns
+  `outside_project_roots` before further filesystem access or HEAD and
+  history reads and omits the worktree path and ID. The master design also
+  records the probe's three `canonicalize` calls and one worktree root `stat`
+  before the check (Nit-4).
+
+| Regression | What it checks | Mutation that must fail it |
+| --- | --- | --- |
+| `t_assoc_rejects_a_gitfile_pointing_outside_project_roots` | A gitfile points to an external repository. The probe returns `unknown (outside_project_roots)` for branch and worktree, omits `worktree_id`, and leaves `HEAD_READS` unchanged. The test repeats with an in-root common directory distinct from the registered one to isolate the Git directory check. | Drop the `git_dir` check. The second probe reaches the HEAD read. |
+| `t_assoc_accepts_a_registered_separate_git_dir` | A Project with a registered common Git directory outside its root still yields the inferred Project and branch. | Drop the registered common-directory equality allowance. |
+| `t_assoc_rejects_a_symlink_to_a_worktree_outside_project_roots` | The existing L-1 regression now points at an external linked worktree with Git metadata inside the registered root to isolate the worktree root check. | Drop the `location.root` check. |
+
+`git diff --check` and `rustfmt --edition 2024 --check` on the two modified
+Rust files passed in the worktree. The build, clippy, the regressions and
+their mutations, full local CI, and the final security re-review are pending
+on the host.
+
+### Host results after the round 4 security fix (base `07a2ec38` plus the fix diff)
+
+| Command | Result |
+| --- | --- |
+| `cargo fmt --all -- --check` | pass |
+| `cargo clippy --locked --workspace --all-targets -- -D warnings` | pass |
+| `cargo build --locked -p rrx --bins` | pass |
+| `cargo test --locked -p rrx --lib cockpit:: -- --test-threads=4` | first run at load average 13 to 25: 195 passed, 3 failed (`git_poll_limits_child_invocations`, `t_assoc_accepts_a_registered_separate_git_dir`, `t_attr_checks_a_probe_against_a_stored_key`, each a Git probe returning nothing); `cockpit::assoc` alone with `--test-threads=1` at load average 6: 23 passed; full rerun at load average 11: 198 passed, 0 failed, 7 ignored |
+
+The three failures are the Git probe deadline expiring under machine load, not
+a defect of the change. Tests that run the fixed Git binary under the product
+deadline are load-sensitive; this is recorded as a follow-up test-robustness item.

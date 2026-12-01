@@ -16,7 +16,7 @@ use std::{
     time::Instant,
 };
 
-/// The reason for rejecting a path outside every Registered Project root.
+/// The reason for rejecting a working directory or Git-resolved location.
 pub(super) const OUTSIDE_ROOTS: &str = "outside_project_roots";
 const GIT_BUDGET: &str = "git_probe_budget";
 
@@ -66,6 +66,18 @@ impl Projection {
                     && path.starts_with(&project.root)
             })
     }
+
+    /// Check all canonical paths returned by the location probe before using
+    /// them. A registered common directory can authorize Git metadata outside
+    /// the roots, as with `--separate-git-dir`.
+    fn allows_location(&self, location: &Location) -> bool {
+        self.inside_root(&location.root)
+            && ((self.inside_root(&location.git_dir) && self.inside_root(&location.common_dir))
+                || self
+                    .projects
+                    .iter()
+                    .any(|project| project.repository.common_dir == location.common_dir))
+    }
 }
 
 /// Paths whose filesystem or Git work has started and not returned, across
@@ -114,8 +126,8 @@ pub(super) struct Probe {
 #[derive(Clone)]
 pub(super) enum Found {
     Probe(Arc<Probe>),
-    /// The reported directory or resolved worktree root was outside every
-    /// Registered Project root.
+    /// The reported directory or resolved location failed the Registered
+    /// Project path checks.
     Outside {
         projects_complete: bool,
     },
@@ -126,8 +138,8 @@ pub(super) enum Found {
 /// The Git work of one poll over distinct working directories, in order.
 /// Each directory costs one location call, made only for paths lexically
 /// inside a Registered Project root and while no other worker is working on
-/// the same directory. The resolved root must also pass the check before
-/// reading HEAD or history. Each distinct `(common_dir, base)` costs two
+/// the same directory. The resolved location must pass the path checks
+/// before reading HEAD or history. Each distinct `(common_dir, base)` costs two
 /// calls in the poll: the exact base branch and its history. Nothing is kept
 /// for a later poll.
 pub(super) fn probe(
@@ -157,7 +169,7 @@ pub(super) fn probe(
             found.push(Found::Missing(PROBE_UNAVAILABLE));
             continue;
         };
-        if !projection.inside_root(&location.root) {
+        if !projection.allows_location(&location) {
             found.push(Found::Outside {
                 projects_complete: projection.projects_complete,
             });
