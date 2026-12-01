@@ -396,3 +396,50 @@ on the host.
 The three failures are the Git probe deadline expiring under machine load, not
 a defect of the change. Tests that run the fixed Git binary under the product
 deadline are load-sensitive; this is recorded as a follow-up test-robustness item.
+
+### Step B1 mutations observed at `41a79a68`
+
+Each mutation was inserted alone in the product code before `#[cfg(test)]`,
+the listed tests ran with `cargo test --locked -p rrx --lib -- --exact
+--test-threads=1`, and the original bytes were restored and compared. The
+unmutated baseline of all listed tests passed first (15 s). Mutation 16 had a
+300-second limit in case the test never finished; it failed within 52 s.
+
+| # | Mutation | Tests | Result |
+| --- | --- | --- | --- |
+| 1 | Drop the first root check before Git (`probe`) | `t_assoc_runs_no_git_outside_project_roots` | detected |
+| 2 | Drop the `location.root` check in `allows_location` | `t_assoc_rejects_a_symlink_to_a_worktree_outside_project_roots` | detected |
+| 3 | Drop the `git_dir` check in `allows_location` | `t_assoc_rejects_a_gitfile_pointing_outside_project_roots` | detected |
+| 4 | Drop the registered `common_dir` equality allowance | `t_assoc_accepts_a_registered_separate_git_dir` | detected |
+| 5 | Accept a `..` component in `inside_root` | `t_assoc_runs_no_git_outside_project_roots` | detected |
+| 6 | Compare roots as string prefixes | `t_assoc_runs_no_git_outside_project_roots` | detected |
+| 7 | Drop `GIT_ALLOW_PROTOCOL=` from the Git child | `t_git_probe_runs_no_repository_program_and_fetches_nothing` | **survived** |
+| 8 | Drop `GIT_NO_LAZY_FETCH` from the Git child | same | **survived** |
+| 8b | Drop both | same | **survived** (no marker file created) |
+| 9 | Drop the byte-exact base ref name comparison | `t_attr_does_not_read_a_branch_that_differs_only_in_case`, `t_attr_reads_the_base_only_as_the_exact_branch` | **survived** |
+| 10 | Reserve every count row before any Task ID list | `t_attr_reserves_each_worktree_row_whole_in_one_pass`, `t_attr_reserves_every_worktree_task_id_list_before_terminal_details` | detected (the one-pass test) |
+| 11 | Accept an association from another projection epoch | `t_attr_drops_values_from_a_projection_that_is_no_longer_current`, `cockpit::projection::tests::t_attr_overview_page_and_terminal_rows_share_one_snapshot` | detected (both) |
+| 12 | Tail and infer from a pane in a mode (the list filter and the capture's own mode line) | `cockpit::tmux::tests::t_infer_skips_a_pane_in_a_mode` | detected |
+| 13 | Ignore `tasks_complete` | `t_attr_uses_projected_worktree_candidates_without_linking_the_terminal` | detected |
+| 14 | Join Ghostty Discover candidates with `overview.tasks` (JS) | `cockpit::server::tests::browser::t_discover_candidates_join_no_other_reply` | detected |
+| 15 | Follow a symlinked `HEAD` file (`metadata` instead of `symlink_metadata`) | `t_attr_branch_comes_from_each_worktree_head_file` | **survived** |
+| 16 | Wait for the association worker without `COCKPIT_ASSOC_TIMEOUT` | `t_assoc_slow_path_does_not_stop_later_associations` | detected |
+
+Summary: 18 mutations, 13 detected, 5 survived, no anchor mismatch.
+
+Survivors, all test gaps (none is an equivalent mutation), recorded as
+follow-up items:
+
+- **7, 8, 8b.** The fixture never reaches the path the two variables guard.
+  The probe runs only `rev-parse`, `for-each-ref` and `rev-list`; `rev-list`
+  does not lazily fetch a missing object, and none of these runs fsmonitor or
+  hooks, so the marker is not created even with both variables removed. The
+  variables remain defence in depth for the current argv, and the test does
+  not prove them. A test that proves them needs a Git command of the probe
+  that would fetch (none today) or a direct check of the child environment
+  (T-GIT-ENV already pins the variables).
+- **9.** `for-each-ref refs/heads/<base>` itself lists no name that differs
+  only in case or is a tag, so the Rust byte comparison is not exercised. A
+  ref below the pattern (`refs/heads/<base>/child` with the same history and
+  no `refs/heads/<base>`) would exercise it.
+- **15.** No test puts a symlink at `<git_dir>/HEAD`.
