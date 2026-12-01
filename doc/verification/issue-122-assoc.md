@@ -443,3 +443,18 @@ follow-up items:
   ref below the pattern (`refs/heads/<base>/child` with the same history and
   no `refs/heads/<base>`) would exercise it.
 - **15.** No test puts a symlink at `<git_dir>/HEAD`.
+
+### Follow-up on the surviving environment mutations (orchestrator, `d6d80332`)
+
+Mutations 7 and 8 (drop `GIT_ALLOW_PROTOCOL=` / `GIT_NO_LAZY_FETCH=1` from the Git child) survive the
+marker-file test because the probe argv (`rev-parse`, `for-each-ref`, `rev-list` on a present
+OID) never reaches a fetch or a repository program. Each mutation was applied by hand and
+`cargo test --locked -p rrx --lib -- --exact cockpit::assoc::tests::t_git_env_is_only_the_fixed_environment`
+was run: both made T-GIT-ENV fail (it compares the child environment as an exact map). The
+file was restored and `git status` was clean afterwards.
+
+- T-GIT-ENV guards that the two variables are always present.
+- The marker-file test guards that no repository program runs and nothing is fetched for the
+  current argv. The two variables are defence in depth for argv the probe does not use.
+- Mutation 9 (byte-exact ref name) and mutation 15 (HEAD symlink refusal) have no detecting
+  test; both are recorded as follow-up test gaps.
