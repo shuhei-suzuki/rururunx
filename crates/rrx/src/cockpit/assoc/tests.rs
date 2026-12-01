@@ -386,8 +386,7 @@ fn t_attr_uses_projected_worktree_candidates_without_linking_the_terminal() {
 }
 
 // Sol r3 M1 mutation: give `rev-list` (or `rev-parse --verify`) the revision
-// `refs/heads/<base>` instead of the object ID that `show-ref --verify` read
-// for that exact ref. Git then completes the missing branch to
+// `refs/heads/<base>` instead of the object ID read for that exact ref. Git then completes the missing branch to
 // `refs/tags/refs/heads/<base>`, whose root set is the registered one, and
 // the Project stays `inferred`.
 #[test]
@@ -409,6 +408,35 @@ fn t_attr_reads_the_base_only_as_the_exact_branch() {
     assert_eq!(
         probe(&repo, &projection, &repo.root)["project"],
         json!({"is": "unknown", "reason": "git_history_unavailable"})
+    );
+}
+
+// Sol r4 M1 mutation: read the base by name again (`show-ref --verify
+// --hash refs/heads/<base>` or `rev-parse --verify`). On this Mac's
+// case-insensitive filesystem Git then opens the loose ref
+// `refs/heads/GONE` for the requested `refs/heads/gone`, and the Project
+// stays `inferred`. (On a case-sensitive filesystem the mutation passes.)
+#[test]
+fn t_attr_does_not_read_a_branch_that_differs_only_in_case() {
+    let repo = Repo::new();
+    let mut project = repo.project();
+    project.base = "gone".into();
+    let main = repo.git(&["rev-parse", "refs/heads/main"]);
+    let projection = registered(vec![project], vec![]);
+    // Only another case of the branch, and the tag that revision lookup
+    // would complete `refs/heads/gone` to, carry the registered history.
+    repo.git(&["update-ref", "refs/heads/GONE", &main]);
+    repo.git(&["update-ref", "refs/tags/refs/heads/gone", &main]);
+    assert_eq!(
+        probe(&repo, &projection, &repo.root)["project"],
+        json!({"is": "unknown", "reason": "git_history_unavailable"})
+    );
+    // Control: the exact branch name is read.
+    repo.git(&["update-ref", "-d", "refs/heads/GONE"]);
+    repo.git(&["update-ref", "refs/heads/gone", &main]);
+    assert_eq!(
+        probe(&repo, &projection, &repo.root)["project"]["value"],
+        json!(repo.project)
     );
 }
 
@@ -529,6 +557,128 @@ fn t_attr_reserves_every_worktree_task_id_list_before_terminal_details() {
         json!({"is": "ambiguous", "count": 2, "reason": "overview_byte_limit"})
     );
     assert_eq!(ours_shown["worktree_id"], ours_view["worktree_id"]);
+}
+
+/// The bytes of a worktree row at `detail`, without its separator.
+fn row_bytes((id, root, tasks): (FileId, &Path, &[Task]), detail: RowDetail) -> usize {
+    serde_json::to_value(WorktreeRow::new(id, root, tasks, detail))
+        .unwrap()
+        .to_string()
+        .len()
+}
+
+// Sol r4 M3 mutations: reserve every worktree's count row before any Task ID
+// list (the round 3 order); with room for one list and the other counts but
+// one byte short, our list is then pushed out by count rows alone. Also
+// caught when a crowd worktree's `worktree_id` sorts before ours (the crowds
+// are created first for that): take the rows in `worktree_id` order instead
+// of ascending list size, so a larger list takes the room of ours.
+#[test]
+fn t_attr_reserves_each_worktree_row_whole_in_one_pass() {
+    let repo = Repo::new();
+    let crowd_a = repo.worktree("crowd-a");
+    let crowd_b = repo.worktree("crowd-b");
+    let ours = repo.worktree("t");
+    let alias = repo.root.join("worktree").join("alias");
+    symlink(&ours, &alias).unwrap();
+    let first = task(repo.project, alias.clone());
+    let second = task(repo.project, ours.clone());
+    let ids = json!([first.id, second.id]);
+    let tasks = vec![
+        first,
+        second,
+        task(repo.project, crowd_a.clone()),
+        task(repo.project, crowd_a.clone()),
+        task(repo.project, crowd_b.clone()),
+        task(repo.project, crowd_b.clone()),
+    ];
+    let ours_token = TargetToken([30; 32]);
+    let targets = vec![
+        (ours_token, alias),
+        (TargetToken([31; 32]), ours.clone()),
+        (TargetToken([32; 32]), crowd_a),
+        (TargetToken([33; 32]), crowd_b),
+    ];
+    let classifier = Classifier::new(repo.home.clone());
+    let observations = poll(
+        &classifier,
+        &registered(vec![repo.project()], tasks),
+        targets.clone(),
+        COCKPIT_GIT_PROBES_PER_POLL,
+    );
+    let lookups: Vec<_> = targets
+        .iter()
+        .map(|(token, _)| Lookup::Observed(&observations[token]))
+        .collect();
+    let ours_view = view(&observations, ours_token, &CURRENT);
+    let mut worktrees = BTreeMap::new();
+    for (id, root, tasks) in lookups.iter().filter_map(|l| l.candidates(&CURRENT)) {
+        worktrees.entry(id).or_insert((root, tasks));
+    }
+    assert_eq!(worktrees.len(), 3);
+    let (ours_id, others): (Vec<_>, Vec<_>) = worktrees
+        .iter()
+        .map(|(id, (root, tasks))| (*id, *root, *tasks))
+        .partition(|(id, _, _)| id.label() == ours_view["worktree_id"]);
+    let [ours_row] = ours_id.as_slice() else {
+        panic!("our worktree: {ours_view}");
+    };
+    let [crowd, other] = others.as_slice() else {
+        panic!("two crowd worktrees");
+    };
+    let listed = row_bytes(*ours_row, RowDetail::TaskIds);
+    let (crowd_count, other_count) = (
+        row_bytes(*crowd, RowDetail::Count),
+        row_bytes(*other, RowDetail::Count),
+    );
+    // Preconditions of the scenario: our list is the smallest, and no crowd
+    // list fits in what is left after ours.
+    for row in [crowd, other] {
+        assert!(row_bytes(*row, RowDetail::TaskIds) > listed);
+        assert!(row_bytes(*row, RowDetail::TaskIds) + 1 > crowd_count + 1 + other_count);
+    }
+
+    // Room for our list and one count row, one byte short of the second.
+    let mut budget = listed + 1 + crowd_count + 1 + other_count;
+    let (upgrades, rows) = details(&lookups, &CURRENT, &mut budget);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    let row = rows
+        .iter()
+        .find(|row| row["worktree_id"] == ours_view["worktree_id"])
+        .expect("our worktree row");
+    assert_eq!(
+        row["tasks"],
+        json!({"is": "ambiguous", "count": 2, "reason": "listed_by_task_id"})
+    );
+    assert_eq!(row["worktree"], json!(ours));
+    assert_eq!(row["task_ids"], ids);
+    let counted = rows
+        .iter()
+        .find(|row| row["worktree_id"] != ours_view["worktree_id"])
+        .unwrap();
+    assert_eq!(
+        counted["tasks"],
+        json!({"is": "ambiguous", "count": 2, "reason": "overview_byte_limit"})
+    );
+    assert!(counted.get("task_ids").is_none());
+    // Both terminals of ours and the one of the counted worktree point to a
+    // row; the terminal of the worktree without a row names the limit.
+    assert_eq!(assert_rows_found(&lookups, &upgrades, &rows), 3);
+    let limited: Vec<_> = lookups
+        .iter()
+        .zip(&upgrades)
+        .filter_map(|(lookup, upgrade)| {
+            let shown = upgrade
+                .clone()
+                .unwrap_or_else(|| summary(*lookup, &CURRENT));
+            (shown["worktree_task"]["reason"] == matching::BYTE_LIMIT)
+                .then(|| shown["worktree_task"].clone())
+        })
+        .collect();
+    assert_eq!(
+        limited,
+        [json!({"is": "ambiguous", "count": 2, "reason": "overview_byte_limit"})]
+    );
 }
 
 // Rule 1 / Sol r2 M1 mutation: remember root-commit sets by

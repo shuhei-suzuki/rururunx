@@ -193,21 +193,31 @@ fn upgrade_row(
     }
 }
 
+/// `row` and its separator, if they fit in `budget`, which they then take.
+fn reserve(row: &WorktreeRow<'_>, budget: &mut usize) -> Option<serde_json::Value> {
+    let value = bounded(row, budget.checked_sub(1)?)?;
+    spend(budget, value.to_string().len() + 1).then_some(value)
+}
+
 /// The details that fit after the terminal summaries were reserved: for each
 /// lookup, the association that replaces its summary, and one row per
-/// worktree with several candidate Tasks. `budget` is taken in this order:
+/// worktree with several candidate Tasks, in `worktree_id` order. `budget`
+/// is taken in this order:
 ///
-/// 1. every worktree row with its identity and count;
-/// 2. each of those rows with its candidate Task IDs instead;
-/// 3. each terminal's full association;
-/// 4. each row's candidate fields instead of its Task IDs.
+/// 1. one pass over the worktrees, in ascending size of their row with
+///    Task IDs (then `worktree_id`): each takes that row if it fits,
+///    otherwise its count row if that fits, otherwise none;
+/// 2. each terminal's full association;
+/// 3. each row that carries Task IDs, with candidate fields instead.
 ///
-/// So a worktree's Task ID list never loses room to a terminal detail or to
-/// another row's fields; it is missing only when it does not fit after the
-/// terminal rows and the other rows' counts and Task IDs. A terminal whose
-/// worktree got no row at all names `overview_byte_limit`, never
-/// `listed_on_worktree_row`; that replacement is shorter than the summary
-/// it replaces.
+/// In step 1, once a worktree's Task ID list does not fit, no later one
+/// fits either (each is at least as large and the room only shrinks), so
+/// every count row is taken after every list that fits: a count row never
+/// pushes out a list, and neither does a terminal detail or another row's
+/// fields. A list is missing only when the smaller lists ahead of it used
+/// the room. A terminal whose worktree got no row at all names
+/// `overview_byte_limit`, never `listed_on_worktree_row`; that replacement
+/// is shorter than the summary it replaces.
 pub(super) fn details(
     lookups: &[Lookup<'_>],
     current: &Current,
@@ -220,19 +230,36 @@ pub(super) fn details(
     {
         worktrees.entry(id).or_insert((root, tasks));
     }
+    // A list that does not fit the whole budget never fits; it sorts last
+    // without being serialized past the budget.
+    let mut order: Vec<_> = worktrees
+        .into_iter()
+        .map(|(id, (root, tasks))| {
+            let listed = WorktreeRow::new(id, root, tasks, RowDetail::TaskIds);
+            let bytes = budget
+                .checked_sub(1)
+                .and_then(|room| bounded(&listed, room))
+                .map_or(usize::MAX, |row| row.to_string().len());
+            (bytes, (id, root, tasks))
+        })
+        .collect();
+    order.sort_unstable_by_key(|(bytes, (id, _, _))| (*bytes, *id));
     let mut rows = Vec::new();
-    for (id, (root, tasks)) in &worktrees {
-        let row = serde_json::to_value(WorktreeRow::new(*id, root, tasks, RowDetail::Count))
-            .expect("representable worktree row");
-        // The row and its separator.
-        if spend(budget, row.to_string().len() + 1) {
-            rows.push(((*id, *root, *tasks), row));
+    for (_, worktree) in order {
+        let (id, root, tasks) = worktree;
+        if let Some(row) = reserve(
+            &WorktreeRow::new(id, root, tasks, RowDetail::TaskIds),
+            budget,
+        ) {
+            rows.push((worktree, true, row));
+        } else if let Some(row) =
+            reserve(&WorktreeRow::new(id, root, tasks, RowDetail::Count), budget)
+        {
+            rows.push((worktree, false, row));
         }
     }
-    for (worktree, row) in &mut rows {
-        upgrade_row(row, *worktree, RowDetail::TaskIds, budget);
-    }
-    let listed: BTreeSet<FileId> = rows.iter().map(|((id, _, _), _)| *id).collect();
+    rows.sort_unstable_by_key(|((id, _, _), _, _)| *id);
+    let listed: BTreeSet<FileId> = rows.iter().map(|((id, _, _), _, _)| *id).collect();
     let mut upgrades = Vec::with_capacity(lookups.len());
     for lookup in lookups {
         let reserved = summary(*lookup, current).to_string().len();
@@ -248,10 +275,10 @@ pub(super) fn details(
         };
         upgrades.push(upgrade);
     }
-    for (worktree, row) in &mut rows {
+    for (worktree, _, row) in rows.iter_mut().filter(|row| row.1) {
         upgrade_row(row, *worktree, RowDetail::Full, budget);
     }
-    (upgrades, rows.into_iter().map(|(_, row)| row).collect())
+    (upgrades, rows.into_iter().map(|(_, _, row)| row).collect())
 }
 
 struct BoundedJson {

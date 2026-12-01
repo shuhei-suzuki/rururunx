@@ -323,3 +323,34 @@ with the post-location check removed to verify the mutation fails.
 | `cargo clippy --locked --workspace --all-targets -- -D warnings` | pass |
 | `cargo build --locked -p rrx --bins` | pass |
 | `cargo test --locked -p rrx --lib cockpit:: -- --test-threads=4` | 194 passed, 0 failed, 7 ignored |
+
+## Round 4 fixes
+
+Base `75523052`. Review: `.rrx/i122b/b1-r4-sol.md`. Both Mediums repeat
+kinds from earlier rounds, so each is closed in one place by construction
+instead of with another special case. The six rules of the round 2 rebuild
+are kept. The path checks are unchanged; Opus r3 L-A is handled separately.
+
+| Finding | Real | Change | Test | Mutation that must fail it |
+| --- | --- | --- | --- | --- |
+| Sol r4 M1 (data: a branch that differs only in case is read as the base) | Yes. `GitPoll::roots` read the tip with `show-ref --verify --hash refs/heads/<base>` and checked only the OID's form. On a case-insensitive filesystem Git opens the loose ref file of another case for the requested name. | The tip is read with `for-each-ref --format=%(refname)%00%(objectname) refs/heads/<base>`, which lists stored names. `exact_ref` accepts exactly one line whose name is byte for byte `refs/heads/<base>` with a valid OID; anything else (no line, another name, a duplicate, a listing over one line's bytes) is `unknown (git_history_unavailable)`. `rev-list --max-parents=0 <OID> --` follows as before. Still two invocations per `(common_dir, base)`: two Projects with three worktrees take 3 + 2 × 2 = 7, within `COCKPIT_GIT_PROBES_PER_POLL` = 8 (`t_attr_classifies_two_projects_and_three_worktrees_in_one_poll` unchanged); one directory inside a root takes 3 (`t_assoc_runs_no_git_outside_project_roots` unchanged). | `t_attr_does_not_read_a_branch_that_differs_only_in_case`: base `gone`, only `refs/heads/GONE` and the tag `refs/tags/refs/heads/gone` at the registered history: `unknown (git_history_unavailable)`; control with `refs/heads/gone`: inferred. `t_attr_reads_the_base_only_as_the_exact_branch` kept. | Read the base by name with `show-ref --verify` (or `rev-parse --verify`) again. It fails only on a case-insensitive filesystem, as on this Mac. |
+| Sol r4 M3 (acceptance, RC1: count rows push out a list that fits) | Yes. `details` reserved every worktree's count row before any Task ID upgrade, so with room for one list plus the other counts but the upgrades taken after all counts, no list was sent. | One pass over the worktrees in ascending size of their row with Task IDs (then `worktree_id`): each reserves that row whole if it fits, else its count row if it fits, else nothing (its terminals name `overview_byte_limit`). Terminal details come after all worktree rows, and candidate fields replace Task IDs only on rows that carry them. Rows are returned in `worktree_id` order. Because lists are tried smallest first, once one does not fit no later one does, so count rows are reserved only after every list that fits. A list can still be cut when smaller lists before it use the room (stated in the master design). | `t_attr_reserves_each_worktree_row_whole_in_one_pass`: three two-candidate worktrees, ours (short path, a Task at a symlink alias and one at the real path) has the smallest list. Budget = our list + one count row + the other count row less one byte. Ours keeps `ambiguous`, count 2, its path and both Task IDs; one crowd keeps its count; the third has no row and its terminal names `overview_byte_limit`; every `listed_on_worktree_row` terminal finds its row. | Reserve every count row before any Task ID list (the round 3 order): three count rows, no list. Also caught when a crowd's `worktree_id` sorts before ours (crowds are created first): take rows in `worktree_id` order instead of list size. |
+
+Master design updated: the base ref read and the worktree row budget order
+in «Cockpit worktree association and terminal state», and the stated bound
+on a cut list.
+
+### Checks in the worktree
+
+`git diff --check` was run in the worktree. Neither `cargo` nor `rustfmt` can
+run here, so formatting, build, clippy, the tests and the mutation runs are
+for the host run.
+
+### Host results after the round 4 fixes (base `75523052` plus the fix diff)
+
+| Command | Result |
+| --- | --- |
+| `cargo fmt --all -- --check` | pass |
+| `cargo clippy --locked --workspace --all-targets -- -D warnings` | pass |
+| `cargo build --locked -p rrx --bins` | pass |
+| `cargo test --locked -p rrx --lib cockpit:: -- --test-threads=4` | 196 passed, 0 failed, 7 ignored |

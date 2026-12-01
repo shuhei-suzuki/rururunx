@@ -397,11 +397,14 @@ invocations across its directories, and a later poll starts at the next
 directory. Each directory costs one
 `rev-parse --show-toplevel --git-common-dir --git-dir` call. Each distinct
 `(common_dir, base)` among the candidate Projects costs two calls in the
-poll: `show-ref --verify --hash refs/heads/<base>`, which reads only that
-exact ref, and `rev-list --max-parents=0 <object ID> --` on the object ID it
-printed. No other ref that revision lookup would complete the name to (such
-as `refs/tags/refs/heads/<base>`) stands in for a missing branch; its Project
-is then `unknown (git_history_unavailable)`. Two Projects in distinct
+poll: `for-each-ref --format=%(refname)%00%(objectname) refs/heads/<base>`,
+which lists the stored ref names, and `rev-list --max-parents=0 <object ID>
+--` on the object ID of the one listed name that is byte for byte
+`refs/heads/<base>`. No other ref stands in for a missing branch: neither
+one that revision lookup would complete the name to (such as
+`refs/tags/refs/heads/<base>`) nor a branch whose name differs only in case,
+which a case-insensitive filesystem opens for the requested name. Its
+Project is then `unknown (git_history_unavailable)`. Two Projects in distinct
 repositories with three worktrees take seven invocations. A base name
 reaches Git only if it passes the `check-ref-format` branch rules, checked
 without Git, and only as the full `refs/heads/<base>`. The terminal branch is
@@ -462,15 +465,20 @@ their worktree's candidate row by this identity, never by a path string.
 Terminals without one are grouped by their labels and reasons. A terminal
 row reserves its association summary before any association detail. The
 summary keeps each label, reason, candidate count and the `worktree_id`, but
-no value. The remaining terminal budget is then taken in this order: a
-`worktree` row per worktree with several candidates, with its identity and
-count; each such row with its path and candidate Task IDs
-(`listed_by_task_id`) instead; each terminal's full association of at most
-`COCKPIT_TERMINAL_ASSOC_BYTES`; and each row's candidate fields instead of
-its Task IDs. A terminal detail never takes the room of a row's Task IDs. A
-row whose Task IDs do not fit keeps `ambiguous`, the count and
-`overview_byte_limit`. A terminal names `listed_on_worktree_row` only when
-its worktree's row is in the same reply; when that row does not fit, it names
+no value. The remaining terminal budget is then taken in this order. First,
+one pass reserves one `worktree` row per worktree with several candidates,
+taking the worktrees in ascending size of their row with path and candidate
+Task IDs (`listed_by_task_id`), then by `worktree_id`. Each worktree takes
+that row whole if it fits, otherwise its row with identity, count and
+`overview_byte_limit` if that fits, otherwise no row. Then each terminal's
+full association of at most `COCKPIT_TERMINAL_ASSOC_BYTES`; then each row
+that carries Task IDs, with candidate fields instead. Rows are sent in
+`worktree_id` order. Because the lists are tried smallest first, once one
+does not fit no later one does, so every count-only row is reserved after
+every list that fits: neither a count-only row nor a terminal detail ever
+takes the room of a row's Task IDs. A list can still be cut when the
+smaller lists reserved before it use the room. A terminal names
+`listed_on_worktree_row` only when its worktree's row is in the same reply; when that row does not fit, it names
 `overview_byte_limit` with the count. In a tmux overview the page describes
 a Task listed by ID from the Task with that ID in the same overview read. A
 Ghostty Discover reply carries no Tasks, so the page shows its candidates
@@ -512,9 +520,9 @@ Stated bounds and remaining limits:
   `(common_dir, base)` up to the shared Git deadline. When the history keeps
   reaching that deadline, the Project stays `unknown (git_history_unavailable)`.
 - A worktree row whose candidate Task IDs exceed what is left of the reply
-  after the terminal rows and the other rows' counts and Task IDs (several
-  thousand Tasks in one worktree) shows only the count and
-  `overview_byte_limit`.
+  after the terminal rows and the smaller lists reserved before it (several
+  thousand Tasks in one worktree, or many crowded worktrees) shows only the
+  count and `overview_byte_limit`, or no row when that does not fit either.
 - Several distinct working directories each cost one location call, so a
   poll with more than `COCKPIT_GIT_PROBES_PER_POLL` minus the two calls per
   base history it needs shows `unknown (git_probe_budget)` for the rest; the

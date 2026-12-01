@@ -15,6 +15,10 @@ const SYMBOLIC_HEAD: &str = "ref: refs/heads/";
 const LOCATION_BYTES: usize = 3 * (COCKPIT_PATH_BYTES + 1);
 const OBJECT_ID_BYTES: usize = 64 + 1;
 const HISTORY_BYTES: usize = COCKPIT_ROOT_COMMITS * OBJECT_ID_BYTES;
+/// One `for-each-ref` line for a branch the cockpit can read: its full name,
+/// a NUL and its object ID. A longer listing (several refs under the name)
+/// is refused as a whole.
+const REF_LINE_BYTES: usize = LOCAL_HEAD.len() + COCKPIT_BRANCH_BYTES + 1 + OBJECT_ID_BYTES;
 /// The longest `HEAD` file that can name a branch the cockpit shows.
 const HEAD_BYTES: usize = SYMBOLIC_HEAD.len() + COCKPIT_BRANCH_BYTES + 1;
 pub(super) const HEAD_UNAVAILABLE: &str = "worktree_head_unavailable";
@@ -210,26 +214,29 @@ impl<'a> GitPoll<'a> {
 
     /// The sorted root commits reachable from the local branch `base` of the
     /// repository at `location`, in two Git invocations. The branch is read
-    /// only as the exact ref `refs/heads/<base>` (`show-ref --verify`); no
-    /// other ref that revision lookup would complete the name to (such as
-    /// `refs/tags/refs/heads/<base>`) stands in for it. Its object ID is then
-    /// the only revision `rev-list` gets. `None` when the branch does not
-    /// exist, the name is not a branch name, or the budget or deadline is
-    /// spent.
+    /// from the stored ref names that `for-each-ref` lists, and only a name
+    /// that is byte for byte `refs/heads/<base>` is accepted. So no other
+    /// ref stands in for it: neither one that revision lookup would complete
+    /// the name to (such as `refs/tags/refs/heads/<base>`) nor a branch whose
+    /// name differs only in case, which a case-insensitive filesystem would
+    /// open for the requested name. Its object ID is then the only revision
+    /// `rev-list` gets. `None` when no such branch is listed, the name is not
+    /// a branch name, or the budget or deadline is spent.
     pub(super) fn roots(&mut self, location: &Location, base: &str) -> Option<Vec<String>> {
         if !branch_name(base) || !self.can_run(2) {
             return None;
         }
         let reference = format!("{LOCAL_HEAD}{base}");
-        let tip = self.read(
+        let listing = self.read(
             &location.root,
-            &["show-ref", "--verify", "--hash", &reference],
-            OBJECT_ID_BYTES,
+            &[
+                "for-each-ref",
+                "--format=%(refname)%00%(objectname)",
+                &reference,
+            ],
+            REF_LINE_BYTES,
         )?;
-        let tip = tip.strip_suffix('\n')?;
-        if !object_id(tip) {
-            return None;
-        }
+        let tip = exact_ref(&listing, &reference)?;
         let output = self.read(
             &location.root,
             &["rev-list", "--max-parents=0", tip, "--"],
@@ -246,6 +253,24 @@ impl<'a> GitPoll<'a> {
         commits.dedup();
         Some(commits)
     }
+}
+
+/// The object ID of the one listed ref whose stored name is byte for byte
+/// `reference`. Each line of `listing` is `<name> NUL <object ID>`; a ref
+/// name has no NUL, so the split is unambiguous. Other listed names (a ref
+/// below `reference/`, or another case of it) are not it.
+fn exact_ref<'a>(listing: &'a str, reference: &str) -> Option<&'a str> {
+    let mut found = None;
+    for line in listing.strip_suffix('\n')?.split('\n') {
+        let (name, object) = line.split_once('\0')?;
+        if name.as_bytes() == reference.as_bytes() {
+            if found.is_some() || !object_id(object) {
+                return None;
+            }
+            found = Some(object);
+        }
+    }
+    found
 }
 
 fn canonical_directory(text: &str) -> Option<PathBuf> {
