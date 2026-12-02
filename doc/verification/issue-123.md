@@ -54,3 +54,132 @@ UTC 2026-12-02T03:37:26Z, harness SHA-256
 
 `TMUX_PROVEN_VERSIONS` and `GHOSTTY_PROVEN_VERSIONS` stay empty until those
 records exist.
+
+## `cockpit-accept`
+
+Run on the host from a terminal with the pinned Rust toolchain, cached Cargo
+dependencies, the fixed tmux executable and an absolute `TMPDIR`. Use the
+printed product commands from a second terminal. For the full checklist, use
+a dedicated headed Chrome process/profile and a Ghostty client for the
+fixture. Keep both on synthetic data.
+
+```sh
+/bin/bash scripts/test-outside.sh cockpit-accept
+```
+
+The entry builds the locked, offline release `rrx` and uses it for rrxd and
+`rrx cockpit serve`. It prints the canonical URL, the fixture-specific CLI and
+tmux commands, and the log path under `.rrx/test-outside/cockpit-accept/`. The
+fixture has one named tmux server with two raw recorders, one in each registered
+Project (`fixture-A`, `fixture-B`). Type `quit` or press Ctrl-C to finish. The
+fixture also stops after 30 minutes. Recorder files are removed during cleanup,
+so capture the required evidence while the fixture is live.
+
+The `RRX_QUALIFY` records identify the source commit, harness hash, tool
+versions and binary hashes, OS and UTC. B4 scans the release binary for the
+existing test-only tmux pin marker `rrx-tmux-adapter-test-only-pin-issue-120`.
+On startup and after cockpit restart, a synthetic read-only session verifies
+that the fixture socket is `not_admitted`. Live sockets listed alongside it
+are also `not_admitted`. Stale socket paths can be `unconnectable`.
+
+- `observe` runs the automated part of P-T10 after operator admission and
+  attachment. It verifies that the product overview and its foreground and
+  hidden view refresh while `destroy-unattached` is enabled. It compares
+  `session_attached`, client lists and window dimensions to the baseline and
+  verifies that the fixture session survives.
+- `check-bytes` runs the recorder part of P-T11. A must contain precisely
+  `RRX123-A`, with no newline, and B must be empty. Run it immediately after
+  step 4 and before typing any further markers.
+- `status` reports fixture pane IDs, PIDs and sizes, plus each recorder's
+  byte count and SHA-256 for before/after comparisons around P-T12 and the
+  refusal steps. `respawn-a`, `restart-server` and `restart-cockpit` act on
+  the processes owned by the fixture. `restart-cockpit` kills the cockpit and
+  starts it on the same port for the reconnect check.
+
+With empty proven lists, the fixture still starts and the product CLI refuses
+tmux admission as `client_unsupported`. Record the refusal and leave the
+admission-dependent checks **not proven**. The Ghostty P-T8 comparison and B3
+qualification remain pending. A fixture `PASS` can include `not_proven`
+condition records. B4 and the fixture have **not run** in the implementation
+session. The host run supplies their results.
+
+### Operator checklist
+
+Record a screenshot at each headed Chrome step. Use synthetic markers and
+the printed fixture commands. Redact launch codes and session tokens from
+screenshots, Network captures and notes.
+
+1. Before admission, record the fixture and any other live sockets listed by
+   name as `not_admitted`. Run the printed `admit` command for the fixture,
+   record the warning, confirm with `y` and record the generation. With empty
+   pins, record the expected `client_unsupported` refusal instead.
+2. Run the printed `open` command. Record both Projects, worktrees, panes,
+   source labels, and the matching CLI and page-header session label. Record
+   the static 421 page at `localhost` on the same port.
+3. View pane A. Record updating frames and disabled input. Try typing and
+   verify both recorders remain empty.
+4. Run `open --allow-input`, grant A and type `RRX123-A` once without pressing
+   Enter. Record the marker in A and in the Ghostty fixture tmux client. Run
+   `check-bytes` and record its result and the two Project groups.
+5. Revoke while input is in flight. Record immediate disablement, the
+   completion's `accepted_by_tmux` (arrived) and `unknown` (may still arrive)
+   outcomes, and the view clearing with no frame after `revoked`. Compare
+   recorder bytes and confirm unknown deliveries arrive at most once and no
+   post-revoke keys arrive.
+6. Regrant on the same tab. In DevTools, send a synthetic frame carrying the
+   old grant ID. Record refusal and bytes delivered using the new grant.
+7. Grant A and B in two tabs, then run `revoke --all` while typing in both.
+   Record in-flight outcomes by connection. After completion, only bytes
+   from `unknown` deliveries may arrive, each at most once. Verify that keys
+   typed after revocation produce no bytes.
+8. Turn `synchronize-panes` on from the Ghostty fixture client. Record
+   `target_stale` on the next input and confirm B's recorder did not grow.
+   Turn synchronization off on the fixture.
+9. Run `respawn-a` while A is viewed. Record `target_stale`, the cleared
+   view, changed PID, and absence of bytes or frames from the new process
+   under the old view.
+10. Run `restart-server`. Record `not_admitted (expired)` at the same name
+    and verify that nothing is sent before a fresh admission.
+11. From a synthetic page served on another `127.0.0.1` port, try `fetch`
+    and WebSocket to the cockpit. Record both refusals, the Origin and the
+    relevant Console and Network entries (P-C2).
+12. Close the tab and reopen with a new launch code. Record the uninterrupted
+    Ghostty tmux client and absence of a grant.
+13. Record Ghostty's prompt on Discover, the typed deny message, the list
+    after allow, exact Focus and absence of input controls. With Ghostty
+    quit, verify Discover and Focus launch no process. Change the working
+    directory in a synthetic terminal and record its classification after
+    the next Discover.
+14. Confirm a synthetic candidate using the printed `bind` command. Record
+    `operator_confirmed` and verify the browser has no bind or admit control.
+
+- **P-T10** Attach the Ghostty client to `accept` and run `observe` after
+  admission and after pane A appears in the overview. Keep the client
+  attached at the same size during both view phases. Record the automated
+  result, client responsiveness and unchanged dimensions.
+- **P-T11** Record A's exact marker, B's empty recorder and grouping under
+  `fixture-A` and `fixture-B` in step 4.
+- **P-T12** Capture `status` before and after closing the tab, killing the
+  fixture Chrome process, and running `restart-cockpit`. Record unchanged pane
+  PIDs and recorder hashes, the need for a new grant after reconnect, and the
+  need for fresh admission after cockpit restart.
+- **P-C1** In DevTools, record Chrome's Origin on same-origin POST and WS.
+  Confirm the fragment is absent from HTTP requests and server logs, and
+  sessionStorage is isolated on a different loopback port. Record one
+  successful exchange for a synthetic launch code opened via the CLI's
+  `/usr/bin/open`, then refusal when the same code is used again.
+- **P-C2** Record the second-origin results from step 11.
+
+### Smoke run without an operator (host, commit `c699af91` plus the uncommitted `cockpit-accept` diff)
+
+The entry built the release binary and started the fixture; with no operator it ran until the 30-minute limit (an empty stdin does not end it) and cleaned up: the temporary directory and the fixture tmux server and socket were gone afterwards.
+
+| Record | Result |
+| --- | --- |
+| B4 release override (marker `rrx-tmux-adapter-test-only-pin-issue-120` absent from the release binary) | pass |
+| `fixture-not-admitted` | pass |
+| `unproven-tmux-refusal` (`client_unsupported`) | pass |
+| `product-path-versions` | tmux 3.8 `unproven`, 0 Ghostty pins; limits SHA-256 `4b4c3de08ef28213e5888082883651c03f1d87ee8a6e3017cc98f817ff1f7d23`, restricted `d7d5fd6e6ed717c84ba716fefbfb9dd7cc2634351360fdf01ed9678b5f77e17e` |
+| P-T10 automated part, P-T11 recorder bytes | not proven (no operator, no admission) |
+
+Host checks with the diff: `cargo fmt --all -- --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings` and `cargo build --locked -p rrx --bins` pass; `cargo test --locked -p rrx --lib cockpit:: -- --test-threads=4` 228 passed, 0 failed, 8 ignored.

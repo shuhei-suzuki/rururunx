@@ -1,5 +1,6 @@
 //! Opt-in tests for the outside entry. No version becomes eligible here.
 
+mod accept;
 #[cfg(target_os = "macos")]
 mod ghostty;
 pub(super) mod tmux;
@@ -17,6 +18,8 @@ use std::{
 };
 
 use super::tmux::TMUX;
+
+pub(super) const FIXTURE_PIN_MARKER: &str = "rrx-tmux-adapter-test-only-pin-issue-120";
 
 pub(super) fn emit(value: Value) {
     println!("RRX_QUALIFY {value}");
@@ -64,6 +67,10 @@ pub(super) fn provenance(
     );
     let mut harness = Sha256::new();
     let inputs: &[&[u8]] = match group {
+        "accept" => &[
+            include_bytes!("qualify/accept.rs"),
+            include_bytes!("limits.rs"),
+        ],
         "tmux" => &[
             include_bytes!("qualify/tmux.rs"),
             include_bytes!("tmux/template.rs"),

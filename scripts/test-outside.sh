@@ -9,7 +9,7 @@ main() {
     CDPATH= cd -P -- "$script_dir/.." || return 2
 
     local LC_ALL=C
-    local available='Available tests: rrxd-endpoint cockpit-serve cockpit-tmux-qualify cockpit-ghostty-qualify cockpit-tmux-adapter'
+    local available='Available tests: rrxd-endpoint cockpit-serve cockpit-tmux-qualify cockpit-ghostty-qualify cockpit-tmux-adapter cockpit-accept'
     local name names_pattern='^[A-Za-z0-9][A-Za-z0-9_.:=/-]{0,127}$'
     if [ "$#" -eq 0 ] || [ "$#" -gt 8 ]; then
         printf '%s\n' "$available" >&2
@@ -21,7 +21,7 @@ main() {
             return 2
         fi
         case "$name" in
-            rrxd-endpoint|cockpit-serve|cockpit-tmux-qualify|cockpit-ghostty-qualify|cockpit-tmux-adapter) ;;
+            rrxd-endpoint|cockpit-serve|cockpit-tmux-qualify|cockpit-ghostty-qualify|cockpit-tmux-adapter|cockpit-accept) ;;
             *) printf '%s\n' "$available" >&2; return 2 ;;
         esac
     done
@@ -346,12 +346,76 @@ main() {
         printf 'cockpit-tmux-adapter PASS (%s tests)\n' "$ran"
     )
 
+    run_cockpit_accept() (
+        local log_dir="$log_root/cockpit-accept" log temp physical_temp sha dirty
+        [ ! -L "$log_dir" ] || return 2
+        mkdir -p -- "$log_dir" || return 2
+        log=$(mktemp "$log_dir/run.XXXXXX") || return 2
+        printf '%s\n' "$log"
+        physical_temp=$(CDPATH= cd -P -- "$TMPDIR" && pwd -P) || return 2
+        local tmp_pattern='^/[A-Za-z0-9_./-]+$'
+        [[ $TMPDIR =~ $tmp_pattern && $physical_temp =~ $tmp_pattern ]] || return 2
+        TMPDIR="$physical_temp"
+        temp=$(mktemp -d "$TMPDIR/rrx-o.XXXXXX") || return 2
+        cleanup_accept() {
+            if [ -e "$temp/accept-active" ]; then
+                printf 'cleanup unconfirmed: %s\n' "$temp" | /usr/bin/tee -a "$log" >&2
+                return 1
+            fi
+            rm -rf -- "$temp"
+        }
+        trap 'cleanup_accept || exit 1' EXIT
+        trap 'exit 130' INT
+        trap 'exit 143' TERM
+        temp="${physical_temp%/}/${temp##*/}"
+        # The cockpit binds <state>.cockpit/s. rrxd and tmux use their own
+        # short, fixed per-machine roots and are checked by the harness.
+        if [ "${#temp}" -ge 92 ]; then
+            printf '%s\n' 'temporary socket path exceeds the platform limit' >>"$log"
+            return 2
+        fi
+        sha=$(/usr/bin/env -i PATH=/usr/bin:/bin HOME="$temp" GIT_CONFIG_NOSYSTEM=1 \
+            /usr/bin/git rev-parse --verify HEAD) || return 2
+        dirty=$(/usr/bin/env -i PATH=/usr/bin:/bin HOME="$temp" GIT_CONFIG_NOSYSTEM=1 \
+            /usr/bin/git --no-optional-locks -c core.fsmonitor=false status \
+            --porcelain --untracked-files=normal --ignore-submodules=all) || return 2
+        if [ -n "$dirty" ]; then
+            printf '%s\n' 'source_tree=dirty (acceptance evidence only)' >>"$log"
+        else
+            printf '%s\n' 'source_tree=clean' >>"$log"
+        fi
+
+        local target="$PWD/target" test_name=cockpit::qualify::accept::cockpit_accept
+        local -a scrub=(env -u GITHUB_TOKEN -u GH_TOKEN -u GH_ENTERPRISE_TOKEN -u GITHUB_ENTERPRISE_TOKEN)
+        TMPDIR="$temp" "${scrub[@]}" cargo build -p rrx --bin rrx --release --locked \
+            --offline --target-dir "$target" >>"$log" 2>&1 || return 1
+        # Keep stdin interactive for fixture controls and stream the checklist
+        # and evidence while the fixture is live. tee survives terminal INT so
+        # the harness can finish cleanup and write its last records.
+        TMPDIR="$temp" RRX_QUALIFY_TEMP="$temp" RRX_QUALIFY_COMMIT="$sha" \
+            RRX_ACCEPT_BINARY="$target/release/rrx" "${scrub[@]}" \
+            cargo test -p rrx --locked --offline --target-dir "$target" --lib -- \
+            --ignored --test-threads=1 --exact --nocapture "$test_name" 2>&1 | \
+            (trap '' TERM; exec /usr/bin/tee -i -a "$log")
+        local -a pipeline_status=("${PIPESTATUS[@]}")
+        [ "${pipeline_status[0]}" -eq 0 ] && [ "${pipeline_status[1]}" -eq 0 ] &&
+            grep -Eq '^test result: ok\. 1 passed; 0 failed;' "$log"
+    )
+
     local status result=0
     for name in "$@"; do
         status=0
         case "$name" in
             rrxd-endpoint) run_rrxd_endpoint rrxd-endpoint || status=$? ;;
             cockpit-serve) run_cockpit_serve || status=$? ;;
+            cockpit-accept)
+                if run_cockpit_accept; then
+                    printf '%s\n' 'cockpit-accept PASS (fixture run; see condition records)'
+                else
+                    printf '%s\n' 'cockpit-accept FAIL'
+                    status=1
+                fi
+                ;;
             cockpit-tmux-adapter)
                 if ! run_cockpit_tmux_adapter; then
                     printf '%s FAIL\n' "$name"

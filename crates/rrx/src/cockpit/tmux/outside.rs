@@ -6,7 +6,7 @@ use super::{
 };
 use crate::cockpit::{
     limits::*,
-    qualify::{self, tmux::Server},
+    qualify::{self, FIXTURE_PIN_MARKER, tmux::Server},
     sanitize,
     server::{Outcome, Pane, Refusal, Screen},
 };
@@ -27,8 +27,6 @@ use std::{
     time::Duration,
 };
 use tokio::time::{self, Instant};
-
-const FIXTURE_PIN_MARKER: &str = "rrx-tmux-adapter-test-only-pin-issue-120";
 
 #[derive(Default)]
 struct MeasuredSpawner(AtomicUsize);
