@@ -1487,6 +1487,148 @@ async fn a_long_binding_detail_never_displaces_another_terminal_row() {
     assert!(bytes <= COCKPIT_OVERVIEW_PAGE_BYTES / 2);
 }
 
+// B2 r2 M7 mutations: issue a pane's candidate code in the row loop, before
+// the later rows are reserved (the code ahead of `append`), or reserve the
+// closed pane's binding row after the codes. Where the rows and their
+// confirmed values fill the budget exactly, the first code then pushes the
+// last row or the closed pane's row off the page.
+#[tokio::test]
+async fn candidate_codes_never_displace_a_terminal_row_or_its_confirmed_values() {
+    use crate::{
+        cockpit::{
+            assoc::Current,
+            binding::{Candidates, DisplayIndex},
+            limits::COCKPIT_CANDIDATES,
+        },
+        domain::{BindingId, ProjectId},
+        runtime::control::{
+            GhosttyGeneration, TerminalBinding, TerminalBindingState, TerminalBindingTarget,
+            WorktreeKey,
+        },
+    };
+    let fixture = Fixture::normal(false);
+    fixture.admit().await;
+    let admission = fixture.adapter.registry.live().pop().unwrap();
+    let count = 32;
+    // Row 0's title grows by `extra`; the pane ID and so the binding target
+    // do not depend on the title.
+    let rows = |extra: usize| -> Vec<String> {
+        (0..count)
+            .map(|i| {
+                let title = "x".repeat(2048 + if i == 0 { extra } else { 0 });
+                format!(
+                    "$1\t@2\t%{i}\t{}\t0\t\t\t10\t0\tsession\twindow\t{title}\tzsh\t/tmp",
+                    100 + i
+                )
+            })
+            .collect()
+    };
+    let target = |row: &str| {
+        identity::Row::parse(&admission.generation, row.as_bytes())
+            .unwrap()
+            .identity
+            .binding_target()
+    };
+    let closed = "$1\t@2\t%999\t999\t0\t\t\t10\t0\tsession\twindow\tclosed\tzsh\t/tmp";
+    let mut index = DisplayIndex::default();
+    for row in rows(0).iter().map(String::as_str).chain([closed]) {
+        index
+            .insert(TerminalBinding {
+                id: BindingId::new(),
+                version: 1,
+                project_id: ProjectId::new(),
+                goal: None,
+                issue: Some(u64::MAX),
+                target: target(row),
+                worktree: WorktreeKey {
+                    common_dir: "/synthetic/.git".into(),
+                    git_dir: "/synthetic/.git".into(),
+                    worktree_root: "/synthetic".into(),
+                    root_dev: 1,
+                    root_ino: 2,
+                    base_root_commits: Vec::new(),
+                },
+                state: TerminalBindingState::Live,
+                confirmed_at: 0,
+                updated_at: 0,
+            })
+            .unwrap();
+    }
+    // A registry with no room left issues no code: it measures the rows alone.
+    let exhausted = Candidates::default();
+    for i in 0..COCKPIT_CANDIDATES {
+        exhausted
+            .issue(TerminalBindingTarget::Ghostty {
+                generation: GhosttyGeneration {
+                    pid: 42,
+                    start_time: (1, 2),
+                    executable_path: "/fixture/ghostty".into(),
+                    version: "1.2.3".into(),
+                },
+                terminal_id: format!("fill-{i}"),
+            })
+            .unwrap();
+    }
+    let current = Current::default();
+    let observe = async |extra: usize, candidates: &Candidates| {
+        fixture.fake.enqueue(Response::Rows(rows(extra)));
+        fixture.adapter.refresh().await;
+        fixture
+            .adapter
+            .overview_with_bindings(&current, Some((&index, candidates)))
+    };
+    let kinds = |overview: &[serde_json::Value], kind: &str| -> Vec<serde_json::Value> {
+        overview
+            .iter()
+            .filter(|item| item["kind"] == kind)
+            .cloned()
+            .collect()
+    };
+    let fits = |overview: &[serde_json::Value]| {
+        kinds(overview, "terminal").len() == count
+            && kinds(overview, "terminal_binding").len() == 1
+            && kinds(overview, "terminals_partial").is_empty()
+    };
+
+    // Control: with room left, every pane without a confirmed binding gets
+    // a code.
+    let roomy = observe(0, &Candidates::default()).await;
+    assert!(fits(&roomy));
+    assert!(
+        kinds(&roomy, "terminal")
+            .iter()
+            .all(|row| row["candidate_code"].is_string())
+    );
+
+    // The largest title at which every row and confirmed value still fits.
+    let (mut low, mut high) = (0, COCKPIT_OVERVIEW_PAGE_BYTES);
+    assert!(fits(&observe(low, &exhausted).await));
+    assert!(!fits(&observe(high, &exhausted).await));
+    while high - low > 1 {
+        let middle = (low + high) / 2;
+        if fits(&observe(middle, &exhausted).await) {
+            low = middle;
+        } else {
+            high = middle;
+        }
+    }
+
+    let overview = observe(low, &Candidates::default()).await;
+    assert!(fits(&overview));
+    for row in kinds(&overview, "terminal")
+        .iter()
+        .chain(&kinds(&overview, "terminal_binding"))
+    {
+        assert_eq!(
+            row["binding"]["old"]["issue"],
+            u64::MAX.to_string(),
+            "{row}"
+        );
+    }
+    let bytes: usize = overview.iter().map(|item| item.to_string().len() + 1).sum();
+    assert!(bytes <= COCKPIT_OVERVIEW_PAGE_BYTES / 2);
+}
+
 // M5 mutations: tail a pane that is in a mode, read the mode flag from
 // another PANEFMT field, accept only "1" as a mode (a count of 2 then fails
 // the whole listing or is tailed), infer from a capture whose own mode line

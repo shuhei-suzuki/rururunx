@@ -153,7 +153,8 @@ stored Project. The cockpit HTTP surface has no binding mutation route.
 The browser shows an eight-character base32 candidate code for an observed
 live terminal without a verifying binding. The cockpit draws the code from OS
 randomness and associates it with one observed identity for
-`CANDIDATE_CODE_TTL` (ten minutes). Codes are process-local and grant no
+`CANDIDATE_CODE_TTL` (ten minutes). A code takes only the reply room left
+after the terminal rows and their stored binding values. Codes are process-local and grant no
 terminal authority. Redisplay within the TTL uses the same code and deadline.
 The process keeps at most `COCKPIT_CANDIDATES` live codes and remembers up to
 `COCKPIT_ISSUED_CANDIDATE_CODES` issued codes to prevent reuse.
@@ -197,8 +198,12 @@ The bind and unbind confirmations resolve the terminal's worktree with the
 same association classifier as the terminal polls: the same worker cap, the
 same in-flight claim per working directory and the same Git home. The
 confirmation text names the observed WorktreeKey. When the key cannot be
-read, it names the typed reason, the reported working directory and either
-its canonical path or why that path could not be resolved. The cockpit
+read, it names the typed reason, the reported working directory, either its
+canonical path or why that path could not be resolved, and `git_location`:
+every location identity Git returned (worktree root, Git directory, common
+directory, and the root's device and inode), or `not_returned`. Git's
+location stays in the text whether or not the base history was read, so a
+worktree replaced at the same path changes the digest. The cockpit
 canonicalizes a working directory only inside a Registered Project root.
 
 - Set checks the version of the Registered Project, the ownership and version
@@ -579,9 +584,14 @@ marks only its target `unknown (binding_changed)`; a List that began before
 the commit does not replace that mark. Issue numbers go to the page as
 decimal strings, in the stored and current values. The page applies the
 same rule to tmux and Ghostty rows. Once a row's observation TTL has passed,
-or a later Discover is refused as `busy` or `rate_limited`, the page drops
-the row's association and shows its binding `stale` with that reason (or
-`unknown` when it had none); it never shows the binding as gone. A Ghostty
+or a later Discover fails without binding rows (busy, rate limited,
+unreachable, an unreadable reply, or a refusal that carries no
+`stale_bindings`), the page keeps the last Ghostty list, drops each row's
+association and shows its binding `stale` with that reason (or `unknown`
+when it had none); it never shows the binding as gone. A refused Discover
+that carries `stale_bindings` replaces the list with those rows. The page
+draws a tmux overview's `terminal_binding` rows (bindings of no shown pane)
+in the terminals list with their stored values, `stale` or `unknown`. A Ghostty
 Discover reply carries `observed_at_ms` and `observation_ttl_ms` when it
 carries associations.
 
@@ -607,7 +617,12 @@ candidate count and the `worktree_id`, and the operator-confirmed Project,
 Goal and Issue values; it carries no path, Task or Phase value. The brief
 binding keeps the binding ID, version, state, reason and the stored Project,
 Goal and Issue, and names `overview_byte_limit` in `detail` when paths or
-keys are left out. The remaining terminal budget is then taken in this order. First,
+keys are left out. In a tmux overview, every pane row is reserved first,
+then the brief binding row of each binding of no shown pane, then candidate
+codes from what is left: a code is issued only when it fits, so it never
+takes the room of a terminal row or its stored values. Ghostty Discover
+reserves every terminal's summary and brief binding before its codes. The
+remaining terminal budget is then taken in this order. First,
 one pass reserves one `worktree` row per worktree with several candidates,
 taking the worktrees in ascending size of their row with path and candidate
 Task IDs (`listed_by_task_id`), then by `worktree_id`. Each worktree takes
@@ -618,8 +633,9 @@ summary with the prefix of its candidate Task IDs that fits, the cut list
 and Phase naming `overview_byte_limit`; then each row that carries Task
 IDs, with candidate fields instead; then each terminal's full binding view
 in place of its brief one, if the difference fits; then the bindings of no
-shown terminal, each full or else brief. A binding detail never takes the
-room of another terminal's row. Rows are sent in
+shown terminal: in tmux each reserved brief row becomes full if the
+difference fits, and in Ghostty each is full or else brief. A binding detail
+never takes the room of another terminal's row. Rows are sent in
 `worktree_id` order. Because the lists are tried smallest first, once one
 does not fit no later one does, so every count-only row is reserved after
 every list that fits: neither a count-only row nor a terminal detail ever

@@ -344,6 +344,31 @@ fn code_only(source: &str) -> String {
     out
 }
 
+/// `code_only` with the bodies of quoted string literals put back, so a check
+/// can read the names a branch compares with; comments, template text and
+/// regular expressions stay blank.
+fn code_with_strings(source: &str) -> String {
+    let code = code_only(source);
+    let mut out = String::with_capacity(code.len());
+    let mut open: Option<(char, usize)> = None;
+    for (at, c) in code.char_indices() {
+        match open {
+            Some((quote, start)) if c == quote => {
+                out.push_str(&source[start..at]);
+                out.push(c);
+                open = None;
+            }
+            Some(_) => {}
+            None if c == '"' || c == '\'' => {
+                out.push(c);
+                open = Some((c, at + 1));
+            }
+            None => out.push(c),
+        }
+    }
+    out
+}
+
 /// The index just after the bracket that closes the one at `open`.
 fn closing(code: &str, open: usize, left: char, right: char) -> usize {
     let mut depth = 0usize;
@@ -1103,8 +1128,8 @@ fn t_binding_display_is_never_none_after_a_failed_or_expired_read() {
     );
     let discover = compact("discoverGhostty");
     assert!(
-        discover.contains("renderGhostty(ghosttyShown.value,status===429?\"\":reason);"),
-        "a busy or rate-limited Discover redraws the last list: {discover:.80}"
+        discover.contains("renderGhostty(ghosttyShown.value,reason);"),
+        "a failed Discover redraws the last list: {discover:.80}"
     );
     assert!(
         compact("checkTerminals").contains("renderGhostty(ghosttyShown.value,null);"),
@@ -1123,6 +1148,53 @@ fn t_binding_display_is_never_none_after_a_failed_or_expired_read() {
         !show.contains(".issue??"),
         "showBinding shows a raw Issue value"
     );
+}
+
+// B2 r2 M4 mutations, each failing this test: drop `terminal_binding` from
+// the kinds `renderOverview` hands to `renderTerminals` (a closed pane's
+// binding row then never reaches the terminals list); stop drawing that row
+// in `renderTerminals`; clear the Ghostty list on a failed Discover that
+// carries no binding rows (`ghosttyShown.value = null` for every refusal
+// other than busy or rate limited), so the shown Goal and Issue vanish. This
+// checks the data flow in the served script, with string literals read; no
+// JavaScript engine runs in these tests.
+#[test]
+fn closed_pane_and_failed_discover_bindings_stay_on_the_page() {
+    let script = std::str::from_utf8(served(APP_JS)).unwrap();
+    let code = code_with_strings(script);
+    let compact = |name: &str| -> String {
+        function_body(&code, name)
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect()
+    };
+    let overview = compact("renderOverview");
+    assert!(
+        overview.contains(
+            r#"item.kind==="worktree"||item.kind==="terminal_binding"){terminals.push(item);}"#
+        ),
+        "renderOverview drops closed panes' binding rows: {overview:.120}"
+    );
+    assert!(overview.ends_with("renderTerminals(terminals);}"));
+    let terminals = compact("renderTerminals");
+    assert!(
+        terminals.contains(
+            r#"showBinding(box,item.binding,item.candidate_code);if(item.kind==="terminal_binding"){nodes.push(box);continue;}"#
+        ),
+        "renderTerminals: {terminals:.120}"
+    );
+    assert!(terminals.contains(r#"$("terminals").replaceChildren(...nodes);"#));
+    let discover = compact("discoverGhostty");
+    assert!(
+        discover.contains(
+            r#"constreason=status===429?"rate_limited":reasonOf(value,status);if(ghosttyShown.value!==null&&!Array.isArray(value?.stale_bindings)){renderGhostty(ghosttyShown.value,reason);}"#
+        ),
+        "a failed Discover without binding rows keeps the last list: {discover:.160}"
+    );
+    // A kept list is drawn with each binding stale or unknown for the reason.
+    let render = compact("renderGhostty");
+    assert!(render.contains("showBinding(item,expiredBinding(terminal.binding,reason));"));
+    assert!(render.contains(r#"$("ghostty-list").replaceChildren("#));
 }
 
 // Mutations: narrow PASTE_CONTROL to CR and LF, include tab, or bypass the

@@ -1098,6 +1098,7 @@ impl Control {
                     unreadable: "project_not_registered",
                 },
                 reported_cwd: cwd,
+                git_location: None,
             },
         };
         Ok((Some(target), Some(worktree)))
@@ -1544,6 +1545,7 @@ mod tests {
                 },
                 |path| Canonical::Path(path.into()),
             ),
+            git_location: None,
         };
         let cases = [
             (unknown("/a", None), unknown("/b", None), true),
@@ -1704,6 +1706,67 @@ mod tests {
         assert_eq!(fixture.calls(), 0);
     }
 
+    // B2 r2 M1 mutation: drop the location Git returned from an unknown
+    // worktree (`git_location: None` for a probe whose base history was not
+    // read in `Classifier::binding_key`). The worktree replaced at the same
+    // path then prints the same text, the digest holds and the Clear goes out.
+    #[tokio::test]
+    async fn unbind_refuses_a_same_path_worktree_swap_without_history() {
+        use super::rrxd_fixture::Rrxd;
+        use crate::cockpit::{ghostty, local_socket::Reply, tmux};
+
+        let mut rrxd = Rrxd::start().await;
+        let cwd = rrxd.root().join("w");
+        rrxd.git_init(&cwd);
+        let listed = serde_json::to_vec(&json!({
+            "status": "ok",
+            "terminals": [{"id": "fixture-terminal", "title": "Fixture", "cwd": cwd}],
+        }))
+        .unwrap();
+        let listed: &'static [u8] = listed.leak();
+        // One Discover, then two observations for each of two confirmations.
+        let fixture = ghostty::Fixture::proven(&[listed; 5]);
+        let (id, version) = rrxd.set(fixture.binding_target("fixture-terminal")).await;
+        rrxd.serve(State::with_terminals(
+            tmux::Adapter::product().unwrap(),
+            fixture.adapter(),
+        ))
+        .await;
+        fixture.discover_token();
+
+        let reply = rrxd
+            .unbind(id, version, |prompt| {
+                let printed: Value = serde_json::from_str(&prompt.text).unwrap();
+                let worktree = &printed["worktree"];
+                assert_eq!(worktree["unknown"], "git_history_unavailable", "{printed}");
+                assert_eq!(
+                    worktree["git_location"]["worktree_root"],
+                    json!(cwd.canonicalize().unwrap()),
+                    "{printed}"
+                );
+                assert!(worktree["git_location"]["root_ino"].is_u64(), "{printed}");
+                // Another repository takes the same path. Both directories
+                // exist at once, so the new root has another inode.
+                let next = rrxd.root().join("w-next");
+                rrxd.git_init(&next);
+                std::fs::rename(&cwd, rrxd.root().join("w-old")).unwrap();
+                std::fs::rename(&next, &cwd).unwrap();
+            })
+            .await;
+        assert!(matches!(&reply, Reply::BindingRefused { reason } if reason == CHANGED));
+        assert_eq!(rrxd.clears(), 0);
+
+        // Control: the old row is still Live at the same version, and a
+        // confirmation that sees no change clears exactly it.
+        let reply = rrxd.unbind(id, version, |_| {}).await;
+        assert!(matches!(
+            reply,
+            Reply::BindingChanged { id: cleared, version: bumped, state: TerminalBindingState::Cleared }
+                if cleared == id && bumped == version + 1
+        ));
+        assert_eq!(rrxd.clears(), 1);
+    }
+
     // Rule 6 mutation: give bind/unbind a classifier of their own instead
     // of the one the terminal polls use.
     #[tokio::test]
@@ -1859,6 +1922,32 @@ pub(in crate::cockpit) mod rrxd_fixture {
 
         pub(in crate::cockpit) fn project_version(&self) -> u64 {
             self.project.lock().unwrap().version
+        }
+
+        /// The canonical root of the Registered Project.
+        pub(in crate::cockpit) fn root(&self) -> PathBuf {
+            self.worktree.worktree_root.clone()
+        }
+
+        /// A new Git repository at `path` (inside the Project root) with no
+        /// commit, so no base history can be read from it.
+        pub(in crate::cockpit) fn git_init(&self, path: &std::path::Path) {
+            let mut command = std::process::Command::new("/usr/bin/git");
+            command
+                .current_dir("/")
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("HOME", self.root())
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(["init", "--quiet"])
+                .arg(path);
+            let output = rrx_spawn_hygiene::output_std(command).unwrap();
+            assert!(
+                output.status.success(),
+                "fixture git init: {}",
+                output.status
+            );
         }
 
         /// Change the Project, which bumps its version.

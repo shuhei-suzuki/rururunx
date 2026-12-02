@@ -728,7 +728,9 @@
       } else if (item.kind === "task") {
         tasks.push(item);
       } else if (item.kind === "terminal" || item.kind === "tmux_server" || item.kind === "terminals_partial" ||
-          item.kind === "worktree") {
+          item.kind === "worktree" || item.kind === "terminal_binding") {
+        // A closed pane's binding row keeps its stored Goal and Issue on the
+        // page, stale or unknown with its reason.
         terminals.push(item);
       }
     }
@@ -2055,14 +2057,16 @@
         return;
       }
       if (status !== 200 || !value || !Array.isArray(value.terminals)) {
-        const reason = reasonOf(value, status);
-        if (status === 429 || reason === "busy" || reason === "rate_limited") {
-          // Nothing was read: the last list stays, its bindings no longer
-          // verified, for this reason.
-          if (ghosttyShown.value !== null) {
-            renderGhostty(ghosttyShown.value, status === 429 ? "rate_limited" : reason);
-          }
+        const reason = status === 429 ? "rate_limited" : reasonOf(value, status);
+        if (ghosttyShown.value !== null && !Array.isArray(value?.stale_bindings)) {
+          // No binding rows came with this failure (busy, rate limited,
+          // unreachable, unreadable or refused before the list was read):
+          // the last list stays, its bindings stale or unknown for this
+          // reason, never dropped.
+          renderGhostty(ghosttyShown.value, reason);
         } else {
+          // The refusal carries every Ghostty binding as a stale or unknown
+          // row, or no list was shown.
           ghosttyShown.value = null;
           $("ghostty-list").replaceChildren(...ghosttyStaleBindings(value));
         }

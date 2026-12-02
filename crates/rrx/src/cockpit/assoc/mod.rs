@@ -95,7 +95,8 @@ pub(super) type Observations = HashMap<TargetToken, Observation>;
 
 /// The worktree a binding confirmation shows for one observed terminal: its
 /// key, or why the key is unknown together with every working-directory
-/// observation the classification used, so a move changes the confirmation.
+/// and location observation the classification used, so a move or a
+/// worktree replaced at the same path changes the confirmation.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(untagged)]
 pub(in crate::cockpit) enum BindingWorktree {
@@ -105,7 +106,44 @@ pub(in crate::cockpit) enum BindingWorktree {
         /// The working directory exactly as the terminal reported it.
         reported_cwd: Option<PathBuf>,
         cwd: Canonical,
+        /// The location Git returned for the directory, whether or not the
+        /// base history was read afterwards.
+        #[serde(serialize_with = "not_returned")]
+        git_location: Option<GitLocation>,
     },
+}
+
+/// Every identity of a location Git returned: the canonical root, Git
+/// directory and common directory, and the root's device and inode.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub(in crate::cockpit) struct GitLocation {
+    pub common_dir: PathBuf,
+    pub git_dir: PathBuf,
+    pub worktree_root: PathBuf,
+    pub root_dev: u64,
+    pub root_ino: u64,
+}
+
+impl GitLocation {
+    fn of(location: &worktree::Location) -> Self {
+        Self {
+            common_dir: location.common_dir.clone(),
+            git_dir: location.git_dir.clone(),
+            worktree_root: location.root.clone(),
+            root_dev: location.root_id.0,
+            root_ino: location.root_id.1,
+        }
+    }
+}
+
+fn not_returned<S: serde::Serializer>(
+    value: &Option<GitLocation>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match value {
+        Some(value) => serde::Serialize::serialize(value, serializer),
+        None => serializer.serialize_str("not_returned"),
+    }
 }
 
 /// The canonical form of a reported working directory, or why it was not
@@ -547,6 +585,7 @@ impl Classifier {
                 cwd: Canonical::Unreadable {
                     unreadable: CWD_UNAVAILABLE,
                 },
+                git_location: None,
             });
         };
         let id = project.id;
@@ -563,19 +602,29 @@ impl Classifier {
                 vec![(token, cwd.clone())],
                 COCKPIT_GIT_PROBES_PER_POLL,
             );
-            let unknown = match observed.remove(&token).map(|observation| observation.found) {
+            // Whatever Git returned stays in the confirmation, read history
+            // or not: a worktree replaced at the same path changes its inode.
+            let found = observed.remove(&token).map(|observation| observation.found);
+            let (unknown, git_location) = match found {
                 Some(Found::Probe(probe)) => match probe.key(id) {
                     Some(key) => return BindingWorktree::Key(key),
-                    None => "git_history_unavailable",
+                    None => (
+                        "git_history_unavailable",
+                        Some(GitLocation::of(probe.location())),
+                    ),
                 },
-                Some(Found::Outside { .. }) => matching::OUTSIDE_ROOTS,
-                Some(Found::Missing(reason)) => reason,
-                None => PROBE_UNAVAILABLE,
+                Some(Found::Outside { location, .. }) => (
+                    matching::OUTSIDE_ROOTS,
+                    location.as_deref().map(GitLocation::of),
+                ),
+                Some(Found::Missing(reason)) => (reason, None),
+                None => (PROBE_UNAVAILABLE, None),
             };
             BindingWorktree::Unknown {
                 unknown,
                 cwd: shared.canonical(&projection, &cwd),
                 reported_cwd: Some(cwd),
+                git_location,
             }
         })
         .await

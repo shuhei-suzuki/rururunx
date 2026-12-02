@@ -133,6 +133,8 @@ pub(super) enum Found {
     /// Project path checks.
     Outside {
         projects_complete: bool,
+        /// The location Git returned, when it was the location that failed.
+        location: Option<Arc<Location>>,
     },
     /// Not probed, for this reason.
     Missing(&'static str),
@@ -157,6 +159,7 @@ pub(super) fn probe(
         if !projection.inside_root(cwd) {
             found.push(Found::Outside {
                 projects_complete: projection.projects_complete,
+                location: None,
             });
             continue;
         }
@@ -175,6 +178,7 @@ pub(super) fn probe(
         if !projection.allows_location(&location) {
             found.push(Found::Outside {
                 projects_complete: projection.projects_complete,
+                location: Some(Arc::new(location)),
             });
             continue;
         }
@@ -273,6 +277,11 @@ impl Probe {
 
     pub(super) fn root(&self) -> &Path {
         &self.location.root
+    }
+
+    /// Everything Git returned for the probed directory.
+    pub(super) fn location(&self) -> &Location {
+        &self.location
     }
 
     /// The key a binding of `project` stores, if this probe read its base
@@ -422,7 +431,9 @@ impl Found {
     pub(super) fn seen(&self) -> Seen<'_> {
         match self {
             Self::Probe(probe) => Seen::Probe(probe),
-            Self::Outside { projects_complete } => Seen::Outside {
+            Self::Outside {
+                projects_complete, ..
+            } => Seen::Outside {
                 projects_complete: *projects_complete,
             },
             Self::Missing(reason) => Seen::Missing(reason),

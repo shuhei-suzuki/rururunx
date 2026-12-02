@@ -509,11 +509,13 @@ impl Adapter {
             (&a.admission.socket.name, a.token.0).cmp(&(&b.admission.socket.name, b.token.0))
         });
         // Every pane row is reserved with its association summary and its
-        // brief binding before any association detail, worktree row or
-        // binding detail takes bytes.
+        // brief binding, then every closed pane's brief binding row, before
+        // any candidate code, association detail, worktree row or binding
+        // detail takes bytes.
         let mut shown = Vec::new();
         let mut binding_details = Vec::new();
         let mut seen_bindings = HashSet::new();
+        let mut code_targets = Vec::new();
         for (pane, failed) in panes {
             let lookup = if failed {
                 assoc::Lookup::Missing("observation_unavailable")
@@ -533,7 +535,7 @@ impl Adapter {
             };
             let mut item = pane.display(now, failed);
             let mut detail = None;
-            let (lookup, candidate) = if let Some((index, candidates)) = bindings {
+            let (lookup, candidate) = if let Some((index, _)) = bindings {
                 let target = pane.row.identity.binding_target();
                 let fresh = !failed && !pane.row.dead && pane.fresh(now);
                 let (lookup, binding) = index.associate(&target, fresh, lookup, current);
@@ -544,23 +546,44 @@ impl Adapter {
                     item["binding"] = view.brief;
                     detail = Some(view.full);
                 }
-                (
-                    lookup,
-                    (fresh && !lookup.confirmed()).then_some((target, candidates)),
-                )
+                (lookup, (fresh && !lookup.confirmed()).then_some(target))
             } else {
                 (lookup, None)
             };
             item["association"] = assoc::summary(lookup, current);
-            if let Some((target, candidates)) = candidate
-                && item.to_string().len() + 32 <= budget
-                && let Some(code) = candidates.issue(target)
-            {
-                item["candidate_code"] = json!(code);
-            }
             if let Some(index) = append(item, &mut budget) {
                 shown.push((index, lookup));
                 binding_details.extend(detail.map(|detail| (index, detail)));
+                code_targets.extend(candidate.map(|target| (index, target)));
+            }
+        }
+        // A closed pane's binding row keeps its brief view here; it becomes
+        // the full view at the end only if that fits.
+        let mut unobserved = Vec::new();
+        if let Some((index, _)) = bindings {
+            for view in index.unobserved(&seen_bindings, true) {
+                let brief = json!({ "kind": "terminal_binding", "binding": view.brief });
+                match budget.checked_sub(brief.to_string().len() + 1) {
+                    Some(left) => {
+                        budget = left;
+                        unobserved.push((brief, view.full));
+                    }
+                    None => omitted += 1,
+                }
+            }
+        }
+        // Candidate codes take only what every terminal row and confirmed
+        // value left, so a code never displaces a row. A code is issued only
+        // when it fits.
+        if let Some((_, candidates)) = bindings {
+            for (index, target) in code_targets {
+                let Some(left) = budget.checked_sub(CANDIDATE_CODE_BYTES) else {
+                    break;
+                };
+                if let Some(code) = candidates.issue(target) {
+                    result[index]["candidate_code"] = json!(code);
+                    budget = left;
+                }
             }
         }
         let lookups: Vec<_> = shown.iter().map(|(_, lookup)| *lookup).collect();
@@ -580,18 +603,15 @@ impl Adapter {
             }
         }
         result.extend(worktrees);
-        if let Some((index, _)) = bindings {
-            for view in index.unobserved(&seen_bindings, true) {
-                let fitted = [view.full, view.brief].into_iter().find_map(|binding| {
-                    let item = json!({ "kind": "terminal_binding", "binding": binding });
-                    let left = budget.checked_sub(item.to_string().len() + 1)?;
+        for (brief, full) in unobserved {
+            let full = json!({ "kind": "terminal_binding", "binding": full });
+            let held = brief.to_string().len();
+            match (budget + held).checked_sub(full.to_string().len()) {
+                Some(left) => {
                     budget = left;
-                    Some(item)
-                });
-                match fitted {
-                    Some(item) => result.push(item),
-                    None => omitted += 1,
+                    result.push(full);
                 }
+                None => result.push(brief),
             }
         }
         if omitted > 0 {
@@ -613,6 +633,10 @@ pub(super) fn visible_screen(reply: &[u8]) -> Result<Option<&[u8]>, ()> {
         None => Err(()),
     }
 }
+
+/// What a candidate code adds to a terminal row: the separator, the key and
+/// an eight-character base32 value, which JSON never escapes.
+const CANDIDATE_CODE_BYTES: usize = r#","candidate_code":"AAAAAAAA""#.len();
 
 fn server_row(name: &str, state: &str, reason: Option<&str>) -> Value {
     json!({"kind": "tmux_server", "server": name, "state": state, "reason": reason})

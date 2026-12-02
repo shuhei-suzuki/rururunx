@@ -613,3 +613,65 @@ Browser verification: NOT RUN.
 | `cargo build --locked -p rrx --bins` | pass |
 | `cargo test --locked -p rrx --lib -- --test-threads=4 cockpit:: cli::cockpit terminal_binding t_bind t_schema18 t_rrxd state::runtime runtime::project_control project_remove` | 269 passed, 0 failed, 7 ignored |
 | `scripts/test-outside.sh cockpit-serve rrxd-endpoint` | 10 and 8 passed |
+
+## Step B2 round 2 fixes
+
+Base `232308a0`. Sol's round 2 review (`.rrx/i122c/b2-r2-sol.md`) has seven
+Mediums. M1, M4 and M7 were each confirmed in the code and fixed here. M2
+does not apply: Store schema 18 has never been released, so no store holds
+a removed Project's Live row from before the removal cleared it. M5 (a
+Project removal between List pages) corrects itself on the next List, and
+M6 (a duplicate history read for one cwd) is the existing step B1
+follow-up; both go to a follow-up Issue. The round 1 rules and the step B1
+rules are kept.
+
+| Finding | Confirmed in the code | Fix |
+| --- | --- | --- |
+| M1 | `Classifier::binding_key` mapped a probe whose base history was not read to `{unknown, reported_cwd, cwd}`, dropping the root, Git directory, common directory and `(dev, ino)` that Git had returned. A worktree replaced at the same path kept the digest. | `BindingWorktree::Unknown` carries `git_location`: every location identity Git returned, or `not_returned`. A location that failed the Registered root checks is kept too (`Found::Outside` carries it). |
+| M4 | `renderOverview` handed only `terminal`, `tmux_server`, `terminals_partial` and `worktree` rows to `renderTerminals`, so a closed pane's `terminal_binding` row never reached it. A failed Discover other than busy or rate limited (unreachable, unreadable reply, other refusals) set `ghosttyShown.value = null` and drew only the refusal's `stale_bindings`, which such a failure does not carry. | `renderOverview` passes `terminal_binding` rows on. A failed Discover that carries no `stale_bindings` redraws the last list with every binding `stale` or `unknown` for the failure's reason; a refusal that carries them replaces the list with those rows. |
+| M7 | In `overview_with_bindings` each pane's candidate code was added before the pane row was appended, so it took budget before later pane rows and the closed panes' binding rows. | Pane rows are appended without codes; the closed panes' brief binding rows are reserved next; codes follow in a later pass, each issued only when its 28 bytes fit. A reserved closed-pane row becomes its full view at the end when the difference fits. |
+
+| Test | Mutation that must make it fail |
+| --- | --- |
+| `unbind_refuses_a_same_path_worktree_swap_without_history` (binding) | `git_location: None` for a probe without base history in `binding_key`: the repository replaced at the same path prints the same text and the Clear goes out. Runs the real classifier and Git through the private socket; the control clears the same Live row at the same version. |
+| `candidate_codes_never_displace_a_terminal_row_or_its_confirmed_values` (tmux) | Issue the code in the pane loop before `append`, or reserve the closed pane's binding row after the codes: at the exact fit found with a code-free registry, the first code pushes a row off. Control: with room left every pane gets a code. |
+| `closed_pane_and_failed_discover_bindings_stay_on_the_page` (browser) | Drop `terminal_binding` from the kinds `renderOverview` passes on, stop drawing it in `renderTerminals`, or clear the Ghostty list on a failure without binding rows. |
+
+Adjusted: `t_binding_display_is_never_none_after_a_failed_or_expired_read`
+checks the new Discover failure call; `unbind_confirm_unknown_worktree_carries_the_observed_directory`
+builds its values with `git_location: None`. `ghostty::Fixture::discover_token`
+is visible to the binding tests, and the rrxd fixture gained `root` and
+`git_init`.
+
+Limit of the M4 test: the repository's tests have no JavaScript engine and
+this round adds no dependency, so the browser test checks the served
+script's data flow with string literals read (`code_with_strings`); it does
+not run the page against a DOM. A DOM-level check of a closed tmux pane's
+binding row and of a Ghostty Discover failure after a shown list is left to
+a JavaScript smoke run or the headed browser check.
+
+Same class, left unchanged: Ghostty Discover already issues codes after
+every terminal's summary and brief binding, and no Ghostty terminal row is
+ever dropped for budget. Its bindings of no shown terminal
+(`stale_ghostty`) still take what is left after codes and details; they are
+not reserved first as the tmux rows now are.
+
+### Checks in the worktree (round 2 fixes)
+
+cargo, node and the browser were not run in the writing worktree.
+Formatting, clippy, build, the tests above and the mutation runs are left to
+the orchestrator on the host.
+
+Browser verification: NOT RUN.
+
+### Step B2 round 2 fix host results (base `232308a0` plus the fix diff)
+
+| Command | Result |
+| --- | --- |
+| `cargo fmt --all -- --check` | pass |
+| `cargo clippy --locked --workspace --all-targets -- -D warnings` | pass |
+| `cargo build --locked -p rrx --bins` | pass |
+| `cargo test --locked -p rrx --lib -- --test-threads=4 cockpit:: cli::cockpit terminal_binding t_bind t_schema18 t_rrxd state::runtime runtime::project_control project_remove` | 272 passed, 0 failed, 7 ignored |
+| `scripts/test-outside.sh cockpit-serve rrxd-endpoint` | 10 and 8 passed |
+
+Sol round 2 Medium 2 (a removed Project with Live rows from before the removal clears them) does not apply: Store schema 18 has never been released, so no such Store exists. Medium 5 and Medium 6 are recorded as follow-ups.

@@ -194,7 +194,8 @@ impl Fixture {
         self.adapter.focus(SESSION, token, &|| true)
     }
 
-    fn discover_token(&self) -> TargetToken {
+    /// One Discover, which consumes one script reply; the first row's token.
+    pub(in crate::cockpit) fn discover_token(&self) -> TargetToken {
         self.adapter.discover(SESSION).unwrap().terminals[0].target_token
     }
 
