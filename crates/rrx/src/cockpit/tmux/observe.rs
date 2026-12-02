@@ -10,14 +10,17 @@ use crate::cockpit::{
         self,
         state::{InferredWait, PaneState, Source, agent},
     },
+    binding::{Candidates, DisplayIndex},
     limits::*,
     projection::OverviewClient,
     server::{Pane, Refusal, TargetToken},
 };
+use crate::runtime::control::TerminalBindingTarget;
 use futures_util::{StreamExt, future::join_all, stream};
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
+    path::PathBuf,
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -355,6 +358,50 @@ impl Adapter {
             .ok_or(Refusal::TargetStale)
     }
 
+    /// Re-observe using a current admission's own socket and generation.
+    /// A persisted target is used exclusively to compare observations.
+    pub(in crate::cockpit) async fn binding_observation(
+        self: &Arc<Self>,
+        target: &TerminalBindingTarget,
+    ) -> Result<Option<(TerminalBindingTarget, Option<PathBuf>)>, Refusal> {
+        let TerminalBindingTarget::Tmux { generation, .. } = target else {
+            return Err(Refusal::TargetStale);
+        };
+        let admitted = self
+            .registry
+            .live()
+            .into_iter()
+            .find(|admission| admission.generation.socket_path == generation.socket_path);
+        let Some(admission) = admitted else {
+            let directory = self.directory.clone();
+            let path = generation.socket_path.clone();
+            let present =
+                tokio::task::spawn_blocking(move || directory.binding_socket_present(&path))
+                    .await
+                    .map_err(|_| Refusal::Unavailable)??;
+            return if present {
+                Err(Refusal::NotAdmitted)
+            } else {
+                Ok(None)
+            };
+        };
+        let rows = self.read_panes(&admission).await?;
+        if !self.registry.current(admission.id) {
+            return Err(Refusal::TargetStale);
+        }
+        let mut matches = rows.into_iter().filter_map(|row| {
+            let current = row.identity.binding_target();
+            (&current == target).then_some((current, row))
+        });
+        let observed = matches.next();
+        if matches.next().is_some() {
+            return Err(Refusal::AmbiguousTerminal);
+        }
+        Ok(observed
+            .filter(|(_, row)| !row.dead)
+            .map(|(current, row)| (current, Some(PathBuf::from(row.cwd)))))
+    }
+
     pub(super) fn resolve(&self, token: TargetToken) -> Result<Arc<ObservedPane>, Refusal> {
         let inventory = self.inventory.lock().expect("tmux inventory mutex");
         let now = Instant::now();
@@ -394,7 +441,16 @@ impl Adapter {
 
     /// The terminal entries of one overview. Associations computed from a
     /// projection epoch other than `current` show no value from it.
+    #[cfg(test)]
     pub(in crate::cockpit) fn overview_at(&self, current: &assoc::Current) -> Vec<Value> {
+        self.overview_with_bindings(current, None)
+    }
+
+    pub(in crate::cockpit) fn overview_with_bindings(
+        &self,
+        current: &assoc::Current,
+        bindings: Option<(&DisplayIndex, &Candidates)>,
+    ) -> Vec<Value> {
         let inventory = self.inventory.lock().expect("tmux inventory mutex");
         let now = Instant::now();
         // Reserve at least half the response budget for the rrxd projection,
@@ -452,9 +508,14 @@ impl Adapter {
         panes.sort_unstable_by(|(a, _), (b, _)| {
             (&a.admission.socket.name, a.token.0).cmp(&(&b.admission.socket.name, b.token.0))
         });
-        // Every pane row is reserved with its association summary before
-        // any association detail or worktree row takes bytes.
+        // Every pane row is reserved with its association summary and its
+        // brief binding, then every closed pane's brief binding row, before
+        // any candidate code, association detail, worktree row or binding
+        // detail takes bytes.
         let mut shown = Vec::new();
+        let mut binding_details = Vec::new();
+        let mut seen_bindings = HashSet::new();
+        let mut code_targets = Vec::new();
         for (pane, failed) in panes {
             let lookup = if failed {
                 assoc::Lookup::Missing("observation_unavailable")
@@ -473,9 +534,56 @@ impl Adapter {
                 }
             };
             let mut item = pane.display(now, failed);
+            let mut detail = None;
+            let (lookup, candidate) = if let Some((index, _)) = bindings {
+                let target = pane.row.identity.binding_target();
+                let fresh = !failed && !pane.row.dead && pane.fresh(now);
+                let (lookup, binding) = index.associate(&target, fresh, lookup, current);
+                if let Some(view) = binding {
+                    if let Some(id) = view.id {
+                        seen_bindings.insert(id);
+                    }
+                    item["binding"] = view.brief;
+                    detail = Some(view.full);
+                }
+                (lookup, (fresh && !lookup.confirmed()).then_some(target))
+            } else {
+                (lookup, None)
+            };
             item["association"] = assoc::summary(lookup, current);
             if let Some(index) = append(item, &mut budget) {
                 shown.push((index, lookup));
+                binding_details.extend(detail.map(|detail| (index, detail)));
+                code_targets.extend(candidate.map(|target| (index, target)));
+            }
+        }
+        // A closed pane's binding row keeps its brief view here; it becomes
+        // the full view at the end only if that fits.
+        let mut unobserved = Vec::new();
+        if let Some((index, _)) = bindings {
+            for view in index.unobserved(&seen_bindings, true) {
+                let brief = json!({ "kind": "terminal_binding", "binding": view.brief });
+                match budget.checked_sub(brief.to_string().len() + 1) {
+                    Some(left) => {
+                        budget = left;
+                        unobserved.push((brief, view.full));
+                    }
+                    None => omitted += 1,
+                }
+            }
+        }
+        // Candidate codes take only what every terminal row and confirmed
+        // value left, so a code never displaces a row. A code is issued only
+        // when it fits.
+        if let Some((_, candidates)) = bindings {
+            for (index, target) in code_targets {
+                let Some(left) = budget.checked_sub(CANDIDATE_CODE_BYTES) else {
+                    break;
+                };
+                if let Some(code) = candidates.issue(target) {
+                    result[index]["candidate_code"] = json!(code);
+                    budget = left;
+                }
             }
         }
         let lookups: Vec<_> = shown.iter().map(|(_, lookup)| *lookup).collect();
@@ -485,7 +593,27 @@ impl Adapter {
                 result[*index]["association"] = association;
             }
         }
+        // A binding's paths and keys replace its brief view only in what is
+        // left after every terminal row and association detail.
+        for (index, detail) in binding_details {
+            let held = result[index]["binding"].to_string().len();
+            if let Some(left) = (budget + held).checked_sub(detail.to_string().len()) {
+                budget = left;
+                result[index]["binding"] = detail;
+            }
+        }
         result.extend(worktrees);
+        for (brief, full) in unobserved {
+            let full = json!({ "kind": "terminal_binding", "binding": full });
+            let held = brief.to_string().len();
+            match (budget + held).checked_sub(full.to_string().len()) {
+                Some(left) => {
+                    budget = left;
+                    result.push(full);
+                }
+                None => result.push(brief),
+            }
+        }
         if omitted > 0 {
             result.push(partial(omitted).0);
         }
@@ -505,6 +633,10 @@ pub(super) fn visible_screen(reply: &[u8]) -> Result<Option<&[u8]>, ()> {
         None => Err(()),
     }
 }
+
+/// What a candidate code adds to a terminal row: the separator, the key and
+/// an eight-character base32 value, which JSON never escapes.
+const CANDIDATE_CODE_BYTES: usize = r#","candidate_code":"AAAAAAAA""#.len();
 
 fn server_row(name: &str, state: &str, reason: Option<&str>) -> Value {
     json!({"kind": "tmux_server", "server": name, "state": state, "reason": reason})

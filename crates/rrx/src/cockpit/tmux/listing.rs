@@ -26,6 +26,9 @@ pub(super) enum EntryTime {
     Change(i64, i64),
 }
 
+/// A checked socket directory: its canonical path and `(dev, ino)`.
+type CheckedDirectory = (PathBuf, (u64, u64));
+
 #[derive(Clone)]
 pub(super) struct Directory {
     root: PathBuf,
@@ -65,7 +68,7 @@ impl Directory {
         }
     }
 
-    fn check(&self) -> Result<(PathBuf, (u64, u64)), Refusal> {
+    fn checked_directory(&self) -> Result<Option<CheckedDirectory>, Refusal> {
         let root = self
             .root
             .canonicalize()
@@ -83,9 +86,11 @@ impl Directory {
             return Err(Refusal::SocketUnavailable);
         }
         let path = root.join(&self.name);
-        let metadata = path
-            .symlink_metadata()
-            .map_err(|_| Refusal::SocketUnavailable)?;
+        let metadata = match path.symlink_metadata() {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(Refusal::SocketUnavailable),
+        };
         if !metadata.is_dir()
             || metadata.uid() != self.uid
             || metadata.mode() & 0o7777 != 0o700
@@ -93,7 +98,11 @@ impl Directory {
         {
             return Err(Refusal::SocketUnavailable);
         }
-        Ok((path, inode(&metadata)))
+        Ok(Some((path, inode(&metadata))))
+    }
+
+    fn check(&self) -> Result<(PathBuf, (u64, u64)), Refusal> {
+        self.checked_directory()?.ok_or(Refusal::SocketUnavailable)
     }
 
     fn entry(&self, dir: &(PathBuf, (u64, u64)), name: &str) -> Result<Socket, Refusal> {
@@ -131,6 +140,29 @@ impl Directory {
 
     pub(super) fn socket(&self, name: &str) -> Result<Socket, Refusal> {
         self.entry(&self.check()?, name)
+    }
+
+    /// Whether a server may still answer at a stored socket path. Only
+    /// positive evidence says no: the entry is absent from the adapter's
+    /// fixed directory, or it is a checked socket entry that the existing
+    /// connect check proves no server answers. Every other entry may still
+    /// answer. The stored path is only an equality operand.
+    pub(super) fn binding_socket_present(&self, observed_path: &str) -> Result<bool, Refusal> {
+        let Some(dir) = self.checked_directory()? else {
+            return Ok(false);
+        };
+        for entry in fs::read_dir(&dir.0).map_err(|_| Refusal::SocketUnavailable)? {
+            let entry = entry.map_err(|_| Refusal::SocketUnavailable)?;
+            if entry.path() == Path::new(observed_path) {
+                let dead = entry
+                    .file_name()
+                    .to_str()
+                    .and_then(|name| self.entry(&dir, name).ok())
+                    .is_some_and(|socket| socket.unconnectable());
+                return Ok(!dead);
+            }
+        }
+        Ok(false)
     }
 
     pub(super) fn list(&self) -> Vec<Socket> {

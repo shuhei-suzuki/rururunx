@@ -51,9 +51,22 @@ struct FakeProcesses {
     next_scans: Mutex<VecDeque<Observations>>,
     consent: AtomicBool,
     consent_pause: PauseSlot,
+    /// The answer for a stored generation's PID. `None`: present exactly
+    /// when the current scan lists that generation.
+    stored: Mutex<Option<Result<bool, Refusal>>>,
 }
 
 impl ProcessSource for FakeProcesses {
+    fn generation_present(&self, generation: &GhosttyGeneration) -> Result<bool, Refusal> {
+        if let Some(answer) = *self.stored.lock().unwrap() {
+            return answer;
+        }
+        Ok(self.present.lock().unwrap().iter().any(|seen| {
+            seen.as_ref()
+                .is_ok_and(|seen| seen.binding_generation() == *generation)
+        }))
+    }
+
     fn scan(&self) -> Result<Candidates, Refusal> {
         let observations = self
             .next_scans
@@ -116,6 +129,7 @@ impl Fixture {
             next_scans: Mutex::default(),
             consent: AtomicBool::new(true),
             consent_pause: Mutex::default(),
+            stored: Mutex::default(),
         });
         let scripts = Arc::new(FakeScripts {
             calls: Mutex::default(),
@@ -145,6 +159,21 @@ impl Fixture {
         *self.processes.present.lock().unwrap() = present;
     }
 
+    /// A target of the proven instance's generation.
+    pub(in crate::cockpit) fn binding_target(&self, id: &str) -> TerminalBindingTarget {
+        generation().binding_target(id)
+    }
+
+    /// Answer every later check of a stored generation's process with `answer`.
+    pub(in crate::cockpit) fn stored_process(&self, answer: Result<bool, Refusal>) {
+        *self.processes.stored.lock().unwrap() = Some(answer);
+    }
+
+    /// Make every later scan list `observations`.
+    pub(in crate::cockpit) fn scans(&self, observations: Vec<Result<Generation, ()>>) {
+        *self.processes.present.lock().unwrap() = observations;
+    }
+
     /// Stop the next script run after it was recorded as started.
     pub(in crate::cockpit) fn pause_script(&self) -> Pause {
         arm(&self.scripts.pause)
@@ -165,13 +194,76 @@ impl Fixture {
         self.adapter.focus(SESSION, token, &|| true)
     }
 
-    fn discover_token(&self) -> TargetToken {
+    /// One Discover, which consumes one script reply; the first row's token.
+    pub(in crate::cockpit) fn discover_token(&self) -> TargetToken {
         self.adapter.discover(SESSION).unwrap().terminals[0].target_token
     }
 
     pub(in crate::cockpit) fn calls(&self) -> usize {
         self.scripts.calls.lock().unwrap().len()
     }
+}
+
+// L3 mutations: use the saved pid/terminal ID as script arguments, skip the
+// Discover requirement, or accept the list across a generation change.
+#[test]
+fn binding_observes_ghostty_through_a_fresh_checked_list() {
+    let fixture = Fixture::proven(&[LISTED, LISTED, LISTED]);
+    let target = generation().binding_target("fixture-terminal");
+    assert_eq!(
+        fixture.adapter.binding_observation(&target),
+        Err(Refusal::TargetStale)
+    );
+    let mut old = generation();
+    old.pid += 1;
+    assert_eq!(
+        fixture
+            .adapter
+            .binding_observation(&old.binding_target("fixture-terminal")),
+        Ok(None)
+    );
+    assert_eq!(fixture.calls(), 0);
+
+    fixture.discover_token();
+    assert_eq!(
+        fixture.adapter.binding_observation(&target),
+        Ok(Some((target.clone(), Some("/fixture/first".into())))),
+    );
+    fixture.processes.next_scans.lock().unwrap().extend([
+        vec![Ok(generation())],
+        vec![Ok(generation())],
+        vec![Ok(old)],
+    ]);
+    assert_eq!(
+        fixture.adapter.binding_observation(&target),
+        Err(Refusal::TargetStale)
+    );
+    assert_eq!(fixture.script_args(), vec![vec![OsString::from("42")]; 3]);
+}
+
+// Rule 2 mutations: report gone when the scan does not show the stored
+// generation (none running, or another one) while its process is still
+// that generation or cannot be checked; or report anything but gone once
+// the process check proves it ended.
+#[test]
+fn binding_gone_needs_the_stored_process_to_end() {
+    let fixture = Fixture::proven(&[]);
+    let mut stored = generation();
+    stored.start_time.1 += 1;
+    let target = stored.binding_target("fixture-terminal");
+    for scan in [vec![Ok(generation())], vec![]] {
+        fixture.scans(scan);
+        for answer in [Ok(true), Err(Refusal::UnreadableCandidate)] {
+            fixture.stored_process(answer);
+            assert_eq!(
+                fixture.adapter.binding_observation(&target),
+                Err(Refusal::UnreadableCandidate)
+            );
+        }
+        fixture.stored_process(Ok(false));
+        assert_eq!(fixture.adapter.binding_observation(&target), Ok(None));
+    }
+    assert_eq!(fixture.calls(), 0);
 }
 
 // T-GHOSTTY-CLOSED mutations: publish the invalid id, dispatch an unknown

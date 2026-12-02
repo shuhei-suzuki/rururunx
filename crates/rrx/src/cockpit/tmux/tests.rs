@@ -212,12 +212,31 @@ impl Client for FakeChild {
     }
 }
 
-struct Fixture {
-    adapter: Arc<Adapter>,
+pub(in crate::cockpit) struct Fixture {
+    pub(in crate::cockpit) adapter: Arc<Adapter>,
     fake: Arc<Fake>,
     directory: Directory,
     listener: UnixListener,
     temp: tempfile::TempDir,
+}
+
+/// One listed pane and the identity of a second, unobserved one.
+pub(in crate::cockpit) async fn browser_binding_fixture()
+-> (Fixture, [crate::runtime::control::TerminalBindingTarget; 2]) {
+    let fixture = Fixture::normal(false);
+    fixture.admit().await;
+    let listed = "$71001\t@71002\t%71003\t71004\t0\t\t\t10\t0\tsession\twindow\tListed\tzsh\t/tmp";
+    let missing =
+        "$72001\t@72002\t%72003\t72004\t0\t\t\t10\t0\tsession\twindow\tMissing\tzsh\t/tmp";
+    fixture.observe_rows(&[listed], &[]).await;
+    let admission = fixture.adapter.registry.live().pop().unwrap();
+    let targets = [listed, missing].map(|row| {
+        identity::Row::parse(&admission.generation, row.as_bytes())
+            .unwrap()
+            .identity
+            .binding_target()
+    });
+    (fixture, targets)
 }
 
 impl Fixture {
@@ -278,6 +297,146 @@ impl Fixture {
         let token = identity::token(&self.adapter.key, &row.identity);
         self.adapter.resolve_pane(token).unwrap()
     }
+}
+
+// L2/L3 mutations: give padded IDs distinct keys, accept an unobserved
+// identity, use the persisted socket path as a connection target, or keep
+// the old cwd instead of reading a guarded list.
+#[tokio::test]
+async fn binding_observes_canonical_tmux_identity_through_admission() {
+    use crate::runtime::control::TerminalBindingTarget;
+
+    let fixture = Fixture::normal(false);
+    fixture.admit().await;
+    let admission = fixture.adapter.registry.live().pop().unwrap();
+    let parse = |row: &str| identity::Row::parse(&admission.generation, row.as_bytes()).unwrap();
+    let raw = parse(ROW);
+    let target = raw.identity.binding_target();
+    let padded = parse(&ROW.replacen("$1\t@2\t%3\t40", "$001\t@002\t%003\t0040", 1));
+    assert_eq!(
+        padded.identity.binding_target().target_key().unwrap(),
+        target.target_key().unwrap()
+    );
+    let actual = fixture.temp.path().canonicalize().unwrap().join("s");
+    let mut foreign = target.clone();
+    let TerminalBindingTarget::Tmux { generation, .. } = &mut foreign else {
+        unreachable!()
+    };
+    assert_eq!(std::path::Path::new(&generation.socket_path), actual);
+    generation.socket_path = fixture
+        .temp
+        .path()
+        .join("unadmitted")
+        .to_str()
+        .unwrap()
+        .into();
+    let _unadmitted = UnixListener::bind(&generation.socket_path).unwrap();
+    let before = fixture.fake.attempts();
+    assert_eq!(
+        fixture.adapter.binding_observation(&foreign).await,
+        Err(Refusal::NotAdmitted)
+    );
+    assert_eq!(fixture.fake.attempts(), before);
+
+    fixture.fake.enqueue(Response::Rows(vec![
+        ROW.replace("/tmp", "/fixture/new-cwd"),
+    ]));
+    assert_eq!(
+        fixture.adapter.binding_observation(&target).await.unwrap(),
+        Some((target.clone(), Some("/fixture/new-cwd".into()))),
+    );
+    fixture.fake.enqueue(Response::Rows(vec![ROW_B.into()]));
+    assert_eq!(
+        fixture.adapter.binding_observation(&target).await.unwrap(),
+        None
+    );
+}
+
+/// An exited pane has neither a live binding observation nor a candidate code.
+#[tokio::test]
+async fn dead_tmux_pane_has_no_binding_observation_or_candidate() {
+    use crate::cockpit::{
+        assoc::Current,
+        binding::{Candidates, DisplayIndex},
+    };
+
+    let fixture = Fixture::normal(false);
+    fixture.admit().await;
+    let admission = fixture.adapter.registry.live().pop().unwrap();
+    let target = identity::Row::parse(&admission.generation, ROW_B.as_bytes())
+        .unwrap()
+        .identity
+        .binding_target();
+    let dead = ROW_B.replacen("\t41\t0\t\t", "\t41\t1\t0\t", 1);
+    let index = DisplayIndex::default();
+    let candidates = Candidates::default();
+    for (row, live) in [(ROW_B, true), (dead.as_str(), false)] {
+        fixture.fake.enqueue(Response::Rows(vec![row.into()]));
+        assert_eq!(
+            fixture.adapter.binding_observation(&target).await.unwrap(),
+            live.then(|| (target.clone(), Some("/tmp".into())))
+        );
+
+        fixture.observe_rows(&[row], &[]).await;
+        let rows = fixture
+            .adapter
+            .overview_with_bindings(&Current::default(), Some((&index, &candidates)));
+        let pane = rows.iter().find(|row| row["kind"] == "terminal").unwrap();
+        assert_eq!(pane.get("candidate_code").is_some(), live, "{pane}");
+    }
+}
+
+// Rule 2 mutations (tmux): call a socket file that remains after its server
+// ended "present" without the connect check, so it can never be cleared;
+// call a socket that still answers "gone"; or send a tmux command to an
+// unadmitted socket. Control: really gone twice sends exactly one Clear.
+#[tokio::test]
+async fn unbind_clears_a_tmux_target_only_when_no_server_answers() {
+    use crate::cockpit::{binding::rrxd_fixture::Rrxd, local_socket::Reply};
+    use crate::runtime::control::TerminalBindingTarget;
+
+    let fixture = Fixture::normal(false);
+    fixture.admit().await;
+    let admission = fixture.adapter.registry.live().pop().unwrap();
+    let mut target = identity::Row::parse(&admission.generation, ROW.as_bytes())
+        .unwrap()
+        .identity
+        .binding_target();
+    let path = fixture.temp.path().join("ended");
+    let TerminalBindingTarget::Tmux { generation, .. } = &mut target else {
+        unreachable!()
+    };
+    generation.socket_path = path.to_str().unwrap().into();
+    let server = UnixListener::bind(&path).unwrap();
+    let before = fixture.fake.attempts();
+    assert_eq!(
+        fixture.adapter.binding_observation(&target).await,
+        Err(Refusal::NotAdmitted)
+    );
+
+    let mut rrxd = Rrxd::start().await;
+    let (id, version) = rrxd.set(target.clone()).await;
+    rrxd.serve(State::with_tmux(fixture.adapter.clone())).await;
+    let reply = rrxd.unbind(id, version, |_| {}).await;
+    assert!(matches!(
+        &reply,
+        Reply::BindingRefused { reason } if reason == "target_unavailable"
+    ));
+
+    // The server ends; its socket file stays and answers no connection.
+    drop(server);
+    assert!(path.symlink_metadata().is_ok());
+    for _ in 0..2 {
+        assert_eq!(fixture.adapter.binding_observation(&target).await, Ok(None));
+    }
+    let reply = rrxd
+        .unbind(id, version, |prompt| {
+            assert!(prompt.text.contains("\"target\": \"gone\""));
+        })
+        .await;
+    assert!(matches!(reply, Reply::BindingChanged { id: cleared, .. } if cleared == id));
+    assert_eq!(rrxd.clears(), 1);
+    assert_eq!(fixture.fake.attempts(), before);
 }
 
 // T-SOCK mutation: accept the server's path without comparing it to the lstat path.
@@ -1230,6 +1389,242 @@ async fn overview_marks_a_partial_terminal_list_and_carries_the_ttl() {
     let last = overview.last().unwrap();
     assert_eq!(last["kind"], "terminals_partial");
     assert_eq!(last["omitted"], total - shown);
+    let bytes: usize = overview.iter().map(|item| item.to_string().len() + 1).sum();
+    assert!(bytes <= COCKPIT_OVERVIEW_PAGE_BYTES / 2);
+}
+
+// B2 r1 M7 mutations: put a binding's full view in its terminal row before
+// the other rows are reserved, or upgrade it to the full view when that does
+// not fit what is left. A long stale binding then pushes other terminals'
+// rows off the page. B2 r1 M8 mutation: send the stored Issue as a number.
+#[tokio::test]
+async fn a_long_binding_detail_never_displaces_another_terminal_row() {
+    use crate::{
+        cockpit::{
+            assoc::Current,
+            binding::{Candidates, DisplayIndex},
+        },
+        domain::{BindingId, ProjectId},
+        runtime::control::{TerminalBinding, TerminalBindingState, WorktreeKey},
+    };
+    let fixture = Fixture::normal(false);
+    fixture.admit().await;
+    let admission = fixture.adapter.registry.live().pop().unwrap();
+    let title = "x".repeat(4096);
+    let rows: Vec<String> = (0..64)
+        .map(|i| {
+            format!(
+                "$1\t@2\t%{i}\t{}\t0\t\t\t10\t0\tsession\twindow\t{title}\tzsh\t/tmp",
+                100 + i
+            )
+        })
+        .collect();
+    fixture.fake.enqueue(Response::Rows(rows.clone()));
+    fixture.adapter.refresh().await;
+    // Each stored worktree path is longer than a whole terminal row.
+    let root = std::path::PathBuf::from(format!("/synthetic/{}", "w".repeat(8192)));
+    let mut index = DisplayIndex::default();
+    for row in &rows {
+        let target = identity::Row::parse(&admission.generation, row.as_bytes())
+            .unwrap()
+            .identity
+            .binding_target();
+        index
+            .insert(TerminalBinding {
+                id: BindingId::new(),
+                version: 1,
+                project_id: ProjectId::new(),
+                goal: None,
+                issue: Some(u64::MAX),
+                target,
+                worktree: WorktreeKey {
+                    common_dir: root.join(".git"),
+                    git_dir: root.join(".git"),
+                    worktree_root: root.clone(),
+                    root_dev: 1,
+                    root_ino: 2,
+                    base_root_commits: Vec::new(),
+                },
+                state: TerminalBindingState::Live,
+                confirmed_at: 0,
+                updated_at: 0,
+            })
+            .unwrap();
+    }
+    let candidates = Candidates::default();
+    let current = Current::default();
+    let terminals = |overview: &[serde_json::Value]| -> Vec<serde_json::Value> {
+        overview
+            .iter()
+            .filter(|item| item["kind"] == "terminal")
+            .cloned()
+            .collect()
+    };
+    let unbound = DisplayIndex::default();
+    let before = terminals(
+        &fixture
+            .adapter
+            .overview_with_bindings(&current, Some((&unbound, &candidates))),
+    );
+    let overview = fixture
+        .adapter
+        .overview_with_bindings(&current, Some((&index, &candidates)));
+    let after = terminals(&overview);
+    assert!(before.len() > 8 && before.len() < rows.len());
+    // A brief binding costs a few hundred bytes per row, never a row of its
+    // own: at most a few of the rows shown without bindings drop off.
+    assert!(
+        after.len() + 4 >= before.len(),
+        "{} rows with bindings, {} without",
+        after.len(),
+        before.len()
+    );
+    for row in &after {
+        assert_eq!(row["binding"]["detail"], "overview_byte_limit");
+        assert_eq!(row["binding"]["old"]["issue"], u64::MAX.to_string());
+    }
+    let bytes: usize = overview.iter().map(|item| item.to_string().len() + 1).sum();
+    assert!(bytes <= COCKPIT_OVERVIEW_PAGE_BYTES / 2);
+}
+
+// B2 r2 M7 mutations: issue a pane's candidate code in the row loop, before
+// the later rows are reserved (the code ahead of `append`), or reserve the
+// closed pane's binding row after the codes. Where the rows and their
+// confirmed values fill the budget exactly, the first code then pushes the
+// last row or the closed pane's row off the page.
+#[tokio::test]
+async fn candidate_codes_never_displace_a_terminal_row_or_its_confirmed_values() {
+    use crate::{
+        cockpit::{
+            assoc::Current,
+            binding::{Candidates, DisplayIndex},
+            limits::COCKPIT_CANDIDATES,
+        },
+        domain::{BindingId, ProjectId},
+        runtime::control::{
+            GhosttyGeneration, TerminalBinding, TerminalBindingState, TerminalBindingTarget,
+            WorktreeKey,
+        },
+    };
+    let fixture = Fixture::normal(false);
+    fixture.admit().await;
+    let admission = fixture.adapter.registry.live().pop().unwrap();
+    let count = 32;
+    // Row 0's title grows by `extra`; the pane ID and so the binding target
+    // do not depend on the title.
+    let rows = |extra: usize| -> Vec<String> {
+        (0..count)
+            .map(|i| {
+                let title = "x".repeat(2048 + if i == 0 { extra } else { 0 });
+                format!(
+                    "$1\t@2\t%{i}\t{}\t0\t\t\t10\t0\tsession\twindow\t{title}\tzsh\t/tmp",
+                    100 + i
+                )
+            })
+            .collect()
+    };
+    let target = |row: &str| {
+        identity::Row::parse(&admission.generation, row.as_bytes())
+            .unwrap()
+            .identity
+            .binding_target()
+    };
+    let closed = "$1\t@2\t%999\t999\t0\t\t\t10\t0\tsession\twindow\tclosed\tzsh\t/tmp";
+    let mut index = DisplayIndex::default();
+    for row in rows(0).iter().map(String::as_str).chain([closed]) {
+        index
+            .insert(TerminalBinding {
+                id: BindingId::new(),
+                version: 1,
+                project_id: ProjectId::new(),
+                goal: None,
+                issue: Some(u64::MAX),
+                target: target(row),
+                worktree: WorktreeKey {
+                    common_dir: "/synthetic/.git".into(),
+                    git_dir: "/synthetic/.git".into(),
+                    worktree_root: "/synthetic".into(),
+                    root_dev: 1,
+                    root_ino: 2,
+                    base_root_commits: Vec::new(),
+                },
+                state: TerminalBindingState::Live,
+                confirmed_at: 0,
+                updated_at: 0,
+            })
+            .unwrap();
+    }
+    // A registry with no room left issues no code: it measures the rows alone.
+    let exhausted = Candidates::default();
+    for i in 0..COCKPIT_CANDIDATES {
+        exhausted
+            .issue(TerminalBindingTarget::Ghostty {
+                generation: GhosttyGeneration {
+                    pid: 42,
+                    start_time: (1, 2),
+                    executable_path: "/fixture/ghostty".into(),
+                    version: "1.2.3".into(),
+                },
+                terminal_id: format!("fill-{i}"),
+            })
+            .unwrap();
+    }
+    let current = Current::default();
+    let observe = async |extra: usize, candidates: &Candidates| {
+        fixture.fake.enqueue(Response::Rows(rows(extra)));
+        fixture.adapter.refresh().await;
+        fixture
+            .adapter
+            .overview_with_bindings(&current, Some((&index, candidates)))
+    };
+    let kinds = |overview: &[serde_json::Value], kind: &str| -> Vec<serde_json::Value> {
+        overview
+            .iter()
+            .filter(|item| item["kind"] == kind)
+            .cloned()
+            .collect()
+    };
+    let fits = |overview: &[serde_json::Value]| {
+        kinds(overview, "terminal").len() == count
+            && kinds(overview, "terminal_binding").len() == 1
+            && kinds(overview, "terminals_partial").is_empty()
+    };
+
+    // Control: with room left, every pane without a confirmed binding gets
+    // a code.
+    let roomy = observe(0, &Candidates::default()).await;
+    assert!(fits(&roomy));
+    assert!(
+        kinds(&roomy, "terminal")
+            .iter()
+            .all(|row| row["candidate_code"].is_string())
+    );
+
+    // The largest title at which every row and confirmed value still fits.
+    let (mut low, mut high) = (0, COCKPIT_OVERVIEW_PAGE_BYTES);
+    assert!(fits(&observe(low, &exhausted).await));
+    assert!(!fits(&observe(high, &exhausted).await));
+    while high - low > 1 {
+        let middle = (low + high) / 2;
+        if fits(&observe(middle, &exhausted).await) {
+            low = middle;
+        } else {
+            high = middle;
+        }
+    }
+
+    let overview = observe(low, &Candidates::default()).await;
+    assert!(fits(&overview));
+    for row in kinds(&overview, "terminal")
+        .iter()
+        .chain(&kinds(&overview, "terminal_binding"))
+    {
+        assert_eq!(
+            row["binding"]["old"]["issue"],
+            u64::MAX.to_string(),
+            "{row}"
+        );
+    }
     let bytes: usize = overview.iter().map(|item| item.to_string().len() + 1).sum();
     assert!(bytes <= COCKPIT_OVERVIEW_PAGE_BYTES / 2);
 }

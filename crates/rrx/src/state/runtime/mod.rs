@@ -14,6 +14,7 @@ mod waiting;
 
 #[cfg(test)]
 pub(crate) use terminal_bindings::TERMINAL_BINDING_SET_BYTES;
+pub(in crate::state) use terminal_bindings::clear_removed_project;
 
 use super::Store;
 use crate::domain::{GoalId, ProjectId};

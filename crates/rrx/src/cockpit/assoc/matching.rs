@@ -6,7 +6,10 @@ use super::{
 use crate::{
     cockpit::limits::{COCKPIT_ASSOC_STATS, COCKPIT_PATH_BYTES},
     domain::{GoalId, ProjectId, TaskId},
-    runtime::control::{CockpitLocationSource, CockpitPhase, CockpitRepositoryIdentity, Shown},
+    runtime::control::{
+        CockpitLocationSource, CockpitPhase, CockpitRepositoryIdentity, Shown, TerminalBinding,
+        WorktreeKey,
+    },
 };
 use serde::Serialize;
 use std::{
@@ -130,6 +133,8 @@ pub(super) enum Found {
     /// Project path checks.
     Outside {
         projects_complete: bool,
+        /// The location Git returned, when it was the location that failed.
+        location: Option<Arc<Location>>,
     },
     /// Not probed, for this reason.
     Missing(&'static str),
@@ -154,6 +159,7 @@ pub(super) fn probe(
         if !projection.inside_root(cwd) {
             found.push(Found::Outside {
                 projects_complete: projection.projects_complete,
+                location: None,
             });
             continue;
         }
@@ -172,6 +178,7 @@ pub(super) fn probe(
         if !projection.allows_location(&location) {
             found.push(Found::Outside {
                 projects_complete: projection.projects_complete,
+                location: Some(Arc::new(location)),
             });
             continue;
         }
@@ -199,19 +206,8 @@ pub(super) fn probe(
     found
 }
 
-/// The worktree key a binding stores: where the worktree was and the bound
-/// Project's base history. A binding is compared with this key, never with
-/// an earlier probe of the terminal.
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(not(test), allow(dead_code))]
-pub(super) struct StoredKey {
-    location: Location,
-    base_root_commits: Arc<Vec<String>>,
-}
-
 /// How a probe compares with the key a binding stored.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) enum KeyCheck {
     Same,
     Moved,
@@ -283,32 +279,39 @@ impl Probe {
         &self.location.root
     }
 
+    /// Everything Git returned for the probed directory.
+    pub(super) fn location(&self) -> &Location {
+        &self.location
+    }
+
     /// The key a binding of `project` stores, if this probe read its base
     /// history.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(super) fn key(&self, project: ProjectId) -> Option<StoredKey> {
-        Some(StoredKey {
-            location: self.location.clone(),
-            base_root_commits: Arc::clone(self.histories.get(&project)?),
+    pub(super) fn key(&self, project: ProjectId) -> Option<WorktreeKey> {
+        Some(WorktreeKey {
+            common_dir: self.location.common_dir.clone(),
+            git_dir: self.location.git_dir.clone(),
+            worktree_root: self.location.root.clone(),
+            root_dev: self.location.root_id.0,
+            root_ino: self.location.root_id.1,
+            base_root_commits: self.histories.get(&project)?.as_ref().clone(),
         })
     }
 
     /// Compare this probe with the key stored for `project`. A changed common
     /// directory or base history is a `Mismatch`; a changed root, root
     /// identity or Git directory is `Moved`.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(super) fn check(&self, stored: &StoredKey, project: ProjectId) -> KeyCheck {
-        if self.location.common_dir != stored.location.common_dir {
+    pub(super) fn check(&self, stored: &WorktreeKey, project: ProjectId) -> KeyCheck {
+        if self.location.common_dir != stored.common_dir {
             return KeyCheck::Mismatch;
         }
         let Some(roots) = self.histories.get(&project) else {
             return KeyCheck::Unverified;
         };
-        if roots != &stored.base_root_commits {
+        if roots.as_slice() != stored.base_root_commits.as_slice() {
             KeyCheck::Mismatch
-        } else if self.location.git_dir != stored.location.git_dir
-            || self.location.root != stored.location.root
-            || self.location.root_id != stored.location.root_id
+        } else if self.location.git_dir != stored.git_dir
+            || self.location.root != stored.worktree_root
+            || self.location.root_id != FileId(stored.root_dev, stored.root_ino)
         {
             KeyCheck::Moved
         } else {
@@ -366,14 +369,6 @@ pub(super) fn resolve_tasks(
     (resolved, complete)
 }
 
-// The caller may supply a verifying binding. The cockpit currently always
-// passes None. These values do not come from projected Tasks or from Git.
-pub(super) struct Binding {
-    project: ProjectId,
-    goal: Option<GoalId>,
-    issue: Option<u64>,
-}
-
 #[derive(Serialize)]
 pub(super) struct TaskFields<'a> {
     id: TaskId,
@@ -412,7 +407,7 @@ impl<'a> From<&'a Task> for TaskFields<'a> {
 /// The reason a terminal names, instead of the list, when its worktree has
 /// several Task candidates: they are sent once, on the worktree row.
 pub(super) const ON_WORKTREE_ROW: &str = "listed_on_worktree_row";
-pub(super) const BYTE_LIMIT: &str = "overview_byte_limit";
+pub(in crate::cockpit) const BYTE_LIMIT: &str = "overview_byte_limit";
 /// A worktree row that lists its candidates by Task ID only. Each ID is a
 /// Task of the paged Goals and Tasks overview.
 pub(super) const BY_TASK_ID: &str = "listed_by_task_id";
@@ -436,7 +431,9 @@ impl Found {
     pub(super) fn seen(&self) -> Seen<'_> {
         match self {
             Self::Probe(probe) => Seen::Probe(probe),
-            Self::Outside { projects_complete } => Seen::Outside {
+            Self::Outside {
+                projects_complete, ..
+            } => Seen::Outside {
                 projects_complete: *projects_complete,
             },
             Self::Missing(reason) => Seen::Missing(reason),
@@ -460,26 +457,75 @@ pub(in crate::cockpit) struct Attribution<'a> {
     worktree: Source<&'a Path>,
     branch: Source<&'a str>,
     goal: Source<GoalId>,
-    issue: Source<u64>,
+    /// A decimal string, so a browser whose Number is f64 shows the exact
+    /// digits the CLI printed.
+    issue: Source<String>,
     task: Source<TaskId>,
     phase: Source<PhaseCandidate<'a>>,
     worktree_task: Source<TaskFields<'a>>,
 }
 
+/// `source` without its value, unless it is an operator-confirmed ID or
+/// Issue: those are small and bounded (a UUID, or at most the 20 digits of
+/// `u64::MAX`), so a terminal keeps them in its summary, before any path,
+/// Task or Phase detail.
+fn keep_confirmed<T>(source: Source<T>) -> Source<T> {
+    match source {
+        Source::OperatorConfirmed { .. } => source,
+        source => source.summary(BYTE_LIMIT),
+    }
+}
+
 impl Attribution<'_> {
-    /// Every field reduced to its label, reason and candidate count. The
-    /// worktree identity stays: its size is fixed.
+    /// Every field reduced to its label, reason and candidate count, except
+    /// the operator-confirmed Project, Goal and Issue, which keep their
+    /// values. The worktree identity stays: its size is fixed too.
     pub(super) fn summary(self) -> Self {
         Self {
             worktree_id: self.worktree_id,
-            project: self.project.summary(BYTE_LIMIT),
+            project: keep_confirmed(self.project),
             worktree: self.worktree.summary(BYTE_LIMIT),
             branch: self.branch.summary(BYTE_LIMIT),
-            goal: self.goal.summary(BYTE_LIMIT),
-            issue: self.issue.summary(BYTE_LIMIT),
+            goal: keep_confirmed(self.goal),
+            issue: keep_confirmed(self.issue),
             task: self.task.summary(BYTE_LIMIT),
             phase: self.phase.summary(BYTE_LIMIT),
             worktree_task: self.worktree_task.summary(BYTE_LIMIT),
+        }
+    }
+
+    /// The summary with the terminal's first `keep` candidate Task IDs. A
+    /// list cut short keeps its full count and names `overview_byte_limit`;
+    /// the Phase and every other detail are cut with that reason.
+    pub(super) fn with_task_ids(mut self, keep: usize) -> Self {
+        let task = std::mem::replace(&mut self.task, Source::unknown(BYTE_LIMIT));
+        let task = match task {
+            Source::Ambiguous {
+                count,
+                candidates: Some(ids),
+                ..
+            } => Source::Ambiguous {
+                count,
+                candidates: Some(ids.into_iter().take(keep).collect()),
+                reason: (keep < count).then_some(BYTE_LIMIT),
+            },
+            Source::Runtime { value } if keep > 0 => Source::Runtime { value },
+            task => task.summary(BYTE_LIMIT),
+        };
+        let mut summary = self.summary();
+        summary.task = task;
+        summary
+    }
+
+    /// How many candidate Task IDs this terminal names.
+    pub(super) fn task_count(&self) -> usize {
+        match &self.task {
+            Source::Ambiguous {
+                candidates: Some(ids),
+                ..
+            } => ids.len(),
+            Source::Runtime { .. } => 1,
+            _ => 0,
         }
     }
 }
@@ -490,7 +536,7 @@ pub(super) fn attribute<'a>(
     seen: Seen<'a>,
     tasks: WorktreeTasks<'a>,
     stale: Option<&'static str>,
-    binding: Option<&Binding>,
+    binding: Option<&TerminalBinding>,
 ) -> Attribution<'a> {
     let tasks = match (stale, tasks) {
         (Some(reason), _) => WorktreeTasks::Unknown(reason),
@@ -503,7 +549,7 @@ pub(super) fn attribute<'a>(
     let bound_tasks = || {
         task_list.iter().filter(|task| {
             binding.is_some_and(|binding| {
-                binding.project == task.project && binding.goal == Some(task.goal)
+                binding.project_id == task.project && binding.goal == Some(task.goal)
             })
         })
     };
@@ -538,7 +584,7 @@ pub(super) fn attribute<'a>(
                 match (binding, stale) {
                     (_, Some(reason)) => Source::unknown(reason),
                     (Some(binding), None) => Source::OperatorConfirmed {
-                        value: binding.project,
+                        value: binding.project_id,
                     },
                     (None, None) => probe.project.clone(),
                 },
@@ -561,18 +607,28 @@ pub(super) fn attribute<'a>(
         worktree,
         branch,
         goal: Source::confirmed(binding.and_then(|binding| binding.goal)),
-        issue: Source::confirmed(binding.and_then(|binding| binding.issue)),
-        task: binding.map_or(Source::unknown(unbound), |_| {
-            Source::candidates(bound_tasks().map(|task| task.id))
-        }),
-        phase: binding.map_or(Source::unknown(unbound), |_| {
-            match Source::candidates(terminal_phase) {
+        issue: Source::confirmed(
+            binding
+                .and_then(|binding| binding.issue)
+                .map(|issue| issue.to_string()),
+        ),
+        task: match (binding, tasks) {
+            (None, _) => Source::unknown(unbound),
+            (Some(_), WorktreeTasks::Unknown(reason)) => Source::unknown(reason),
+            (Some(_), WorktreeTasks::Known(_)) => {
+                Source::candidates(bound_tasks().map(|task| task.id))
+            }
+        },
+        phase: match (binding, tasks) {
+            (None, _) => Source::unknown(unbound),
+            (Some(_), WorktreeTasks::Unknown(reason)) => Source::unknown(reason),
+            (Some(_), WorktreeTasks::Known(_)) => match Source::candidates(terminal_phase) {
                 Source::Runtime { value } if value.value.is_none() => {
                     Source::unknown("projected_phase_unavailable")
                 }
                 source => source,
-            }
-        }),
+            },
+        },
         worktree_task: match tasks {
             WorktreeTasks::Unknown(reason) => Source::unknown(reason),
             WorktreeTasks::Known([]) => Source::unknown("no_projected_task"),

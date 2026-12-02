@@ -3,7 +3,7 @@
 use super::*;
 use crate::cockpit::limits::{COCKPIT_OVERVIEW_PAGE_BYTES, COCKPIT_SNAPSHOT_BYTES};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, path::PathBuf};
 
 /// SHA-256 of `package/lib/xterm.js` and `package/css/xterm.css` of the npm
 /// package `@xterm/xterm` 5.5.0.
@@ -87,7 +87,23 @@ const OVERVIEW_PATHS: &str = "/banner /items /next /items/kind
     /items/details/phase/value/pipeline_step /items/details/phase/value/pipeline_step/kind /items/details/phase/value/pipeline_step/state
     /items/details/title /items/details/title/is /items/details/title/value /items/details/title/reason
     /items/details/worktree /items/details/worktree/is /items/details/worktree/value /items/details/worktree/reason
-    /items/details/branch /items/details/branch/is /items/details/branch/value /items/details/branch/reason";
+    /items/details/branch /items/details/branch/is /items/details/branch/value /items/details/branch/reason
+    /terminals /terminals/kind /terminals/server /terminals/reason /terminals/session /terminals/window
+    /terminals/title /terminals/cwd /terminals/target_token /terminals/candidate_code
+    /terminals/observed_at_ms /terminals/observation_ttl_ms";
+
+const DISCOVER_PATHS: &str = "/terminals /terminals/title /terminals/working_directory
+    /terminals/target_token /terminals/candidate_code /observed_at_ms /observation_ttl_ms
+    /stale_bindings_partial";
+
+/// Fields shared by an attached binding and an unobserved binding.
+const BINDING_PATHS: &str = "/id /version /state /reason /detail
+    /old /old/target /old/project /old/goal /old/issue /old/worktree /old/worktree_key
+    /old/worktree_key/common_dir /old/worktree_key/git_dir /old/worktree_key/worktree_root
+    /old/worktree_key/base_root_commits /old/worktree_key/root_dev /old/worktree_key/root_ino
+    /current /current/target /current/worktree /current/worktree_key
+    /current/worktree_key/common_dir /current/worktree_key/git_dir /current/worktree_key/worktree_root
+    /current/worktree_key/base_root_commits /current/worktree_key/root_dev /current/worktree_key/root_ino";
 
 /// How long a WebSocket test waits in total for one expected event.
 const UNTIL: Duration = Duration::from_secs(10);
@@ -324,6 +340,31 @@ fn code_only(source: &str) -> String {
                     blank(&mut out, Some(c));
                 }
             }
+        }
+    }
+    out
+}
+
+/// `code_only` with the bodies of quoted string literals put back, so a check
+/// can read the names a branch compares with; comments, template text and
+/// regular expressions stay blank.
+fn code_with_strings(source: &str) -> String {
+    let code = code_only(source);
+    let mut out = String::with_capacity(code.len());
+    let mut open: Option<(char, usize)> = None;
+    for (at, c) in code.char_indices() {
+        match open {
+            Some((quote, start)) if c == quote => {
+                out.push_str(&source[start..at]);
+                out.push(c);
+                open = None;
+            }
+            Some(_) => {}
+            None if c == '"' || c == '\'' => {
+                out.push(c);
+                open = Some((c, at + 1));
+            }
+            None => out.push(c),
         }
     }
     out
@@ -640,11 +681,63 @@ fn approved_path(written: &str) -> KeyPath {
     path
 }
 
+fn approved_response_paths(fields: &str, binding_roots: &[&str]) -> BTreeSet<KeyPath> {
+    let mut paths: BTreeSet<_> = fields.split_whitespace().map(approved_path).collect();
+    for root in binding_roots {
+        paths.insert(approved_path(root));
+        paths.extend(
+            BINDING_PATHS
+                .split_whitespace()
+                .map(|path| approved_path(&format!("{root}{path}"))),
+        );
+    }
+    paths.insert(approved_path("/terminals/association"));
+    for field in [
+        "project",
+        "worktree",
+        "branch",
+        "goal",
+        "issue",
+        "task",
+        "phase",
+        "worktree_task",
+    ] {
+        let root = format!("/terminals/association/{field}");
+        paths.insert(approved_path(&root));
+        for key in ["is", "reason"] {
+            paths.insert(approved_path(&format!("{root}/{key}")));
+        }
+    }
+    paths
+}
+
 fn approved_overview_paths() -> BTreeSet<KeyPath> {
-    OVERVIEW_PATHS
-        .split_whitespace()
-        .map(approved_path)
-        .collect()
+    let mut paths = approved_response_paths(OVERVIEW_PATHS, &["/terminals/binding"]);
+    for field in ["state", "agent", "last_activity", "elapsed_seconds"] {
+        let root = format!("/terminals/{field}");
+        paths.insert(approved_path(&root));
+        for key in ["is", "reason", "value", "rule_id", "observed_at_ms"] {
+            paths.insert(approved_path(&format!("{root}/{key}")));
+        }
+    }
+    paths
+}
+
+// T-SEP mutation: add a browser handler for either binding mutation.
+#[tokio::test]
+async fn binding_mutations_have_no_http_routes() {
+    let server = server(State::disabled());
+    let issued = server.state.issue(true).unwrap();
+    let session = server.state.exchange(&issued.code).unwrap();
+    for path in [
+        "/api/bind",
+        "/api/unbind",
+        "/api/terminal/bind",
+        "/api/terminal/unbind",
+    ] {
+        let reply = dispatch(&server, authorized(path, json!({}), &session.token)).await;
+        assert_eq!(reply.status(), StatusCode::NOT_FOUND, "{path}");
+    }
 }
 
 // Asset mutations: serve any path under `/assets/` (by prefix or from a
@@ -969,13 +1062,23 @@ fn t_overview_poll_reads_one_whole_snapshot() {
 
 // Sol r3 M4 mutations, each failing this test: describe a Ghostty Discover
 // candidate from `overview.tasks` (read it in `taskIdText` or
-// `associationGroup`, or pass it from `discoverGhostty`). The page then joins
-// a Discover reply with an earlier overview and shows its values as runtime.
+// `associationGroup`, or pass it from `discoverGhostty` or `renderGhostty`).
+// The page then joins a Discover reply with an earlier overview and shows its
+// values as runtime. B2 r1 M4 mutation: draw an expired or refused reply with
+// its associations (`const association = terminal.association`).
 #[test]
 fn t_discover_candidates_join_no_other_reply() {
     let script = std::str::from_utf8(served(APP_JS)).unwrap();
     let code = code_only(script);
-    for name in ["discoverGhostty", "associationGroup", "taskIdText"] {
+    for name in [
+        "discoverGhostty",
+        "renderGhostty",
+        "ghosttyAfterRefusal",
+        "ghosttyAfterDiscover",
+        "ghosttyRows",
+        "associationGroup",
+        "taskIdText",
+    ] {
         let body = function_body(&code, name);
         assert!(
             after_word(body, "overview").next().is_none(),
@@ -985,9 +1088,196 @@ fn t_discover_candidates_join_no_other_reply() {
     let body = function_body(&code, "discoverGhostty");
     let compact: String = body.chars().filter(|c| !c.is_whitespace()).collect();
     assert!(
-        compact.contains("associationGroup(groups,terminal.association,\"\",worktrees,null)"),
+        compact.contains("renderGhostty(ghosttyAfterDiscover(ghosttyShown.value,value),null)"),
         "discoverGhostty: {compact:.80}"
     );
+    let body = function_body(&code, "renderGhostty");
+    let compact: String = body.chars().filter(|c| !c.is_whitespace()).collect();
+    assert!(
+        compact.contains("constassociation=live?terminal.association:null;")
+            && compact.contains("associationGroup(groups,association,\"\",worktrees,null)"),
+        "renderGhostty: {compact:.80}"
+    );
+}
+
+// B2 r1 M4 mutations, each failing this test: let an expired tmux row drop
+// its binding (`binding: null`); let an expired or refused Ghostty row draw
+// its binding as current (`showBinding(item, terminal.binding, …)` alone);
+// stop redrawing the last Ghostty list on a busy or rate-limited Discover.
+// B2 r1 M8 mutations: show an Issue that is not a decimal string, or show the
+// stored Issue without `bindingIssue`.
+#[test]
+fn t_binding_display_is_never_none_after_a_failed_or_expired_read() {
+    let script = std::str::from_utf8(served(APP_JS)).unwrap();
+    let code = code_only(script);
+    let compact = |name: &str| -> String {
+        function_body(&code, name)
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect()
+    };
+    assert!(
+        compact("currentTerminal").contains("binding:expiredBinding(item.binding),"),
+        "an expired tmux row keeps a binding state"
+    );
+    let expired = compact("expiredBinding");
+    assert!(
+        expired.starts_with("{if(!binding||typeofbinding!==\"\"){return{state:\"\",reason};}"),
+        "no binding becomes unknown: {expired:.80}"
+    );
+    let render = compact("renderGhostty");
+    assert!(
+        render.contains("if(live){showBinding(item,terminal.binding,terminal.candidate_code);}else{showBinding(item,expiredBinding(terminal.binding,reason));}"),
+        "renderGhostty: {render:.80}"
+    );
+    let discover = compact("discoverGhostty");
+    assert!(
+        discover.contains(
+            "renderGhostty(ghosttyAfterRefusal(ghosttyShown.value,value,reason),reason);"
+        ),
+        "a failed Discover redraws the last list: {discover:.80}"
+    );
+    assert!(
+        compact("checkTerminals").contains("renderGhostty(ghosttyShown.value,null);"),
+        "the expiry timer redraws the Ghostty list"
+    );
+    assert!(
+        script.contains(r##"return typeof issue === "string" && /^[0-9]+$/.test(issue) ? "#" + issue : "unknown";"##),
+        "an Issue is shown only as a decimal string"
+    );
+    let show = compact("showBinding");
+    assert!(
+        show.contains("bindingIssue(old.issue)"),
+        "showBinding: {show:.80}"
+    );
+    assert!(
+        !show.contains(".issue??"),
+        "showBinding shows a raw Issue value"
+    );
+}
+
+// B2 r2 M4 mutations, each failing this test: drop `terminal_binding` from
+// the kinds `renderOverview` hands to `renderTerminals` (a closed pane's
+// binding row then never reaches the terminals list); stop drawing that row
+// in `renderTerminals`; draw a failed Discover from anything but the shown
+// state merged with the reply (`ghosttyAfterRefusal`), so the shown Goal and
+// Issue vanish. This checks the data flow in the served script, with string
+// literals read; no JavaScript engine runs in these tests.
+#[test]
+fn closed_pane_and_failed_discover_bindings_stay_on_the_page() {
+    let script = std::str::from_utf8(served(APP_JS)).unwrap();
+    let code = code_with_strings(script);
+    let compact = |name: &str| -> String {
+        function_body(&code, name)
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect()
+    };
+    let overview = compact("renderOverview");
+    assert!(
+        overview.contains(
+            r#"item.kind==="worktree"||item.kind==="terminal_binding"){terminals.push(item);}"#
+        ),
+        "renderOverview drops closed panes' binding rows: {overview:.120}"
+    );
+    assert!(overview.ends_with("renderTerminals(terminals);}"));
+    let terminals = compact("renderTerminals");
+    assert!(
+        terminals.contains(
+            r#"showBinding(box,item.binding,item.candidate_code);if(item.kind==="terminal_binding"){nodes.push(box);continue;}"#
+        ),
+        "renderTerminals: {terminals:.120}"
+    );
+    assert!(terminals.contains(r#"$("terminals").replaceChildren(...nodes);"#));
+    let discover = compact("discoverGhostty");
+    assert!(
+        discover.contains(
+            r#"constreason=status===429?"rate_limited":reasonOf(value,status);renderGhostty(ghosttyAfterRefusal(ghosttyShown.value,value,reason),reason);ghosttyRefusal(status,value);return;}"#
+        ),
+        "a failed Discover keeps the last list: {discover:.160}"
+    );
+    // A kept list is drawn with each binding stale or unknown for the reason.
+    let render = compact("renderGhostty");
+    assert!(render.contains("showBinding(item,expiredBinding(terminal.binding,reason));"));
+    assert!(render.contains(r#"$("ghostty-list").replaceChildren("#));
+}
+
+/// The byte range of `inner` within `outer`, which it borrows from.
+fn span(outer: &str, inner: &str) -> std::ops::Range<usize> {
+    let start = inner.as_ptr() as usize - outer.as_ptr() as usize;
+    start..start + inner.len()
+}
+
+// B2 r3 M4 mutations, each failing this test:
+// - set `ghosttyShown.value` anywhere but `renderGhostty` (the drawn state)
+//   and `retireSession` (the session ends), e.g. back to `null` after a
+//   refusal that carries rows, so a later failure or `429` finds no list
+//   and the rows go;
+// - write `ghostty-list` anywhere but those two, e.g. draw a refusal's
+//   `stale_bindings` alone, or empty the list after drawing it;
+// - in `ghosttyAfterRefusal`, drop `expiredBinding(binding, reason)` for a
+//   shown row the reply does not carry, drop the push of a carried row not
+//   yet shown, or return the reply's rows instead of the shown state;
+// - in `ghosttyAfterDiscover`, return the reply alone when
+//   `stale_bindings_partial` is set, or drop the shown rows it does not carry;
+// - in `renderGhostty`, stop drawing the state's `stale_bindings`.
+// The harness runs no JavaScript: this reads every write to the shown
+// Ghostty state in the served script and the data flow of both merges.
+// The rendered sequences were run once outside the tests (see
+// doc/verification/issue-122-assoc.md, "Step B2 round 3 fix").
+#[test]
+fn ghostty_rows_are_replaced_only_by_rows_or_kept_with_a_reason() {
+    let script = std::str::from_utf8(served(APP_JS)).unwrap();
+    let code = code_with_strings(script);
+    let writers = [
+        span(&code, function_body(&code, "renderGhostty")),
+        span(&code, function_body(&code, "retireSession")),
+    ];
+    let inside_writer = |at: usize| writers.iter().any(|range| range.contains(&at));
+    for (at, _) in code.match_indices("ghosttyShown") {
+        let rest = code[at + "ghosttyShown".len()..].trim_start();
+        let Some(member) = rest.strip_prefix('.') else {
+            continue;
+        };
+        let member = member.trim_start();
+        let name = &member[..member.find(|c: char| !is_word(c)).unwrap_or(member.len())];
+        if name == "value" && starts_assignment(member[name.len()..].trim_start()) {
+            assert!(inside_writer(at), "ghosttyShown.value set at byte {at}");
+        }
+    }
+    let lists: Vec<usize> = code
+        .match_indices(r#""ghostty-list""#)
+        .map(|(at, _)| at)
+        .collect();
+    assert_eq!(lists.len(), 2, "ghostty-list is written by two functions");
+    for at in lists {
+        assert!(inside_writer(at), "ghostty-list written at byte {at}");
+    }
+
+    let compact = |name: &str| -> String {
+        function_body(&code, name)
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect()
+    };
+    let render = compact("renderGhostty");
+    assert!(render.contains("...ghosttyStaleBindings(value),);ghosttyShown.value=value;"));
+    let refused = compact("ghosttyAfterRefusal");
+    for part in [
+        ".map((binding)=>take(binding)??expiredBinding(binding,reason));",
+        "if(id===null||!placed.has(id)){stale.push(binding);}",
+        "returnObject.assign({},shown,{terminals,stale_bindings:stale});",
+    ] {
+        assert!(refused.contains(part), "ghosttyAfterRefusal lacks {part}");
+    }
+    let partial = compact("ghosttyAfterDiscover");
+    for part in [
+        "if(value.stale_bindings_partial!==true){returnvalue;}",
+        r#"for(constbindingofghosttyRows(shown)){constid=ghosttyBindingId(binding);if(id!==null&&!carried.has(id)){carried.add(id);stale.push(expiredBinding(binding,"stale_bindings_partial"));}}"#,
+        "returnObject.assign({},value,{stale_bindings:stale});",
+    ] {
+        assert!(partial.contains(part), "ghosttyAfterDiscover lacks {part}");
+    }
 }
 
 // Mutations: narrow PASTE_CONTROL to CR and LF, include tab, or bypass the
@@ -1126,18 +1416,21 @@ struct PopulatedPages {
     code: String,
 }
 
-/// Reads every page of `populated_overview`, whose text fields hold
-/// `public` and whose rrxd identity (never shown) holds `private`.
-async fn populated_pages(public: &str, private: &str) -> PopulatedPages {
+/// Serves the populated projection with the selected terminal adapters.
+async fn populated_server(public: &str, private: &str, state: Arc<State>) -> Arc<Server> {
     let overview = crate::cockpit::projection::tests::populated_overview(public, private).await;
-    let server = Arc::new(Server {
+    Arc::new(Server {
         host: HOST.into(),
         origin: ORIGIN.into(),
-        state: State::disabled(),
+        state,
         overview,
-    });
+    })
+}
+
+/// Read every overview page using a newly exchanged session token.
+async fn populated_pages(server: &Arc<Server>) -> PopulatedPages {
     let code = server.state.issue(true).unwrap().code;
-    let reply = dispatch(&server, api("/api/session", json!({ "code": code }))).await;
+    let reply = dispatch(server, api("/api/session", json!({ "code": code }))).await;
     let session: Value = serde_json::from_slice(&body(reply).await).unwrap();
     let token = session["token"].as_str().unwrap().to_owned();
     let mut texts = Vec::new();
@@ -1145,7 +1438,7 @@ async fn populated_pages(public: &str, private: &str) -> PopulatedPages {
     let mut cursor = Value::Null;
     loop {
         let request = authorized("/api/overview", json!({ "cursor": cursor }), &token);
-        let reply = dispatch(&server, request).await;
+        let reply = dispatch(server, request).await;
         assert_eq!(reply.status(), StatusCode::OK);
         let bytes = body(reply).await;
         let page: Value = serde_json::from_slice(&bytes).unwrap();
@@ -1186,13 +1479,140 @@ fn t_private_browser_key_paths_keep_key_boundaries() {
 // T-PRIVATE-BROWSER mutations, each failing this test: add a key at any depth
 // of an overview item (a Project's details or repository, a Goal's status, a
 // Task's phase or location), also a single key that contains `/`; serialise
-// a raw stored row into an item; drop the public synthetic marker from a
-// Project's name or root, a Goal's title, or a Task's title or worktree.
+// a raw stored row into an item or a native identity into a binding; drop
+// a binding or candidate from either adapter's response; drop a public marker.
 #[tokio::test(start_paused = true)]
 async fn t_private_browser_http_overview_of_populated_rows_has_approved_key_paths() {
+    use crate::{
+        cockpit::{
+            binding::DisplayIndex,
+            ghostty::{Fixture, LISTED},
+            tmux::browser_binding_fixture,
+        },
+        domain::{BindingId, GoalId, ProjectId},
+        runtime::control::{
+            TerminalBinding, TerminalBindingState, TerminalBindingTarget, WorktreeKey,
+        },
+    };
+
     let public = format!("synthetic-public-{}", Uuid::new_v4());
     let private = format!("synthetic-private-{}", Uuid::new_v4());
-    let read = populated_pages(&public, &private).await;
+    let (tmux, tmux_targets) = browser_binding_fixture().await;
+    let ghostty = Fixture::proven(&[LISTED]);
+    let ghostty_targets =
+        ["fixture-terminal", "unobserved-ghostty-terminal"].map(|id| ghostty.binding_target(id));
+    let mut bindings = DisplayIndex::default();
+    let root = PathBuf::from("/synthetic/bound-worktree");
+    let targets = tmux_targets.iter().chain(&ghostty_targets);
+    let mut ids = Vec::new();
+    for target in targets.clone() {
+        let id = BindingId::new();
+        ids.push(id);
+        bindings
+            .insert(TerminalBinding {
+                id,
+                version: 7,
+                project_id: ProjectId::new(),
+                goal: Some(GoalId::new()),
+                issue: Some(122),
+                target: target.clone(),
+                worktree: WorktreeKey {
+                    common_dir: root.join(".git"),
+                    git_dir: root.join(".git"),
+                    worktree_root: root.clone(),
+                    root_dev: 1,
+                    root_ino: 2,
+                    base_root_commits: vec!["a".repeat(40)],
+                },
+                confirmed_at: 0,
+                updated_at: 0,
+                state: TerminalBindingState::Live,
+            })
+            .unwrap();
+    }
+    let state = State::with_terminals(tmux.adapter.clone(), ghostty.adapter());
+    state.bindings.publish_fixture(bindings);
+    let server = populated_server(&public, &private, state).await;
+    let read = populated_pages(&server).await;
+    let reply = dispatch(
+        &server,
+        authorized("/api/ghostty/discover", json!({}), &read.token),
+    )
+    .await;
+    assert_eq!(reply.status(), StatusCode::OK);
+    let discover_text = String::from_utf8(body(reply).await.to_vec()).unwrap();
+    let discover: Value = serde_json::from_str(&discover_text).unwrap();
+
+    let assert_binding = |binding: &Value, id: BindingId, target: &str| {
+        assert_eq!(binding["id"], json!(id));
+        assert_eq!(binding["state"], "stale", "{binding}");
+        assert_eq!(binding["old"]["target"], "bound", "{binding}");
+        assert_eq!(binding["old"]["worktree_key"]["worktree_root"], json!(root));
+        assert_eq!(binding["current"]["target"], target, "{binding}");
+    };
+    let assert_code = |row: &Value| {
+        let code = row["candidate_code"].as_str().expect("candidate code");
+        assert_eq!(code.len(), 8);
+    };
+    let tmux_rows = read.pages[0]["terminals"].as_array().unwrap();
+    let pane = tmux_rows
+        .iter()
+        .find(|row| row["kind"] == "terminal")
+        .unwrap();
+    let unobserved = tmux_rows
+        .iter()
+        .find(|row| row["kind"] == "terminal_binding")
+        .unwrap();
+    assert_binding(&pane["binding"], ids[0], "same");
+    assert_code(pane);
+    assert_binding(&unobserved["binding"], ids[1], "not_observed");
+    assert_binding(&discover["terminals"][0]["binding"], ids[2], "same");
+    assert_code(&discover["terminals"][0]);
+    assert_binding(&discover["stale_bindings"][0], ids[3], "not_observed");
+
+    // Values are checked as well as keys, including leaks inside an allowed string field.
+    for target in targets {
+        let markers = match target {
+            TerminalBindingTarget::Tmux {
+                generation,
+                session_id,
+                window_id,
+                pane_id,
+                pane_pid,
+            } => vec![
+                generation.socket_path.as_str(),
+                session_id.as_str(),
+                window_id.as_str(),
+                pane_id.as_str(),
+                pane_pid.as_str(),
+                generation.server_pid.as_str(),
+                generation.start_time.as_str(),
+            ],
+            TerminalBindingTarget::Ghostty {
+                generation,
+                terminal_id,
+            } => vec![
+                generation.executable_path.to_str().unwrap(),
+                terminal_id.as_str(),
+            ],
+        };
+        for text in read.texts.iter().chain(std::iter::once(&discover_text)) {
+            for &marker in &markers {
+                let leaked = if marker.bytes().all(|byte| byte.is_ascii_digit()) {
+                    text.contains(&format!("\"{marker}\""))
+                } else {
+                    text.contains(marker)
+                };
+                assert!(!leaked, "native identity value {marker:?}");
+            }
+        }
+    }
+    let approved_discover =
+        approved_response_paths(DISCOVER_PATHS, &["/terminals/binding", "/stale_bindings"]);
+    for path in all_key_paths(&discover) {
+        assert!(approved_discover.contains(&path), "Discover path {path:?}");
+    }
+
     let items: Vec<&Value> = read
         .pages
         .iter()
@@ -1267,7 +1687,8 @@ async fn t_private_browser_http_overview_of_populated_rows_has_approved_key_path
 async fn t_private_browser_http_overview_carries_no_private_marker_or_credential() {
     let public = format!("synthetic-public-{}", Uuid::new_v4());
     let private = format!("synthetic-private-{}", Uuid::new_v4());
-    let read = populated_pages(&public, &private).await;
+    let server = populated_server(&public, &private, State::disabled()).await;
+    let read = populated_pages(&server).await;
     // The pages are the populated ones, so the absences below are not of an
     // empty read.
     assert!(read.texts.iter().any(|text| text.contains(&public)));

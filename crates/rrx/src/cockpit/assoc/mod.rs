@@ -4,9 +4,13 @@ pub(super) mod state;
 mod tests;
 mod worktree;
 
-pub(super) use matching::{Project, Projection, Task};
+pub(super) use matching::{BYTE_LIMIT, Project, Projection, Task};
 
 use super::{limits::*, server::TargetToken};
+use crate::{
+    domain::ProjectId,
+    runtime::control::{TerminalBinding, WorktreeKey},
+};
 use matching::{Attribution, Found, InFlight, RowDetail, Seen, Stat, WorktreeRow, WorktreeTasks};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -89,14 +93,131 @@ impl Observation {
 
 pub(super) type Observations = HashMap<TargetToken, Observation>;
 
+/// The worktree a binding confirmation shows for one observed terminal: its
+/// key, or why the key is unknown together with every working-directory
+/// and location observation the classification used, so a move or a
+/// worktree replaced at the same path changes the confirmation.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(untagged)]
+pub(in crate::cockpit) enum BindingWorktree {
+    Key(WorktreeKey),
+    Unknown {
+        unknown: &'static str,
+        /// The working directory exactly as the terminal reported it.
+        reported_cwd: Option<PathBuf>,
+        cwd: Canonical,
+        /// The location Git returned for the directory, whether or not the
+        /// base history was read afterwards.
+        #[serde(serialize_with = "not_returned")]
+        git_location: Option<GitLocation>,
+    },
+}
+
+/// Every identity of a location Git returned: the canonical root, Git
+/// directory and common directory, and the root's device and inode.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub(in crate::cockpit) struct GitLocation {
+    pub common_dir: PathBuf,
+    pub git_dir: PathBuf,
+    pub worktree_root: PathBuf,
+    pub root_dev: u64,
+    pub root_ino: u64,
+}
+
+impl GitLocation {
+    fn of(location: &worktree::Location) -> Self {
+        Self {
+            common_dir: location.common_dir.clone(),
+            git_dir: location.git_dir.clone(),
+            worktree_root: location.root.clone(),
+            root_dev: location.root_id.0,
+            root_ino: location.root_id.1,
+        }
+    }
+}
+
+fn not_returned<S: serde::Serializer>(
+    value: &Option<GitLocation>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match value {
+        Some(value) => serde::Serialize::serialize(value, serializer),
+        None => serializer.serialize_str("not_returned"),
+    }
+}
+
+/// The canonical form of a reported working directory, or why it was not
+/// read. Only a directory inside a Registered Project root is resolved, in
+/// the classifier's worker and under its in-flight claim.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(untagged)]
+pub(in crate::cockpit) enum Canonical {
+    Path(PathBuf),
+    Unreadable { unreadable: &'static str },
+}
+
+/// A reported working directory could not be resolved.
+const CWD_UNREADABLE: &str = "cwd_unreadable";
+/// The terminal reported no working directory.
+pub(super) const CWD_UNAVAILABLE: &str = "working_directory_unavailable";
+
 /// What an adapter has for one terminal.
 #[derive(Clone, Copy)]
 pub(super) enum Lookup<'a> {
     Observed(&'a Observation),
+    Bound(&'a Observation, &'a TerminalBinding),
     Missing(&'static str),
 }
 
 impl<'a> Lookup<'a> {
+    fn observation(self) -> Option<&'a Observation> {
+        match self {
+            Self::Observed(observation) | Self::Bound(observation, _) => Some(observation),
+            Self::Missing(_) => None,
+        }
+    }
+
+    pub(super) fn bind(
+        self,
+        current: &Current,
+        binding: &'a TerminalBinding,
+    ) -> (Self, &'static str) {
+        let Some(observation) = self.observation() else {
+            return (self, "worktree_unverified");
+        };
+        if observation.epoch.ok() != current.epoch || current.epoch.is_none() {
+            return (self, current.reason);
+        }
+        use matching::KeyCheck;
+        match &observation.found {
+            Found::Probe(probe) => match probe.check(&binding.worktree, binding.project_id) {
+                KeyCheck::Same => (Self::Bound(observation, binding), "verified"),
+                KeyCheck::Moved => (self, "moved"),
+                KeyCheck::Mismatch => (self, "mismatch"),
+                KeyCheck::Unverified => (self, "worktree_unverified"),
+            },
+            _ => (self, "worktree_unverified"),
+        }
+    }
+
+    pub(super) fn confirmed(self) -> bool {
+        matches!(self, Self::Bound(..))
+    }
+
+    pub(super) fn worktree_key(self, project: ProjectId) -> Option<WorktreeKey> {
+        match &self.observation()?.found {
+            Found::Probe(probe) => probe.key(project),
+            _ => None,
+        }
+    }
+
+    pub(super) fn worktree_root(self) -> Option<&'a Path> {
+        match &self.observation()?.found {
+            Found::Probe(probe) => Some(probe.root()),
+            _ => None,
+        }
+    }
+
     pub(super) fn of(result: &'a Result<Observations, &'static str>, token: &TargetToken) -> Self {
         match result {
             Ok(observations) => observations
@@ -109,9 +230,7 @@ impl<'a> Lookup<'a> {
     /// The probed worktree and its several candidate Tasks, if this
     /// association is from the current projection.
     fn candidates(self, current: &Current) -> Option<(FileId, &'a Path, &'a [Task])> {
-        let Self::Observed(observation) = self else {
-            return None;
-        };
+        let observation = self.observation()?;
         let (Found::Probe(probe), Ok(tasks)) = (&observation.found, &observation.tasks) else {
             return None;
         };
@@ -127,7 +246,7 @@ impl<'a> Lookup<'a> {
                 None,
                 None,
             ),
-            Self::Observed(observation) => {
+            Self::Observed(observation) | Self::Bound(observation, _) => {
                 let stale = match observation.epoch {
                     Err(reason) => Some(reason),
                     Ok(epoch) if current.epoch == Some(epoch) => None,
@@ -137,16 +256,20 @@ impl<'a> Lookup<'a> {
                     observation.found.seen(),
                     observation.worktree_tasks(),
                     stale,
-                    None,
+                    match self {
+                        Self::Bound(_, binding) if stale.is_none() => Some(binding),
+                        _ => None,
+                    },
                 )
             }
         }
     }
 }
 
-/// A terminal's association reduced to labels, reasons, candidate counts
-/// and the worktree identity. Its size does not depend on paths or candidate
-/// lists, so a terminal row reserves it before any detail.
+/// A terminal's association reduced to labels, reasons, candidate counts,
+/// the worktree identity and the operator-confirmed Project, Goal and Issue.
+/// Its size does not depend on paths or candidate lists, so a terminal row
+/// reserves it before any detail.
 pub(super) fn summary(lookup: Lookup<'_>, current: &Current) -> serde_json::Value {
     serde_json::to_value(lookup.attribution(current).summary()).expect("representable attribution")
 }
@@ -156,6 +279,35 @@ pub(super) fn summary(lookup: Lookup<'_>, current: &Current) -> serde_json::Valu
 /// part of it; they go on the worktree row.
 fn detail(lookup: Lookup<'_>, current: &Current) -> Option<serde_json::Value> {
     bounded(&lookup.attribution(current), COCKPIT_TERMINAL_ASSOC_BYTES)
+}
+
+/// When a terminal's full association does not fit: its summary with as
+/// many of its candidate Task IDs as fit in `COCKPIT_TERMINAL_ASSOC_BYTES`
+/// and in `budget` beyond the `reserved` summary. The Phase and the other
+/// cut details name `overview_byte_limit`. `None` when no ID fits.
+fn task_ids(
+    lookup: Lookup<'_>,
+    current: &Current,
+    reserved: usize,
+    budget: &mut usize,
+) -> Option<serde_json::Value> {
+    let count = lookup.attribution(current).task_count();
+    let limit = COCKPIT_TERMINAL_ASSOC_BYTES.min(*budget + reserved);
+    let fits = |keep| bounded(&lookup.attribution(current).with_task_ids(keep), limit);
+    // Every Task ID has the same width, so what fits is a prefix.
+    let (mut low, mut high, mut best) = (0, count, None);
+    while low < high {
+        let keep = low + (high - low).div_ceil(2);
+        match fits(keep) {
+            Some(value) => {
+                best = Some(value);
+                low = keep;
+            }
+            None => high = keep - 1,
+        }
+    }
+    let value = best?;
+    spend(budget, value.to_string().len().saturating_sub(reserved)).then_some(value)
 }
 
 fn bounded(value: &impl serde::Serialize, limit: usize) -> Option<serde_json::Value> {
@@ -207,7 +359,10 @@ fn reserve(row: &WorktreeRow<'_>, budget: &mut usize) -> Option<serde_json::Valu
 /// 1. one pass over the worktrees, in ascending size of their row with
 ///    Task IDs (then `worktree_id`): each takes that row if it fits,
 ///    otherwise its count row if that fits, otherwise none;
-/// 2. each terminal's full association;
+/// 2. each terminal's full association, or else its summary with the
+///    candidate Task IDs that fit (the cut details name
+///    `overview_byte_limit`); a summary already keeps the
+///    operator-confirmed Project, Goal and Issue;
 /// 3. each row that carries Task IDs, with candidate fields instead.
 ///
 /// In step 1, once a worktree's Task ID list does not fit, no later one
@@ -264,7 +419,8 @@ pub(super) fn details(
     for lookup in lookups {
         let reserved = summary(*lookup, current).to_string().len();
         let upgrade = detail(*lookup, current)
-            .filter(|value| spend(budget, value.to_string().len().saturating_sub(reserved)));
+            .filter(|value| spend(budget, value.to_string().len().saturating_sub(reserved)))
+            .or_else(|| task_ids(*lookup, current, reserved, budget));
         let upgrade = match lookup.candidates(current) {
             Some((id, _, _)) if !listed.contains(&id) => {
                 let mut value = upgrade.unwrap_or_else(|| summary(*lookup, current));
@@ -374,6 +530,25 @@ impl Shared {
         }
         observations
     }
+
+    /// The canonical form of `cwd`, read only inside a Registered Project
+    /// root of `projection` and only while no other work holds `cwd`.
+    fn canonical(&self, projection: &Projection, cwd: &Path) -> Canonical {
+        if !projection.inside_root(cwd) {
+            return Canonical::Unreadable {
+                unreadable: matching::OUTSIDE_ROOTS,
+            };
+        }
+        let Some(_claim) = self.in_flight.claim(cwd) else {
+            return Canonical::Unreadable { unreadable: BUSY };
+        };
+        match std::fs::canonicalize(cwd) {
+            Ok(path) if path.as_os_str().len() <= COCKPIT_PATH_BYTES => Canonical::Path(path),
+            _ => Canonical::Unreadable {
+                unreadable: CWD_UNREADABLE,
+            },
+        }
+    }
 }
 
 /// Releases a worker slot when the worker ends, however it ends.
@@ -392,6 +567,74 @@ pub(super) struct Classifier {
 impl Classifier {
     pub(super) fn new(home: PathBuf) -> Self {
         Self::with_stat(home, Box::new(worktree::directory_id))
+    }
+
+    /// Probe only the selected Project from the current confirmation read,
+    /// in a worker of this classifier: the same in-flight working
+    /// directories and worker cap as every terminal poll. The directory
+    /// comes from the adapter's fresh observation. `Err` when no worker ran.
+    pub(super) async fn binding_key(
+        &self,
+        project: Project,
+        cwd: Option<PathBuf>,
+    ) -> Result<BindingWorktree, &'static str> {
+        let Some(cwd) = cwd else {
+            return Ok(BindingWorktree::Unknown {
+                unknown: CWD_UNAVAILABLE,
+                reported_cwd: None,
+                cwd: Canonical::Unreadable {
+                    unreadable: CWD_UNAVAILABLE,
+                },
+                git_location: None,
+            });
+        };
+        let id = project.id;
+        let projection = Projection {
+            projects: vec![project],
+            projects_complete: true,
+            ..Projection::default()
+        };
+        self.run(move |shared| {
+            let token = TargetToken([0; 32]);
+            let mut observed = shared.work(
+                &projection,
+                Ok(0),
+                vec![(token, cwd.clone())],
+                COCKPIT_GIT_PROBES_PER_POLL,
+            );
+            // Whatever Git returned stays in the confirmation, read history
+            // or not: a worktree replaced at the same path changes its inode.
+            let found = observed.remove(&token).map(|observation| observation.found);
+            let (unknown, git_location) = match found {
+                Some(Found::Probe(probe)) => match probe.key(id) {
+                    Some(key) => return BindingWorktree::Key(key),
+                    None => (
+                        "git_history_unavailable",
+                        Some(GitLocation::of(probe.location())),
+                    ),
+                },
+                Some(Found::Outside { location, .. }) => (
+                    matching::OUTSIDE_ROOTS,
+                    location.as_deref().map(GitLocation::of),
+                ),
+                Some(Found::Missing(reason)) => (reason, None),
+                None => (PROBE_UNAVAILABLE, None),
+            };
+            BindingWorktree::Unknown {
+                unknown,
+                cwd: shared.canonical(&projection, &cwd),
+                reported_cwd: Some(cwd),
+                git_location,
+            }
+        })
+        .await
+    }
+
+    /// The same classifier, shared: every caller then draws on one set of
+    /// in-flight working directories and one worker cap.
+    #[cfg(test)]
+    pub(super) fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.shared, &other.shared)
     }
 
     fn with_stat(home: PathBuf, stat: Box<Stat>) -> Self {
@@ -422,6 +665,20 @@ impl Classifier {
             Some(basis) => (Ok(basis.epoch), basis.projection),
             None => (Err(PROJECTION_UNAVAILABLE), Arc::default()),
         };
+        self.run(move |shared| {
+            shared.work(&projection, epoch, targets, COCKPIT_GIT_PROBES_PER_POLL)
+        })
+        .await
+    }
+
+    /// Run `work` in a worker of its own. The caller waits at most
+    /// `COCKPIT_ASSOC_TIMEOUT`; a worker that outlives it keeps its slot
+    /// until it ends, and its result is dropped. At most
+    /// `COCKPIT_ASSOC_WORKERS` run at once across every caller.
+    async fn run<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&Shared) -> T + Send + 'static,
+    ) -> Result<T, &'static str> {
         if self.shared.workers.fetch_add(1, Ordering::SeqCst) >= COCKPIT_ASSOC_WORKERS {
             self.shared.workers.fetch_sub(1, Ordering::SeqCst);
             return Err(BUSY);
@@ -431,18 +688,16 @@ impl Classifier {
         let spawned = std::thread::Builder::new()
             .name("rrx-cockpit-association".into())
             .spawn(move || {
-                let observations =
-                    slot.0
-                        .work(&projection, epoch, targets, COCKPIT_GIT_PROBES_PER_POLL);
+                let result = work(&slot.0);
                 // A caller that stopped waiting gets nothing.
-                let _ = send.send(observations);
+                let _ = send.send(result);
                 drop(slot);
             });
         if spawned.is_err() {
             return Err(BUSY);
         }
         match tokio::time::timeout(COCKPIT_ASSOC_TIMEOUT, receive).await {
-            Ok(Ok(observations)) => Ok(observations),
+            Ok(Ok(result)) => Ok(result),
             Ok(Err(_)) | Err(_) => Err(TIMEOUT),
         }
     }

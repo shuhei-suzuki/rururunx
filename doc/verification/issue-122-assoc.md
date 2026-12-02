@@ -458,3 +458,323 @@ file was restored and `git status` was clean afterwards.
   current argv. The two variables are defence in depth for argv the probe does not use.
 - Mutation 9 (byte-exact ref name) and mutation 15 (HEAD symlink refusal) have no detecting
   test; both are recorded as follow-up test gaps.
+
+## Step B2
+
+The overview and Ghostty Discover display process-local eight-character
+candidate codes. The same-UID cockpit socket supports interactive
+`rrx cockpit bind` and `rrx cockpit unbind`. Each confirmation prints the
+read preimage and its SHA-256 digest. After `y` the cockpit repeats the
+projection, binding and native observations and sends the displayed CAS
+versions only if the digest and service identity still match.
+
+The display joins Live bindings to keys computed from raw adapter
+observations. A verifying binding supplies terminal Goal and Issue. Task
+and Phase come from projected Tasks of that Project and Goal at the observed
+root. Moved, mismatched, replaced and unobserved bindings display as stale
+with the available previous and current worktree values. The browser shows
+the target comparison result and keeps native target identifiers private.
+Ghostty refreshes this information on Discover.
+
+The confirmation ends at the final native observation. The
+`T-BIND-CONFIRM` fixture changes facts before that observation returns and
+asserts that the write is never invoked. R5-M11 still has a race from that
+return through the rrxd transaction. An external terminal or filesystem
+change in this interval can occur before a Clear commits. rrxd checks the
+stored binding preimage and Project and Goal versions. This boundary also
+applies to the terminal and worktree sampled for a Set.
+
+`CockpitProjects` omits Removed Projects. A binding whose Project has been
+removed therefore cannot be cleared by the cockpit CLI, which requires the
+projected version for its confirmation. An unadmitted tmux socket that is
+still present, or a live Ghostty generation without a successful Discover,
+also leaves the target unverified. The cockpit aborts these confirmations.
+
+| Test | Property | Mutation that must fail |
+| --- | --- | --- |
+| `candidate_codes_name_one_target_until_the_original_expiry` | Codes are base32, resolve to one identity in one registry, keep the original deadline and skip an expired collision. | Issue a constant/non-base32 code, extend expiry on redisplay, reuse a code after expiry, or share registries. |
+| `t_bind_confirm_changes_send_no_write_and_keep_the_preimage` | Bind and Unbind reject changed target, worktree, Project version or Goal version after confirmation and leave the fake record untouched. | Skip the reread, omit a compared field, or send before the comparison. |
+| `t_unbind_confirm_gone_twice_sends_the_printed_clear` | Two gone observations reach the Clear send path with the displayed preimage. | Refuse gone, omit it from the text, or change Clear's CAS fields. |
+| `t_bind_confirm_unchanged_sends_the_printed_set` | A stable confirmation sends Set with its displayed target, worktree, record, versions and Issue. | Drop the current binding or change a displayed Set field. |
+| `unbind_socket_rechecks_and_clears_a_gone_terminal` | A Project version change in the private socket flow sends zero Clears to the real Store endpoint. Reconfirming a gone terminal clears the same row once. | Bypass the socket flow's re-read, use obsolete versions, or fail to Clear a gone target. |
+| `t_attr_live_binding_verifies_the_observed_target_and_worktree` | A Live binding attributes Goal and Issue and selects Tasks in its scope. A move or reused slot is stale. Native identity values stay private. | Confirm a moved or reused target, drop Project/Goal filtering, or serialize the raw tmux identity to the browser. |
+| `binding_observes_canonical_tmux_identity_through_admission` | The target key normalizes numeric IDs. Native re-observation uses an admitted socket and returns a fresh cwd or gone. | Distinguish padded IDs, use a saved socket as a connection target, accept a missing identity or reuse an old cwd. |
+| `binding_observes_ghostty_through_a_fresh_checked_list` | Re-observation requires Discover and invokes List with the current pid. A generation change discards the list. | Pass saved target fields to the script, skip Discover, or omit the post-list generation check. |
+| `binding_confirmation_requires_terminal_y_and_the_displayed_digest` | The CLI requires terminal stdin and stderr, prints the checked digest, and accepts only `y`. | Accept piped stdin, hidden stderr or a different answer, or skip digest checking or display. |
+| `binding_socket_requires_same_uid_on_both_ends` | Same-UID traffic reaches the candidate lookup, a simulated foreign UID is refused at each boundary, and a wider socket mode is refused. | Omit a peer check, accept the foreign UID or allow a socket wider than 0600. |
+| `binding_mutations_have_no_http_routes` | Authenticated POSTs to the binding mutation paths return 404. | Route one of the tested paths to a binding mutation handler. |
+
+Worktree checks passed for Rust formatting, JavaScript syntax, diff
+whitespace, and a JavaScript smoke check of candidate rendering, stale
+worktree values and full-width binding versions.
+
+host results: pending
+
+Browser verification: NOT RUN.
+
+### Step B2 host results (base `df997bb0` plus the step B2 diff)
+
+| Command | Result |
+| --- | --- |
+| `cargo fmt --all -- --check` | pass |
+| `cargo clippy --locked --workspace --all-targets -- -D warnings` | pass after orchestrator corrections (`overview_at` limited to tests, a type alias for the checked socket directory) |
+| `cargo build --locked -p rrx --bins` | pass |
+| `cargo test --locked -p rrx --lib -- --test-threads=4 cockpit:: cli::cockpit terminal_binding t_bind t_schema18 t_rrxd` | 228 passed, 0 failed, 7 ignored |
+| `scripts/test-outside.sh cockpit-serve rrxd-endpoint` | 10 and 8 passed |
+
+The mutation runs, the full `scripts/local-ci.sh` run and the headed browser check are pending.
+
+## Step B2 round 1 fixes
+
+Base `3a34ccd1`. The rule for this round is that no conclusion is shown or
+acted on without positive evidence. Sol's eight Medium findings
+(`.rrx/i122c/b2-r1-sol.md`) and Opus L-3 (`.rrx/i122c/b2-r1-opus.md`, the
+same as Sol M5) were each confirmed in the code before the fix. Opus L-1,
+L-2 and T-1 are left for a separate run. The six B1 rules are kept: no
+association state across polls, one projection snapshot per overview, the
+branch from the HEAD file, the mode check in the capture command, in-flight
+work deduplicated by cwd, and worktree identity from `(dev, ino)`.
+
+| Finding | Confirmed in the code | Fix |
+| --- | --- | --- |
+| M1 | `binding_key` returned `Option`; Unbind printed the bare word `unknown`. | The confirmation carries the WorktreeKey or `{unknown, reported_cwd, cwd}`, where `cwd` is the canonical path or why it could not be resolved. The cockpit canonicalizes only inside a Registered root, under the in-flight claim. |
+| M2 | `CockpitProjects` omits Removed Projects, so their Live bindings could not be cleared; a tmux socket file left after its server ended counted as present. | `ProjectRemove` soft-clears the Project's Live bindings with a version bump in the same transaction. A remaining socket file is gone only when a connect proves no server answers. |
+| M3 | `executable(pid).ok()?` dropped an unreadable Ghostty PID, so the target read as gone. | Re-observation asks whether the stored generation is still present; an unreadable PID refuses as `target_unreadable`. |
+| M4 / L-3 | The page set an expired row's binding to `null`; a failed Discover dropped the list. | An expired or refused row shows its binding `stale` with the reason, or `unknown` when it had none. A busy or rate-limited Discover redraws the last Ghostty list that way; the expiry timer also redraws the Ghostty list. |
+| M5 | A failed List published an empty index; a commit emptied every row. | A failed or partial List keeps the last complete rows, marked unavailable (`unknown`). A commit marks only its target `unknown (binding_changed)`. |
+| M6 | `Control` built its own `Classifier`. | `serve` hands the local socket's classifier to the overview, so the polls and the confirmations share one worker cap, in-flight set and Git home. |
+| M7 | The summary dropped confirmed values; a full binding was reserved with the row. | The summary keeps confirmed Project, Goal and Issue. A terminal whose full association does not fit shows the Task IDs that fit. A brief binding is reserved with the row and the full view is an upgrade after every row and association detail. |
+| M8 | The Issue went to the page as a JSON number. | Issue numbers are decimal strings in the stored and current values. |
+
+| Test | Mutation that must make it fail |
+| --- | --- |
+| `project_remove_soft_clears_its_live_bindings_with_a_version_bump` (state) | Skip the clear in `put_project_checked`, clear on a refused removal, keep the version, clear another Project's row, or delete the row. |
+| `unbind_clears_a_tmux_target_only_when_no_server_answers` (tmux) | Call a remaining socket file present without the connect check, call an answering socket gone, or send a tmux command to an unadmitted socket. Control: gone twice sends exactly one Clear. |
+| `generation_present_needs_positive_evidence_of_absence` (Ghostty process) | Map an unreadable executable or identity to absent, or ignore uid, birth or executable. |
+| `binding_gone_needs_the_stored_process_to_end` (Ghostty adapter) | Conclude gone from a scan without the stored process check, or treat an unreadable answer as gone. |
+| `unbind_clears_a_ghostty_target_only_when_its_process_ended` (binding) | Clear while the stored process is unreadable; control: an ended process sends exactly one Clear. |
+| `unbind_confirm_unknown_worktree_carries_the_observed_directory` (binding) | Print a bare `unknown`, drop the reported or canonical directory, or drop the typed reason. |
+| `confirmations_share_the_terminal_polls_classifier` (binding) | Build a separate `Classifier` in `Control`, or not hand it to the overview. |
+| `a_failed_read_or_a_commit_shows_unknown_never_none` (binding) | Start from a complete-looking index; empty the index on failure; show an unavailable row as none or stale; empty every row on a commit; let an older read replace a commit's mark; send the Issue as a number. |
+| `t_attr_live_binding_verifies_the_observed_target_and_worktree` (assoc, extended) | Reduce a confirmed value in the summary; drop the Task ID fallback or keep more IDs than fit; send the Issue as a number. |
+| `a_long_binding_detail_never_displaces_another_terminal_row` (tmux) | Put the full binding in the base row, or upgrade it when it does not fit. |
+| `t_discover_candidates_join_no_other_reply` (browser, extended) | Draw an expired or refused Ghostty reply with its associations, or read the overview state while drawing Discover. |
+| `t_binding_display_is_never_none_after_a_failed_or_expired_read` (browser) | Set an expired binding to `null`, draw an expired Ghostty binding as current, skip the redraw on busy or rate-limited replies or on expiry, or show an Issue that is not a decimal string. |
+
+Existing tests adjusted for the new types: the assoc attribution test reads
+`BindingView::full` and expects the Issue as a string; the Discover
+rendering test checks `renderGhostty`.
+
+Residual risks: `TerminalBindingList` scans cleared history too. If it keeps
+exceeding its limits the display stays `unknown (binding_list_partial)`
+rather than showing none; bounding that growth is a separate Issue. The
+projected Task Issue (`TaskFields.issue`, overview `details.issue`) is still
+a JSON number; it is outside the binding display and is a separate Issue.
+
+### Checks in the worktree (round 1 fixes)
+
+cargo, node and the browser were not run in the writing worktree. Formatting,
+clippy, build, the tests above and the mutation runs are left to the
+orchestrator on the host.
+
+### Step B2 round 1 fix host results (base `3a34ccd1` plus the fix diff)
+
+| Command | Result |
+| --- | --- |
+| `cargo fmt --all -- --check` | pass |
+| `cargo clippy --locked --workspace --all-targets -- -D warnings` | pass after orchestrator corrections (a raw-string delimiter in a browser test, an unused `LocalSocket::directory`, one `explicit_auto_deref`) |
+| `cargo build --locked -p rrx --bins` | pass |
+| `cargo test --locked -p rrx --lib -- --test-threads=4 cockpit:: cli::cockpit terminal_binding t_bind t_schema18 t_rrxd state::runtime runtime::project_control project_remove` | 266 passed, 0 failed, 7 ignored |
+| `scripts/test-outside.sh cockpit-serve rrxd-endpoint` | 10 and 8 passed |
+
+## Step B2 security fixes
+
+Base `d594de19`. Code inspection confirmed Opus L-1, L-2 and T-1.
+
+| Item | Finding and change | Regression test | Mutation that must fail |
+| --- | --- | --- | --- |
+| L-1 | The prompt passed through the browser's bidi and zero-width control ranges. The cockpit escapes them before hashing and the CLI checks for raw display controls before printing. | `binding_prompt_escapes_directional_control_in_path` checks the U+202E escape in the hashed text and distinguishes it from a literal escape in a path. `binding_confirmation_refuses_raw_display_controls` checks refusal before output or input even with a matching digest. | Remove U+202E from the prompt replacement, hash the text before escaping, or omit the CLI check. |
+| L-2 | A matching `pane_dead` row counted as a live observation and could receive a candidate code. The guarded list treats that row as gone for re-observation. Overview keeps the pane row and treats it as ineligible to verify a binding or receive a candidate code. | `dead_tmux_pane_has_no_binding_observation_or_candidate` tries the live and exited versions of the same pane and checks both paths. | Remove the dead-row filter in re-observation or remove the dead-pane condition from the overview binding and candidate path. |
+| T-1 | The HTTP key-path test exercised only rrxd projection rows. It now checks real tmux Overview and Ghostty Discover responses from fake native adapters. Each carries a pane or terminal with a binding and candidate code, plus an unobserved stale binding. The path checks cover both responses and the value checks look for native identity markers. | `t_private_browser_http_overview_of_populated_rows_has_approved_key_paths` exercises the new binding paths, verifies each fixture binding by ID and checks native identifier privacy. | Add an unapproved key inside a binding or leak a native identifier in an approved string field. Drop an attached binding, candidate code or stale binding from either response. |
+
+On the worktree diff, Rust 1.91.1 formatting and `git diff --check` passed.
+A source comparison found the same 81 code points in the CLI predicate
+and browser `CONTROL` pattern. Cargo tests, the listed mutations and
+`scripts/local-ci.sh` remain pending on the host.
+
+Browser verification: NOT RUN.
+
+### Step B2 security fix host results (base `d594de19` plus the fix diff)
+
+| Command | Result |
+| --- | --- |
+| `cargo fmt --all -- --check` | pass |
+| `cargo clippy --locked --workspace --all-targets -- -D warnings` | pass |
+| `cargo build --locked -p rrx --bins` | pass |
+| `cargo test --locked -p rrx --lib -- --test-threads=4 cockpit:: cli::cockpit terminal_binding t_bind t_schema18 t_rrxd state::runtime runtime::project_control project_remove` | 269 passed, 0 failed, 7 ignored |
+| `scripts/test-outside.sh cockpit-serve rrxd-endpoint` | 10 and 8 passed |
+
+## Step B2 round 2 fixes
+
+Base `232308a0`. Sol's round 2 review (`.rrx/i122c/b2-r2-sol.md`) has seven
+Mediums. M1, M4 and M7 were each confirmed in the code and fixed here. M2
+does not apply: Store schema 18 has never been released, so no store holds
+a removed Project's Live row from before the removal cleared it. M5 (a
+Project removal between List pages) corrects itself on the next List, and
+M6 (a duplicate history read for one cwd) is the existing step B1
+follow-up; both go to a follow-up Issue. The round 1 rules and the step B1
+rules are kept.
+
+| Finding | Confirmed in the code | Fix |
+| --- | --- | --- |
+| M1 | `Classifier::binding_key` mapped a probe whose base history was not read to `{unknown, reported_cwd, cwd}`, dropping the root, Git directory, common directory and `(dev, ino)` that Git had returned. A worktree replaced at the same path kept the digest. | `BindingWorktree::Unknown` carries `git_location`: every location identity Git returned, or `not_returned`. A location that failed the Registered root checks is kept too (`Found::Outside` carries it). |
+| M4 | `renderOverview` handed only `terminal`, `tmux_server`, `terminals_partial` and `worktree` rows to `renderTerminals`, so a closed pane's `terminal_binding` row never reached it. A failed Discover other than busy or rate limited (unreachable, unreadable reply, other refusals) set `ghosttyShown.value = null` and drew only the refusal's `stale_bindings`, which such a failure does not carry. | `renderOverview` passes `terminal_binding` rows on. A failed Discover that carries no `stale_bindings` redraws the last list with every binding `stale` or `unknown` for the failure's reason; a refusal that carries them replaces the list with those rows. |
+| M7 | In `overview_with_bindings` each pane's candidate code was added before the pane row was appended, so it took budget before later pane rows and the closed panes' binding rows. | Pane rows are appended without codes; the closed panes' brief binding rows are reserved next; codes follow in a later pass, each issued only when its 28 bytes fit. A reserved closed-pane row becomes its full view at the end when the difference fits. |
+
+| Test | Mutation that must make it fail |
+| --- | --- |
+| `unbind_refuses_a_same_path_worktree_swap_without_history` (binding) | `git_location: None` for a probe without base history in `binding_key`: the repository replaced at the same path prints the same text and the Clear goes out. Runs the real classifier and Git through the private socket; the control clears the same Live row at the same version. |
+| `candidate_codes_never_displace_a_terminal_row_or_its_confirmed_values` (tmux) | Issue the code in the pane loop before `append`, or reserve the closed pane's binding row after the codes: at the exact fit found with a code-free registry, the first code pushes a row off. Control: with room left every pane gets a code. |
+| `closed_pane_and_failed_discover_bindings_stay_on_the_page` (browser) | Drop `terminal_binding` from the kinds `renderOverview` passes on, stop drawing it in `renderTerminals`, or clear the Ghostty list on a failure without binding rows. |
+
+Adjusted: `t_binding_display_is_never_none_after_a_failed_or_expired_read`
+checks the new Discover failure call; `unbind_confirm_unknown_worktree_carries_the_observed_directory`
+builds its values with `git_location: None`. `ghostty::Fixture::discover_token`
+is visible to the binding tests, and the rrxd fixture gained `root` and
+`git_init`.
+
+Limit of the M4 test: the repository's tests have no JavaScript engine and
+this round adds no dependency, so the browser test checks the served
+script's data flow with string literals read (`code_with_strings`); it does
+not run the page against a DOM. A DOM-level check of a closed tmux pane's
+binding row and of a Ghostty Discover failure after a shown list is left to
+a JavaScript smoke run or the headed browser check.
+
+Same class, left unchanged: Ghostty Discover already issues codes after
+every terminal's summary and brief binding, and no Ghostty terminal row is
+ever dropped for budget. Its bindings of no shown terminal
+(`stale_ghostty`) still take what is left after codes and details; they are
+not reserved first as the tmux rows now are.
+
+### Checks in the worktree (round 2 fixes)
+
+cargo, node and the browser were not run in the writing worktree.
+Formatting, clippy, build, the tests above and the mutation runs are left to
+the orchestrator on the host.
+
+Browser verification: NOT RUN.
+
+### Step B2 round 2 fix host results (base `232308a0` plus the fix diff)
+
+| Command | Result |
+| --- | --- |
+| `cargo fmt --all -- --check` | pass |
+| `cargo clippy --locked --workspace --all-targets -- -D warnings` | pass |
+| `cargo build --locked -p rrx --bins` | pass |
+| `cargo test --locked -p rrx --lib -- --test-threads=4 cockpit:: cli::cockpit terminal_binding t_bind t_schema18 t_rrxd state::runtime runtime::project_control project_remove` | 272 passed, 0 failed, 7 ignored |
+| `scripts/test-outside.sh cockpit-serve rrxd-endpoint` | 10 and 8 passed |
+
+Sol round 2 Medium 2 (a removed Project with Live rows from before the removal clears them) does not apply: Store schema 18 has never been released, so no such Store exists. Medium 5 and Medium 6 are recorded as follow-ups.
+
+## Step B2 round 3 fix
+
+Base `051f8f66`. Sol's round 3 review (`.rrx/i122c/b2-r3-sol.md`) ends the
+base review rounds with one Medium, M4. Only its Ghostty part is fixed
+here; the round 1 and 2 fixes, one display state per binding and the step B1
+rules are kept. The Low (check each location identity of the M1 prompt
+separately) and the DOM-level check of a closed tmux pane's binding row go
+to a follow-up Issue.
+
+| Finding | Confirmed in the code | Fix |
+| --- | --- | --- |
+| M4 (Ghostty) | `discoverGhostty` set `ghosttyShown.value = null` and drew only the refusal's `stale_bindings` whenever a refusal carried them. A later network failure, unreadable reply or `429` then found no shown list and drew an empty one. `stale_ghostty` stops at `COCKPIT_OVERVIEW_PAGE_BYTES` without saying so, and the page replaced the whole list with the cut array, so omitted rows lost their Goal and Issue already at the first refusal. | The server sets `stale_bindings_partial: true` on a Discover reply or refusal whose `stale_bindings` stopped at the byte limit (`stale_ghostty` returns the rows and whether one was left out). The page keeps one shown state: a Discover without a terminal list goes through `ghosttyAfterRefusal`, which replaces only the shown rows of the bindings the reply carries, adds carried rows not yet shown and keeps every other row with its stored values, `stale` or `unknown` for the reason. A successful reply goes through `ghosttyAfterDiscover`: complete, it is the whole list; partial, each shown binding it does not carry stays `stale` or `unknown` with reason `stale_bindings_partial`. Only `renderGhostty` and `retireSession` write the shown state or the list. The status line names a partial reply. |
+
+| Test | Mutation that must make it fail |
+| --- | --- |
+| `stale_ghostty_marks_a_list_cut_at_the_byte_limit_as_partial` (binding) | `stale_ghostty` returns `false` when a row does not fit, or `true` for a list that fits. |
+| `a_discover_refusal_cut_at_the_byte_limit_says_partial` (binding) | `show_stale_bindings` drops the partial mark or it is not serialised; the mark is serialised on a list that fits. |
+| `ghostty_rows_are_replaced_only_by_rows_or_kept_with_a_reason` (browser) | Set `ghosttyShown.value` or write `ghostty-list` outside `renderGhostty` and `retireSession` (for example `null` after a refusal with rows, or an empty list after drawing); drop `expiredBinding(binding, reason)` for an uncarried shown row or the push of a new carried row in `ghosttyAfterRefusal`; return the reply alone when partial, or drop the uncarried shown rows, in `ghosttyAfterDiscover`; stop drawing the state's `stale_bindings`. |
+
+Adjusted: `t_discover_candidates_join_no_other_reply`,
+`t_binding_display_is_never_none_after_a_failed_or_expired_read` and
+`closed_pane_and_failed_discover_bindings_stay_on_the_page` check the new
+Discover calls; the first also checks that the merge functions read no
+overview state. The approved Discover key paths include
+`/stale_bindings_partial`.
+
+Limit of the M4 tests: the browser test harness cannot run the page script.
+It has no JavaScript engine and this fix adds no dependency, so the
+requested rendered-row checks (success, refusal with rows, network failure;
+success, `429`; a truncated `stale_bindings`) are not in the tests. The
+browser test reads every write to the shown Ghostty state and the list in
+the served script, the exact failed-Discover branch and the data flow of
+both merges; a merge that draws the right calls with wrong row contents
+outside those fragments is not caught. A one-off node run of those sequences
+against a fake DOM was planned outside the worktree but not done: writing
+the harness outside the worktree was not permitted in the writing session.
+The wiring of the partial mark in a successful Discover
+(`Discovery::associate`) has no test of its own; it shares
+`stale_ghostty` with the refusal path, which is tested. The rendered
+sequences are left to a JavaScript smoke run or the headed browser check.
+
+### Checks in the worktree (round 3 fix)
+
+`git diff --check` passed. cargo, node and the browser were not run in the
+writing worktree. Formatting, clippy, build, the tests above and the
+mutation runs are left to the orchestrator on the host.
+
+Browser verification: NOT RUN.
+
+### Step B2 round 3 fix host results (base `051f8f66` plus the fix diff)
+
+| Command | Result |
+| --- | --- |
+| `cargo fmt --all -- --check` | pass |
+| `cargo clippy --locked --workspace --all-targets -- -D warnings` | pass |
+| `cargo build --locked -p rrx --bins` | pass |
+| `cargo test --locked -p rrx --lib -- --test-threads=4 cockpit:: cli::cockpit terminal_binding t_bind t_schema18 t_rrxd state::runtime runtime::project_control project_remove` | 275 passed, 0 failed, 7 ignored |
+
+The rendered-DOM behaviour of the Ghostty list (success then refusal then failure, success then 429, a cut `stale_bindings`) is not exercised by an automated test; it is part of the headed Chrome acceptance check of #123.
+
+### Step B2 review closure
+
+The base three review rounds ended at `051f8f66` and one extra round ran at `900067aa`.
+Opus approved the security and contract diff at round 2. Sol round 4 confirmed that shown
+Ghostty Goal and Issue values survive refusals, failures, rate limits and a cut
+`stale_bindings`. Its one remaining Medium is that the per-row reason text can be the page
+reason instead of the server reason, or miss this reply's failure reason; the state
+(`stale` or `unknown`) and the old Goal and Issue are kept. It does not touch an acceptance
+criterion, security or data loss, so by the review closure rule it is a follow-up (#126,
+`122-B2-M4r4`), with two test-strength Lows.
+
+### Step B2 mutations observed at `9029c2fe`
+
+Script `.rrx/i122c/mutb2.py` (and `mutb2b.py` for 16b): one mutation at a time in product
+code only, the named tests run with
+`cargo test --locked -p rrx --lib -- --exact --test-threads=1 <tests>`, the original bytes
+restored and checked after each. The unmutated baseline of every named test passed on the
+first attempt. `git status` was clean afterwards.
+
+| # | Mutation | Tests | Result |
+| --- | --- | --- | --- |
+| 1 | Skip the post-`y` digest comparison | `binding::tests::t_bind_confirm_changes_send_no_write_and_keep_the_preimage`, `binding::tests::unbind_refuses_a_same_path_worktree_swap_without_history` | detected (both) |
+| 2 | Leave the Project and Goal versions out of the bind digest | `binding::tests::t_bind_confirm_changes_send_no_write_and_keep_the_preimage` | detected |
+| 3 | Leave the observed target out of the unbind digest | `binding::tests::t_unbind_confirm_gone_twice_sends_the_printed_clear`, `binding::tests::unbind_socket_rechecks_and_clears_a_gone_terminal`, `tmux::tests::unbind_clears_a_tmux_target_only_when_no_server_answers` | detected (all three) |
+| 4 | Drop the cwd and location identities from an unknown worktree | `binding::tests::unbind_confirm_unknown_worktree_carries_the_observed_directory`, `binding::tests::unbind_refuses_a_same_path_worktree_swap_without_history` | detected (both) |
+| 5 | Treat an adapter refusal as `gone` in unbind | `binding::tests::unbind_clears_a_ghostty_target_only_when_its_process_ended`, `tmux::tests::unbind_clears_a_tmux_target_only_when_no_server_answers`, `binding::tests::unbind_socket_rechecks_and_clears_a_gone_terminal` | detected (the first two) |
+| 6 | Report an unreadable Ghostty executable as gone | `ghostty::process::tests::generation_present_needs_positive_evidence_of_absence`, `ghostty::adapter::tests::binding_gone_needs_the_stored_process_to_end`, `binding::tests::unbind_clears_a_ghostty_target_only_when_its_process_ended` | detected (the first) |
+| 7 | Call a leftover tmux socket gone without the connect check | `tmux::tests::unbind_clears_a_tmux_target_only_when_no_server_answers` | detected |
+| 8 | Observe an exited tmux pane as a live target | `tmux::tests::dead_tmux_pane_has_no_binding_observation_or_candidate` | detected |
+| 9 | Extend a candidate code's expiry when it is shown again | `binding::tests::candidate_codes_name_one_target_until_the_original_expiry` | detected |
+| 10 | Drop the private socket peer UID check | `local_socket::tests::binding_socket_requires_same_uid_on_both_ends` | detected |
+| 11 | Accept a binding confirmation without a terminal stdin | `cli::cockpit::tests::binding_confirmation_requires_terminal_y_and_the_displayed_digest` | detected |
+| 12 | Drop the control-character replacement in the confirmation text | `binding::tests::binding_prompt_escapes_directional_control_in_path` | detected |
+| 13 | Remove a Project without clearing its bindings (state) | `state::runtime::terminal_bindings::tests::project_remove_soft_clears_its_live_bindings_with_a_version_bump` | detected |
+| 14 | Show a failed binding list read as no binding | `binding::tests::a_failed_read_or_a_commit_shows_unknown_never_none` | detected |
+| 15 | Use a stored binding value as a tmux or Ghostty operation argument | — | not run: the native command builders take only the current admission (tmux) or the current generation (Ghostty), so a stored value has no type-compatible path into them; `ghostty::adapter::tests::binding_observes_ghostty_through_a_fresh_checked_list` checks the script arguments come from the fresh generation |
+| 16 | Reserve candidate-code budget for every candidate pane before its row, whether or not a code is issued | `tmux::tests::candidate_codes_never_displace_a_terminal_row_or_its_confirmed_values` | survived: the test finds the "just fits" boundary with an exhausted registry and then issues codes there; this mutation also reserves during that calibration, so the boundary moves with it. Test gap (the calibration runs the same code path); recorded as a follow-up |
+| 16b | Issue a candidate code inside the row loop, before later rows are reserved (the variant the test names) | `tmux::tests::candidate_codes_never_displace_a_terminal_row_or_its_confirmed_values` | detected |
+
+Totals: 16 mutations run (1–14, 16, 16b), 15 detected, 1 survived (16, a test gap), 0 anchor
+mismatches; mutation 15 not run (no type-compatible path, see the table). Logs are under
+`.rrx/i122c/mutb2-logs/`.

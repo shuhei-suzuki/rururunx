@@ -4,18 +4,21 @@ use super::{
 };
 use crate::cockpit::{
     assoc,
+    binding::{Candidates as BindingCandidates, Display},
     limits::{
-        COCKPIT_LIST_BYTES, COCKPIT_OVERVIEW_PAGE_BYTES, GHOSTTY_PROVEN_VERSIONS,
-        GHOSTTY_SCRIPT_TIMEOUT,
+        COCKPIT_LIST_BYTES, COCKPIT_OBSERVATION_TTL, COCKPIT_OVERVIEW_PAGE_BYTES,
+        GHOSTTY_PROVEN_VERSIONS, GHOSTTY_SCRIPT_TIMEOUT,
     },
     projection::OverviewClient,
     server::{Refusal, TargetToken},
     tmux::{BoundedChild, ChildFailure},
 };
+use crate::runtime::control::{GhosttyGeneration, TerminalBindingTarget};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, hash_map::Entry},
+    collections::{HashMap, HashSet, hash_map::Entry},
+    path::PathBuf,
     sync::{Arc, Mutex, MutexGuard, TryLockError, atomic::AtomicBool, mpsc},
     thread,
     time::{Duration, Instant},
@@ -26,6 +29,9 @@ use uuid::Uuid;
 trait ProcessSource: Send + Sync {
     fn scan(&self) -> Result<Candidates, Refusal>;
     fn check_consent(&self, pid: u32) -> Result<(), Refusal>;
+    /// Whether the stored generation's process is still that generation;
+    /// `Ok(false)` only on positive evidence that it is not.
+    fn generation_present(&self, generation: &GhosttyGeneration) -> Result<bool, Refusal>;
 }
 
 trait ScriptRunner: Send + Sync {
@@ -54,6 +60,16 @@ impl ProcessSource for System {
     fn check_consent(&self, _: u32) -> Result<(), Refusal> {
         Err(Refusal::TerminalDisabled)
     }
+
+    #[cfg(target_os = "macos")]
+    fn generation_present(&self, generation: &GhosttyGeneration) -> Result<bool, Refusal> {
+        super::process::generation_present(generation).map_err(|()| Refusal::UnreadableCandidate)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn generation_present(&self, _: &GhosttyGeneration) -> Result<bool, Refusal> {
+        Err(Refusal::TerminalDisabled)
+    }
 }
 
 impl ScriptRunner for System {
@@ -80,15 +96,32 @@ pub(in crate::cockpit) struct Discovery {
     /// One entry per worktree with several candidate Tasks.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     worktrees: Vec<serde_json::Value>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    stale_bindings: Vec<serde_json::Value>,
+    /// Set when `stale_bindings` stopped at the byte limit: some unobserved
+    /// Ghostty bindings are not in this reply.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    stale_bindings_partial: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     skipped: Option<Skipped>,
+    /// When the associations and bindings of this reply were observed and
+    /// how long the page may show them as current.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    observed_at_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    observation_ttl_ms: Option<u64>,
 }
 
 impl Discovery {
     /// Attach every terminal's association: a summary for each first, then
     /// the details that fit in `COCKPIT_OVERVIEW_PAGE_BYTES`. A poll that
     /// could not run gives each terminal its typed reason.
-    pub(in crate::cockpit) async fn associate(&mut self, overview: &OverviewClient) {
+    pub(in crate::cockpit) async fn associate(
+        &mut self,
+        overview: &OverviewClient,
+        bindings: &Display,
+        candidates: &BindingCandidates,
+    ) {
         let targets = self
             .terminals
             .iter()
@@ -99,28 +132,57 @@ impl Discovery {
             .collect();
         // The working directory is set by terminal output (OSC 7). The
         // association runs Git only for one inside a Registered Project root.
+        let observed_at_ms = crate::domain::now_ms();
         let Some(associations) = overview.associate(targets).await else {
             return;
         };
+        self.observed_at_ms = Some(observed_at_ms);
+        self.observation_ttl_ms =
+            Some(u64::try_from(COCKPIT_OBSERVATION_TTL.as_millis()).unwrap_or(u64::MAX));
         // Checked after the poll: a projection that changed meanwhile shows
         // none of its values.
         let current = overview.association_current().await;
-        let lookups: Vec<_> = self
-            .terminals
-            .iter()
-            .map(|terminal| {
-                if terminal.working_directory.is_some() {
-                    assoc::Lookup::of(&associations, &terminal.identity)
-                } else {
-                    assoc::Lookup::Missing("working_directory_unavailable")
-                }
-            })
-            .collect();
+        let index = bindings.snapshot();
         let mut budget = COCKPIT_OVERVIEW_PAGE_BYTES;
-        for (terminal, lookup) in self.terminals.iter_mut().zip(&lookups) {
-            let summary = assoc::summary(*lookup, &current);
+        let mut lookups = Vec::new();
+        let mut binding_details = Vec::new();
+        let mut needs_candidate = Vec::new();
+        let mut seen_bindings = HashSet::new();
+        // Every terminal's summary and brief binding is reserved first: a
+        // long binding detail never takes another terminal's base row.
+        for terminal in &mut self.terminals {
+            let lookup = if terminal.working_directory.is_some() {
+                assoc::Lookup::of(&associations, &terminal.identity)
+            } else {
+                assoc::Lookup::Missing(assoc::CWD_UNAVAILABLE)
+            };
+            let fresh = self.skipped.is_none() && terminal.binding_unique;
+            let (lookup, binding) =
+                index.associate(&terminal.binding_target, fresh, lookup, &current);
+            let summary = assoc::summary(lookup, &current);
             budget = budget.saturating_sub(summary.to_string().len());
             terminal.association = Some(summary);
+            let mut detail = None;
+            if let Some(view) = binding {
+                if let Some(id) = view.id {
+                    seen_bindings.insert(id);
+                }
+                budget = budget.saturating_sub(view.brief.to_string().len() + 12);
+                terminal.binding = Some(view.brief);
+                detail = Some(view.full);
+            }
+            lookups.push(lookup);
+            binding_details.push(detail);
+            needs_candidate.push(fresh && !lookup.confirmed());
+        }
+        for (terminal, needs) in self.terminals.iter_mut().zip(needs_candidate) {
+            if needs
+                && budget >= 32
+                && let Some(code) = candidates.issue(terminal.binding_target.clone())
+            {
+                budget -= 32;
+                terminal.candidate_code = Some(code);
+            }
         }
         let (upgrades, worktrees) = assoc::details(&lookups, &current, &mut budget);
         for (terminal, upgrade) in self.terminals.iter_mut().zip(upgrades) {
@@ -128,7 +190,21 @@ impl Discovery {
                 terminal.association = Some(association);
             }
         }
+        // A binding's paths and keys replace its brief view only in what is
+        // left after every terminal's row and association detail.
+        for (terminal, detail) in self.terminals.iter_mut().zip(binding_details) {
+            let (Some(detail), Some(brief)) = (detail, terminal.binding.as_ref()) else {
+                continue;
+            };
+            let held = brief.to_string().len();
+            if let Some(left) = (budget + held).checked_sub(detail.to_string().len()) {
+                budget = left;
+                terminal.binding = Some(detail);
+            }
+        }
         self.worktrees = worktrees;
+        (self.stale_bindings, self.stale_bindings_partial) =
+            index.stale_ghostty(&seen_bindings, budget);
     }
 }
 
@@ -137,6 +213,24 @@ pub(in crate::cockpit) struct DiscoverRefusal {
     pub(in crate::cockpit) error: Refusal,
     #[serde(skip_serializing_if = "Option::is_none")]
     skipped: Option<Skipped>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    stale_bindings: Vec<serde_json::Value>,
+    /// Set when `stale_bindings` stopped at the byte limit.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    stale_bindings_partial: bool,
+}
+
+impl DiscoverRefusal {
+    pub(in crate::cockpit) fn show_stale_bindings(&mut self, bindings: &Display) {
+        if !matches!(
+            self.error,
+            Refusal::Unauthorized | Refusal::Busy | Refusal::RateLimited
+        ) {
+            (self.stale_bindings, self.stale_bindings_partial) = bindings
+                .snapshot()
+                .stale_ghostty(&HashSet::new(), COCKPIT_OVERVIEW_PAGE_BYTES);
+        }
+    }
 }
 
 impl From<Refusal> for DiscoverRefusal {
@@ -144,6 +238,8 @@ impl From<Refusal> for DiscoverRefusal {
         Self {
             error,
             skipped: None,
+            stale_bindings: Vec::new(),
+            stale_bindings_partial: false,
         }
     }
 }
@@ -158,11 +254,19 @@ struct Skipped {
 struct Terminal {
     #[serde(skip)]
     identity: TargetToken,
+    #[serde(skip)]
+    binding_target: TerminalBindingTarget,
+    #[serde(skip)]
+    binding_unique: bool,
     target_token: TargetToken,
     title: Option<String>,
     working_directory: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     association: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    binding: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    candidate_code: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -366,9 +470,16 @@ impl<'v> Adapter<'v> {
             Ok(terminals) => Ok(Discovery {
                 terminals,
                 worktrees: Vec::new(),
+                stale_bindings: Vec::new(),
+                stale_bindings_partial: false,
                 skipped,
+                observed_at_ms: None,
+                observation_ttl_ms: None,
             }),
-            Err(error) => Err(DiscoverRefusal { error, skipped }),
+            Err(error) => Err(DiscoverRefusal {
+                skipped,
+                ..error.into()
+            }),
         }
     }
 
@@ -388,12 +499,18 @@ impl<'v> Adapter<'v> {
             .filter(|old| old.generation == generation);
         let mut seeds = HashMap::new();
         let mut terminals = Vec::new();
+        let mut duplicates = HashSet::new();
         for row in listed.into_iter().filter(|row| valid_id(&row.id)) {
             // A duplicated id yields one row. The focus script still verifies
             // that exactly one terminal currently has that id.
             let old_seed = previous.and_then(|old| old.seeds.get(&row.id));
-            let Entry::Vacant(entry) = seeds.entry(row.id) else {
-                continue;
+            let entry = match seeds.entry(row.id) {
+                Entry::Occupied(entry) => {
+                    // Ambiguous IDs cannot verify a binding or name a candidate.
+                    duplicates.insert(TargetToken(*entry.get()));
+                    continue;
+                }
+                Entry::Vacant(entry) => entry,
             };
             let seed = if let Some(&seed) = old_seed {
                 seed
@@ -402,17 +519,84 @@ impl<'v> Adapter<'v> {
                 getrandom::fill(&mut bytes).map_err(|_| Refusal::Unavailable)?;
                 bytes
             };
+            let binding_target = generation.binding_target(entry.key());
             entry.insert(seed);
             terminals.push(Terminal {
                 identity: TargetToken(seed),
+                binding_target,
+                binding_unique: true,
                 target_token: session_token(session, &seed),
                 title: row.title,
                 working_directory: row.cwd,
                 association: None,
+                binding: None,
+                candidate_code: None,
             });
+        }
+        for terminal in &mut terminals {
+            terminal.binding_unique = !duplicates.contains(&terminal.identity);
         }
         inventory.listing = Some(Listing { generation, seeds });
         Ok(terminals)
+    }
+
+    /// Use only a freshly scanned generation to list. The saved target is
+    /// compared with the resulting rows and never becomes a script argument.
+    /// `Ok(None)` (gone) needs positive evidence: the stored generation's
+    /// process no longer exists or is another generation, or the current
+    /// generation lists no such terminal.
+    pub(in crate::cockpit) fn binding_observation(
+        &self,
+        target: &TerminalBindingTarget,
+    ) -> Result<Option<(TerminalBindingTarget, Option<PathBuf>)>, Refusal> {
+        let TerminalBindingTarget::Ghostty { generation, .. } = target else {
+            return Err(Refusal::TargetStale);
+        };
+        let inventory = self.enter()?;
+        let mut skipped = 0;
+        // A scan omits a process whose executable it cannot read, so not
+        // seeing the stored generation is not by itself evidence of its end.
+        type Observed = Option<(TerminalBindingTarget, Option<PathBuf>)>;
+        let gone = || -> Result<Observed, Refusal> {
+            if self.processes.generation_present(generation)? {
+                Err(Refusal::UnreadableCandidate)
+            } else {
+                Ok(None)
+            }
+        };
+        let current = match self.current(&mut skipped) {
+            Err(Refusal::NotRunning) => return gone(),
+            result => result?,
+        };
+        if skipped > 0 {
+            return Err(Refusal::UnreadableCandidate);
+        }
+        if current.binding_generation() != *generation {
+            return gone();
+        }
+        // Discover must have already observed this generation in this process.
+        if !inventory
+            .listing
+            .as_ref()
+            .is_some_and(|listing| listing.generation == current)
+        {
+            return Err(Refusal::TargetStale);
+        }
+        let rows = self
+            .run_checked(Script::List, &current, &mut skipped, &|| true)?
+            .ok_or(Refusal::Unavailable)?;
+        if skipped > 0 {
+            return Err(Refusal::UnreadableCandidate);
+        }
+        let mut matches = rows.into_iter().filter_map(|row| {
+            let observed = current.binding_target(&row.id);
+            (&observed == target).then(|| (observed, row.cwd.map(PathBuf::from)))
+        });
+        let observed = matches.next();
+        if matches.next().is_some() {
+            return Err(Refusal::AmbiguousTerminal);
+        }
+        Ok(observed)
     }
 
     /// Focus the terminal of `token`. `live` is the caller's session check;

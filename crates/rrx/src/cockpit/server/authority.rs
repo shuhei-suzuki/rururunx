@@ -243,6 +243,9 @@ pub(crate) struct State {
     start_gate: Semaphore,
     pub(super) backend: Arc<dyn TerminalBackend>,
     pub(crate) tmux: Option<Arc<Adapter>>,
+    pub(in crate::cockpit) ghostty: Option<Arc<super::ghostty::Adapter<'static>>>,
+    pub(in crate::cockpit) candidates: super::super::binding::Candidates,
+    pub(in crate::cockpit) bindings: super::super::binding::Display,
     #[cfg(test)]
     frame_hook: Mutex<Option<FrameHook>>,
 }
@@ -279,22 +282,29 @@ impl State {
     ) -> Arc<Self> {
         let backend = Arc::new(Terminals {
             tmux: adapter.has_pins().then(|| adapter.clone()),
-            ghostty,
+            ghostty: ghostty.clone(),
         });
-        Arc::new(Self::build(backend, Some(adapter)))
+        Arc::new(Self::build(backend, Some(adapter), ghostty))
     }
 
     #[cfg(test)]
     pub(super) fn new(backend: Arc<dyn TerminalBackend>) -> Arc<Self> {
-        Arc::new(Self::build(backend, None))
+        Arc::new(Self::build(backend, None, None))
     }
 
-    fn build(backend: Arc<dyn TerminalBackend>, tmux: Option<Arc<Adapter>>) -> Self {
+    fn build(
+        backend: Arc<dyn TerminalBackend>,
+        tmux: Option<Arc<Adapter>>,
+        ghostty: Option<Arc<super::ghostty::Adapter<'static>>>,
+    ) -> Self {
         Self {
             authority: Mutex::new(Authority::default()),
             start_gate: Semaphore::new(1),
             backend,
             tmux,
+            ghostty,
+            candidates: Default::default(),
+            bindings: Default::default(),
             #[cfg(test)]
             frame_hook: Mutex::new(None),
         }

@@ -637,7 +637,11 @@ pub(crate) async fn populated_overview(marker: &str, private: &str) -> OverviewC
             sweep.answer_overview(request);
         }
     });
-    OverviewClient::new(send)
+    let mut client = OverviewClient::new(send);
+    // The browser fixture reports working directories outside the registered root.
+    let classifier = assoc::Classifier::new(PathBuf::from("/synthetic"));
+    client.classifier = Some(Arc::new(classifier));
+    client
 }
 
 fn goal_display(sweep: &Sweep) -> (DisplayedStatus, Option<usize>) {
