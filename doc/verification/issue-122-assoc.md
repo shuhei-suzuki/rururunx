@@ -746,3 +746,35 @@ reason instead of the server reason, or miss this reply's failure reason; the st
 (`stale` or `unknown`) and the old Goal and Issue are kept. It does not touch an acceptance
 criterion, security or data loss, so by the review closure rule it is a follow-up (#126,
 `122-B2-M4r4`), with two test-strength Lows.
+
+### Step B2 mutations observed at `9029c2fe`
+
+Script `.rrx/i122c/mutb2.py` (and `mutb2b.py` for 16b): one mutation at a time in product
+code only, the named tests run with
+`cargo test --locked -p rrx --lib -- --exact --test-threads=1 <tests>`, the original bytes
+restored and checked after each. The unmutated baseline of every named test passed on the
+first attempt. `git status` was clean afterwards.
+
+| # | Mutation | Tests | Result |
+| --- | --- | --- | --- |
+| 1 | Skip the post-`y` digest comparison | `binding::tests::t_bind_confirm_changes_send_no_write_and_keep_the_preimage`, `binding::tests::unbind_refuses_a_same_path_worktree_swap_without_history` | detected (both) |
+| 2 | Leave the Project and Goal versions out of the bind digest | `binding::tests::t_bind_confirm_changes_send_no_write_and_keep_the_preimage` | detected |
+| 3 | Leave the observed target out of the unbind digest | `binding::tests::t_unbind_confirm_gone_twice_sends_the_printed_clear`, `binding::tests::unbind_socket_rechecks_and_clears_a_gone_terminal`, `tmux::tests::unbind_clears_a_tmux_target_only_when_no_server_answers` | detected (all three) |
+| 4 | Drop the cwd and location identities from an unknown worktree | `binding::tests::unbind_confirm_unknown_worktree_carries_the_observed_directory`, `binding::tests::unbind_refuses_a_same_path_worktree_swap_without_history` | detected (both) |
+| 5 | Treat an adapter refusal as `gone` in unbind | `binding::tests::unbind_clears_a_ghostty_target_only_when_its_process_ended`, `tmux::tests::unbind_clears_a_tmux_target_only_when_no_server_answers`, `binding::tests::unbind_socket_rechecks_and_clears_a_gone_terminal` | detected (the first two) |
+| 6 | Report an unreadable Ghostty executable as gone | `ghostty::process::tests::generation_present_needs_positive_evidence_of_absence`, `ghostty::adapter::tests::binding_gone_needs_the_stored_process_to_end`, `binding::tests::unbind_clears_a_ghostty_target_only_when_its_process_ended` | detected (the first) |
+| 7 | Call a leftover tmux socket gone without the connect check | `tmux::tests::unbind_clears_a_tmux_target_only_when_no_server_answers` | detected |
+| 8 | Observe an exited tmux pane as a live target | `tmux::tests::dead_tmux_pane_has_no_binding_observation_or_candidate` | detected |
+| 9 | Extend a candidate code's expiry when it is shown again | `binding::tests::candidate_codes_name_one_target_until_the_original_expiry` | detected |
+| 10 | Drop the private socket peer UID check | `local_socket::tests::binding_socket_requires_same_uid_on_both_ends` | detected |
+| 11 | Accept a binding confirmation without a terminal stdin | `cli::cockpit::tests::binding_confirmation_requires_terminal_y_and_the_displayed_digest` | detected |
+| 12 | Drop the control-character replacement in the confirmation text | `binding::tests::binding_prompt_escapes_directional_control_in_path` | detected |
+| 13 | Remove a Project without clearing its bindings (state) | `state::runtime::terminal_bindings::tests::project_remove_soft_clears_its_live_bindings_with_a_version_bump` | detected |
+| 14 | Show a failed binding list read as no binding | `binding::tests::a_failed_read_or_a_commit_shows_unknown_never_none` | detected |
+| 15 | Use a stored binding value as a tmux or Ghostty operation argument | — | not run: the native command builders take only the current admission (tmux) or the current generation (Ghostty), so a stored value has no type-compatible path into them; `ghostty::adapter::tests::binding_observes_ghostty_through_a_fresh_checked_list` checks the script arguments come from the fresh generation |
+| 16 | Reserve candidate-code budget for every candidate pane before its row, whether or not a code is issued | `tmux::tests::candidate_codes_never_displace_a_terminal_row_or_its_confirmed_values` | survived: the test finds the "just fits" boundary with an exhausted registry and then issues codes there; this mutation also reserves during that calibration, so the boundary moves with it. Test gap (the calibration runs the same code path); recorded as a follow-up |
+| 16b | Issue a candidate code inside the row loop, before later rows are reserved (the variant the test names) | `tmux::tests::candidate_codes_never_displace_a_terminal_row_or_its_confirmed_values` | detected |
+
+Totals: 16 mutations run (1–14, 16, 16b), 15 detected, 1 survived (16, a test gap), 0 anchor
+mismatches; mutation 15 not run (no type-compatible path, see the table). Logs are under
+`.rrx/i122c/mutb2-logs/`.
