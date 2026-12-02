@@ -1859,6 +1859,31 @@ impl OverviewClient {
         self
     }
 
+    /// Serve a fixed registered projection to the real association path.
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn association_fixture(projection: assoc::Projection, home: PathBuf) -> Self {
+        let (send, mut receive) = mpsc::channel(COCKPIT_CONNECTIONS);
+        let snapshot = Snapshot::default();
+        let mut sweep = Sweep {
+            association: Some(AssociationInput {
+                revision: snapshot.revision,
+                epoch: 0,
+                projection: Arc::new(projection),
+            }),
+            snapshot,
+            ..Sweep::default()
+        };
+        tokio::spawn(async move {
+            while let Some(request) = receive.recv().await {
+                sweep.answer_overview(request);
+            }
+        });
+        Self {
+            requests: send,
+            classifier: Some(Arc::new(assoc::Classifier::for_test(home))),
+        }
+    }
+
     /// Whether this client classifies with `classifier`'s shared state.
     #[cfg(test)]
     pub(super) fn classifier_is(&self, classifier: &assoc::Classifier) -> bool {

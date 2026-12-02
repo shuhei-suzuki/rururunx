@@ -1,12 +1,19 @@
 use super::*;
-use crate::cockpit::{
-    ghostty::{
-        Adapter,
-        process::{DiscoveryError, Generation, candidates, select},
-        scripts::{OSASCRIPT, Script, checked_call},
+use crate::{
+    cockpit::{
+        assoc::{Project, Projection},
+        binding::{Candidates as BindingCandidates, Display, DisplayIndex},
+        ghostty::{
+            Adapter,
+            process::{DiscoveryError, Generation, candidates, select},
+            scripts::{OSASCRIPT, Script, checked_call},
+        },
+        limits::{COCKPIT_LIST_BYTES, GHOSTTY_SCRIPT_TIMEOUT},
+        projection::OverviewClient,
+        server::{Refusal, TargetToken},
     },
-    limits::{COCKPIT_LIST_BYTES, GHOSTTY_SCRIPT_TIMEOUT},
-    server::{Refusal, TargetToken},
+    domain::ProjectId,
+    runtime::control::CockpitRepositoryIdentity,
 };
 use rrx_process_tracker::macos_metadata::{executable, live_identity, process_ids};
 use std::{
@@ -44,7 +51,8 @@ struct ScriptReply {
 struct Terminal {
     id: String,
     title: String,
-    cwd: String,
+    #[serde(rename = "cwd")]
+    _cwd: String,
 }
 
 struct Observer {
@@ -716,12 +724,7 @@ fn qualify() -> Result<()> {
         ensure!(status(&reply) == "stale", "nonexistent ID did not refuse");
         Ok(())
     })?;
-    // This step observes only the cwd in the JXA reply. The worktree
-    // reclassification after a product Discover is not wired yet, so P-G7
-    // stays not proven either way.
-    let cwd_transition = cwd(&harness, &original);
-    emit(p_g7_record(cwd_transition.is_ok()));
-    cwd_transition?;
+    p_g7(&harness, &original)?;
     let old_id = &initial.terminals[0].id;
     operator_condition("P-G5", || restart_boundary(&mut harness, &original, old_id))?;
     let relaunched = harness.current().context("relaunch fixture missing")?;
@@ -841,46 +844,230 @@ fn positive(harness: &mut Harness, generation: &Generation, initial: &ScriptRepl
     Ok(())
 }
 
-fn cwd(harness: &Harness, generation: &Generation) -> Result<()> {
-    let fixture = harness.dir.join("cwd-fixture");
-    let first = fixture.join("before");
-    let second = fixture.join("after");
-    fs::create_dir_all(&first)?;
-    fs::create_dir_all(&second)?;
-    operator(&format!(
-        "In {TITLE_A}, cd to {} and restore the synthetic title if needed.",
-        first.display()
-    ))?;
-    let before = harness.fixture_list(generation)?;
-    let before = before
-        .terminals
-        .iter()
-        .find(|terminal| terminal.title == TITLE_A)
-        .context("fixture missing")?;
-    operator(&format!(
-        "In the same terminal, cd to {} and keep its synthetic title.",
-        second.display()
-    ))?;
-    let after = harness.fixture_list(generation)?;
-    let after = after
-        .terminals
-        .iter()
-        .find(|terminal| terminal.id == before.id)
-        .context("terminal ID changed")?;
+const P_G7_BEFORE: &str = "before";
+const P_G7_AFTER: &str = "after";
+
+fn p_g7_git(dir: &Path, root: &Path, args: &[&str]) -> Result<String> {
+    let mut git = command(Path::new("/usr/bin/git"), dir);
+    git.env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_ALLOW_PROTOCOL", "")
+        .arg("-C")
+        .arg(root)
+        .args(args);
+    let output = checked(git, dir, 4096, Duration::from_secs(60))?;
+    Ok(String::from_utf8(output)?.trim_end().to_owned())
+}
+
+fn p_g7_project(dir: &Path, id: ProjectId) -> Result<Project> {
+    let root = dir.join("cwd-fixture");
+    fs::create_dir(&root)?;
+    let root = root.canonicalize()?;
+    p_g7_git(
+        dir,
+        &root,
+        &["init", "--template=", "--initial-branch=main"],
+    )?;
+    let tree = p_g7_git(dir, &root, &["hash-object", "-t", "tree", "-w", "--stdin"])?;
+    let base = p_g7_git(
+        dir,
+        &root,
+        &[
+            "-c",
+            "user.name=Cockpit test",
+            "-c",
+            "user.email=cockpit@example.invalid",
+            "commit-tree",
+            &tree,
+            "-m",
+            "P-G7 fixture",
+        ],
+    )?;
+    p_g7_git(dir, &root, &["update-ref", "refs/heads/main", &base])?;
+    for name in [P_G7_BEFORE, P_G7_AFTER] {
+        p_g7_git(dir, &root, &["worktree", "add", "-b", name, name, "main"])?;
+    }
+    Ok(Project {
+        id,
+        repository: CockpitRepositoryIdentity {
+            common_dir: root.join(".git"),
+            base_root_commits: vec![base],
+        },
+        root,
+        base: "main".into(),
+    })
+}
+
+async fn p_g7_discover(
+    harness: &Harness,
+    generation: &Generation,
+    adapter: &Adapter<'_>,
+    overview: &OverviewClient,
+    bindings: &Display,
+    candidates: &BindingCandidates,
+) -> Result<Value> {
+    let mut discovery = checked_call(
+        generation,
+        || harness.current(),
+        || adapter.discover(Uuid::nil()),
+    )
+    .map_err(|_| anyhow::anyhow!("P-G7 Ghostty generation changed"))?
+    .map_err(|failure| anyhow::anyhow!("P-G7 Discover refused: {:?}", failure.error))?;
+    discovery.associate(overview, bindings, candidates).await;
+    let reply = serde_json::to_value(discovery)?;
+    let terminals = reply["terminals"].as_array().context("missing terminals")?;
     ensure!(
-        Path::new(&before.cwd).canonicalize()? == first
-            && Path::new(&after.cwd).canonicalize()? == second,
-        "Discover did not follow the terminal cwd change"
+        reply["skipped"].is_null()
+            && terminals.len() == 2
+            && terminals
+                .iter()
+                .any(|terminal| terminal["title"] == TITLE_B),
+        "P-G7 Discover did not return the two synthetic terminals"
+    );
+    terminals
+        .iter()
+        .find(|terminal| terminal["title"] == TITLE_A)
+        .cloned()
+        .context("P-G7 fixture terminal missing")
+}
+
+#[derive(serde::Serialize)]
+struct Pg7Observation {
+    #[serde(skip)]
+    terminal: Option<TargetToken>,
+    cwd: Option<&'static str>,
+    project: Option<ProjectId>,
+    worktree: Option<&'static str>,
+    worktree_id: Option<String>,
+}
+
+impl Pg7Observation {
+    fn from_reply(row: &Value, root: &Path) -> Self {
+        // Record only fixture names. A cwd from a shell can be any string.
+        let label = |value: &Value| {
+            value.as_str().map(|path| {
+                match Path::new(path)
+                    .strip_prefix(root)
+                    .ok()
+                    .and_then(Path::to_str)
+                {
+                    Some(P_G7_BEFORE) => P_G7_BEFORE,
+                    Some(P_G7_AFTER) => P_G7_AFTER,
+                    _ => "other",
+                }
+            })
+        };
+        let association = &row["association"];
+        Self {
+            terminal: row["target_token"]
+                .as_str()
+                .and_then(|token| token.parse().ok()),
+            cwd: label(&row["working_directory"]),
+            project: association["project"]["value"]
+                .as_str()
+                .and_then(|id| id.parse().ok()),
+            worktree: label(&association["worktree"]["value"]),
+            // Discover's worktree ID is the root's device and inode in hex.
+            worktree_id: association["worktree_id"]
+                .as_str()
+                .filter(|id| {
+                    id.split_once('.').is_some_and(|(device, inode)| {
+                        u64::from_str_radix(device, 16).is_ok()
+                            && u64::from_str_radix(inode, 16).is_ok()
+                    })
+                })
+                .map(str::to_owned),
+        }
+    }
+}
+
+fn p_g7(harness: &Harness, generation: &Generation) -> Result<()> {
+    let project_id = ProjectId::new();
+    let mut before = None;
+    let mut after = None;
+    let run = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()?
+        .block_on(async {
+            let project = p_g7_project(&harness.dir, project_id)
+                .context("could not set up the P-G7 Git fixture")?;
+            let root = project.root.clone();
+            let overview = OverviewClient::association_fixture(
+                Projection {
+                    projects: vec![project],
+                    projects_complete: true,
+                    tasks: Vec::new(),
+                    tasks_complete: true,
+                },
+                harness.dir.clone(),
+            );
+            let versions = [harness.version.as_str()];
+            let adapter = Adapter::qualification_fixture(&versions);
+            let bindings = Display::default();
+            bindings.publish_fixture(DisplayIndex::default());
+            let candidates = BindingCandidates::default();
+            let discover = || {
+                p_g7_discover(
+                    harness,
+                    generation,
+                    &adapter,
+                    &overview,
+                    &bindings,
+                    &candidates,
+                )
+            };
+
+            operator(&format!(
+                "P-G7: In {TITLE_A}, cd to {} and restore the synthetic title if needed.",
+                root.join(P_G7_BEFORE).display()
+            ))?;
+            before = Some(Pg7Observation::from_reply(&discover().await?, &root));
+
+            operator(&format!(
+                "P-G7: In the same terminal, cd to {} and keep its synthetic title.",
+                root.join(P_G7_AFTER).display()
+            ))?;
+            after = Some(Pg7Observation::from_reply(&discover().await?, &root));
+            Ok::<_, anyhow::Error>(())
+        });
+    let record = p_g7_record(project_id, before.as_ref(), after.as_ref());
+    let passed = record["status"] == "pass";
+    emit(record);
+    run?;
+    ensure!(
+        passed,
+        "P-G7 observations did not confirm same-terminal worktree reclassification after cd"
     );
     Ok(())
 }
 
-/// P-G7 needs the worktree reclassification after a product Discover, which
-/// this tool cannot observe. It records the cwd observation and never `pass`.
-fn p_g7_record(cwd_observed: bool) -> Value {
-    json!({"condition": "P-G7", "status": "not_proven",
+fn p_g7_record(
+    project: ProjectId,
+    before: Option<&Pg7Observation>,
+    after: Option<&Pg7Observation>,
+) -> Value {
+    let (same_terminal, cwd_observed, reclassified) =
+        before
+            .zip(after)
+            .map_or((false, false, false), |(before, after)| {
+                let same_terminal = before.terminal.is_some() && before.terminal == after.terminal;
+                let cwd_observed = before.cwd == Some(P_G7_BEFORE) && after.cwd == Some(P_G7_AFTER);
+                // Mutation: pass with the expected paths even if the worktree ID did not change.
+                let reclassified = before.project == Some(project)
+                    && after.project == Some(project)
+                    && before.worktree == Some(P_G7_BEFORE)
+                    && after.worktree == Some(P_G7_AFTER)
+                    && before.worktree_id.is_some()
+                    && after.worktree_id.is_some()
+                    && before.worktree_id != after.worktree_id;
+                (same_terminal, cwd_observed, reclassified)
+            });
+    // Mutation: pass on cwd alone.
+    json!({"condition": "P-G7", "status": if same_terminal && cwd_observed && reclassified {"pass"} else {"fail"},
+        "same_terminal": same_terminal,
         "cwd_transition": if cwd_observed {"observed"} else {"fail"},
-        "worktree_reclassification": "not_observed"})
+        "worktree_reclassification": if reclassified {"observed"} else {"fail"},
+        "expected_project": project, "before": before, "after": after})
 }
 
 fn restart_boundary(harness: &mut Harness, original: &Generation, old_id: &str) -> Result<()> {
@@ -1303,14 +1490,80 @@ mod tests {
     }
 
     #[test]
-    fn t_ghostty_qualify_p_g7_is_never_passed() {
-        // Mutation: record P-G7 as `pass` once the cwd transition is seen.
-        for observed in [true, false] {
-            let record = p_g7_record(observed);
-            assert_eq!(record["condition"], "P-G7");
-            assert_eq!(record["status"], "not_proven");
-        }
-        assert_eq!(p_g7_record(true)["cwd_transition"], "observed");
-        assert_eq!(p_g7_record(false)["cwd_transition"], "fail");
+    fn t_ghostty_qualify_p_g7_requires_cwd_and_reclassification() {
+        let project = ProjectId::new();
+        let root = Path::new("/private/tmp/rrx-o.synthetic/cwd-fixture");
+        let observation = |name: &str, worktree_id: &str| {
+            let dir = root.join(name);
+            let row = json!({
+                "target_token": TargetToken([1; 32]),
+                "working_directory": dir,
+                "association": {
+                    "project": {"value": project},
+                    "worktree": {"value": dir},
+                    "worktree_id": worktree_id,
+                },
+            });
+            Pg7Observation::from_reply(&row, root)
+        };
+        let before = observation(P_G7_BEFORE, "1.2");
+        let mut after = observation(P_G7_AFTER, "1.3");
+        let record = |after: Option<&Pg7Observation>| p_g7_record(project, Some(&before), after);
+        let passed = record(Some(&after));
+        assert_eq!(passed["condition"], "P-G7");
+        assert_eq!(passed["status"], "pass");
+        assert_eq!(passed["before"]["project"], json!(project));
+        assert_eq!(passed["after"]["worktree_id"], "1.3");
+
+        after.cwd = Some(P_G7_BEFORE);
+        let unchanged_cwd = record(Some(&after));
+        assert_eq!(unchanged_cwd["status"], "fail");
+        assert_eq!(unchanged_cwd["cwd_transition"], "fail");
+        assert_eq!(unchanged_cwd["worktree_reclassification"], "observed");
+
+        after.cwd = Some(P_G7_AFTER);
+        after.project = None;
+        // Mutation: pass on cwd alone.
+        assert_eq!(record(Some(&after))["status"], "fail");
+
+        after.project = Some(project);
+        after.worktree_id = before.worktree_id.clone();
+        // Mutation: pass without a classification change (the old ID remains).
+        let unchanged_worktree = record(Some(&after));
+        assert_eq!(unchanged_worktree["status"], "fail");
+        assert_eq!(unchanged_worktree["cwd_transition"], "observed");
+        assert_eq!(unchanged_worktree["worktree_reclassification"], "fail");
+        assert_eq!(unchanged_worktree["after"]["worktree_id"], "1.2");
+
+        after.worktree_id = Some("1.3".into());
+        after.worktree = Some(P_G7_BEFORE);
+        assert_eq!(record(Some(&after))["status"], "fail");
+
+        after.worktree = Some(P_G7_AFTER);
+        after.terminal = Some(TargetToken([2; 32]));
+        let different_terminal = record(Some(&after));
+        assert_eq!(different_terminal["same_terminal"], false);
+        assert_eq!(different_terminal["status"], "fail");
+        assert_eq!(record(None)["status"], "fail");
+    }
+
+    #[test]
+    fn t_ghostty_qualify_p_g7_evidence_uses_fixture_names() {
+        let root = Path::new("/Users/synthetic/cwd-fixture");
+        let project = ProjectId::new();
+        let row = json!({
+            "working_directory": "/Users/synthetic/outside",
+            "association": {
+                "project": {"value": project},
+                "worktree": {"value": root.join(P_G7_BEFORE)},
+                "worktree_id": "/Users/synthetic/invalid-id",
+            },
+        });
+        let observed = Pg7Observation::from_reply(&row, root);
+        let record = p_g7_record(project, Some(&observed), None);
+        assert_eq!(record["before"]["cwd"], "other");
+        assert_eq!(record["before"]["worktree"], P_G7_BEFORE);
+        assert!(record["before"]["worktree_id"].is_null());
+        assert!(!record.to_string().contains("/Users/"));
     }
 }

@@ -297,7 +297,7 @@ run** in this implementation session.
 | Wiring | `cockpit::server::tests::t_ghostty_http_discover_lists_and_focus_reaches_the_listed_terminal` | `State::with_terminals` drops the Ghostty adapter, Discover answers with no terminals or no `skipped`, or Focus reaches another terminal |
 | Revocation | `cockpit::server::tests::t_ghostty_http_revoked_session_gets_no_terminal_data` | Drop the session recheck after the blocking Discover or Focus, or the check before the Focus child starts |
 | Qualification | `cockpit::qualify::ghostty::tests::t_ghostty_qualify_verdict_needs_a_closed_interval` | Record `needs_operator` or a positive control before the close, watch and count checks |
-| Qualification | `cockpit::qualify::ghostty::tests::t_ghostty_qualify_p_g7_is_never_passed` | Record P-G7 as `pass` after the cwd transition |
+| Qualification | `cockpit::qualify::ghostty::tests::t_ghostty_qualify_p_g7_requires_cwd_and_reclassification` | Pass on the cwd transition alone, or pass with the old worktree ID |
 
 ### Ghostty real-machine run
 
@@ -342,9 +342,15 @@ observations. Status for this step is **not proven**.
   observation, wrong focus, launch or prompt outside Discover leaves the gate
   unsatisfied. Silence from the observer still requires the operator's
   observation.
-- P-G7: the harness records only the cwd transition in two List replies
-  (`cwd_transition`). The worktree reclassification after a product Discover
-  is part of #122, so the P-G7 record is always `not_proven`.
+- P-G7 asks the operator to `cd` into `cwd-fixture/before` and then into
+  `cwd-fixture/after` in the same `rrx-118-a` terminal, keeping its synthetic
+  title. These are two linked Git worktrees of a synthetic registered Project.
+  After each `ready`, the harness runs product Discover and its association.
+  P-G7 passes when the replies refer to the same terminal, both reported
+  directories match, and the association shows the expected Project and a
+  different worktree identity at the second worktree. The record includes the
+  before and after observations using fixture names and IDs. The updated
+  P-G7 still needs a headed macOS run.
 - On the shipped `rrx cockpit serve` path, verify that Discover with an
   unproven instance shows `unsupported_version` and offers no Focus. Confirm
   the per-session rate-limit and view-session checks in Chrome. On the
@@ -368,7 +374,7 @@ Sol M2 and M1). The remaining Opus findings and the consent copy are below.
 | --- | --- | --- |
 | Sol M2 / Opus L1: a session revoked during Discover or Focus still got the result | Both routes check the session again after the blocking call and answer `unauthorized` without terminal data. Focus checks the session again just before the child starts (`live` in `Adapter::focus`) | `t_ghostty_http_revoked_session_gets_no_terminal_data` |
 | Sol M1 / Opus L4: gap between the consent preflight and the event | Nothing stops a prompt inside the `osascript` event, so the master design lists the gap and a caller mismatch as remaining risk. P-G3 adds Focus with a kept token after consent is reset to unset; the P-G3 text above follows the code | None (real machine, P-G3) |
-| Sol M3: P-G7 reported `pass` without the worktree reclassification | P-G7 records only the cwd transition and is always `not_proven` | `t_ghostty_qualify_p_g7_is_never_passed` |
+| Sol M3: P-G7 reported `pass` without the worktree reclassification | This round stopped at `not_proven`. #122 added reclassification to the pass condition. | `t_ghostty_qualify_p_g7_requires_cwd_and_reclassification` (current) |
 | Sol M4: the fake read stdin apart from the built command | `Invocation::command` builds through `confined`; a `/bin/cat` child under the same confinement echoes the List and Focus bodies in full | `t_ghostty_l3_child_reads_the_whole_script_on_stdin` |
 | Sol Low: P-G6 `product_result` named a harness path | Records `jxa_reply` and `generation_check` (or `not_run`); the product adapter results appear only in P-G3 under `adapter_results` | None (record fields) |
 | Sol Low: `needs_operator` before the close checks | The close, watch, round-trip and count checks decide first; a failure records `unobservable` | `t_ghostty_qualify_verdict_needs_a_closed_interval` |

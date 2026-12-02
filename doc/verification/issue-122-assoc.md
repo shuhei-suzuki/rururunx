@@ -787,3 +787,31 @@ first attempt. `git status` was clean afterwards.
 Totals: 16 mutations run (1–14, 16, 16b), 15 detected, 1 survived (16, a test gap), 0 anchor
 mismatches; mutation 15 not run (no type-compatible path, see the table). Logs are under
 `.rrx/i122c/mutb2-logs/`.
+
+### P-G7 harness
+
+The Ghostty qualification harness registers one synthetic Project with two
+linked Git worktrees in its private directory. It runs the product Discover
+adapter and `Discovery::associate` after each operator `cd`. The fixture
+provides the projection and uses the real Git classifier with the longer test
+deadlines. A passing record shows that `list.js` followed both `cd` commands
+in the same terminal and that Discover inferred the registered Project and
+changed the worktree identity to the second worktree. The record uses fixture
+names and synthetic IDs for both observations.
+
+The headed macOS run is pending.
+[Ghostty real-machine procedure](issue-120.md#ghostty-real-machine-run)
+
+### P-G7 harness host results (base `3653b719` plus the harness diff)
+
+| Command | Result |
+| --- | --- |
+| `cargo fmt --all -- --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings`, `cargo build --locked -p rrx --bins` | pass |
+| `cargo test --locked -p rrx --lib -- --test-threads=4 cockpit:: cli::cockpit terminal_binding t_bind t_schema18 t_rrxd state::runtime runtime::project_control project_remove` | 276 passed, 0 failed, 7 ignored |
+
+| Mutation (applied by hand, then restored) | `t_ghostty_qualify_p_g7_requires_cwd_and_reclassification` |
+| --- | --- |
+| Pass on the cwd transition alone | fails |
+| Pass when the worktree ID did not change | fails |
+
+The real Ghostty run of P-G7 is part of the pending operator run (B3, P-G1 to P-G7).
