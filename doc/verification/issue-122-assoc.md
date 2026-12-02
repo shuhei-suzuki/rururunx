@@ -675,3 +675,63 @@ Browser verification: NOT RUN.
 | `scripts/test-outside.sh cockpit-serve rrxd-endpoint` | 10 and 8 passed |
 
 Sol round 2 Medium 2 (a removed Project with Live rows from before the removal clears them) does not apply: Store schema 18 has never been released, so no such Store exists. Medium 5 and Medium 6 are recorded as follow-ups.
+
+## Step B2 round 3 fix
+
+Base `051f8f66`. Sol's round 3 review (`.rrx/i122c/b2-r3-sol.md`) ends the
+base review rounds with one Medium, M4. Only its Ghostty part is fixed
+here; the round 1 and 2 fixes, one display state per binding and the step B1
+rules are kept. The Low (check each location identity of the M1 prompt
+separately) and the DOM-level check of a closed tmux pane's binding row go
+to a follow-up Issue.
+
+| Finding | Confirmed in the code | Fix |
+| --- | --- | --- |
+| M4 (Ghostty) | `discoverGhostty` set `ghosttyShown.value = null` and drew only the refusal's `stale_bindings` whenever a refusal carried them. A later network failure, unreadable reply or `429` then found no shown list and drew an empty one. `stale_ghostty` stops at `COCKPIT_OVERVIEW_PAGE_BYTES` without saying so, and the page replaced the whole list with the cut array, so omitted rows lost their Goal and Issue already at the first refusal. | The server sets `stale_bindings_partial: true` on a Discover reply or refusal whose `stale_bindings` stopped at the byte limit (`stale_ghostty` returns the rows and whether one was left out). The page keeps one shown state: a Discover without a terminal list goes through `ghosttyAfterRefusal`, which replaces only the shown rows of the bindings the reply carries, adds carried rows not yet shown and keeps every other row with its stored values, `stale` or `unknown` for the reason. A successful reply goes through `ghosttyAfterDiscover`: complete, it is the whole list; partial, each shown binding it does not carry stays `stale` or `unknown` with reason `stale_bindings_partial`. Only `renderGhostty` and `retireSession` write the shown state or the list. The status line names a partial reply. |
+
+| Test | Mutation that must make it fail |
+| --- | --- |
+| `stale_ghostty_marks_a_list_cut_at_the_byte_limit_as_partial` (binding) | `stale_ghostty` returns `false` when a row does not fit, or `true` for a list that fits. |
+| `a_discover_refusal_cut_at_the_byte_limit_says_partial` (binding) | `show_stale_bindings` drops the partial mark or it is not serialised; the mark is serialised on a list that fits. |
+| `ghostty_rows_are_replaced_only_by_rows_or_kept_with_a_reason` (browser) | Set `ghosttyShown.value` or write `ghostty-list` outside `renderGhostty` and `retireSession` (for example `null` after a refusal with rows, or an empty list after drawing); drop `expiredBinding(binding, reason)` for an uncarried shown row or the push of a new carried row in `ghosttyAfterRefusal`; return the reply alone when partial, or drop the uncarried shown rows, in `ghosttyAfterDiscover`; stop drawing the state's `stale_bindings`. |
+
+Adjusted: `t_discover_candidates_join_no_other_reply`,
+`t_binding_display_is_never_none_after_a_failed_or_expired_read` and
+`closed_pane_and_failed_discover_bindings_stay_on_the_page` check the new
+Discover calls; the first also checks that the merge functions read no
+overview state. The approved Discover key paths include
+`/stale_bindings_partial`.
+
+Limit of the M4 tests: the browser test harness cannot run the page script.
+It has no JavaScript engine and this fix adds no dependency, so the
+requested rendered-row checks (success, refusal with rows, network failure;
+success, `429`; a truncated `stale_bindings`) are not in the tests. The
+browser test reads every write to the shown Ghostty state and the list in
+the served script, the exact failed-Discover branch and the data flow of
+both merges; a merge that draws the right calls with wrong row contents
+outside those fragments is not caught. A one-off node run of those sequences
+against a fake DOM was planned outside the worktree but not done: writing
+the harness outside the worktree was not permitted in the writing session.
+The wiring of the partial mark in a successful Discover
+(`Discovery::associate`) has no test of its own; it shares
+`stale_ghostty` with the refusal path, which is tested. The rendered
+sequences are left to a JavaScript smoke run or the headed browser check.
+
+### Checks in the worktree (round 3 fix)
+
+`git diff --check` passed. cargo, node and the browser were not run in the
+writing worktree. Formatting, clippy, build, the tests above and the
+mutation runs are left to the orchestrator on the host.
+
+Browser verification: NOT RUN.
+
+### Step B2 round 3 fix host results (base `051f8f66` plus the fix diff)
+
+| Command | Result |
+| --- | --- |
+| `cargo fmt --all -- --check` | pass |
+| `cargo clippy --locked --workspace --all-targets -- -D warnings` | pass |
+| `cargo build --locked -p rrx --bins` | pass |
+| `cargo test --locked -p rrx --lib -- --test-threads=4 cockpit:: cli::cockpit terminal_binding t_bind t_schema18 t_rrxd state::runtime runtime::project_control project_remove` | 275 passed, 0 failed, 7 ignored |
+
+The rendered-DOM behaviour of the Ghostty list (success then refusal then failure, success then 429, a cut `stale_bindings`) is not exercised by an automated test; it is part of the headed Chrome acceptance check of #123.

@@ -584,16 +584,24 @@ marks only its target `unknown (binding_changed)`; a List that began before
 the commit does not replace that mark. Issue numbers go to the page as
 decimal strings, in the stored and current values. The page applies the
 same rule to tmux and Ghostty rows. Once a row's observation TTL has passed,
-or a later Discover fails without binding rows (busy, rate limited,
-unreachable, an unreadable reply, or a refusal that carries no
-`stale_bindings`), the page keeps the last Ghostty list, drops each row's
-association and shows its binding `stale` with that reason (or `unknown`
-when it had none); it never shows the binding as gone. A refused Discover
-that carries `stale_bindings` replaces the list with those rows. The page
-draws a tmux overview's `terminal_binding` rows (bindings of no shown pane)
-in the terminals list with their stored values, `stale` or `unknown`. A Ghostty
-Discover reply carries `observed_at_ms` and `observation_ttl_ms` when it
-carries associations.
+the page drops each Ghostty row's association and shows its binding `stale`
+with that reason (or `unknown` when it had none). The shown Ghostty list is
+the last complete state. A Discover that returns no terminal list (a refusal,
+a network failure, an unreadable reply or `429`) replaces only the shown rows
+of the bindings its `stale_bindings` carries and adds carried rows not yet
+shown; every other shown row stays with its stored Goal and Issue, `stale` or
+`unknown` for that reason, and its terminal rows lose their associations. A
+successful Discover replaces the list, except that when its `stale_bindings`
+is partial each shown binding it does not carry stays as a `stale` or
+`unknown` row with reason `stale_bindings_partial`. No shown binding leaves
+the page without a replacement row until a complete reply; only the end of
+the session clears the list. The server sets `stale_bindings_partial: true`
+on a Discover reply or refusal whose `stale_bindings` stopped at
+`COCKPIT_OVERVIEW_PAGE_BYTES`. The page draws a tmux overview's
+`terminal_binding` rows (bindings of no shown pane) in the terminals list
+with their stored values, `stale` or `unknown`. A Ghostty Discover reply
+carries `observed_at_ms` and `observation_ttl_ms` when it carries
+associations.
 
 The rrxd sweep numbers its association input with an epoch that changes only
 when that input changes: a Project, a Task location, field or version, an

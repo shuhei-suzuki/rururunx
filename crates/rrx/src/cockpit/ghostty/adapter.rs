@@ -98,6 +98,10 @@ pub(in crate::cockpit) struct Discovery {
     worktrees: Vec<serde_json::Value>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     stale_bindings: Vec<serde_json::Value>,
+    /// Set when `stale_bindings` stopped at the byte limit: some unobserved
+    /// Ghostty bindings are not in this reply.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    stale_bindings_partial: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     skipped: Option<Skipped>,
     /// When the associations and bindings of this reply were observed and
@@ -199,7 +203,8 @@ impl Discovery {
             }
         }
         self.worktrees = worktrees;
-        self.stale_bindings = index.stale_ghostty(&seen_bindings, budget);
+        (self.stale_bindings, self.stale_bindings_partial) =
+            index.stale_ghostty(&seen_bindings, budget);
     }
 }
 
@@ -210,6 +215,9 @@ pub(in crate::cockpit) struct DiscoverRefusal {
     skipped: Option<Skipped>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     stale_bindings: Vec<serde_json::Value>,
+    /// Set when `stale_bindings` stopped at the byte limit.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    stale_bindings_partial: bool,
 }
 
 impl DiscoverRefusal {
@@ -218,7 +226,7 @@ impl DiscoverRefusal {
             self.error,
             Refusal::Unauthorized | Refusal::Busy | Refusal::RateLimited
         ) {
-            self.stale_bindings = bindings
+            (self.stale_bindings, self.stale_bindings_partial) = bindings
                 .snapshot()
                 .stale_ghostty(&HashSet::new(), COCKPIT_OVERVIEW_PAGE_BYTES);
         }
@@ -231,6 +239,7 @@ impl From<Refusal> for DiscoverRefusal {
             error,
             skipped: None,
             stale_bindings: Vec::new(),
+            stale_bindings_partial: false,
         }
     }
 }
@@ -462,6 +471,7 @@ impl<'v> Adapter<'v> {
                 terminals,
                 worktrees: Vec::new(),
                 stale_bindings: Vec::new(),
+                stale_bindings_partial: false,
                 skipped,
                 observed_at_ms: None,
                 observation_ttl_ms: None,

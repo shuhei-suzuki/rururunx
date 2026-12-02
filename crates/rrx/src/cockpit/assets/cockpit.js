@@ -2030,13 +2030,19 @@
     return "";
   }
 
+  function ghosttyPartial(value) {
+    return value?.stale_bindings_partial === true
+      ? " Some Ghostty bindings were not in this reply (stale_bindings_partial); their last values stay shown."
+      : "";
+  }
+
   function ghosttyRefusal(status, value) {
     if (sessionRefused(status, value)) {
       return;
     }
     const reason = reasonOf(value, status);
     const message = Object.hasOwn(GHOSTTY_STATES, reason) ? GHOSTTY_STATES[reason] : "Ghostty request refused (" + reason + ").";
-    setStatus("ghostty-status", message + ghosttySkipped(value));
+    setStatus("ghostty-status", message + ghosttySkipped(value) + ghosttyPartial(value));
   }
 
   function ghosttyStaleBindings(value) {
@@ -2045,6 +2051,88 @@
       showBinding(item, binding);
       return item;
     }) : [];
+  }
+
+  // The stored binding a row names, or null for a row without one.
+  function ghosttyBindingId(binding) {
+    return binding && typeof binding === "object" && typeof binding.id === "string" ? binding.id : null;
+  }
+
+  // Every binding row of a shown Ghostty state: the terminals' and the
+  // unobserved ones.
+  function ghosttyRows(shown) {
+    const terminals = Array.isArray(shown?.terminals) ? shown.terminals : [];
+    const stale = Array.isArray(shown?.stale_bindings) ? shown.stale_bindings : [];
+    return [...terminals.map((terminal) => terminal?.binding), ...stale];
+  }
+
+  // The shown Ghostty state after a Discover that returned no terminal
+  // list (a refusal, a failure, unreadable JSON or a rate limit). A binding
+  // row the reply carries replaces the shown row of the same binding; every
+  // other shown row stays with its stored Goal and Issue, stale or unknown
+  // for `reason` (terminal rows are drawn so by `renderGhostty`). Nothing
+  // shown is dropped.
+  function ghosttyAfterRefusal(shown, value, reason) {
+    const rows = Array.isArray(value?.stale_bindings) ? value.stale_bindings : [];
+    const carried = new Map();
+    for (const binding of rows) {
+      const id = ghosttyBindingId(binding);
+      if (id !== null && !carried.has(id)) {
+        carried.set(id, binding);
+      }
+    }
+    const placed = new Set();
+    const take = (binding) => {
+      const id = ghosttyBindingId(binding);
+      if (id === null || !carried.has(id)) {
+        return null;
+      }
+      placed.add(id);
+      return carried.get(id);
+    };
+    const terminals = (Array.isArray(shown?.terminals) ? shown.terminals : []).map((terminal) => {
+      const row = take(terminal?.binding);
+      return row === null ? terminal : Object.assign({}, terminal, { binding: row });
+    });
+    const stale = (Array.isArray(shown?.stale_bindings) ? shown.stale_bindings : [])
+      .map((binding) => take(binding) ?? expiredBinding(binding, reason));
+    for (const binding of rows) {
+      const id = ghosttyBindingId(binding);
+      if (id === null || !placed.has(id)) {
+        stale.push(binding);
+      }
+      if (id !== null) {
+        placed.add(id);
+      }
+    }
+    return Object.assign({}, shown, { terminals, stale_bindings: stale });
+  }
+
+  // The shown Ghostty state after a Discover with a terminal list. A reply
+  // whose `stale_bindings` stopped at the byte limit (`stale_bindings_partial`)
+  // keeps each shown binding it does not carry, with its stored Goal and
+  // Issue, stale or unknown for that reason; a complete reply is the whole
+  // list.
+  function ghosttyAfterDiscover(shown, value) {
+    if (value.stale_bindings_partial !== true) {
+      return value;
+    }
+    const carried = new Set();
+    for (const binding of ghosttyRows(value)) {
+      const id = ghosttyBindingId(binding);
+      if (id !== null) {
+        carried.add(id);
+      }
+    }
+    const stale = Array.isArray(value.stale_bindings) ? [...value.stale_bindings] : [];
+    for (const binding of ghosttyRows(shown)) {
+      const id = ghosttyBindingId(binding);
+      if (id !== null && !carried.has(id)) {
+        carried.add(id);
+        stale.push(expiredBinding(binding, "stale_bindings_partial"));
+      }
+    }
+    return Object.assign({}, value, { stale_bindings: stale });
   }
 
   async function discoverGhostty() {
@@ -2058,23 +2146,12 @@
       }
       if (status !== 200 || !value || !Array.isArray(value.terminals)) {
         const reason = status === 429 ? "rate_limited" : reasonOf(value, status);
-        if (ghosttyShown.value !== null && !Array.isArray(value?.stale_bindings)) {
-          // No binding rows came with this failure (busy, rate limited,
-          // unreachable, unreadable or refused before the list was read):
-          // the last list stays, its bindings stale or unknown for this
-          // reason, never dropped.
-          renderGhostty(ghosttyShown.value, reason);
-        } else {
-          // The refusal carries every Ghostty binding as a stale or unknown
-          // row, or no list was shown.
-          ghosttyShown.value = null;
-          $("ghostty-list").replaceChildren(...ghosttyStaleBindings(value));
-        }
+        renderGhostty(ghosttyAfterRefusal(ghosttyShown.value, value, reason), reason);
         ghosttyRefusal(status, value);
         return;
       }
-      renderGhostty(value, null);
-      setStatus("ghostty-status", ghosttyShown.count + " Ghostty terminals." + ghosttySkipped(value));
+      renderGhostty(ghosttyAfterDiscover(ghosttyShown.value, value), null);
+      setStatus("ghostty-status", ghosttyShown.count + " Ghostty terminals." + ghosttySkipped(value) + ghosttyPartial(value));
     } finally {
       button.disabled = session.token === null;
     }

@@ -412,8 +412,13 @@ impl DisplayIndex {
     }
 
     /// The unobserved Ghostty rows that fit in `budget`, each in full when
-    /// it fits and otherwise brief.
-    pub(super) fn stale_ghostty(&self, seen: &HashSet<BindingId>, mut budget: usize) -> Vec<Value> {
+    /// it fits and otherwise brief, and whether a row was left out (the
+    /// list is partial).
+    pub(super) fn stale_ghostty(
+        &self,
+        seen: &HashSet<BindingId>,
+        mut budget: usize,
+    ) -> (Vec<Value>, bool) {
         let mut shown = Vec::new();
         for view in self.unobserved(seen, false) {
             let Some(view) = [view.full, view.brief].into_iter().find(|view| {
@@ -424,11 +429,11 @@ impl DisplayIndex {
                         true
                     })
             }) else {
-                break;
+                return (shown, true);
             };
             shown.push(view);
         }
-        shown
+        (shown, false)
     }
 }
 
@@ -1372,6 +1377,61 @@ mod tests {
         assert_eq!(shown(&display, "first"), pair("unknown", ROW_CHANGED));
         display.publish(display.begin(), complete());
         assert_eq!(shown(&display, "first"), pair("stale", "target_unverified"));
+    }
+
+    // B2 r3 M4 mutations, each failing this test: return `false` (never
+    // partial) when a row does not fit, so the page treats a cut list as
+    // complete and drops the omitted rows' Goal and Issue; or report a list
+    // that fits as partial.
+    #[test]
+    fn stale_ghostty_marks_a_list_cut_at_the_byte_limit_as_partial() {
+        let mut index = DisplayIndex::default();
+        for terminal in ["first", "second", "third"] {
+            index.insert(live_binding(terminal, 1)).unwrap();
+        }
+        let (rows, partial) = index.stale_ghostty(&HashSet::new(), COCKPIT_OVERVIEW_PAGE_BYTES);
+        assert_eq!(rows.len(), 3);
+        assert!(!partial, "a list that fits is complete");
+
+        let one = rows[0].to_string().len() + 1;
+        let (rows, partial) = index.stale_ghostty(&HashSet::new(), one);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert!(partial, "a list cut at the byte limit is partial");
+
+        let (rows, partial) = index.stale_ghostty(&HashSet::new(), 0);
+        assert!(rows.is_empty());
+        assert!(partial, "a list with no room is partial");
+    }
+
+    // B2 r3 M4 mutations, each failing this test: drop the partial mark from
+    // a Discover refusal (`stale_bindings_partial` never set, or not
+    // serialised), so the page cannot tell a cut list from a complete one;
+    // serialise the mark on a list that fits.
+    #[test]
+    fn a_discover_refusal_cut_at_the_byte_limit_says_partial() {
+        use crate::cockpit::ghostty::DiscoverRefusal;
+
+        let refused = |count: usize| -> Value {
+            let mut index = DisplayIndex::default();
+            for n in 0..count {
+                index.insert(live_binding(&format!("t{n}"), 1)).unwrap();
+            }
+            let display = Display::default();
+            display.publish_fixture(index);
+            let mut refusal = DiscoverRefusal::from(Refusal::Unavailable);
+            refusal.show_stale_bindings(&display);
+            serde_json::to_value(&refusal).unwrap()
+        };
+        let small = refused(2);
+        assert_eq!(small["stale_bindings"].as_array().unwrap().len(), 2);
+        assert!(small.get("stale_bindings_partial").is_none(), "{small}");
+
+        // Each brief row is well over 100 bytes, so this many cannot fit.
+        let count = COCKPIT_OVERVIEW_PAGE_BYTES / 100;
+        let cut = refused(count);
+        let rows = cut["stale_bindings"].as_array().unwrap().len();
+        assert!(rows > 0 && rows < count, "{rows} of {count}");
+        assert_eq!(cut["stale_bindings_partial"], true);
     }
 
     struct Facts {

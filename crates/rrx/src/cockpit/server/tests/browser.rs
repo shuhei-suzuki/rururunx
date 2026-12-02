@@ -93,7 +93,8 @@ const OVERVIEW_PATHS: &str = "/banner /items /next /items/kind
     /terminals/observed_at_ms /terminals/observation_ttl_ms";
 
 const DISCOVER_PATHS: &str = "/terminals /terminals/title /terminals/working_directory
-    /terminals/target_token /terminals/candidate_code /observed_at_ms /observation_ttl_ms";
+    /terminals/target_token /terminals/candidate_code /observed_at_ms /observation_ttl_ms
+    /stale_bindings_partial";
 
 /// Fields shared by an attached binding and an unobserved binding.
 const BINDING_PATHS: &str = "/id /version /state /reason /detail
@@ -1072,6 +1073,9 @@ fn t_discover_candidates_join_no_other_reply() {
     for name in [
         "discoverGhostty",
         "renderGhostty",
+        "ghosttyAfterRefusal",
+        "ghosttyAfterDiscover",
+        "ghosttyRows",
         "associationGroup",
         "taskIdText",
     ] {
@@ -1084,7 +1088,7 @@ fn t_discover_candidates_join_no_other_reply() {
     let body = function_body(&code, "discoverGhostty");
     let compact: String = body.chars().filter(|c| !c.is_whitespace()).collect();
     assert!(
-        compact.contains("renderGhostty(value,null)"),
+        compact.contains("renderGhostty(ghosttyAfterDiscover(ghosttyShown.value,value),null)"),
         "discoverGhostty: {compact:.80}"
     );
     let body = function_body(&code, "renderGhostty");
@@ -1128,7 +1132,9 @@ fn t_binding_display_is_never_none_after_a_failed_or_expired_read() {
     );
     let discover = compact("discoverGhostty");
     assert!(
-        discover.contains("renderGhostty(ghosttyShown.value,reason);"),
+        discover.contains(
+            "renderGhostty(ghosttyAfterRefusal(ghosttyShown.value,value,reason),reason);"
+        ),
         "a failed Discover redraws the last list: {discover:.80}"
     );
     assert!(
@@ -1153,11 +1159,10 @@ fn t_binding_display_is_never_none_after_a_failed_or_expired_read() {
 // B2 r2 M4 mutations, each failing this test: drop `terminal_binding` from
 // the kinds `renderOverview` hands to `renderTerminals` (a closed pane's
 // binding row then never reaches the terminals list); stop drawing that row
-// in `renderTerminals`; clear the Ghostty list on a failed Discover that
-// carries no binding rows (`ghosttyShown.value = null` for every refusal
-// other than busy or rate limited), so the shown Goal and Issue vanish. This
-// checks the data flow in the served script, with string literals read; no
-// JavaScript engine runs in these tests.
+// in `renderTerminals`; draw a failed Discover from anything but the shown
+// state merged with the reply (`ghosttyAfterRefusal`), so the shown Goal and
+// Issue vanish. This checks the data flow in the served script, with string
+// literals read; no JavaScript engine runs in these tests.
 #[test]
 fn closed_pane_and_failed_discover_bindings_stay_on_the_page() {
     let script = std::str::from_utf8(served(APP_JS)).unwrap();
@@ -1187,14 +1192,92 @@ fn closed_pane_and_failed_discover_bindings_stay_on_the_page() {
     let discover = compact("discoverGhostty");
     assert!(
         discover.contains(
-            r#"constreason=status===429?"rate_limited":reasonOf(value,status);if(ghosttyShown.value!==null&&!Array.isArray(value?.stale_bindings)){renderGhostty(ghosttyShown.value,reason);}"#
+            r#"constreason=status===429?"rate_limited":reasonOf(value,status);renderGhostty(ghosttyAfterRefusal(ghosttyShown.value,value,reason),reason);ghosttyRefusal(status,value);return;}"#
         ),
-        "a failed Discover without binding rows keeps the last list: {discover:.160}"
+        "a failed Discover keeps the last list: {discover:.160}"
     );
     // A kept list is drawn with each binding stale or unknown for the reason.
     let render = compact("renderGhostty");
     assert!(render.contains("showBinding(item,expiredBinding(terminal.binding,reason));"));
     assert!(render.contains(r#"$("ghostty-list").replaceChildren("#));
+}
+
+/// The byte range of `inner` within `outer`, which it borrows from.
+fn span(outer: &str, inner: &str) -> std::ops::Range<usize> {
+    let start = inner.as_ptr() as usize - outer.as_ptr() as usize;
+    start..start + inner.len()
+}
+
+// B2 r3 M4 mutations, each failing this test:
+// - set `ghosttyShown.value` anywhere but `renderGhostty` (the drawn state)
+//   and `retireSession` (the session ends), e.g. back to `null` after a
+//   refusal that carries rows, so a later failure or `429` finds no list
+//   and the rows go;
+// - write `ghostty-list` anywhere but those two, e.g. draw a refusal's
+//   `stale_bindings` alone, or empty the list after drawing it;
+// - in `ghosttyAfterRefusal`, drop `expiredBinding(binding, reason)` for a
+//   shown row the reply does not carry, drop the push of a carried row not
+//   yet shown, or return the reply's rows instead of the shown state;
+// - in `ghosttyAfterDiscover`, return the reply alone when
+//   `stale_bindings_partial` is set, or drop the shown rows it does not carry;
+// - in `renderGhostty`, stop drawing the state's `stale_bindings`.
+// The harness runs no JavaScript: this reads every write to the shown
+// Ghostty state in the served script and the data flow of both merges.
+// The rendered sequences were run once outside the tests (see
+// doc/verification/issue-122-assoc.md, "Step B2 round 3 fix").
+#[test]
+fn ghostty_rows_are_replaced_only_by_rows_or_kept_with_a_reason() {
+    let script = std::str::from_utf8(served(APP_JS)).unwrap();
+    let code = code_with_strings(script);
+    let writers = [
+        span(&code, function_body(&code, "renderGhostty")),
+        span(&code, function_body(&code, "retireSession")),
+    ];
+    let inside_writer = |at: usize| writers.iter().any(|range| range.contains(&at));
+    for (at, _) in code.match_indices("ghosttyShown") {
+        let rest = code[at + "ghosttyShown".len()..].trim_start();
+        let Some(member) = rest.strip_prefix('.') else {
+            continue;
+        };
+        let member = member.trim_start();
+        let name = &member[..member.find(|c: char| !is_word(c)).unwrap_or(member.len())];
+        if name == "value" && starts_assignment(member[name.len()..].trim_start()) {
+            assert!(inside_writer(at), "ghosttyShown.value set at byte {at}");
+        }
+    }
+    let lists: Vec<usize> = code
+        .match_indices(r#""ghostty-list""#)
+        .map(|(at, _)| at)
+        .collect();
+    assert_eq!(lists.len(), 2, "ghostty-list is written by two functions");
+    for at in lists {
+        assert!(inside_writer(at), "ghostty-list written at byte {at}");
+    }
+
+    let compact = |name: &str| -> String {
+        function_body(&code, name)
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect()
+    };
+    let render = compact("renderGhostty");
+    assert!(render.contains("...ghosttyStaleBindings(value),);ghosttyShown.value=value;"));
+    let refused = compact("ghosttyAfterRefusal");
+    for part in [
+        ".map((binding)=>take(binding)??expiredBinding(binding,reason));",
+        "if(id===null||!placed.has(id)){stale.push(binding);}",
+        "returnObject.assign({},shown,{terminals,stale_bindings:stale});",
+    ] {
+        assert!(refused.contains(part), "ghosttyAfterRefusal lacks {part}");
+    }
+    let partial = compact("ghosttyAfterDiscover");
+    for part in [
+        "if(value.stale_bindings_partial!==true){returnvalue;}",
+        r#"for(constbindingofghosttyRows(shown)){constid=ghosttyBindingId(binding);if(id!==null&&!carried.has(id)){carried.add(id);stale.push(expiredBinding(binding,"stale_bindings_partial"));}}"#,
+        "returnObject.assign({},value,{stale_bindings:stale});",
+    ] {
+        assert!(partial.contains(part), "ghosttyAfterDiscover lacks {part}");
+    }
 }
 
 // Mutations: narrow PASTE_CONTROL to CR and LF, include tab, or bypass the
