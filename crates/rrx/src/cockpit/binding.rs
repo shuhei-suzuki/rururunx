@@ -967,11 +967,11 @@ pub(super) struct Control {
 }
 
 impl Control {
-    pub(super) fn new(state: PathBuf, home: PathBuf) -> Self {
+    pub(super) fn new(state: PathBuf, classifier: Classifier) -> Self {
         Self {
             transport: tokio::sync::Mutex::new(RrxdTransport::new(state.clone())),
             state_path: state,
-            classifier: Arc::new(Classifier::new(home)),
+            classifier: Arc::new(classifier),
         }
     }
 
@@ -1843,7 +1843,10 @@ mod tests {
             .unwrap();
         let overview = OverviewClient::channel().0.with_classifier_of(&local);
         assert!(overview.classifier_is(&local.classifier()));
-        let other = Control::new(directory.path().join("r"), directory.path().into());
+        let other = Control::new(
+            directory.path().join("r"),
+            Classifier::new(directory.path().into()),
+        );
         assert!(!overview.classifier_is(&other.classifier()));
     }
 }
@@ -1970,7 +1973,7 @@ pub(in crate::cockpit) mod rrxd_fixture {
 
         /// Serve the cockpit's local socket over `state`.
         pub(in crate::cockpit) async fn serve(&mut self, state: Arc<State>) {
-            let socket = LocalSocket::bind(&self.path).await.unwrap();
+            let socket = LocalSocket::bind_for_test(&self.path).await.unwrap();
             self.tasks.push(tokio::spawn(async move {
                 let _ = socket.run(0, &state).await;
             }));

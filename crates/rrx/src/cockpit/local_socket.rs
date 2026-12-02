@@ -1,6 +1,7 @@
 //! The same-UID CLI endpoint. Its descriptor carries no browser authority.
 use super::{
     accept,
+    assoc::Classifier,
     binding::{self, Operation},
     limits::*,
     server::{BUILD_ID, DeliveryResult, Refusal, SessionInfo, State},
@@ -209,6 +210,18 @@ pub(crate) struct LocalSocket {
 
 impl LocalSocket {
     pub(crate) async fn bind(state: &Path) -> Result<Self> {
+        Self::bind_with_classifier(state, Classifier::new).await
+    }
+
+    #[cfg(test)]
+    pub(super) async fn bind_for_test(state: &Path) -> Result<Self> {
+        Self::bind_with_classifier(state, Classifier::for_test).await
+    }
+
+    async fn bind_with_classifier(
+        state: &Path,
+        make_classifier: impl FnOnce(PathBuf) -> Classifier,
+    ) -> Result<Self> {
         let directory = paths(state)?;
         fs::create_dir_all(directory.parent().context("cockpit directory parent")?)?;
         match fs::DirBuilder::new().mode(0o700).create(&directory) {
@@ -251,7 +264,10 @@ impl LocalSocket {
             path,
             inode: (metadata.dev(), metadata.ino()),
             _lock: lock,
-            bindings: Arc::new(binding::Control::new(state.to_path_buf(), home)),
+            bindings: Arc::new(binding::Control::new(
+                state.to_path_buf(),
+                make_classifier(home),
+            )),
         };
         fs::set_permissions(&socket.path, fs::Permissions::from_mode(0o600))?;
         let mut temporary = tempfile::NamedTempFile::new_in(&directory)?;
@@ -262,7 +278,7 @@ impl LocalSocket {
 
     /// The association classifier of bind and unbind confirmations, for the
     /// terminal polls to share.
-    pub(super) fn classifier(&self) -> Arc<super::assoc::Classifier> {
+    pub(super) fn classifier(&self) -> Arc<Classifier> {
         self.bindings.classifier()
     }
 

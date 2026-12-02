@@ -1,5 +1,14 @@
 # Cockpit association verification
 
+## Test deadlines
+
+Association probes that exercise real Git in tests use a 60 s Git deadline
+and a 60 s wait when they run in an association worker. This includes the
+local-socket unbind test that replaces a repository at the same path. The
+slow-path test uses a stat fake held by a channel, a 100 ms wait on Tokio's
+paused clock for the stalled call, and a 60 s real-time wait for later
+polls. Production keeps the 2 s Git deadline and 3 s association wait.
+
 ## Step B1
 
 The cockpit probes worktree identity with fixed Git argv and a cleared

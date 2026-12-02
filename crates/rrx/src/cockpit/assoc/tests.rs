@@ -99,7 +99,7 @@ impl Repo {
 }
 
 fn deadline() -> Instant {
-    Instant::now() + COCKPIT_GIT_TIMEOUT
+    Instant::now() + TEST_TIMEOUT
 }
 
 const CURRENT: Current = Current {
@@ -295,7 +295,7 @@ fn t_attr_live_binding_verifies_the_observed_target_and_worktree() {
     let task_id = bound_task.id;
     let mut foreign_task = task(ProjectId::new(), worktree.clone());
     foreign_task.goal = goal;
-    let classifier = Classifier::new(repo.home.clone());
+    let classifier = Classifier::for_test(repo.home.clone());
     let mut projection = registered(
         vec![repo.project()],
         vec![
@@ -454,7 +454,7 @@ fn t_attr_uses_projected_worktree_candidates_without_linking_the_terminal() {
     let pipeline_task = task(repo.project, alias.clone());
     let goal = pipeline_task.goal;
     let id = pipeline_task.id;
-    let classifier = Classifier::new(repo.home.clone());
+    let classifier = Classifier::for_test(repo.home.clone());
     let one = registered(
         vec![repo.project()],
         vec![pipeline_task, task(repo.project, cwd)],
@@ -649,7 +649,7 @@ fn t_attr_reserves_every_worktree_task_id_list_before_terminal_details() {
         (TargetToken([23; 32]), crowd_b),
         (TargetToken([24; 32]), repo.root.clone()),
     ];
-    let classifier = Classifier::new(repo.home.clone());
+    let classifier = Classifier::for_test(repo.home.clone());
     let observations = poll(
         &classifier,
         &registered(vec![repo.project()], tasks),
@@ -757,7 +757,7 @@ fn t_attr_reserves_each_worktree_row_whole_in_one_pass() {
         (TargetToken([32; 32]), crowd_a),
         (TargetToken([33; 32]), crowd_b),
     ];
-    let classifier = Classifier::new(repo.home.clone());
+    let classifier = Classifier::for_test(repo.home.clone());
     let observations = poll(
         &classifier,
         &registered(vec![repo.project()], tasks),
@@ -850,7 +850,7 @@ fn t_attr_reads_the_base_history_in_every_poll() {
     let head = repo.git(&["rev-parse", "main"]);
     let projection = registered(vec![project], vec![]);
     let token = TargetToken([3; 32]);
-    let classifier = Classifier::new(repo.home.clone());
+    let classifier = Classifier::for_test(repo.home.clone());
     let observe = || {
         view(
             &poll(
@@ -925,7 +925,7 @@ fn t_attr_classifies_two_projects_and_three_worktrees_in_one_poll() {
     let first = Repo::new();
     let second = Repo::new();
     let linked = first.worktree("task-branch");
-    let classifier = Classifier::new(first.home.clone());
+    let classifier = Classifier::for_test(first.home.clone());
     let projection = registered(vec![first.project(), second.project()], vec![]);
     let targets = vec![
         (TargetToken([4; 32]), first.root.clone()),
@@ -1101,7 +1101,7 @@ fn t_attr_drops_values_from_a_projection_that_is_no_longer_current() {
     let repo = Repo::new();
     let worktree = repo.worktree("task-branch");
     let token = TargetToken([7; 32]);
-    let classifier = Classifier::new(repo.home.clone());
+    let classifier = Classifier::for_test(repo.home.clone());
     let tasks = vec![
         task(repo.project, worktree.clone()),
         task(repo.project, worktree.clone()),
@@ -1145,7 +1145,7 @@ fn t_attr_drops_values_from_a_projection_that_is_no_longer_current() {
 fn t_assoc_skips_a_working_directory_still_probed_by_another_worker() {
     let repo = Repo::new();
     let worktree = repo.worktree("task-branch");
-    let classifier = Classifier::new(repo.home.clone());
+    let classifier = Classifier::for_test(repo.home.clone());
     let projection = registered(vec![repo.project()], vec![]);
     let stuck = TargetToken([11; 32]);
     let free = TargetToken([12; 32]);
@@ -1180,15 +1180,16 @@ fn t_assoc_skips_a_working_directory_still_probed_by_another_worker() {
     );
 }
 
-// Sol r1 M6 mutations: hold one lock across a worker's Git or stat calls,
-// wait for a path another worker is stat'ing, or wait for the worker without
-// a deadline.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+// Mutations: remove the timeout on the caller's wait for the worker, hold a
+// shared lock across Git or stat, or wait for a path another worker is stat'ing.
+#[tokio::test(start_paused = true)]
 async fn t_assoc_slow_path_does_not_stop_later_associations() {
+    const STALLED_WAIT: Duration = Duration::from_millis(100);
+
     let repo = Repo::new();
     let worktree = repo.worktree("task-branch");
     let slow = PathBuf::from("/synthetic/slow/worktree");
-    let (reached, mut stuck) = tokio::sync::mpsc::unbounded_channel();
+    let (reached, stuck) = mpsc::channel();
     let (release, gate) = mpsc::channel::<()>();
     let gate = Mutex::new(gate);
     let blocked = slow.clone();
@@ -1199,7 +1200,12 @@ async fn t_assoc_slow_path_does_not_stop_later_associations() {
         }
         worktree::directory_id(path)
     };
-    let classifier = Arc::new(Classifier::with_stat(repo.home.clone(), Box::new(stat)));
+    let mut classifier = Classifier::with_stat(
+        repo.home.clone(),
+        Box::new(stat),
+        TEST_TIMEOUT,
+        STALLED_WAIT,
+    );
     let projection = Arc::new(registered(
         vec![repo.project()],
         vec![
@@ -1219,12 +1225,24 @@ async fn t_assoc_slow_path_does_not_stop_later_associations() {
     };
     let targets = vec![(TargetToken([9; 32]), worktree.clone())];
 
-    let first = tokio::spawn({
-        let classifier = Arc::clone(&classifier);
-        let (basis, targets) = (basis.clone(), targets.clone());
-        async move { classifier.poll(basis(), targets).await }
-    });
-    stuck.recv().await.unwrap();
+    {
+        let mut first = std::pin::pin!(classifier.poll(basis(), targets.clone()));
+        // Start the worker and wait for its stall without yielding to Tokio's
+        // paused clock. The worker runs on a separate OS thread.
+        let pending = std::future::poll_fn(|cx| std::task::Poll::Ready(first.as_mut().poll(cx)));
+        assert!(pending.await.is_pending());
+        stuck
+            .recv_timeout(TEST_TIMEOUT)
+            .expect("worker reached stat");
+        let timed_out = tokio::time::timeout(STALLED_WAIT * 2, first)
+            .await
+            .expect("the caller has a deadline");
+        assert_eq!(timed_out.err(), Some(TIMEOUT));
+    }
+
+    // Keep the first worker blocked while later polls use real time.
+    tokio::time::resume();
+    classifier.assoc_timeout = TEST_TIMEOUT;
     for _ in 0..2 {
         let observations = classifier.poll(basis(), targets.clone()).await.unwrap();
         let shown = view(&observations, targets[0].0, &CURRENT);
@@ -1234,14 +1252,9 @@ async fn t_assoc_slow_path_does_not_stop_later_associations() {
             json!({"is": "unknown", "reason": "task_paths_incomplete"})
         );
     }
-    let timed_out = tokio::time::timeout(COCKPIT_ASSOC_TIMEOUT * 2, first)
-        .await
-        .expect("the caller has a deadline")
-        .unwrap();
-    assert_eq!(timed_out.err(), Some(TIMEOUT));
     release.send(()).unwrap();
     // The stuck worker ends and frees its slot.
-    let freed = Instant::now() + Duration::from_secs(5);
+    let freed = deadline();
     while classifier.shared.workers.load(Ordering::SeqCst) > 0 {
         assert!(Instant::now() < freed);
         tokio::time::sleep(Duration::from_millis(10)).await;

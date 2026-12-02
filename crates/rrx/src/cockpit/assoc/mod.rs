@@ -21,13 +21,15 @@ use std::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 use worktree::{FileId, GitPoll};
 
 pub(super) const BUSY: &str = "association_busy";
 pub(super) const TIMEOUT: &str = "association_timeout";
 pub(super) const PROBE_UNAVAILABLE: &str = "worktree_probe_unavailable";
+#[cfg(test)]
+const TEST_TIMEOUT: Duration = Duration::from_secs(60);
 /// Some projected Task rows were not read or were skipped.
 const TASKS_INCOMPLETE: &str = "tasks_incomplete";
 /// Some projected Task paths were not resolved in this poll.
@@ -461,6 +463,7 @@ impl Write for BoundedJson {
 /// held only to read or update it, never across Git or the filesystem.
 struct Shared {
     home: PathBuf,
+    git_timeout: Duration,
     in_flight: InFlight,
     stat: Box<Stat>,
     workers: AtomicUsize,
@@ -489,7 +492,7 @@ impl Shared {
             let start = self.rotation.fetch_add(1, Ordering::Relaxed) % paths.len();
             paths.rotate_left(start);
         }
-        let deadline = Instant::now() + COCKPIT_GIT_TIMEOUT;
+        let deadline = Instant::now() + self.git_timeout;
         let mut git = GitPoll::new(&self.home, budget, deadline);
         let cwds: Vec<_> = paths.iter().map(|(cwd, _)| cwd.clone()).collect();
         let found = matching::probe(&cwds, projection, &mut git, &self.in_flight);
@@ -562,11 +565,27 @@ impl Drop for Slot {
 
 pub(super) struct Classifier {
     shared: Arc<Shared>,
+    assoc_timeout: Duration,
 }
 
 impl Classifier {
     pub(super) fn new(home: PathBuf) -> Self {
-        Self::with_stat(home, Box::new(worktree::directory_id))
+        Self::with_stat(
+            home,
+            Box::new(worktree::directory_id),
+            COCKPIT_GIT_TIMEOUT,
+            COCKPIT_ASSOC_TIMEOUT,
+        )
+    }
+
+    #[cfg(test)]
+    pub(super) fn for_test(home: PathBuf) -> Self {
+        Self::with_stat(
+            home,
+            Box::new(worktree::directory_id),
+            TEST_TIMEOUT,
+            TEST_TIMEOUT,
+        )
     }
 
     /// Probe only the selected Project from the current confirmation read,
@@ -637,15 +656,22 @@ impl Classifier {
         Arc::ptr_eq(&self.shared, &other.shared)
     }
 
-    fn with_stat(home: PathBuf, stat: Box<Stat>) -> Self {
+    fn with_stat(
+        home: PathBuf,
+        stat: Box<Stat>,
+        git_timeout: Duration,
+        assoc_timeout: Duration,
+    ) -> Self {
         Self {
             shared: Arc::new(Shared {
                 home,
+                git_timeout,
                 in_flight: InFlight::default(),
                 stat,
                 workers: AtomicUsize::new(0),
                 rotation: AtomicUsize::new(0),
             }),
+            assoc_timeout,
         }
     }
 
@@ -696,7 +722,7 @@ impl Classifier {
         if spawned.is_err() {
             return Err(BUSY);
         }
-        match tokio::time::timeout(COCKPIT_ASSOC_TIMEOUT, receive).await {
+        match tokio::time::timeout(self.assoc_timeout, receive).await {
             Ok(Ok(result)) => Ok(result),
             Ok(Err(_)) | Err(_) => Err(TIMEOUT),
         }
