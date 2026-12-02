@@ -2091,6 +2091,7 @@ fn adopted_implementation(f: &Fixture) -> (String, String) {
     adopt_implementation_at(f, "b".repeat(40))
 }
 
+#[cfg(target_os = "macos")]
 fn adopt_implementation_at(f: &Fixture, head: String) -> (String, String) {
     let id = f.claim();
     f.launching(&id, "implement");
