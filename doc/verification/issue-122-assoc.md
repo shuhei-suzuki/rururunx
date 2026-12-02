@@ -735,3 +735,14 @@ Browser verification: NOT RUN.
 | `cargo test --locked -p rrx --lib -- --test-threads=4 cockpit:: cli::cockpit terminal_binding t_bind t_schema18 t_rrxd state::runtime runtime::project_control project_remove` | 275 passed, 0 failed, 7 ignored |
 
 The rendered-DOM behaviour of the Ghostty list (success then refusal then failure, success then 429, a cut `stale_bindings`) is not exercised by an automated test; it is part of the headed Chrome acceptance check of #123.
+
+### Step B2 review closure
+
+The base three review rounds ended at `051f8f66` and one extra round ran at `900067aa`.
+Opus approved the security and contract diff at round 2. Sol round 4 confirmed that shown
+Ghostty Goal and Issue values survive refusals, failures, rate limits and a cut
+`stale_bindings`. Its one remaining Medium is that the per-row reason text can be the page
+reason instead of the server reason, or miss this reply's failure reason; the state
+(`stale` or `unknown`) and the old Goal and Issue are kept. It does not touch an acceptance
+criterion, security or data loss, so by the review closure rule it is a follow-up (#126,
+`122-B2-M4r4`), with two test-strength Lows.
