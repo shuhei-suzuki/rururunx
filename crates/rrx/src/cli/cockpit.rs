@@ -106,6 +106,9 @@ fn confirm_binding(
             "binding confirmation requires terminal stdin and stderr",
         ));
     }
+    if !prompt.has_safe_text() {
+        return Err(io::Error::other("unsafe binding confirmation text"));
+    }
     if Prompt::digest_of(&prompt.text) != prompt.digest {
         return Err(io::Error::other("invalid binding confirmation digest"));
     }
@@ -362,6 +365,21 @@ mod tests {
             ..prompt
         };
         assert!(confirm_binding(&wrong, b"y\n".as_slice(), Vec::new(), true, true).is_err());
+    }
+
+    /// A valid digest cannot make raw display controls safe to print.
+    #[test]
+    fn binding_confirmation_refuses_raw_display_controls() {
+        let text = "{\"worktree\":\"/fixture/a\u{202e}b\"}\n".to_owned();
+        let prompt = Prompt {
+            digest: Prompt::digest_of(&text),
+            text,
+        };
+        let mut input = io::Cursor::new(b"y\n");
+        let mut output = Vec::new();
+        assert!(confirm_binding(&prompt, &mut input, &mut output, true, true).is_err());
+        assert_eq!(input.position(), 0);
+        assert!(output.is_empty());
     }
 
     // T-ADMIT mutation: read the answer before printing the complete warning.

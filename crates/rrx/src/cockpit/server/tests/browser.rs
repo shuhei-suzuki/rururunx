@@ -3,7 +3,7 @@
 use super::*;
 use crate::cockpit::limits::{COCKPIT_OVERVIEW_PAGE_BYTES, COCKPIT_SNAPSHOT_BYTES};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, path::PathBuf};
 
 /// SHA-256 of `package/lib/xterm.js` and `package/css/xterm.css` of the npm
 /// package `@xterm/xterm` 5.5.0.
@@ -87,7 +87,22 @@ const OVERVIEW_PATHS: &str = "/banner /items /next /items/kind
     /items/details/phase/value/pipeline_step /items/details/phase/value/pipeline_step/kind /items/details/phase/value/pipeline_step/state
     /items/details/title /items/details/title/is /items/details/title/value /items/details/title/reason
     /items/details/worktree /items/details/worktree/is /items/details/worktree/value /items/details/worktree/reason
-    /items/details/branch /items/details/branch/is /items/details/branch/value /items/details/branch/reason";
+    /items/details/branch /items/details/branch/is /items/details/branch/value /items/details/branch/reason
+    /terminals /terminals/kind /terminals/server /terminals/reason /terminals/session /terminals/window
+    /terminals/title /terminals/cwd /terminals/target_token /terminals/candidate_code
+    /terminals/observed_at_ms /terminals/observation_ttl_ms";
+
+const DISCOVER_PATHS: &str = "/terminals /terminals/title /terminals/working_directory
+    /terminals/target_token /terminals/candidate_code /observed_at_ms /observation_ttl_ms";
+
+/// Fields shared by an attached binding and an unobserved binding.
+const BINDING_PATHS: &str = "/id /version /state /reason /detail
+    /old /old/target /old/project /old/goal /old/issue /old/worktree /old/worktree_key
+    /old/worktree_key/common_dir /old/worktree_key/git_dir /old/worktree_key/worktree_root
+    /old/worktree_key/base_root_commits /old/worktree_key/root_dev /old/worktree_key/root_ino
+    /current /current/target /current/worktree /current/worktree_key
+    /current/worktree_key/common_dir /current/worktree_key/git_dir /current/worktree_key/worktree_root
+    /current/worktree_key/base_root_commits /current/worktree_key/root_dev /current/worktree_key/root_ino";
 
 /// How long a WebSocket test waits in total for one expected event.
 const UNTIL: Duration = Duration::from_secs(10);
@@ -640,11 +655,46 @@ fn approved_path(written: &str) -> KeyPath {
     path
 }
 
+fn approved_response_paths(fields: &str, binding_roots: &[&str]) -> BTreeSet<KeyPath> {
+    let mut paths: BTreeSet<_> = fields.split_whitespace().map(approved_path).collect();
+    for root in binding_roots {
+        paths.insert(approved_path(root));
+        paths.extend(
+            BINDING_PATHS
+                .split_whitespace()
+                .map(|path| approved_path(&format!("{root}{path}"))),
+        );
+    }
+    paths.insert(approved_path("/terminals/association"));
+    for field in [
+        "project",
+        "worktree",
+        "branch",
+        "goal",
+        "issue",
+        "task",
+        "phase",
+        "worktree_task",
+    ] {
+        let root = format!("/terminals/association/{field}");
+        paths.insert(approved_path(&root));
+        for key in ["is", "reason"] {
+            paths.insert(approved_path(&format!("{root}/{key}")));
+        }
+    }
+    paths
+}
+
 fn approved_overview_paths() -> BTreeSet<KeyPath> {
-    OVERVIEW_PATHS
-        .split_whitespace()
-        .map(approved_path)
-        .collect()
+    let mut paths = approved_response_paths(OVERVIEW_PATHS, &["/terminals/binding"]);
+    for field in ["state", "agent", "last_activity", "elapsed_seconds"] {
+        let root = format!("/terminals/{field}");
+        paths.insert(approved_path(&root));
+        for key in ["is", "reason", "value", "rule_id", "observed_at_ms"] {
+            paths.insert(approved_path(&format!("{root}/{key}")));
+        }
+    }
+    paths
 }
 
 // T-SEP mutation: add a browser handler for either binding mutation.
@@ -1211,18 +1261,21 @@ struct PopulatedPages {
     code: String,
 }
 
-/// Reads every page of `populated_overview`, whose text fields hold
-/// `public` and whose rrxd identity (never shown) holds `private`.
-async fn populated_pages(public: &str, private: &str) -> PopulatedPages {
+/// Serves the populated projection with the selected terminal adapters.
+async fn populated_server(public: &str, private: &str, state: Arc<State>) -> Arc<Server> {
     let overview = crate::cockpit::projection::tests::populated_overview(public, private).await;
-    let server = Arc::new(Server {
+    Arc::new(Server {
         host: HOST.into(),
         origin: ORIGIN.into(),
-        state: State::disabled(),
+        state,
         overview,
-    });
+    })
+}
+
+/// Read every overview page using a newly exchanged session token.
+async fn populated_pages(server: &Arc<Server>) -> PopulatedPages {
     let code = server.state.issue(true).unwrap().code;
-    let reply = dispatch(&server, api("/api/session", json!({ "code": code }))).await;
+    let reply = dispatch(server, api("/api/session", json!({ "code": code }))).await;
     let session: Value = serde_json::from_slice(&body(reply).await).unwrap();
     let token = session["token"].as_str().unwrap().to_owned();
     let mut texts = Vec::new();
@@ -1230,7 +1283,7 @@ async fn populated_pages(public: &str, private: &str) -> PopulatedPages {
     let mut cursor = Value::Null;
     loop {
         let request = authorized("/api/overview", json!({ "cursor": cursor }), &token);
-        let reply = dispatch(&server, request).await;
+        let reply = dispatch(server, request).await;
         assert_eq!(reply.status(), StatusCode::OK);
         let bytes = body(reply).await;
         let page: Value = serde_json::from_slice(&bytes).unwrap();
@@ -1271,13 +1324,140 @@ fn t_private_browser_key_paths_keep_key_boundaries() {
 // T-PRIVATE-BROWSER mutations, each failing this test: add a key at any depth
 // of an overview item (a Project's details or repository, a Goal's status, a
 // Task's phase or location), also a single key that contains `/`; serialise
-// a raw stored row into an item; drop the public synthetic marker from a
-// Project's name or root, a Goal's title, or a Task's title or worktree.
+// a raw stored row into an item or a native identity into a binding; drop
+// a binding or candidate from either adapter's response; drop a public marker.
 #[tokio::test(start_paused = true)]
 async fn t_private_browser_http_overview_of_populated_rows_has_approved_key_paths() {
+    use crate::{
+        cockpit::{
+            binding::DisplayIndex,
+            ghostty::{Fixture, LISTED},
+            tmux::browser_binding_fixture,
+        },
+        domain::{BindingId, GoalId, ProjectId},
+        runtime::control::{
+            TerminalBinding, TerminalBindingState, TerminalBindingTarget, WorktreeKey,
+        },
+    };
+
     let public = format!("synthetic-public-{}", Uuid::new_v4());
     let private = format!("synthetic-private-{}", Uuid::new_v4());
-    let read = populated_pages(&public, &private).await;
+    let (tmux, tmux_targets) = browser_binding_fixture().await;
+    let ghostty = Fixture::proven(&[LISTED]);
+    let ghostty_targets =
+        ["fixture-terminal", "unobserved-ghostty-terminal"].map(|id| ghostty.binding_target(id));
+    let mut bindings = DisplayIndex::default();
+    let root = PathBuf::from("/synthetic/bound-worktree");
+    let targets = tmux_targets.iter().chain(&ghostty_targets);
+    let mut ids = Vec::new();
+    for target in targets.clone() {
+        let id = BindingId::new();
+        ids.push(id);
+        bindings
+            .insert(TerminalBinding {
+                id,
+                version: 7,
+                project_id: ProjectId::new(),
+                goal: Some(GoalId::new()),
+                issue: Some(122),
+                target: target.clone(),
+                worktree: WorktreeKey {
+                    common_dir: root.join(".git"),
+                    git_dir: root.join(".git"),
+                    worktree_root: root.clone(),
+                    root_dev: 1,
+                    root_ino: 2,
+                    base_root_commits: vec!["a".repeat(40)],
+                },
+                confirmed_at: 0,
+                updated_at: 0,
+                state: TerminalBindingState::Live,
+            })
+            .unwrap();
+    }
+    let state = State::with_terminals(tmux.adapter.clone(), ghostty.adapter());
+    state.bindings.publish_fixture(bindings);
+    let server = populated_server(&public, &private, state).await;
+    let read = populated_pages(&server).await;
+    let reply = dispatch(
+        &server,
+        authorized("/api/ghostty/discover", json!({}), &read.token),
+    )
+    .await;
+    assert_eq!(reply.status(), StatusCode::OK);
+    let discover_text = String::from_utf8(body(reply).await.to_vec()).unwrap();
+    let discover: Value = serde_json::from_str(&discover_text).unwrap();
+
+    let assert_binding = |binding: &Value, id: BindingId, target: &str| {
+        assert_eq!(binding["id"], json!(id));
+        assert_eq!(binding["state"], "stale", "{binding}");
+        assert_eq!(binding["old"]["target"], "bound", "{binding}");
+        assert_eq!(binding["old"]["worktree_key"]["worktree_root"], json!(root));
+        assert_eq!(binding["current"]["target"], target, "{binding}");
+    };
+    let assert_code = |row: &Value| {
+        let code = row["candidate_code"].as_str().expect("candidate code");
+        assert_eq!(code.len(), 8);
+    };
+    let tmux_rows = read.pages[0]["terminals"].as_array().unwrap();
+    let pane = tmux_rows
+        .iter()
+        .find(|row| row["kind"] == "terminal")
+        .unwrap();
+    let unobserved = tmux_rows
+        .iter()
+        .find(|row| row["kind"] == "terminal_binding")
+        .unwrap();
+    assert_binding(&pane["binding"], ids[0], "same");
+    assert_code(pane);
+    assert_binding(&unobserved["binding"], ids[1], "not_observed");
+    assert_binding(&discover["terminals"][0]["binding"], ids[2], "same");
+    assert_code(&discover["terminals"][0]);
+    assert_binding(&discover["stale_bindings"][0], ids[3], "not_observed");
+
+    // Values are checked as well as keys, including leaks inside an allowed string field.
+    for target in targets {
+        let markers = match target {
+            TerminalBindingTarget::Tmux {
+                generation,
+                session_id,
+                window_id,
+                pane_id,
+                pane_pid,
+            } => vec![
+                generation.socket_path.as_str(),
+                session_id.as_str(),
+                window_id.as_str(),
+                pane_id.as_str(),
+                pane_pid.as_str(),
+                generation.server_pid.as_str(),
+                generation.start_time.as_str(),
+            ],
+            TerminalBindingTarget::Ghostty {
+                generation,
+                terminal_id,
+            } => vec![
+                generation.executable_path.to_str().unwrap(),
+                terminal_id.as_str(),
+            ],
+        };
+        for text in read.texts.iter().chain(std::iter::once(&discover_text)) {
+            for &marker in &markers {
+                let leaked = if marker.bytes().all(|byte| byte.is_ascii_digit()) {
+                    text.contains(&format!("\"{marker}\""))
+                } else {
+                    text.contains(marker)
+                };
+                assert!(!leaked, "native identity value {marker:?}");
+            }
+        }
+    }
+    let approved_discover =
+        approved_response_paths(DISCOVER_PATHS, &["/terminals/binding", "/stale_bindings"]);
+    for path in all_key_paths(&discover) {
+        assert!(approved_discover.contains(&path), "Discover path {path:?}");
+    }
+
     let items: Vec<&Value> = read
         .pages
         .iter()
@@ -1352,7 +1532,8 @@ async fn t_private_browser_http_overview_of_populated_rows_has_approved_key_path
 async fn t_private_browser_http_overview_carries_no_private_marker_or_credential() {
     let public = format!("synthetic-public-{}", Uuid::new_v4());
     let private = format!("synthetic-private-{}", Uuid::new_v4());
-    let read = populated_pages(&public, &private).await;
+    let server = populated_server(&public, &private, State::disabled()).await;
+    let read = populated_pages(&server).await;
     // The pages are the populated ones, so the absences below are not of an
     // empty read.
     assert!(read.texts.iter().any(|text| text.contains(&public)));

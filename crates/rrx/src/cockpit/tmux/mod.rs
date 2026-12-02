@@ -26,6 +26,8 @@ pub(crate) use listing::valid_name;
 #[cfg(test)]
 pub(in crate::cockpit) use spawn::TMUX;
 pub(in crate::cockpit) use spawn::{Failure as ChildFailure, Owned as BoundedChild};
+#[cfg(test)]
+pub(in crate::cockpit) use tests::browser_binding_fixture;
 
 pub(crate) struct ProvenVersion {
     pub client: &'static str,

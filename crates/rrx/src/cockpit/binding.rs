@@ -238,6 +238,11 @@ impl Display {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn publish_fixture(&self, index: DisplayIndex) {
+        self.publish(self.begin(), index);
+    }
+
     /// Keep the published rows, marked unavailable for `reason`.
     fn fail(&self, reason: &'static str) {
         let mut published = self.published.lock().expect("binding display mutex");
@@ -487,13 +492,13 @@ pub(crate) struct Prompt {
 impl Prompt {
     fn new(confirmation: &Confirmation) -> Result<Self> {
         let text = serde_json::to_string_pretty(confirmation).map_err(|_| READ_FAILED)?;
-        // JSON escapes C0. Also escape DEL and C1, which include terminal
-        // control bytes. Hash the exact displayed text, including its newline.
+        // JSON escapes C0 in fields and doubles literal backslashes. Escape
+        // the remaining display controls before hashing the text as shown.
         let mut escaped = String::with_capacity(text.len() + 1);
         for ch in text.chars() {
-            if ('\u{7f}'..='\u{9f}').contains(&ch) {
+            if ch != '\n' && Self::display_control(ch) {
                 use std::fmt::Write;
-                write!(escaped, "\\u{:04x}", u32::from(ch)).expect("write to String");
+                write!(escaped, "\\u{{{:04x}}}", u32::from(ch)).expect("write to String");
             } else {
                 escaped.push(ch);
             }
@@ -504,6 +509,28 @@ impl Prompt {
             text: escaped,
             digest,
         })
+    }
+
+    // Same character ranges as visible() in assets/cockpit.js.
+    fn display_control(ch: char) -> bool {
+        matches!(
+            ch,
+            '\u{0000}'..='\u{001f}'
+                | '\u{007f}'..='\u{009f}'
+                | '\u{061c}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{feff}'
+        )
+    }
+
+    pub(crate) fn has_safe_text(&self) -> bool {
+        // The only raw control in the formatted prompt is its line separator.
+        !self
+            .text
+            .chars()
+            .any(|ch| ch != '\n' && Self::display_control(ch))
     }
 
     pub(crate) fn digest_of(text: &str) -> String {
@@ -1170,6 +1197,25 @@ mod tests {
             },
             terminal_id: terminal_id.into(),
         }
+    }
+
+    /// A path's directional control is visible in the text covered by the digest.
+    #[test]
+    fn binding_prompt_escapes_directional_control_in_path() {
+        let mut facts = Facts::live();
+        let path = "/fixture/a\u{202e}b";
+        facts.worktree.as_mut().unwrap().worktree_root = path.into();
+        let prompt = facts.prepare(false).prompt;
+        assert!(
+            prompt
+                .text
+                .contains(r#""worktree_root": "/fixture/a\u{202e}b""#)
+        );
+        assert!(!prompt.text.contains('\u{202e}'));
+        assert_eq!(prompt.digest, Prompt::digest_of(&prompt.text));
+
+        facts.worktree.as_mut().unwrap().worktree_root = r"/fixture/a\u{202e}b".into();
+        assert_ne!(prompt.digest, facts.prepare(false).prompt.digest);
     }
 
     // Mutations: issue a constant or non-base32 code, extend the original

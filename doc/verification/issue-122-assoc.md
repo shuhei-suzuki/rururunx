@@ -586,3 +586,30 @@ orchestrator on the host.
 | `cargo build --locked -p rrx --bins` | pass |
 | `cargo test --locked -p rrx --lib -- --test-threads=4 cockpit:: cli::cockpit terminal_binding t_bind t_schema18 t_rrxd state::runtime runtime::project_control project_remove` | 266 passed, 0 failed, 7 ignored |
 | `scripts/test-outside.sh cockpit-serve rrxd-endpoint` | 10 and 8 passed |
+
+## Step B2 security fixes
+
+Base `d594de19`. Code inspection confirmed Opus L-1, L-2 and T-1.
+
+| Item | Finding and change | Regression test | Mutation that must fail |
+| --- | --- | --- | --- |
+| L-1 | The prompt passed through the browser's bidi and zero-width control ranges. The cockpit escapes them before hashing and the CLI checks for raw display controls before printing. | `binding_prompt_escapes_directional_control_in_path` checks the U+202E escape in the hashed text and distinguishes it from a literal escape in a path. `binding_confirmation_refuses_raw_display_controls` checks refusal before output or input even with a matching digest. | Remove U+202E from the prompt replacement, hash the text before escaping, or omit the CLI check. |
+| L-2 | A matching `pane_dead` row counted as a live observation and could receive a candidate code. The guarded list treats that row as gone for re-observation. Overview keeps the pane row and treats it as ineligible to verify a binding or receive a candidate code. | `dead_tmux_pane_has_no_binding_observation_or_candidate` tries the live and exited versions of the same pane and checks both paths. | Remove the dead-row filter in re-observation or remove the dead-pane condition from the overview binding and candidate path. |
+| T-1 | The HTTP key-path test exercised only rrxd projection rows. It now checks real tmux Overview and Ghostty Discover responses from fake native adapters. Each carries a pane or terminal with a binding and candidate code, plus an unobserved stale binding. The path checks cover both responses and the value checks look for native identity markers. | `t_private_browser_http_overview_of_populated_rows_has_approved_key_paths` exercises the new binding paths, verifies each fixture binding by ID and checks native identifier privacy. | Add an unapproved key inside a binding or leak a native identifier in an approved string field. Drop an attached binding, candidate code or stale binding from either response. |
+
+On the worktree diff, Rust 1.91.1 formatting and `git diff --check` passed.
+A source comparison found the same 81 code points in the CLI predicate
+and browser `CONTROL` pattern. Cargo tests, the listed mutations and
+`scripts/local-ci.sh` remain pending on the host.
+
+Browser verification: NOT RUN.
+
+### Step B2 security fix host results (base `d594de19` plus the fix diff)
+
+| Command | Result |
+| --- | --- |
+| `cargo fmt --all -- --check` | pass |
+| `cargo clippy --locked --workspace --all-targets -- -D warnings` | pass |
+| `cargo build --locked -p rrx --bins` | pass |
+| `cargo test --locked -p rrx --lib -- --test-threads=4 cockpit:: cli::cockpit terminal_binding t_bind t_schema18 t_rrxd state::runtime runtime::project_control project_remove` | 269 passed, 0 failed, 7 ignored |
+| `scripts/test-outside.sh cockpit-serve rrxd-endpoint` | 10 and 8 passed |

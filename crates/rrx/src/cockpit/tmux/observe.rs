@@ -391,13 +391,15 @@ impl Adapter {
         }
         let mut matches = rows.into_iter().filter_map(|row| {
             let current = row.identity.binding_target();
-            (&current == target).then(|| (current, Some(PathBuf::from(row.cwd))))
+            (&current == target).then_some((current, row))
         });
         let observed = matches.next();
         if matches.next().is_some() {
             return Err(Refusal::AmbiguousTerminal);
         }
-        Ok(observed)
+        Ok(observed
+            .filter(|(_, row)| !row.dead)
+            .map(|(current, row)| (current, Some(PathBuf::from(row.cwd)))))
     }
 
     pub(super) fn resolve(&self, token: TargetToken) -> Result<Arc<ObservedPane>, Refusal> {
@@ -533,7 +535,7 @@ impl Adapter {
             let mut detail = None;
             let (lookup, candidate) = if let Some((index, candidates)) = bindings {
                 let target = pane.row.identity.binding_target();
-                let fresh = !failed && pane.fresh(now);
+                let fresh = !failed && !pane.row.dead && pane.fresh(now);
                 let (lookup, binding) = index.associate(&target, fresh, lookup, current);
                 if let Some(view) = binding {
                     if let Some(id) = view.id {

@@ -151,7 +151,7 @@ and worktree observations and compares the repository identity against the
 stored Project. The cockpit HTTP surface has no binding mutation route.
 
 The browser shows an eight-character base32 candidate code for an observed
-terminal without a verifying binding. The cockpit draws the code from OS
+live terminal without a verifying binding. The cockpit draws the code from OS
 randomness and associates it with one observed identity for
 `CANDIDATE_CODE_TTL` (ten minutes). Codes are process-local and grant no
 terminal authority. Redisplay within the TTL uses the same code and deadline.
@@ -164,9 +164,12 @@ cockpit socket. The directory is mode 0700, the socket is mode 0600 and both
 peers check the other's UID. The cockpit reads fresh Project and Goal
 versions through `CockpitProjects` and `CockpitGoals`, and the binding
 preimage through `TerminalBindingList`. Those reads are bounded by time and
-bytes and tied to one rrxd service identity. The CLI prints the observed facts
-and the SHA-256 digest of that text, then reads an explicit `y` on terminal
-stdin with terminal stderr. The cockpit repeats the reads after the answer.
+bytes and tied to one rrxd service identity. The cockpit escapes the same
+control and format characters in the observed values as the browser before
+computing the SHA-256 digest of the confirmation text. The CLI checks the
+text for raw display controls, verifies the digest, prints both and reads
+an explicit `y` on terminal stdin with terminal stderr. The cockpit repeats
+the reads after the answer.
 A different digest or rrxd identity, or a failed re-check, returns
 `changed_while_confirming` before any write. Otherwise it sends the displayed
 versions to rrxd.
@@ -177,8 +180,11 @@ Discover previously observed, with the generation checked before and after
 the script. Native arguments come from adapter observations. Saved terminal
 and worktree identities serve as comparison data. In Clear, a terminal found
 gone at both observations can be cleared. `gone` needs positive evidence of
-absence. A tmux target is gone when its socket file is missing, or when the
-file remains and a connect proves that no server answers there. A Ghostty
+absence. A guarded tmux list can establish that the matching live pane is
+absent, including when the matching row reports an exited pane. An exited
+pane displays any attached binding as stale when the binding list is current.
+A tmux target is also gone when its socket file is missing, or when the file
+remains and a connect proves that no server answers there. A Ghostty
 target is gone when its stored process generation has ended: the PID is
 absent, or it now belongs to another user, start time or executable. A PID
 whose executable or identity cannot be read is `target_unreadable`, not

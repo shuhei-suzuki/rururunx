@@ -212,12 +212,31 @@ impl Client for FakeChild {
     }
 }
 
-struct Fixture {
-    adapter: Arc<Adapter>,
+pub(in crate::cockpit) struct Fixture {
+    pub(in crate::cockpit) adapter: Arc<Adapter>,
     fake: Arc<Fake>,
     directory: Directory,
     listener: UnixListener,
     temp: tempfile::TempDir,
+}
+
+/// One listed pane and the identity of a second, unobserved one.
+pub(in crate::cockpit) async fn browser_binding_fixture()
+-> (Fixture, [crate::runtime::control::TerminalBindingTarget; 2]) {
+    let fixture = Fixture::normal(false);
+    fixture.admit().await;
+    let listed = "$71001\t@71002\t%71003\t71004\t0\t\t\t10\t0\tsession\twindow\tListed\tzsh\t/tmp";
+    let missing =
+        "$72001\t@72002\t%72003\t72004\t0\t\t\t10\t0\tsession\twindow\tMissing\tzsh\t/tmp";
+    fixture.observe_rows(&[listed], &[]).await;
+    let admission = fixture.adapter.registry.live().pop().unwrap();
+    let targets = [listed, missing].map(|row| {
+        identity::Row::parse(&admission.generation, row.as_bytes())
+            .unwrap()
+            .identity
+            .binding_target()
+    });
+    (fixture, targets)
 }
 
 impl Fixture {
@@ -331,6 +350,40 @@ async fn binding_observes_canonical_tmux_identity_through_admission() {
         fixture.adapter.binding_observation(&target).await.unwrap(),
         None
     );
+}
+
+/// An exited pane has neither a live binding observation nor a candidate code.
+#[tokio::test]
+async fn dead_tmux_pane_has_no_binding_observation_or_candidate() {
+    use crate::cockpit::{
+        assoc::Current,
+        binding::{Candidates, DisplayIndex},
+    };
+
+    let fixture = Fixture::normal(false);
+    fixture.admit().await;
+    let admission = fixture.adapter.registry.live().pop().unwrap();
+    let target = identity::Row::parse(&admission.generation, ROW_B.as_bytes())
+        .unwrap()
+        .identity
+        .binding_target();
+    let dead = ROW_B.replacen("\t41\t0\t\t", "\t41\t1\t0\t", 1);
+    let index = DisplayIndex::default();
+    let candidates = Candidates::default();
+    for (row, live) in [(ROW_B, true), (dead.as_str(), false)] {
+        fixture.fake.enqueue(Response::Rows(vec![row.into()]));
+        assert_eq!(
+            fixture.adapter.binding_observation(&target).await.unwrap(),
+            live.then(|| (target.clone(), Some("/tmp".into())))
+        );
+
+        fixture.observe_rows(&[row], &[]).await;
+        let rows = fixture
+            .adapter
+            .overview_with_bindings(&Current::default(), Some((&index, &candidates)));
+        let pane = rows.iter().find(|row| row["kind"] == "terminal").unwrap();
+        assert_eq!(pane.get("candidate_code").is_some(), live, "{pane}");
+    }
 }
 
 // Rule 2 mutations (tmux): call a socket file that remains after its server
