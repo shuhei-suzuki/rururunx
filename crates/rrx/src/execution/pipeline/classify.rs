@@ -30,7 +30,7 @@ pub(crate) enum WireProfile {
 }
 
 impl WireProfile {
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     pub(crate) fn name(self) -> &'static str {
         match self {
             Self::CodexJsonlV1 => "codex-jsonl-v1",
