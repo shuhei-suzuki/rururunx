@@ -430,10 +430,12 @@ either resolution failure is NOT RUN, failing the run, with errors in
 local run before merge follows fetch and integration of current `origin/main`
 by merge/rebase if needed, covering integrated code because Actions does not test
 main pushes or PR merge results. Advancing main requires a new final local run.
-Host steps are
-fmt, locked all-targets workspace clippy with warnings denied, locked workspace
-tests and a locked release workspace build. Both host and Linux workspace tests
-use `--no-fail-fast`, so every test target runs and the record shows all failures.
+Host steps are fmt, locked all-targets workspace clippy with warnings denied,
+`cargo test --locked --workspace --no-fail-fast -- --test-threads=4`, and a
+locked release workspace build. Four test threads reduce contention on shared
+development Macs because pipeline tests spawn many child processes and have
+short observation windows. Both host and Linux workspace tests use
+`--no-fail-fast`, so every test target runs and the record shows all failures.
 This does not change PASS/FAIL or the exit status.
 Host Cargo calls remove the four
 GitHub token variables (`GITHUB_TOKEN`, `GH_TOKEN`, `GH_ENTERPRISE_TOKEN`,
@@ -471,6 +473,11 @@ Every run installs these components into its container's own writable layer,
 discarded by `--rm`; no toolchain changes or caches persist between runs. Each
 run needs network for these components and for dependencies on cache misses.
 The repo image digest, or image ID if absent, is recorded in metadata and summary.
+
+The Linux verification container sets `CARGO_PROFILE_DEV_DEBUG=line-tables-only`
+and `CARGO_BUILD_JOBS=2` to reduce peak compile memory on the shared Docker VM.
+The test profile inherits the dev debug setting, which preserves source file names
+and line numbers in test backtraces.
 
 Named volumes `rururunx-local-ci-registry`, `rururunx-local-ci-git` and
 `rururunx-local-ci-target` are standing project caches for Cargo registry, Git
