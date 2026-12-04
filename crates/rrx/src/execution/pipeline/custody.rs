@@ -32,12 +32,16 @@ const CODEX_BYTES: usize = CODEX_JSONL_BYTES;
 const CLAUDE_BYTES: usize = WIRE_JSON_LIMITS.frame_bytes;
 pub(crate) const LAST_BYTES: usize = 256 * 1024;
 const PRODUCTION_DEATH_BOUND: Duration = Duration::from_secs(2);
-const DEATH_CONFIRMATION_BOUND: Duration = if cfg!(test) {
-    Duration::from_secs(60)
-} else {
-    PRODUCTION_DEATH_BOUND
-};
+const DEATH_CONFIRMATION_BOUND: Duration = death_confirmation_bound(cfg!(test));
 const DISCOVERY_RETRY_PAUSE: Duration = Duration::from_millis(5);
+
+const fn death_confirmation_bound(test_build: bool) -> Duration {
+    if test_build {
+        Duration::from_secs(60)
+    } else {
+        PRODUCTION_DEATH_BOUND
+    }
+}
 
 /// Observation metadata only; this carries no authority to signal a process.
 struct DeathDiscovery {
