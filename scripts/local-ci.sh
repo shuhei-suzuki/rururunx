@@ -102,7 +102,7 @@ host_cargo() {
 if [[ $(uname -s) == Darwin ]]; then
     run_step host-fmt host_cargo fmt --all -- --check
     run_step host-clippy host_cargo clippy --locked --workspace --all-targets -- -D warnings
-    run_step host-test host_cargo test --locked --workspace --no-fail-fast -- --test-threads=4
+    run_step host-test host_cargo test --locked --workspace --no-fail-fast -- --test-threads=1
     run_step host-release host_cargo build --locked --release --workspace
 else
     for name in host-fmt host-clippy host-test host-release; do

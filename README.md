@@ -341,14 +341,15 @@ cargo build --locked --workspace
 cargo run --locked -p rrx -- --help
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
-cargo test --locked --workspace --no-fail-fast -- --test-threads=4
+cargo test --locked --workspace --no-fail-fast -- --test-threads=1
 cargo build --locked --release --workspace
 cargo install --locked --path crates/rrx
 ```
 
-The test command uses the macOS host settings from local CI. Four test threads
-reduce contention on shared development machines because pipeline tests spawn
-many child processes and have short observation windows.
+The test command uses the macOS host settings from local CI. Tests run one at a
+time because tests that spawn many child processes and observe process groups
+within short windows interfere with each other when run concurrently. The host
+test step takes about an hour.
 
 Builds run from this checkout read `.cargo/config.toml`, which compiles the bundled
 SQLite without allocator statistics (Issue #87). `cargo install --git`, use as a
