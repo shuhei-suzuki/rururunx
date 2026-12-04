@@ -186,8 +186,30 @@ async fn b2_fix1_rowid_replace() {
         let store = f.store();
         let c = &store.connection;
         c.pragma_update(None, "recursive_triggers", false).unwrap();
+        let task = format!("'{}'", native.task);
         let changes: Vec<(&str, &str)> = match *table {
             "goal_execution_profiles" => vec![("goal_id", &goal), ("project_id", &project)],
+            "pipeline_task_bindings" => {
+                // Give the other Goal a matching profile and an as-yet unbound Task.
+                let tests_digest = format!("'{}'", native.profile.tests_profile_digest);
+                let profile = copy(
+                    c,
+                    "goal_execution_profiles",
+                    &[
+                        ("goal_id", &goal),
+                        ("project_id", &project),
+                        ("tests_profile_digest", &tests_digest),
+                    ],
+                );
+                assert_eq!(c.execute(&profile, []).unwrap(), 1);
+                let changes: Vec<(&str, &str)> = vec![
+                    ("goal_id", &goal),
+                    ("project_id", &project),
+                    ("task_id", &task),
+                ];
+                permitted(c, &copy(c, table, &changes));
+                changes
+            }
             "pipeline_runs" => vec![
                 ("id", "'other-run'"),
                 ("kind", "'task'"),
@@ -650,7 +672,7 @@ fn b2_fix1_fix_policy_required() {
     assert!(p.policy_digest().is_err());
 }
 
-/// Goal acceptance binds the exact profile body and CLI pins to its policy digest.
+/// Goal acceptance requires matching plan and profile bodies and a current policy digest.
 #[tokio::test]
 async fn b2_fix1_policy_acceptance() {
     let f = fixture().await;
@@ -658,20 +680,32 @@ async fn b2_fix1_policy_acceptance() {
     request.request_id = Uuid::new_v4();
     let mut profile = f.profile.clone();
     profile.body["max_fix_rounds"] = json!(1);
-    let error = f
-        .store()
-        .pipeline_accept_goal(&f.ingress, &request, &f.validated, &profile)
-        .unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("pipeline accepted policy mismatch"),
-        "{error:#}"
-    );
     profile.policy_sha256 = profile.policy_digest().unwrap();
-    assert!(
+    assert_eq!(
         f.store()
             .pipeline_accept_goal(&f.ingress, &request, &f.validated, &profile)
+            .unwrap_err()
+            .to_string(),
+        "pipeline plan policy mismatch"
+    );
+
+    let ControlAction::CreateGoal { plan, .. } = &mut request.action else {
+        panic!("expected CreateGoal fixture")
+    };
+    plan.execution = Some(profile.body.clone());
+    let validated = plan.clone().validate(&f.config).unwrap();
+    let mut stale = profile.clone();
+    stale.policy_sha256.clone_from(&f.profile.policy_sha256);
+    assert_eq!(
+        f.store()
+            .pipeline_accept_goal(&f.ingress, &request, &validated, &stale)
+            .unwrap_err()
+            .to_string(),
+        "pipeline accepted policy mismatch"
+    );
+    assert!(
+        f.store()
+            .pipeline_accept_goal(&f.ingress, &request, &validated, &profile)
             .is_ok()
     );
 }
