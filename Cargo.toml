@@ -31,7 +31,8 @@ unsafe_code = "forbid"
 [profile.dev.package.sha2]
 opt-level = 3
 
-# Cookie discovery must finish within the 2-second death-confirmation bound, including in tests.
+# Cookie discovery shares a 2-second death-confirmation bound in production and a
+# 60-second bound in rrx unit-test builds.
 [profile.dev.package.rrx-process-tracker]
 opt-level = 3
 

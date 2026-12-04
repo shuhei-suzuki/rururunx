@@ -12,6 +12,28 @@ mod r5fix;
 mod r6fix;
 mod r7fix;
 
+// Keep the escaped process alive beyond the 60-second death confirmation bound.
+const ESCAPE: &str = "use POSIX; pipe(my $r, my $w) or die; defined(my $g = fork) or die; if ($g) { close $w; sysread($r, my $b, 1) == 1 or die; exit } close $r; POSIX::setsid() >= 0 or die; open(my $f, '>', 'escaped.pid') or die; print $f \"$$\\n\"; close $f; syswrite($w, 'r') == 1 or die; close $w; close STDOUT; close STDERR; sleep 120;";
+
+async fn kill_escaped(pid: u32) {
+    use rustix::{
+        io::Errno,
+        process::{Pid, Signal, kill_process, test_kill_process_group},
+    };
+    use std::time::Duration;
+
+    let pid = Pid::from_raw(pid as i32).unwrap();
+    kill_process(pid, Signal::KILL).unwrap();
+    // The adoptive parent reaps the orphan. Wait for its setsid group to disappear.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while test_kill_process_group(pid) != Err(Errno::SRCH) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("escaped fixture process was not reaped");
+}
+
 async fn planned_test(
     code: &str,
     timeout: u64,
@@ -139,7 +161,7 @@ async fn b6_test_flow() {
 /// A platform test descendant escaping the group keeps pipeline death unconfirmed.
 #[tokio::test]
 async fn he08_platform_escape_held() {
-    let (f,runtime,id)=planned_test("use POSIX; pipe(my $r, my $w) or die; defined(my $g = fork) or die; if ($g) { close $w; sysread($r, my $b, 1) == 1 or die; exit } close $r; POSIX::setsid() >= 0 or die; open(my $f, '>', 'escaped.pid') or die; print $f \"$$\\n\"; close $f; syswrite($w, 'r') == 1 or die; close $w; close STDOUT; close STDERR; sleep 30;",10,1024,1024).await;
+    let (f, runtime, id) = planned_test(ESCAPE, 10, 1024, 1024).await;
     let view = f.store().pipeline_goal_view(f.goal).unwrap();
     let checkout = PipelineTestRunner::checkout(
         f.config.pipeline.as_ref().unwrap(),
@@ -165,11 +187,7 @@ async fn he08_platform_escape_held() {
             .birth,
         birth
     );
-    rustix::process::kill_process(
-        rustix::process::Pid::from_raw(pid as i32).unwrap(),
-        rustix::process::Signal::KILL,
-    )
-    .unwrap();
+    kill_escaped(pid).await;
     assert!(held);
     runtime.shutdown().await.unwrap();
 }

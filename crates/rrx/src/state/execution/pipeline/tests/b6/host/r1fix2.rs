@@ -3,7 +3,6 @@ use crate::execution::pipeline::test_support::spawned_leader;
 use std::time::{Duration, Instant};
 
 const SCRATCH: &str = "open(my $t, '>', \"$ENV{TMPDIR}/scratch\") or die; print $t 'x'; close $t;";
-const ESCAPE: &str = "use POSIX; pipe(my $r, my $w) or die; defined(my $g = fork) or die; if ($g) { close $w; sysread($r, my $b, 1) == 1 or die; exit } close $r; POSIX::setsid() >= 0 or die; open(my $f, '>', 'escaped.pid') or die; print $f \"$$\\n\"; close $f; syswrite($w, 'r') == 1 or die; close $w; close STDOUT; close STDERR; sleep 30;";
 const GATED: &str = "while (!-e 'go') { select undef,undef,undef,0.01; } exit(-e 'fail' ? 3 : 0);";
 
 fn tmpdir(f: &Fixture) -> std::path::PathBuf {
@@ -114,11 +113,7 @@ async fn b6_s3_tmpdir_kept_unconfirmed() {
             .birth,
         birth
     );
-    rustix::process::kill_process(
-        rustix::process::Pid::from_raw(pid as i32).unwrap(),
-        rustix::process::Signal::KILL,
-    )
-    .unwrap();
+    kill_escaped(pid).await;
     assert!(held && refused && kept);
     runtime.shutdown().await.unwrap();
 }

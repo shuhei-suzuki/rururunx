@@ -4,7 +4,9 @@ use super::*;
 #[test]
 fn death_confirmation_uses_test_build_bound() {
     assert_eq!(PRODUCTION_DEATH_BOUND, Duration::from_secs(2));
-    assert_eq!(DEATH_CONFIRMATION_BOUND, Duration::from_secs(60));
+    assert_eq!(death_confirmation_bound(false), PRODUCTION_DEATH_BOUND);
+    assert_eq!(death_confirmation_bound(true), Duration::from_secs(60));
+    assert_eq!(DEATH_CONFIRMATION_BOUND, death_confirmation_bound(true));
 }
 
 /// Last-output validation preserves failures, requires Codex success evidence, and retains prior issues.

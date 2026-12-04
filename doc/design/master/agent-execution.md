@@ -315,12 +315,14 @@ signalled on macOS.
 
 In production, observing leader exit and reaping each have a two-second timeout.
 After leader reap, the group-empty observation and cookie discovery share one
-two-second deadline. Test builds use a 60-second bound for these stages, and
-expiry tests exercise the two-second boundary. Each limited, zero-match
-discovery may be retried as an independent scan within the shared deadline. The
-first complete zero-match scan proves absence. Any matching process refuses proof
-immediately. The deadline is checked before and after each scan and bounds the
-awaited scan itself. Expiry refuses proof and ends scanning.
+two-second deadline. The `rrx` crate's unit-test builds (`cfg(test)`) use a
+60-second bound for each of these stages. Integration tests run the shipped
+binary with the two-second bound. Paused-clock unit tests exercise the
+two-second cookie discovery boundary. Each limited, zero-match discovery may be
+retried as an independent scan within the shared deadline. The first complete
+zero-match scan proves absence. Any matching process refuses proof immediately.
+The deadline is checked before and after each scan and bounds the awaited scan
+itself. Expiry refuses proof and ends scanning.
 
 macOS cookie discovery retains `proc_listpids(PROC_UID_ONLY)` for same-user
 membership. Failed identity or environment reads receive one independent
