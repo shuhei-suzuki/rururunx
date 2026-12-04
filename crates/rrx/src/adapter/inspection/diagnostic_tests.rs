@@ -5,7 +5,7 @@ use super::{diagnostics::*, *};
 fn run(body: &str, facts: Collector) -> io::Result<bool> {
     let mut command = std::process::Command::new("/bin/sh");
     command.args(["-c", body]);
-    inspect_command_recorded(command, 42, |_| {}, facts)
+    inspect_command_recorded(command, 42, PRODUCTION_INSPECTION_BOUND, |_| {}, facts)
 }
 fn open() -> Collector {
     let mut facts = Collector::new();
@@ -273,7 +273,7 @@ fn actual_inner_read_errno_is_preserved_and_outer_rendering_is_value_free() {
         &mut inspector,
         File::open(directory.path()).unwrap(),
         File::from(OwnedFd::from(stderr)),
-        Instant::now() + BUDGET,
+        Instant::now() + PRODUCTION_INSPECTION_BOUND,
         &mut facts,
     )
     .err()
@@ -515,7 +515,11 @@ fn maximum_value_formatter_is_finite_and_counters_saturate_without_raw_bodies() 
     endpoint.bytes = u64::MAX;
     assert!(
         stream
-            .drain_recorded(Instant::now() + BUDGET, &mut facts, StreamKind::Stdout)
+            .drain_recorded(
+                Instant::now() + PRODUCTION_INSPECTION_BOUND,
+                &mut facts,
+                StreamKind::Stdout,
+            )
             .unwrap()
     );
     assert_eq!(facts.facts.stdout.unwrap().calls, u64::MAX);
@@ -535,7 +539,11 @@ fn prepared_byte_budget_refusal_records_read_without_claiming_pipe_throughput() 
         stream.bytes.resize(LIMIT, b' ');
         let mut facts = open();
         let error = stream
-            .drain_recorded(Instant::now() + BUDGET, &mut facts, stream_kind)
+            .drain_recorded(
+                Instant::now() + PRODUCTION_INSPECTION_BOUND,
+                &mut facts,
+                stream_kind,
+            )
             .unwrap_err();
         assert_eq!(error.to_string(), code.message());
         assert_eq!(facts.facts.site, Some(Site::Budget));
@@ -550,9 +558,12 @@ fn prepared_byte_budget_refusal_records_read_without_claiming_pipe_throughput() 
 #[test]
 fn invalid_owned_leader_fails_before_any_spawn_and_has_unavailable_observations() {
     let called = std::cell::Cell::new(false);
-    let error = inspect_command(std::process::Command::new("/bin/sh"), 1, |_| {
-        called.set(true)
-    })
+    let error = inspect_command(
+        std::process::Command::new("/bin/sh"),
+        1,
+        PRODUCTION_INSPECTION_BOUND,
+        |_| called.set(true),
+    )
     .unwrap_err();
     assert!(!called.get());
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
@@ -575,7 +586,7 @@ fn unit_clock_watchdog_is_distinct_and_open_clock_keeps_idle_polling() {
         facts.hooks.watchdog = Some(Instant::now() - Duration::from_secs(1));
         let error = facts
             .deadline(
-                Instant::now() + BUDGET,
+                Instant::now() + PRODUCTION_INSPECTION_BOUND,
                 Site::LoopDeadline,
                 StreamKind::None,
             )

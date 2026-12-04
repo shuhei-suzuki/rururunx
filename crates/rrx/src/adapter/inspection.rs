@@ -18,8 +18,17 @@ use diagnostics::{
 };
 
 const LIMIT: usize = 1024 * 1024;
-const BUDGET: Duration = Duration::from_millis(250);
+pub(super) const PRODUCTION_INSPECTION_BOUND: Duration = Duration::from_millis(250);
+pub(super) const INSPECTION_BOUND: Duration = inspection_bound(cfg!(test));
 const IDLE: Duration = Duration::from_millis(5);
+
+const fn inspection_bound(test_build: bool) -> Duration {
+    if test_build {
+        Duration::from_secs(60)
+    } else {
+        PRODUCTION_INSPECTION_BOUND
+    }
+}
 
 fn timed_out() -> io::Error {
     io::Error::new(
@@ -340,9 +349,15 @@ fn complete_recorded(
 pub(super) fn inspect(
     executable: &Path,
     leader: i32,
+    bound: Duration,
     observed: impl FnOnce(u32),
 ) -> io::Result<bool> {
-    inspect_command(std::process::Command::new(executable), leader, observed)
+    inspect_command(
+        std::process::Command::new(executable),
+        leader,
+        bound,
+        observed,
+    )
 }
 
 #[cfg(test)]
@@ -350,11 +365,12 @@ pub(super) fn inspect_with_prefix(
     executable: &Path,
     prefix: &[String],
     leader: i32,
+    bound: Duration,
     observed: impl FnOnce(u32),
 ) -> io::Result<bool> {
     let mut command = std::process::Command::new(executable);
     command.args(prefix);
-    inspect_command(command, leader, observed)
+    inspect_command(command, leader, bound, observed)
 }
 
 // Private command seam lets tests start a trusted interpreter directly. Production
@@ -367,13 +383,15 @@ fn selected_command(mut command: std::process::Command, leader: i32) -> std::pro
 fn inspect_command(
     command: std::process::Command,
     leader: i32,
+    bound: Duration,
     observed: impl FnOnce(u32),
 ) -> io::Result<bool> {
-    inspect_command_recorded(command, leader, observed, Collector::new())
+    inspect_command_recorded(command, leader, bound, observed, Collector::new())
 }
 fn inspect_command_recorded(
     command: std::process::Command,
     leader: i32,
+    bound: Duration,
     observed: impl FnOnce(u32),
     mut facts: Collector,
 ) -> io::Result<bool> {
@@ -388,7 +406,7 @@ fn inspect_command_recorded(
         return Err(facts.attach(e));
     }
     let (frame, deadline, mut facts) =
-        observe_command_recorded(selected_command(command, leader), observed, facts)?;
+        observe_command_recorded(selected_command(command, leader), bound, observed, facts)?;
     if !frame.exit.success() {
         let e = framing(Framing::Exit);
         facts.fail(
@@ -435,12 +453,13 @@ fn observe_command(
     command: std::process::Command,
     observed: impl FnOnce(u32),
 ) -> io::Result<(Frame, Instant)> {
-    observe_command_recorded(command, observed, Collector::new())
+    observe_command_recorded(command, INSPECTION_BOUND, observed, Collector::new())
         .map(|(frame, deadline, _)| (frame, deadline))
 }
 // Frame collection owns the identical stdio, environment, budget and cleanup boundary.
 fn observe_command_recorded(
     mut command: std::process::Command,
+    bound: Duration,
     observed: impl FnOnce(u32),
     mut facts: Collector,
 ) -> io::Result<(Frame, Instant, Collector)> {
@@ -464,8 +483,8 @@ fn observe_command_recorded(
     });
     // Start the same post-spawn deadline before recording spawn timing.
     let spawned_at = Instant::now();
-    let deadline = spawned_at + BUDGET;
-    facts.started = Some(deadline - BUDGET);
+    let deadline = spawned_at + bound;
+    facts.started = Some(spawned_at);
     facts.facts.spawn_us = Some(diagnostics::micros(
         spawned_at.duration_since(spawn_started),
     ));
@@ -623,8 +642,17 @@ mod tests {
             Path::new("/bin/sh"),
             &["-c".into(), body.into()],
             42,
+            INSPECTION_BOUND,
             |_| {},
         )
+    }
+    /// The shared inspector gives unit fixtures scheduling margin within a finite deadline.
+    #[test]
+    fn group_inspection_uses_test_build_bound() {
+        assert_eq!(PRODUCTION_INSPECTION_BOUND, Duration::from_millis(250));
+        assert_eq!(inspection_bound(false), PRODUCTION_INSPECTION_BOUND);
+        assert_eq!(inspection_bound(true), Duration::from_secs(60));
+        assert_eq!(INSPECTION_BOUND, inspection_bound(true));
     }
     #[test]
     fn complete_frame_requires_exact_leader_all_members_and_canonical_states() {
@@ -696,7 +724,7 @@ mod tests {
                 "isolated {name} overflow observation elapsed={:?} category={error}",
                 started.elapsed()
             );
-            // Process scheduling can exhaust the unchanged observation budget
+            // Process scheduling can exhaust the observation budget
             // before the producer fills the pipe. This OS-wrapper control proves
             // no accepted frame, not a causal byte-cap kill in that case.
             assert!(
@@ -735,7 +763,7 @@ mod tests {
             .unwrap();
             stream.bytes = b"42 42 Z".to_vec();
             stream.bytes.resize(LIMIT, b' ');
-            let result = stream.drain(Instant::now() + BUDGET);
+            let result = stream.drain(Instant::now() + PRODUCTION_INSPECTION_BOUND);
             // The cut is otherwise valid death evidence. It must be refused by
             // the actual drain cap, independently of framing/diagnostic barriers.
             assert!(validate(&stream.bytes, 42).unwrap());
@@ -791,7 +819,7 @@ mod tests {
                 &mut inspector,
                 File::from(OwnedFd::from(reader)),
                 File::from(OwnedFd::from(stderr)),
-                started + BUDGET,
+                started + PRODUCTION_INSPECTION_BOUND,
                 &mut facts,
             )
             .and_then(|frame| validate(&frame.stdout, 42));
@@ -855,7 +883,7 @@ mod tests {
             &mut inspector,
             File::open(directory.path()).unwrap(),
             File::from(OwnedFd::from(stderr)),
-            Instant::now() + BUDGET,
+            Instant::now() + PRODUCTION_INSPECTION_BOUND,
         );
         inspector.cleanup().unwrap();
         assert!(!inspector.unreaped);
@@ -967,11 +995,11 @@ mod tests {
             )
             .unwrap();
             let member = rrx_spawn_hygiene::spawn_std({
-                let mut command = std::process::Command::new("/bin/sleep");
+                // The parent holds stdin open until this member is killed or reaped.
+                let mut command = std::process::Command::new("/bin/cat");
                 command
-                    .arg("30")
                     .env_clear()
-                    .stdin(Stdio::null())
+                    .stdin(Stdio::piped())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
                     .process_group(leader.pid.as_raw_nonzero().get());
@@ -1023,7 +1051,7 @@ mod tests {
         let mut fixture = OwnedBoundary::new().await;
         let leader = fixture.leader.as_mut().unwrap();
         let pid = leader.pid.as_raw_nonzero().get();
-        let selected = inspect(Path::new("/bin/ps"), pid, |_| {});
+        let selected = inspect(Path::new("/bin/ps"), pid, INSPECTION_BOUND, |_| {});
         let sample = selected_sample(pid, false);
         let global = global_sample();
         let member = fixture.member.id();
@@ -1090,7 +1118,7 @@ mod tests {
             }
             tokio::task::yield_now().await;
         }
-        let all_zombies = inspect(Path::new("/bin/ps"), pid, |_| {});
+        let all_zombies = inspect(Path::new("/bin/ps"), pid, INSPECTION_BOUND, |_| {});
         let sample = selected_sample(pid, false);
         let global = global_sample();
         let member = fixture.member.id();
@@ -1101,6 +1129,7 @@ mod tests {
         let other_live = inspect(
             Path::new("/bin/ps"),
             other.leader.as_ref().unwrap().pid.as_raw_nonzero().get(),
+            INSPECTION_BOUND,
             |_| {},
         );
         fixture.cleanup().await;
@@ -1255,10 +1284,19 @@ impl TestPlan {
                 "printf '%s %s Z' \"$1\" \"$1\""
             }
         };
+        let bound = if matches!(
+            self.mode,
+            TestMode::KillAndUnknown(UnknownObservation::Timeout)
+        ) {
+            PRODUCTION_INSPECTION_BOUND
+        } else {
+            INSPECTION_BOUND
+        };
         let result = inspect_with_prefix(
             Path::new("/bin/sh"),
             &["-c".into(), body.into()],
             leader,
+            bound,
             |_| {},
         );
         if let Ok(mut kind) = self.original_kind.lock()

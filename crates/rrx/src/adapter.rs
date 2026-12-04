@@ -574,15 +574,7 @@ pub(crate) fn macos_group_is_dead(pid: Pid) -> std::io::Result<bool> {
 }
 #[cfg(target_os = "macos")]
 fn process_group_inspection(executable: &Path, pid: i32) -> std::io::Result<bool> {
-    inspect_process_group(executable, pid, |_| {})
-}
-#[cfg(target_os = "macos")]
-fn inspect_process_group(
-    executable: &Path,
-    pid: i32,
-    observed: impl FnOnce(u32),
-) -> std::io::Result<bool> {
-    inspection::inspect(executable, pid, observed)
+    inspection::inspect(executable, pid, inspection::INSPECTION_BOUND, |_| {})
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -2157,8 +2149,13 @@ mod tests {
         let pid = std::cell::Cell::new(0);
         std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o700)).unwrap();
         let started = std::time::Instant::now();
-        let result =
-            inspect_process_group(&shim, 42, |native_pid| pid.set(native_pid)).unwrap_err();
+        let result = inspection::inspect(
+            &shim,
+            42,
+            inspection::PRODUCTION_INSPECTION_BOUND,
+            |native_pid| pid.set(native_pid),
+        )
+        .unwrap_err();
         assert_eq!(result.kind(), std::io::ErrorKind::TimedOut);
         assert!(started.elapsed() < Duration::from_secs(1));
         let pid = pid.get().to_string();

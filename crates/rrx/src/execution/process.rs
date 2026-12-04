@@ -580,7 +580,8 @@ mod probe_tests {
         for live in [false, true] {
             let command = if live {
                 let mut command = Command::new("/bin/sleep");
-                command.arg("10");
+                // Keep the group live throughout the test-build inspection window.
+                command.arg("120");
                 command
             } else {
                 Command::new("/usr/bin/true")
@@ -621,7 +622,8 @@ mod probe_tests {
             let observed_pid = pid.clone();
             let mut command = if live {
                 let mut command = Command::new("/bin/sleep");
-                command.arg("10");
+                // The observation timeout is followed by the group inspector.
+                command.arg("120");
                 command
             } else {
                 Command::new("/usr/bin/true")
