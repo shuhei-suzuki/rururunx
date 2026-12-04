@@ -420,10 +420,12 @@ either resolution failure is NOT RUN, failing the run, with errors in
 local run before merge follows fetch and integration of current `origin/main`
 by merge/rebase if needed, covering integrated code because Actions does not test
 main pushes or PR merge results. Advancing main requires a new final local run.
-Host steps are
-fmt, locked all-targets workspace clippy with warnings denied, locked workspace
-tests and a locked release workspace build. Both host and Linux workspace tests
-use `--no-fail-fast`, so every test target runs and the record shows all failures.
+Host steps are fmt, locked all-targets workspace clippy with warnings denied,
+`cargo test --locked --workspace --no-fail-fast -- --test-threads=4`, and a
+locked release workspace build. Four test threads reduce contention on shared
+development Macs because pipeline tests spawn many child processes and have
+short observation windows. Both host and Linux workspace tests use
+`--no-fail-fast`, so every test target runs and the record shows all failures.
 This does not change PASS/FAIL or the exit status.
 Host Cargo calls remove the four
 GitHub token variables (`GITHUB_TOKEN`, `GH_TOKEN`, `GH_ENTERPRISE_TOKEN`,
