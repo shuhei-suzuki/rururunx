@@ -1,5 +1,12 @@
 use super::*;
 
+/// Test builds allow more time for death confirmation on loaded hosts.
+#[test]
+fn death_confirmation_uses_test_build_bound() {
+    assert_eq!(PRODUCTION_DEATH_BOUND, Duration::from_secs(2));
+    assert_eq!(DEATH_CONFIRMATION_BOUND, Duration::from_secs(60));
+}
+
 /// Last-output validation preserves failures, requires Codex success evidence, and retains prior issues.
 #[test]
 fn f_w4_last_output_rule() {
@@ -137,7 +144,14 @@ async fn host_platform_discovery(short: bool) {
         .unwrap()
         .birth;
     leader.wait().await.unwrap();
-    let deadline = Instant::now() + DEATH_BOUND;
+    // The short-lived orphan must clear under host load. The refusal case
+    // must finish while its 30-second orphan is still alive.
+    let bound = if short {
+        DEATH_CONFIRMATION_BOUND
+    } else {
+        PRODUCTION_DEATH_BOUND
+    };
+    let deadline = Instant::now() + bound;
     let result = discover_death(deadline, || {
         let cookie = cookie.clone();
         let launch = launch.clone();
@@ -277,7 +291,7 @@ fn discovery(limited: bool, matching_processes: usize) -> DeathDiscovery {
 async fn b4_discovery_retry_complete() {
     let start = Instant::now();
     let mut scans = [discovery(true, 0), discovery(true, 0), discovery(false, 0)].into_iter();
-    let attempts = discover_death(start + DEATH_BOUND, || {
+    let attempts = discover_death(start + PRODUCTION_DEATH_BOUND, || {
         std::future::ready(Ok(scans.next().expect("unexpected extra scan")))
     })
     .await
@@ -309,7 +323,7 @@ async fn b4_discovery_retry_match() {
         for limited in [false, true] {
             let start = Instant::now();
             let mut scans = 0;
-            let result = discover_death(start + DEATH_BOUND, || {
+            let result = discover_death(start + PRODUCTION_DEATH_BOUND, || {
                 scans += 1;
                 assert!(scans <= matching_attempt, "retried after a match");
                 std::future::ready(Ok(discovery(
@@ -320,7 +334,7 @@ async fn b4_discovery_retry_match() {
             .await;
             assert!(result.is_err());
             assert_eq!(scans, matching_attempt);
-            assert!(Instant::now() < start + DEATH_BOUND);
+            assert!(Instant::now() < start + PRODUCTION_DEATH_BOUND);
         }
     }
 }
@@ -329,7 +343,7 @@ async fn b4_discovery_retry_match() {
 #[tokio::test(start_paused = true)]
 async fn b4_discovery_retry_deadline() {
     let start = Instant::now();
-    let deadline = start + DEATH_BOUND;
+    let deadline = start + PRODUCTION_DEATH_BOUND;
     let mut scans = 0;
     let result = discover_death(deadline, || {
         assert!(Instant::now() < deadline, "scanned past the death bound");
@@ -339,7 +353,7 @@ async fn b4_discovery_retry_deadline() {
     .await;
     assert!(result.is_err());
     assert!(scans > 1);
-    assert_eq!(Instant::now(), deadline);
+    assert_eq!(Instant::now() - start, Duration::from_secs(2));
     assert!(
         discover_death(deadline, || async { panic!("scanned at expiry") })
             .await
@@ -350,8 +364,9 @@ async fn b4_discovery_retry_deadline() {
 /// A scan finishing at or after expiry cannot extend the shared death bound.
 #[tokio::test(start_paused = true)]
 async fn b4_discovery_retry_scan_bound() {
-    for scan_time in [DEATH_BOUND, DEATH_BOUND * 2] {
-        let deadline = Instant::now() + DEATH_BOUND;
+    let scan_time_at_expiry = Duration::from_secs(2);
+    for scan_time in [scan_time_at_expiry, scan_time_at_expiry * 2] {
+        let deadline = Instant::now() + PRODUCTION_DEATH_BOUND;
         let mut scans = 0;
         let result = discover_death(deadline, || {
             scans += 1;

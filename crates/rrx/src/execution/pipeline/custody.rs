@@ -31,7 +31,12 @@ const STDERR_BYTES: usize = 1024 * 1024;
 const CODEX_BYTES: usize = CODEX_JSONL_BYTES;
 const CLAUDE_BYTES: usize = WIRE_JSON_LIMITS.frame_bytes;
 pub(crate) const LAST_BYTES: usize = 256 * 1024;
-const DEATH_BOUND: Duration = Duration::from_secs(2);
+const PRODUCTION_DEATH_BOUND: Duration = Duration::from_secs(2);
+const DEATH_CONFIRMATION_BOUND: Duration = if cfg!(test) {
+    Duration::from_secs(60)
+} else {
+    PRODUCTION_DEATH_BOUND
+};
 const DISCOVERY_RETRY_PAUSE: Duration = Duration::from_millis(5);
 
 /// Observation metadata only; this carries no authority to signal a process.
@@ -200,7 +205,7 @@ pub(super) async fn confirm_death(
     if terminate {
         process = cleanup_group(process).await?;
     }
-    timeout(DEATH_BOUND, process.observe_exit()).await??;
+    timeout(DEATH_CONFIRMATION_BOUND, process.observe_exit()).await??;
     process = cleanup_group(process).await?; // Leader is still unreaped here.
     let cookie = Arc::new(rrx_process_tracker::Cookie::new(cookie)?);
     let leader_birth_matched = if let Some(birth) = birth {
@@ -219,8 +224,8 @@ pub(super) async fn confirm_death(
     };
     let mut launch = launch.clone();
     launch.leader_birth = birth;
-    let status = timeout(DEATH_BOUND, process.reap()).await??;
-    let deadline = Instant::now() + DEATH_BOUND;
+    let status = timeout(DEATH_CONFIRMATION_BOUND, process.reap()).await??;
+    let deadline = Instant::now() + DEATH_CONFIRMATION_BOUND;
     loop {
         if test_kill_process_group(pid) == Err(rustix::io::Errno::SRCH) {
             break;

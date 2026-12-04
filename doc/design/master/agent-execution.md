@@ -313,12 +313,14 @@ A deadline cannot supply any of those facts. Incomplete proof
 holds the running step; monitor failure records unknown. No discovered PID is
 signalled on macOS.
 
+In production, observing leader exit and reaping each have a two-second timeout.
 After leader reap, the group-empty observation and cookie discovery share one
-two-second deadline. Each limited, zero-match discovery may be retried as an
-independent scan within that same deadline; the first complete zero-match scan
-proves absence. Any matching process refuses proof immediately. The deadline is
-checked before and after each scan and bounds the awaited scan itself; expiry
-never supplies evidence or permits another scan.
+two-second deadline. Test builds use a 60-second bound for these stages, and
+expiry tests exercise the two-second boundary. Each limited, zero-match
+discovery may be retried as an independent scan within the shared deadline. The
+first complete zero-match scan proves absence. Any matching process refuses proof
+immediately. The deadline is checked before and after each scan and bounds the
+awaited scan itself. Expiry refuses proof and ends scanning.
 
 macOS cookie discovery retains `proc_listpids(PROC_UID_ONLY)` for same-user
 membership. Failed identity or environment reads receive one independent
