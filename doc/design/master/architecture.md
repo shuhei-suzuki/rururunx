@@ -462,6 +462,11 @@ discarded by `--rm`; no toolchain changes or caches persist between runs. Each
 run needs network for these components and for dependencies on cache misses.
 The repo image digest, or image ID if absent, is recorded in metadata and summary.
 
+The Linux verification container sets `CARGO_PROFILE_DEV_DEBUG=line-tables-only`
+and `CARGO_BUILD_JOBS=2` to reduce peak compile memory on the shared Docker VM.
+The test profile inherits the dev debug setting, which preserves source file names
+and line numbers in test backtraces.
+
 Named volumes `rururunx-local-ci-registry`, `rururunx-local-ci-git` and
 `rururunx-local-ci-target` are standing project caches for Cargo registry, Git
 databases and Linux target only; registry/Git mount at `$CARGO_HOME/registry`
