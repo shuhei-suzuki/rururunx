@@ -9,6 +9,7 @@ PC（ローカル）でできる確認は PC で行い、GitHub でしか行え�
 - `scripts/local-ci.sh` を、確認したいコミットで、clean な worktree から実行する。中身は次のとおり。
   - macOS の実機での `cargo fmt --all -- --check`、`cargo clippy --locked --workspace --all-targets -- -D warnings`、`cargo test --locked --workspace --no-fail-fast`、`cargo build --locked --release --workspace`
   - Linux（Docker の `rust:1.91.1` の使い捨てコンテナ）での fmt、clippy、test。固定した HEAD の追跡内容だけを `git archive` で保存し、毎回新しい `/src` に新しい mtime で展開する。worktree はマウントせず、無視された `worktree/`・`.rrx/`・`target/` はコンテナに持ち込まない。
+  - 共有 Docker VM でのコンパイル時のメモリ使用量を抑えるため、Linux 検証コンテナに `CARGO_PROFILE_DEV_DEBUG=line-tables-only` と `CARGO_BUILD_JOBS=2` を設定する。テストのバックトレースにはソースファイル名と行番号が残る。
   - `git show-ref --verify --hash refs/remotes/origin/main` で完全一致の ref のオブジェクトを一度取得し、`git rev-parse --verify --end-of-options "<sha>^{commit}"` でコミット SHA に peel する。固定した HEAD の祖先であることを `main-contained` で確認し、要約に `origin/main <sha>` を記録する。同名のブランチ・タグには影響されず、ref の欠落・取得・peel 失敗は NOT RUN（エラーは `main-tip.log`）、非包含は FAIL となり、どちらも実行全体を失敗にする。
 - マージ直前の最終ローカル実行では、先に fetch し、現在の `origin/main` を含む HEAD を使う。必要なら main を作業ブランチへ merge または rebase し、clean な最終 HEAD でスクリプト全体を再実行する。Actions では main push と PR の merge 結果のテストを行わないため、この手順で統合後のテストを補う。`main-contained` 自体は fetch しない。
 - `--host-only`（`--allow-partial` 併用を含む）は診断用で、push 前の必須確認を満たさない。`doc/` だけを変える PR はコード変更がなく、CI の文書専用経路も成功を報告するため、ローカルスクリプトは不要。

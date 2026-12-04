@@ -167,6 +167,8 @@ else
         --env HOME=/home/local-ci --env TMPDIR=/tmp --env USER=local-ci --env LOGNAME=local-ci \
         --env CARGO_HOME=/cargo \
         --env CARGO_TARGET_DIR=/target/target --env CARGO_INCREMENTAL=0 \
+        --env CARGO_PROFILE_DEV_DEBUG=line-tables-only \
+        --env CARGO_BUILD_JOBS=2 \
         rust:1.91.1 flock --exclusive --close /target/.local-ci.lock bash -c '
             set -u
             failed=0
