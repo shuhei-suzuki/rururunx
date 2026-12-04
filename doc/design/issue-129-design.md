@@ -63,10 +63,14 @@ builds. The 60 s bound matches custody confirmation and gives a loaded host time
 to schedule the inspector and drain both streams. A completed frame can settle
 immediately. The deadline covers observation through validation. The same
 ownership, framing, byte limits, and kill-before-reap checks apply throughout.
-Integration tests exercise the production build. The injected timeout, real
-inspector timeout and retained-writer fixtures explicitly use 250 ms. This
-changes the inspector only. Git command and qualification deadlines, direct
-reap bounds, and tracker scans keep their own budgets.
+`inspect` selects the bound internally via `INSPECTION_BOUND`, derived from
+`inspection_bound(cfg!(test))`. Only unit-test entry points can supply a bound.
+Git command and qualification deadlines, direct reap bounds, and tracker scans
+keep their own budgets.
+
+The unit tests that run the real `/bin/ps` use the 60 s bound. The 250 ms timeout
+checks use shims or injected observation failures. The real `/bin/ps` remains
+untested at the 250 ms production deadline.
 
 ### Rejected alternatives
 
@@ -82,18 +86,18 @@ reap bounds, and tracker scans keep their own budgets.
 
 | Location | Effect |
 | --- | --- |
-| `crates/rrx/src/adapter/inspection.rs:21`, `:22`, `:25`, `:651` | Define, select and test the 250 ms production and 60 s unit-test bounds. |
-| `crates/rrx/src/adapter/inspection.rs:349`, `:364`, `:383`, `:391`, `:407`, `:460`, `:486` | Forward the caller's bound to the post-spawn deadline used for collection and validation. |
+| `crates/rrx/src/adapter/inspection.rs:21`, `:22`, `:25`, `:665` | Fix the production bound at 250 ms and verify that the effective unit-test bound exceeds it and is at most 60 s. |
+| `crates/rrx/src/adapter/inspection.rs:349`, `:363`, `:378`, `:397`, `:405`, `:474`, `:500` | `inspect` supplies the internal bound for collection and validation. The test-only `inspect_with_bound` and `inspect_with_prefix` accept explicit bounds through the same observation path. |
 | `crates/rrx/src/adapter.rs:550`, `:573`, `:577` | Native and pipeline custody cleanup use the selected bound through `macos_group_is_dead`. |
 | `crates/rrx/src/adapter/git_owner.rs:1496` | Git owner uses the selected bound for the real inspector. Its own deadlines and retained outcomes still apply. |
 | `crates/rrx/src/execution/process.rs:291`, `:405`; `crates/rrx/src/execution/pipeline/git.rs:277`, `:637` | Pipeline Git commands and ref updates get the selected `EPERM` inspection window. An unconfirmed group still refuses both operations. This includes checkout for `crates/rrx/src/state/execution/pipeline/tests/b6/host/r1fix2.rs:198` and the exited Git fixture at `crates/rrx/src/execution/pipeline/git/tests.rs:219`. |
 | `crates/rrx/src/runtime/pipeline/publication/branch_git.rs:150`; `crates/rrx/src/runtime/pipeline/publication/github.rs:194` | Publication Git and GitHub CLI cleanup use the same window. Both still require successful cleanup and process exit. |
 | `crates/rrx/src/execution/process.rs:417`, `:457`, `:632`; `crates/rrx/src/execution/pipeline/qualification.rs:257` | Startup probes get the selected inspection window. They still refuse after their own deadline and join cleanup before relinquishing custody. `b3_probe_cleanup_deadline` injects its own cleanup delay and retains its 500 ms deadline (`process.rs:752`). |
 | `crates/rrx/src/execution/process.rs:584`, `:626` | `b5_owned_probe_cleanup` and `b3_probe_default_signal_wiring` keep their negative fixtures live for 120 s and reap them through the existing cleanup path. |
-| `crates/rrx/src/adapter/inspection.rs:456`, `:645`, `:906`, `:912`, `:1054`, `:1121`, `:1129` | Shell frame checks and direct selected/global `ps` samples use the unit-test window. Byte caps and live or invalid-frame refusal still apply. |
-| `crates/rrx/src/adapter/inspection.rs:998` | The membership fixture holds its live child's stdin open across successive observations and kills and reaps the child during cleanup. |
-| `crates/rrx/src/adapter.rs:546`; `crates/rrx/src/adapter/git_owner.rs:1492`; `crates/rrx/src/adapter/inspection.rs:1290`, `:1295` | Inspector plans for native and Git owner cleanup use the unit-test window for framing and membership checks. `UnknownObservation::Timeout` uses the production budget so it expires before the shim can finish. |
-| `crates/rrx/src/adapter.rs:2155`; `crates/rrx/src/adapter/inspection.rs:766`, `:822`, `:886` | Pass 250 ms explicitly for real inspector expiry, retained output writer expiry, prepared byte-cap refusal and read-error checks. |
+| `crates/rrx/src/adapter/inspection.rs:470`, `:659`, `:921`, `:929`, `:1070`, `:1137`, `:1145` | Shell frame checks and direct selected/global `ps` samples use the unit-test window. Byte caps and live or invalid-frame refusal still apply. |
+| `crates/rrx/src/adapter/inspection.rs:1013` | The membership fixture holds its live child's stdin open across successive observations and kills and reaps the child during cleanup. |
+| `crates/rrx/src/adapter.rs:546`; `crates/rrx/src/adapter/git_owner.rs:1492`; `crates/rrx/src/adapter/inspection.rs:1302`, `:1310` | Inspector plans for native and Git owner cleanup use the unit-test window for framing and membership checks. `UnknownObservation::Timeout` uses the production budget so it expires before the shim can finish. |
+| `crates/rrx/src/adapter.rs:2152`; `crates/rrx/src/adapter/inspection.rs:782`, `:838`, `:902` | Pass 250 ms explicitly for shim inspector expiry, retained output writer expiry, prepared byte-cap refusal and read-error checks. |
 | `crates/rrx/src/adapter/inspection/diagnostic_tests.rs:8`, `:276`, `:519`, `:543`, `:564`, `:589` | Diagnostic seams retain their 250 ms inputs, including the injected logical expiry checks. The spawn failure at `:311` takes the shared default but fails before observation. |
 | `doc/design/master/agent-adapter.md:453` | Record the current production and unit-test observation limits. |
 
@@ -103,5 +107,6 @@ reap bounds, and tracker scans keep their own budgets.
 | --- | --- |
 | Return 60 s from `inspection_bound(false)`. | `group_inspection_uses_test_build_bound` detects the production branch selecting the fixture bound. |
 | Change `PRODUCTION_INSPECTION_BOUND` from 250 ms. | `group_inspection_uses_test_build_bound` detects the value change. |
-| Use the 250 ms bound as the effective unit-test default. | `group_inspection_uses_test_build_bound` expects the 60 s unit-test bound. |
+| Make the production caller pass 60 s. | The compiler rejects an extra bound argument to `inspect`. Explicit-bound entry points only exist in unit-test builds. |
+| Use the 250 ms bound as the effective unit-test default. | `group_inspection_uses_test_build_bound` requires an effective test bound above 250 ms and at most 60 s. |
 | Use the 60 s bound in the real expiry checks. | `native_inspection_timeout_kills_and_reaps_its_trusted_direct_child` sees the shim exit without a frame. `exited_inspector_retained_output_writer_is_unknown_and_watchdog_releases_mutants` hits its 5 s fixture watchdog. The `UnknownObservation::Timeout` case of `real_git_unknown_observations_keep_cleanup_reservation` can accept the complete synthetic frame after the shim sleeps for 2 s. |

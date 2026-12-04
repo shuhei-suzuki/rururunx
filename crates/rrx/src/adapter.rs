@@ -574,7 +574,7 @@ pub(crate) fn macos_group_is_dead(pid: Pid) -> std::io::Result<bool> {
 }
 #[cfg(target_os = "macos")]
 fn process_group_inspection(executable: &Path, pid: i32) -> std::io::Result<bool> {
-    inspection::inspect(executable, pid, inspection::INSPECTION_BOUND, |_| {})
+    inspection::inspect(executable, pid, |_| {})
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -2149,7 +2149,7 @@ mod tests {
         let pid = std::cell::Cell::new(0);
         std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o700)).unwrap();
         let started = std::time::Instant::now();
-        let result = inspection::inspect(
+        let result = inspection::inspect_with_bound(
             &shim,
             42,
             inspection::PRODUCTION_INSPECTION_BOUND,

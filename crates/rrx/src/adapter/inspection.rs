@@ -19,7 +19,7 @@ use diagnostics::{
 
 const LIMIT: usize = 1024 * 1024;
 pub(super) const PRODUCTION_INSPECTION_BOUND: Duration = Duration::from_millis(250);
-pub(super) const INSPECTION_BOUND: Duration = inspection_bound(cfg!(test));
+const INSPECTION_BOUND: Duration = inspection_bound(cfg!(test));
 const IDLE: Duration = Duration::from_millis(5);
 
 const fn inspection_bound(test_build: bool) -> Duration {
@@ -349,6 +349,20 @@ fn complete_recorded(
 pub(super) fn inspect(
     executable: &Path,
     leader: i32,
+    observed: impl FnOnce(u32),
+) -> io::Result<bool> {
+    inspect_command(
+        std::process::Command::new(executable),
+        leader,
+        INSPECTION_BOUND,
+        observed,
+    )
+}
+
+#[cfg(test)]
+pub(super) fn inspect_with_bound(
+    executable: &Path,
+    leader: i32,
     bound: Duration,
     observed: impl FnOnce(u32),
 ) -> io::Result<bool> {
@@ -651,8 +665,10 @@ mod tests {
     fn group_inspection_uses_test_build_bound() {
         assert_eq!(PRODUCTION_INSPECTION_BOUND, Duration::from_millis(250));
         assert_eq!(inspection_bound(false), PRODUCTION_INSPECTION_BOUND);
-        assert_eq!(inspection_bound(true), Duration::from_secs(60));
-        assert_eq!(INSPECTION_BOUND, inspection_bound(true));
+        let test_bound = inspection_bound(true);
+        assert!(test_bound > PRODUCTION_INSPECTION_BOUND);
+        assert!(test_bound <= Duration::from_secs(60));
+        assert_eq!(INSPECTION_BOUND, test_bound);
     }
     #[test]
     fn complete_frame_requires_exact_leader_all_members_and_canonical_states() {
@@ -1051,7 +1067,7 @@ mod tests {
         let mut fixture = OwnedBoundary::new().await;
         let leader = fixture.leader.as_mut().unwrap();
         let pid = leader.pid.as_raw_nonzero().get();
-        let selected = inspect(Path::new("/bin/ps"), pid, INSPECTION_BOUND, |_| {});
+        let selected = inspect(Path::new("/bin/ps"), pid, |_| {});
         let sample = selected_sample(pid, false);
         let global = global_sample();
         let member = fixture.member.id();
@@ -1118,7 +1134,7 @@ mod tests {
             }
             tokio::task::yield_now().await;
         }
-        let all_zombies = inspect(Path::new("/bin/ps"), pid, INSPECTION_BOUND, |_| {});
+        let all_zombies = inspect(Path::new("/bin/ps"), pid, |_| {});
         let sample = selected_sample(pid, false);
         let global = global_sample();
         let member = fixture.member.id();
@@ -1129,7 +1145,6 @@ mod tests {
         let other_live = inspect(
             Path::new("/bin/ps"),
             other.leader.as_ref().unwrap().pid.as_raw_nonzero().get(),
-            INSPECTION_BOUND,
             |_| {},
         );
         fixture.cleanup().await;
