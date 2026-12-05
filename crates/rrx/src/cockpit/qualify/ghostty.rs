@@ -121,9 +121,15 @@ impl Observer {
             reader: Some(reader),
             marks: 0,
         };
+        let started = observer.replies.recv_timeout(OBSERVER_TIMEOUT)?;
+        ensure!(started["started"] == true, "observer did not start");
+        // P-G6 cannot be observed without Accessibility; stop before the
+        // operator spends the consent steps on a run that cannot finish.
         ensure!(
-            observer.replies.recv_timeout(OBSERVER_TIMEOUT)?["started"] == true,
-            "observer did not start"
+            started["trusted"] == true,
+            "observer is not Accessibility-trusted: turn on the terminal app that runs this \
+             harness in System Settings → Privacy & Security → Accessibility, quit it with \
+             Cmd+Q, reopen it and run again"
         );
         Ok(observer)
     }

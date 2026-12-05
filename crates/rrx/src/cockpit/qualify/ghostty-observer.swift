@@ -276,7 +276,7 @@ final class Observer {
 }
 
 let observer = Observer()
-reply(["started": true])
+reply(["started": true, "trusted": AXIsProcessTrusted()])
 DispatchQueue.global().async {
     while let line = readLine() {
         DispatchQueue.main.async { observer.handle(line) }
