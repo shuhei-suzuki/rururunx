@@ -20,6 +20,9 @@ use diagnostics::{
 const LIMIT: usize = 1024 * 1024;
 pub(super) const PRODUCTION_INSPECTION_BOUND: Duration = Duration::from_millis(250);
 const INSPECTION_BOUND: Duration = inspection_bound(cfg!(test));
+// Every test runs in a cfg(test) build, so only a non-test build can check the shipped value.
+#[cfg(not(test))]
+const _: () = assert!(INSPECTION_BOUND.as_millis() == 250);
 const IDLE: Duration = Duration::from_millis(5);
 
 const fn inspection_bound(test_build: bool) -> Duration {

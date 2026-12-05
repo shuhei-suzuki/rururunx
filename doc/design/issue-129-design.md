@@ -52,6 +52,8 @@ macOS `EPERM` fallback for group cleanup has a separate 250 ms inspector budget
 
 ## Git process-group cleanup confirmation
 
+Line numbers in this section refer to commit `6fb3ba3c`. The compile-time assertions added afterwards shift later lines of `inspection.rs` and `custody.rs` by three.
+
 `OwnedProcess::stop_and_reap_probe` records a failed group signal or inspection
 in `group_error`. On macOS, `EPERM` runs the shared `/bin/ps` inspector while
 the leader remains unreaped. The inspector can refuse with a timeout if its
@@ -94,7 +96,7 @@ untested at the 250 ms production deadline.
 | `crates/rrx/src/runtime/pipeline/publication/branch_git.rs:150`; `crates/rrx/src/runtime/pipeline/publication/github.rs:194` | Publication Git and GitHub CLI cleanup use the same window. Both still require successful cleanup and process exit. |
 | `crates/rrx/src/execution/process.rs:417`, `:457`, `:632`; `crates/rrx/src/execution/pipeline/qualification.rs:257` | Startup probes get the selected inspection window. They still refuse after their own deadline and join cleanup before relinquishing custody. `b3_probe_cleanup_deadline` injects its own cleanup delay and retains its 500 ms deadline (`process.rs:752`). |
 | `crates/rrx/src/execution/process.rs:584`, `:626` | `b5_owned_probe_cleanup` and `b3_probe_default_signal_wiring` keep their negative fixtures live for 120 s and reap them through the existing cleanup path. |
-| `crates/rrx/src/adapter/inspection.rs:470`, `:659`, `:921`, `:929`, `:1070`, `:1137`, `:1145` | Shell frame checks and direct selected/global `ps` samples use the unit-test window. Byte caps and live or invalid-frame refusal still apply. |
+| `crates/rrx/src/adapter/inspection.rs:470`, `:659`, `:924`, `:930`, `:1070`, `:1137`, `:1145` | Shell frame checks and direct selected/global `ps` samples use the unit-test window. Byte caps and live or invalid-frame refusal still apply. |
 | `crates/rrx/src/adapter/inspection.rs:1013` | The membership fixture holds its live child's stdin open across successive observations and kills and reaps the child during cleanup. |
 | `crates/rrx/src/adapter.rs:546`; `crates/rrx/src/adapter/git_owner.rs:1492`; `crates/rrx/src/adapter/inspection.rs:1302`, `:1310` | Inspector plans for native and Git owner cleanup use the unit-test window for framing and membership checks. `UnknownObservation::Timeout` uses the production budget so it expires before the shim can finish. |
 | `crates/rrx/src/adapter.rs:2152`; `crates/rrx/src/adapter/inspection.rs:782`, `:838`, `:902` | Pass 250 ms explicitly for shim inspector expiry, retained output writer expiry, prepared byte-cap refusal and read-error checks. |
@@ -107,6 +109,8 @@ untested at the 250 ms production deadline.
 | --- | --- |
 | Return 60 s from `inspection_bound(false)`. | `group_inspection_uses_test_build_bound` detects the production branch selecting the fixture bound. |
 | Change `PRODUCTION_INSPECTION_BOUND` from 250 ms. | `group_inspection_uses_test_build_bound` detects the value change. |
-| Make the production caller pass 60 s. | The compiler rejects an extra bound argument to `inspect`. Explicit-bound entry points only exist in unit-test builds. |
+| Make the production caller pass 60 s. | The compiler rejects an extra bound argument to `inspect` (callers only). Explicit-bound entry points only exist in unit-test builds. |
+| Select the test value in the shipped build: `inspection_bound(true)` for `INSPECTION_BOUND`, or `death_confirmation_bound(true)` for `DEATH_CONFIRMATION_BOUND`. | A `#[cfg(not(test))]` compile-time assertion fails `cargo build` and clippy for non-test targets (250 ms and 2 s). |
+| Replace `INSPECTION_BOUND` inside `inspect` with another value. | Not caught by a test; tests run in cfg(test) builds. Known residual risk, limited to that one line next to the assertion. |
 | Use the 250 ms bound as the effective unit-test default. | `group_inspection_uses_test_build_bound` requires an effective test bound above 250 ms and at most 60 s. |
 | Use the 60 s bound in the real expiry checks. | `native_inspection_timeout_kills_and_reaps_its_trusted_direct_child` sees the shim exit without a frame. `exited_inspector_retained_output_writer_is_unknown_and_watchdog_releases_mutants` hits its 5 s fixture watchdog. The `UnknownObservation::Timeout` case of `real_git_unknown_observations_keep_cleanup_reservation` can accept the complete synthetic frame after the shim sleeps for 2 s. |
