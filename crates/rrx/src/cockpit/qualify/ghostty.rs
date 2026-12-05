@@ -520,7 +520,9 @@ impl Harness {
         let registration = self.observer.request(&begin_request(&required))?;
         ensure!(
             registered(&registration, &required, self.observer.child.id()),
-            "unobservable: {case} watches were not registered before the script; B3 stops"
+            "unobservable: {case} watches were not registered before the script; B3 stops \
+             (required {required:?}, observer {}, reply {registration})",
+            self.observer.child.id()
         );
         // This path runs the product invocation through the harness runner,
         // not the product adapter; the record names the JXA reply and the

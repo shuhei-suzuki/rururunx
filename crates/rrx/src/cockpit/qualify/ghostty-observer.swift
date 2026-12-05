@@ -224,17 +224,24 @@ final class Observer {
             let missing = required.filter { !watch($0) }
             interval = Set(watches.keys)
             baseline = [:]
+            var unread: [pid_t] = []
             for pid in interval {
                 if let state = focusState(pid) {
                     baseline[pid] = state
                 } else {
                     unobservable = true
+                    unread.append(pid)
                 }
             }
             active = true
+            // Diagnostic fields name why a begin was not ready; they carry
+            // process IDs and a trust flag only, never screen content.
             reply(["ready": !unobservable && missing.isEmpty,
                    "watched": watches.keys.map { Int($0) }.sorted(),
-                   "frontmost": Int(frontmost)])
+                   "frontmost": Int(frontmost),
+                   "trusted": AXIsProcessTrusted(),
+                   "missing": missing.map { Int($0) }.sorted(),
+                   "unread": unread.map { Int($0) }.sorted()])
         case "end":
             // The harness sends the close mark after the script child has
             // exited. Every watched application must answer a round trip and
