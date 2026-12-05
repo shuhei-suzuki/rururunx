@@ -127,9 +127,9 @@ impl Observer {
         // operator spends the consent steps on a run that cannot finish.
         ensure!(
             started["trusted"] == true,
-            "observer is not Accessibility-trusted: turn on the terminal app that runs this \
-             harness in System Settings → Privacy & Security → Accessibility, quit it with \
-             Cmd+Q, reopen it and run again"
+            "observer is not Accessibility-trusted: macOS was asked to add the terminal app \
+             that runs this harness to System Settings → Privacy & Security → Accessibility; \
+             turn it on there, quit it with Cmd+Q, reopen it and run again"
         );
         Ok(observer)
     }

@@ -276,7 +276,10 @@ final class Observer {
 }
 
 let observer = Observer()
-reply(["started": true, "trusted": AXIsProcessTrusted()])
+// When untrusted, ask macOS to show its Accessibility prompt, which also
+// adds the responsible app (the terminal) to the Accessibility list.
+let trustPrompt = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+reply(["started": true, "trusted": AXIsProcessTrustedWithOptions(trustPrompt)])
 DispatchQueue.global().async {
     while let line = readLine() {
         DispatchQueue.main.async { observer.handle(line) }
