@@ -164,6 +164,11 @@ impl Fixture {
         generation().binding_target(id)
     }
 
+    /// Report Automation consent as not granted to every later check.
+    pub(in crate::cockpit) fn deny_consent(&self) {
+        self.processes.consent.store(false, Ordering::Relaxed);
+    }
+
     /// Answer every later check of a stored generation's process with `answer`.
     pub(in crate::cockpit) fn stored_process(&self, answer: Result<bool, Refusal>) {
         *self.processes.stored.lock().unwrap() = Some(answer);

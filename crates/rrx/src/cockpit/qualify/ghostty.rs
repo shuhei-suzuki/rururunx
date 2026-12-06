@@ -784,6 +784,15 @@ fn qualify() -> Result<()> {
     let versions = [original.version.as_str()];
     let adapter = Adapter::qualification_fixture(&versions);
     let old_tokens = product_tokens(&harness, &original, &adapter)?;
+    // The kept tokens are valid before the relaunch: their later refusal
+    // comes from the generation, not from the tokens themselves.
+    for (_, token) in &old_tokens {
+        adapter
+            .focus(Uuid::nil(), *token, &|| true)
+            .map_err(|refusal| {
+                anyhow::anyhow!("P-G4 token did not focus before the relaunch: {refusal:?}")
+            })?;
+    }
     let old_id = &initial.terminals[0].id;
     operator_condition("P-G5", || restart_boundary(&mut harness, &original, old_id))?;
     let relaunched = harness.current().context("relaunch fixture missing")?;
@@ -1144,10 +1153,14 @@ fn restart_boundary(harness: &mut Harness, original: &Generation, old_id: &str) 
     let mut attempted = None;
     let product = checked_call(original, lookup, || -> Result<()> {
         operator(
-            "Quit the fixture completely (Cmd+Q) and relaunch the same version. Let Ghostty restore its two windows and do not open new ones; in each restored window set its synthetic title again as in the fixture setup. This is the injected pause after the before-read.",
+            "Quit the fixture completely (Cmd+Q) and relaunch the same version. Let Ghostty restore its two windows and do not open new ones; in each restored window rerun the fixture setup commands, starting with the exec of /bin/zsh -f that sets its title. This is the injected pause after the before-read.",
         )?;
         let next = harness.current().context("relaunch case not produced")?;
         ensure!(&next != original, "old generation is still running");
+        ensure!(
+            next.pid != original.pid,
+            "not produced: the relaunch took the old pid (the §17 exception, not P-G5)"
+        );
         let reply = harness.observed(
             "P-G5",
             Some(&next),
@@ -1204,9 +1217,9 @@ fn product_tokens(
 }
 
 /// Ghostty restores saved windows with their ids. The ids must be kept
-/// (else the case is not produced), a token from before the relaunch must
-/// stop at the generation pre-check, and a new Discover's tokens must
-/// focus the restored terminals.
+/// (else the case is not produced), and a token that focused before the
+/// relaunch must be refused as stale after it, before and after a new
+/// Discover. Where it is refused (before any script) is a unit-test fact.
 fn id_and_instance_tests(
     harness: &Harness,
     initial: &ScriptReply,
@@ -1225,33 +1238,26 @@ fn id_and_instance_tests(
         "not produced: Ghostty did not restore both windows with their ids"
     );
     let live = || true;
-    for (_, token) in old_tokens {
-        ensure!(
-            adapter.focus(Uuid::nil(), *token, &live) == Err(Refusal::TargetStale),
-            "a token from before the relaunch was not refused as stale"
-        );
-    }
-    for (title, token) in product_tokens(harness, generation, adapter)? {
-        adapter
-            .focus(Uuid::nil(), token, &live)
-            .map_err(|refusal| anyhow::anyhow!("new token Focus refused: {refusal:?}"))?;
-        let front = harness.fixture_list(generation)?;
-        let expected = front
-            .terminals
-            .iter()
-            .find(|terminal| terminal.title == title)
-            .map(|terminal| &terminal.id);
-        ensure!(
-            expected.is_some() && front.frontmost_id.as_ref() == expected,
-            "a new token did not focus its restored terminal"
-        );
-    }
+    let refused = || {
+        old_tokens.iter().all(|(_, token)| {
+            adapter.focus(Uuid::nil(), *token, &live) == Err(Refusal::TargetStale)
+        })
+    };
+    ensure!(
+        refused(),
+        "a token from before the relaunch was not refused as stale"
+    );
+    product_tokens(harness, generation, adapter)?;
+    ensure!(
+        refused(),
+        "a token from before the relaunch was accepted after a new Discover"
+    );
     emit(json!({
         "condition": "P-G4",
         "ids_before": initial.terminals.len(),
         "ids_kept_after_relaunch": kept,
         "old_tokens": "target_stale",
-        "new_tokens": "focused",
+        "old_tokens_after_new_discover": "target_stale",
     }));
     operator(
         "Launch a second copy of the same fixture bundle from a different path, keeping the first running. Do not replace the first copy.",
