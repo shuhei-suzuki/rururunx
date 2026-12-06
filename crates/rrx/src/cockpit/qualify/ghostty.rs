@@ -747,7 +747,16 @@ fn qualify() -> Result<()> {
         harness.evidence.display()
     );
 
-    condition("P-G3", || consent(&original.version))?;
+    if resume_after_consent() {
+        // A resumed run proves nothing about consent; P-G3 and its watch
+        // interval come only from a full run with the same harness hash.
+        operator(
+            "Resumed run: P-G3 is not run. Automation consent for Ghostty must already be granted. The next steps move Ghostty focus automatically: do not touch the mouse or keyboard until the next question.",
+        )?;
+        emit(json!({"condition": "P-G3", "status": "not_run", "reason": "resumed_after_consent"}));
+    } else {
+        condition("P-G3", || consent(&original.version))?;
+    }
     let initial = harness.fixture_list(&original);
     condition("P-G1", || {
         ensure!(
@@ -783,6 +792,15 @@ fn qualify() -> Result<()> {
     operator_condition("P-G6-ghostty-reuse", || ghostty_reuse(&mut harness))?;
     emit(json!({"condition": "P-G6", "status": operator_status(true), "cases": 4}));
     Ok(())
+}
+
+/// The outside entry `cockpit-ghostty-qualify-granted` sets this to skip P-G3.
+fn resume_after_consent() -> bool {
+    resume_flag(std::env::var_os("RRX_QUALIFY_GHOSTTY_RESUME").as_deref())
+}
+
+fn resume_flag(value: Option<&std::ffi::OsStr>) -> bool {
+    value == Some(std::ffi::OsStr::new("1"))
 }
 
 fn consent(version: &str) -> Result<()> {
@@ -1482,6 +1500,15 @@ mod tests {
                 Answer::Retry,
                 "{answer:?}"
             );
+        }
+    }
+
+    #[test]
+    fn t_ghostty_qualify_resume_needs_exactly_one() {
+        // Mutation: treat any set value as a resume.
+        assert!(resume_flag(Some(std::ffi::OsStr::new("1"))));
+        for value in [None, Some(""), Some("0"), Some("true"), Some("1 ")] {
+            assert!(!resume_flag(value.map(std::ffi::OsStr::new)), "{value:?}");
         }
     }
 

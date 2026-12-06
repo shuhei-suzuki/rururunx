@@ -9,7 +9,7 @@ main() {
     CDPATH= cd -P -- "$script_dir/.." || return 2
 
     local LC_ALL=C
-    local available='Available tests: rrxd-endpoint cockpit-serve cockpit-tmux-qualify cockpit-ghostty-qualify cockpit-tmux-adapter'
+    local available='Available tests: rrxd-endpoint cockpit-serve cockpit-tmux-qualify cockpit-ghostty-qualify cockpit-ghostty-qualify-granted cockpit-tmux-adapter'
     local name names_pattern='^[A-Za-z0-9][A-Za-z0-9_.:=/-]{0,127}$'
     if [ "$#" -eq 0 ] || [ "$#" -gt 8 ]; then
         printf '%s\n' "$available" >&2
@@ -21,7 +21,7 @@ main() {
             return 2
         fi
         case "$name" in
-            rrxd-endpoint|cockpit-serve|cockpit-tmux-qualify|cockpit-ghostty-qualify|cockpit-tmux-adapter) ;;
+            rrxd-endpoint|cockpit-serve|cockpit-tmux-qualify|cockpit-ghostty-qualify|cockpit-ghostty-qualify-granted|cockpit-tmux-adapter) ;;
             *) printf '%s\n' "$available" >&2; return 2 ;;
         esac
     done
@@ -37,7 +37,7 @@ main() {
     fi
 
     qualify() (
-        local name="$1" test_name tool= socket= temp= evidence= log= sha= dirty=
+        local name="$1" test_name tool= socket= temp= evidence= log= sha= dirty= resume=
         evidence="$log_root/$name"
         [ ! -L "$evidence" ] || return 2
         mkdir -p -- "$evidence" || return 2
@@ -56,8 +56,11 @@ main() {
                     return 1
                 fi
                 ;;
-            cockpit-ghostty-qualify)
+            cockpit-ghostty-qualify|cockpit-ghostty-qualify-granted)
                 test_name=cockpit::qualify::ghostty::cockpit_ghostty_qualify
+                # The granted entry resumes after P-G3 with consent already
+                # granted; P-G3 evidence comes only from a full run.
+                [ "$name" != cockpit-ghostty-qualify-granted ] || resume=1
                 if [ "$(/usr/bin/uname -s)" != Darwin ]; then
                     printf '%s\n' 'Ghostty qualification requires macOS' >>"$log"
                     return 1
@@ -120,7 +123,8 @@ main() {
             return 2
         fi
         if ! TMPDIR="$temp" RRX_QUALIFY_TEMP="$temp" RRX_QUALIFY_COMMIT="$sha" \
-            RRX_QUALIFY_EVIDENCE="$evidence" env -u GITHUB_TOKEN -u GH_TOKEN \
+            RRX_QUALIFY_EVIDENCE="$evidence" RRX_QUALIFY_GHOSTTY_RESUME="$resume" \
+            env -u GITHUB_TOKEN -u GH_TOKEN \
             -u GH_ENTERPRISE_TOKEN -u GITHUB_ENTERPRISE_TOKEN \
             cargo test -p rrx --locked --offline --lib -- --ignored --test-threads=1 --exact \
             --show-output "$test_name" >>"$log" 2>&1; then
@@ -358,7 +362,7 @@ main() {
                     status=1
                 fi
                 ;;
-            cockpit-tmux-qualify|cockpit-ghostty-qualify)
+            cockpit-tmux-qualify|cockpit-ghostty-qualify|cockpit-ghostty-qualify-granted)
                 if qualify "$name"; then
                     printf '%s PASS (1 test)\n' "$name"
                 else
