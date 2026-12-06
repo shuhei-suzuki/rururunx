@@ -38,6 +38,7 @@ main() {
 
     qualify() (
         local name="$1" test_name tool= socket= temp= evidence= log= sha= dirty= resume=
+        local -a runner=(/usr/bin/env)
         evidence="$log_root/$name"
         [ ! -L "$evidence" ] || return 2
         mkdir -p -- "$evidence" || return 2
@@ -65,6 +66,10 @@ main() {
                     printf '%s\n' 'Ghostty qualification requires macOS' >>"$log"
                     return 1
                 fi
+                # Screenshots fail once the display sleeps, and the unattended
+                # P-G6 loops outlast the idle timeout. Keep the display and
+                # the system awake for the run only.
+                runner=(/usr/bin/caffeinate -d -i)
                 ;;
             *) return 2 ;;
         esac
@@ -124,7 +129,7 @@ main() {
         fi
         if ! TMPDIR="$temp" RRX_QUALIFY_TEMP="$temp" RRX_QUALIFY_COMMIT="$sha" \
             RRX_QUALIFY_EVIDENCE="$evidence" RRX_QUALIFY_GHOSTTY_RESUME="$resume" \
-            env -u GITHUB_TOKEN -u GH_TOKEN \
+            "${runner[@]}" env -u GITHUB_TOKEN -u GH_TOKEN \
             -u GH_ENTERPRISE_TOKEN -u GITHUB_ENTERPRISE_TOKEN \
             cargo test -p rrx --locked --offline --lib -- --ignored --test-threads=1 --exact \
             --show-output "$test_name" >>"$log" 2>&1; then
