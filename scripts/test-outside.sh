@@ -129,9 +129,9 @@ main() {
         fi
         if ! TMPDIR="$temp" RRX_QUALIFY_TEMP="$temp" RRX_QUALIFY_COMMIT="$sha" \
             RRX_QUALIFY_EVIDENCE="$evidence" RRX_QUALIFY_GHOSTTY_RESUME="$resume" \
-            "${runner[@]}" env -u GITHUB_TOKEN -u GH_TOKEN \
+            env -u GITHUB_TOKEN -u GH_TOKEN \
             -u GH_ENTERPRISE_TOKEN -u GITHUB_ENTERPRISE_TOKEN \
-            cargo test -p rrx --locked --offline --lib -- --ignored --test-threads=1 --exact \
+            "${runner[@]}" cargo test -p rrx --locked --offline --lib -- --ignored --test-threads=1 --exact \
             --show-output "$test_name" >>"$log" 2>&1; then
             return 1
         fi

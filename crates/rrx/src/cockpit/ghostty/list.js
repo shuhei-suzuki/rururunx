@@ -24,7 +24,9 @@ function run(argv) {
         const number = Number(error.errorNumber || error.number || (code && code[1]));
         if (!addressed) {
             // Addressing the pid sends no event; it fails with -2700 when no
-            // process has this pid. A later -2700 stays a script error.
+            // application process has this pid (it exited, or a process that
+            // is not an application now holds it). The caller's generation
+            // check decides staleness. A later -2700 stays a script error.
             return JSON.stringify({status: number === -2700 ? "process_gone" : "script_error"});
         }
         switch (number) {

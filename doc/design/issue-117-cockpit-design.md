@@ -1506,8 +1506,9 @@ The entry MUST:
   names, prints the list and exits 2; never pass an argument to a tool as an
   option or command;
 - call only tracked files and fixed tools (`cargo test -p rrx --locked … -- --ignored --test-threads=1`,
-  the fixed tmux path, `/usr/bin/osascript` for Ghostty names), with the four
-  GitHub token variables removed by `env -u`;
+  the fixed tmux path, `/usr/bin/osascript` for Ghostty names, and
+  `/usr/bin/caffeinate -d -i` around the cargo command for Ghostty names), with
+  the four GitHub token variables removed by `env -u` before any of them starts;
 - read no secret (`.env`, keys, tokens, credential stores) and connect only to
   `127.0.0.1` and tmux servers it started itself (Ghostty names also send Apple
   Events to the local Ghostty app, nothing else);

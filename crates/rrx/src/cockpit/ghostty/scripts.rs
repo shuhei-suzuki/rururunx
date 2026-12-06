@@ -380,16 +380,43 @@ mod tests {
         );
     }
 
-    /// A pid with no process reads as `process_gone` only from the address
-    /// step, which sends no event: -2700 there means no process has the pid,
-    /// while a -2700 from a later query stays a script error.
-    // Mutations: set `addressed` after the first query, map -2700 in the
-    // switch, or return `process_gone` for every error before addressing.
+    /// No application process at the pid reads as `process_gone` only from
+    /// the address step, which sends no event; a -2700 from a later query
+    /// stays a script error. The catch body is pinned whole, so its error
+    /// table (consent, unavailable, gone) cannot drift either.
+    // Mutations: set `addressed` after the first query, reset it in the
+    // catch, map -2700 in the switch, return `process_gone` for every error
+    // before addressing, drop `errorNumber`, or remap a consent code.
     #[test]
     fn t_ghostty_gone_pid_only_at_address() {
+        const HEAD: [&str; 5] = [
+            "const code = String(error).match(/\\((-\\d+)\\)$/);",
+            // JXA puts the number in `errorNumber` with no suffix in the text.
+            "const number = Number(error.errorNumber || error.number || (code && code[1]));",
+            "if (!addressed) {",
+            "return JSON.stringify({status: number === -2700 ? \"process_gone\" : \"script_error\"});",
+            "}",
+        ];
+        const GONE: [&str; 3] = [
+            "switch (number) {",
+            "case -600:",
+            "case -609: return JSON.stringify({status: \"process_gone\"});",
+        ];
+        const UNAVAILABLE: [&str; 2] = [
+            "case -1708:",
+            "case -1728: return JSON.stringify({status: \"unavailable\"});",
+        ];
+        const TAIL: [&str; 6] = [
+            "case -1743:",
+            "case -1744: return JSON.stringify({status: \"consent_required\"});",
+            "default: return JSON.stringify({status: \"script_error\"});",
+            "}",
+            "}",
+            "}",
+        ];
         for script in [Script::List, Script::Focus("TERM-1")] {
-            let source = script.source();
-            let lines: Vec<&str> = source
+            let lines: Vec<&str> = script
+                .source()
                 .lines()
                 .map(str::trim)
                 .filter(|line| !line.is_empty() && !line.starts_with("//"))
@@ -403,23 +430,19 @@ mod tests {
             let app = at("const app = Application(pid);");
             assert_eq!(lines[app - 2..app], ["let addressed = false;", "try {"]);
             assert_eq!(lines[app + 1], "addressed = true;");
-            assert_eq!(source.matches("addressed = ").count(), 2);
-            let guard = at("if (!addressed) {");
-            assert!(guard > at("} catch (error) {"));
-            let gone = lines
-                .iter()
-                .enumerate()
-                .filter(|(_, line)| line.contains("-2700"))
-                .map(|(index, _)| index)
-                .collect::<Vec<_>>();
-            assert_eq!(gone, [guard + 1]);
             assert_eq!(
-                lines[guard + 1..guard + 3],
-                [
-                    "return JSON.stringify({status: number === -2700 ? \"process_gone\" : \"script_error\"});",
-                    "}",
-                ]
+                lines
+                    .iter()
+                    .filter(|line| line.contains("addressed"))
+                    .count(),
+                3
             );
+            let mut expected = [HEAD.as_slice(), GONE.as_slice()].concat();
+            if matches!(script, Script::Focus(_)) {
+                expected.extend(UNAVAILABLE);
+            }
+            expected.extend(TAIL);
+            assert_eq!(lines[at("} catch (error) {") + 1..], expected);
         }
     }
 
