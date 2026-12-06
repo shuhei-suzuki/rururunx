@@ -35,7 +35,7 @@ named violation (asserted in the test).
 Run by `.rrx/host/mut-125.py` (untracked helper). A mutant counts as caught
 only if it compiles, its test runs, and the test fails at an assertion in the
 test's own file; a mutant in that same file must also fail at its named
-negative control.
+negative control's violation assertion (not its anchor-count assertion).
 
 | Mutation | Test | Result |
 |---|---|---|
@@ -43,15 +43,20 @@ negative control.
 | Goals reader writes on its typed refusal | same | caught (`runtime/control/cockpit.rs` assertion) |
 | The size-on-the-left branch of a size test decides against any operand | `t_a_work_bytecode_reads_sizes_before_values` | caught (`state/runtime/cockpit.rs` assertion, `goals-key-cap-widened`) |
 | The index-only check is dropped | same | caught (`state/runtime/cockpit.rs` assertion, `project-exists-version`) |
+| The index-only check sees only the probe's own table | same | caught (`state/runtime/cockpit.rs` assertion, `project-exists-other-table`) |
+| The Goal authority flag is not index-only | same | caught (`state/runtime/cockpit.rs` assertion, `goal-authority-version`) |
 
 ## Limits
 
 The bytecode walk decides a size test's over-cap branch when the other
-operand holds a bound parameter not written by an opcode it knows. It does
-not tell a cap parameter from another bound parameter (`:project`), does not
-drop the mark when an unlisted opcode such as `Cast` rewrites the register
-in place, ignores the comparison's affinity, and treats the output of any
-function of a size as a size. The production texts have none of these forms
+operand holds a bound parameter. It does not tell a cap parameter from
+another bound parameter (`:project`), and ignores the comparison's affinity.
+A register written by an opcode missing from its write lists (in place, such
+as `Cast`, `AddImm`, `MustBeInt`, `Affinity`, or into another register, such
+as `Move`, `AggStep`, `AggFinal`, `IfNullRow`, `RowSetRead`) keeps every mark
+it had (size, NULL, bound). Only `Copy` and `SCopy` carry marks to another
+register, so a value moved by `Move` loses its value mark. The output of a
+function whose first argument (`P2`) holds a size is treated as a size. The production texts have none of these forms
 (both reviewers checked them with `EXPLAIN`). The mutation covers only the
 size-on-the-left branch, the form every production size test uses. Closing
 these gaps (an allowlist of what keeps a mark, cap parameters by name)
