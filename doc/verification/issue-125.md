@@ -54,8 +54,10 @@ another bound parameter (`:project`), and ignores the comparison's affinity.
 A register written by an opcode missing from its write lists (in place, such
 as `Cast`, `AddImm`, `MustBeInt`, `Affinity`, or into another register, such
 as `Move`, `AggStep`, `AggFinal`, `IfNullRow`, `RowSetRead`) keeps every mark
-it had (size, NULL, bound). Only `Copy` and `SCopy` carry marks to another
-register, so a value moved by `Move` loses its value mark. The output of a
+it had (size, NULL, value, bound), even when real data now overwrites it.
+Only `Copy` and `SCopy` carry a source register's marks to their target, so
+a value moved by `Move` arrives without the source's value mark (the target
+keeps whatever marks it already had). The output of a
 function whose first argument (`P2`) holds a size is treated as a size. The production texts have none of these forms
 (both reviewers checked them with `EXPLAIN`). The mutation covers only the
 size-on-the-left branch, the form every production size test uses. Closing
