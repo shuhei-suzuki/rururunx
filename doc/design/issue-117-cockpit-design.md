@@ -1221,10 +1221,12 @@ written to its standard input:
   argument (`Application(<pid>)`); the script text contains no application name,
   bundle id or path. An Apple Event addressed to a process id cannot start an
   application; when no application process has the pid (it exited, or a
-  process that is not an application holds it), addressing it fails with
-  -2700 before any event and the script reports `process_gone` — this is a
-  condition to prove (P-G6), not an assumption. A -2700 after addressing stays
-  `script_error`.
+  process that is not an application holds it), the script fails with a
+  process-gone code (-2700 while addressing, or -600/-609 when the event finds
+  no running application) and reports `process_gone`: no application receives
+  an event. This is a condition to prove (P-G6), not an assumption; P-G6
+  observes the `process_gone` reply and the screen, not which code occurred.
+  A -2700 after addressing stays `script_error`.
 - `list.js` → `{id, title, working directory}` per terminal.
 - `focus.js <pid> <id>` counts terminals whose id equals `<id>`. Exactly one →
   that terminal's dedicated focus verb. Zero → `stale`. More → `ambiguous`.
@@ -1245,8 +1247,9 @@ written to its standard input:
 - What the post-check cannot undo: a focus already performed on the same pid.
   The post-check only reports; it is not what keeps a wrong focus from
   happening. What must keep it from happening is proven by P-G6, on the
-  product script path: when the pid has exited, addressing it fails with
-  -2700 before any event is sent and nothing is started; when the pid
+  product script path: when the pid has exited, the script replies
+  `process_gone` (no application receives an event) and nothing is started;
+  when the pid
   belongs to a non-Ghostty process that is not an application (P-G6 uses
   `/bin/sleep`), the script fails with a process-gone code and no application
   receives an event: -2700 while addressing, or -600/-609 when the event finds
@@ -1590,7 +1593,7 @@ binary SHA-256, rrx source commit, harness hash and synthetic fixtures only.
 | P-T12 | Close tab, kill Chrome, kill cockpit, reconnect: panes keep `pane_pid`; no byte replayed; a new grant (and after a cockpit restart, a new admission) is required | — | Not accepted |
 | P-T13 | Partial failure inside TRUE: the target pane is killed, or the client is killed, between the begin line and the operation (by a concurrent mutator, 1,000 runs each), and a deliberately failing later command: the result is never `proven`; input is `unknown`; no byte is re-sent. **Handed-then-lost with revocation**, two fixture panes, 1,000 runs: the client is killed or its pipe closed after the server has received the `send-keys` command, while `revoke --all` runs on grants for both panes; the recorder timestamps each byte's arrival and the harness records the completion time. Pass: each such delivery is reported `unknown` (never `accepted_by_tmux` without the end line); no delivery is re-sent; every byte that arrives after completion belongs to a delivery listed `unknown` in that completion and arrives at most once; no byte of a delivery committed after the revocation's locked step arrives | — | Input disabled (§19.1 B2) |
 | P-T14 | `#{pane_last_output_time}` is a decimal time that advances when the pane prints | — | Last activity `unavailable` for that version |
-| P-G1–P-G4 | Pinned Ghostty exposes list and an exact focus verb by stable id through a pid-addressed application object; after a relaunch Ghostty restores both windows with their ids (P-G4 fails as not produced otherwise); a product token that focused before the relaunch reports `target_stale` after it, before and after a new Discover (that no script runs for it is shown by the adapter unit tests); denied/not-determined consent detectable without prompting outside Discover; focus brings exactly the chosen terminal forward | — | §19.1 B3 |
+| P-G1–P-G4 | Pinned Ghostty exposes list and an exact focus verb by stable id through a pid-addressed application object; after a relaunch Ghostty restores both windows with their ids (P-G4 fails as not produced otherwise); a product token whose Focus call succeeded before the relaunch reports `target_stale` after it, before and after a new Discover (that no script runs for it is shown by the adapter unit tests); denied/not-determined consent detectable without prompting outside Discover; focus brings exactly the chosen terminal forward | — | §19.1 B3 |
 | P-G5 | Measure the quit/relaunch window between the generation read and the script within B3 | — | Any observed launch or focus of a new process fails B3 (a relaunch here gets a new pid; the same-pid takeover with a restored terminal is the §17 exception) |
 | P-G6 | Through the product `focus.js` and argv (`/usr/bin/osascript -l JavaScript - <pid> <id>`, script on stdin), each case with the frontmost application, its frontmost terminal id (list output) and a screenshot recorded before and after, and the process list before and after: (1) **positive control first** — a live qualified Ghostty with two synthetic terminals: focusing each by id makes exactly that terminal frontmost (1,000 alternating runs); a run where this fails makes the whole condition invalid; (2) exited pid → `process_gone`, no process started, frontmost unchanged (1,000 runs); (3) the pid taken over by a non-Ghostty fixture process (the harness cycles pids until the old pid is reused; the product script is run on it through the test-only pause between the generation read and the script) → no application activated, no focus change, result `stale`; (4) the pid taken over by a new Ghostty generation (relaunch placed at the old pid by the same pid cycling) with fresh terminals whose ids differ from the old one (windows Ghostty restored are closed first) → no focus change in the new process, result `stale`. A post-run `stale` alone does not pass any case; the before/after observations must show no focus or activation | All four cases produced and observed as stated | Any case not produced by the harness (recorded as "not produced"), or observed otherwise → P-G6 not passed: §19.1 B3 |
 | P-G7 | The working directory that `list.js` reports follows a `cd` in the terminal's shell, and the cockpit reclassifies the terminal on the next Discover | — | Ghostty grouping only through bindings; RC1 (Ghostty grouping) not met: §19.1 B3 |

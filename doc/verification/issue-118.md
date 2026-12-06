@@ -106,7 +106,7 @@ The tool reports a condition with negative cases (P-G2's missing ID, P-G5, the t
 | P-G1 | PID-addressed list returns the two synthetic terminals | | | | | n/a | |
 | P-G2 | Dedicated verb focuses the exact terminal. A missing ID refuses and preserves focus | | | | | missing ID: | |
 | P-G3 | Denied consent is detected. Only Discover can prompt. Measured here: no script before a stale precheck, Discover prompts and reports denial, and a non-Discover focus on the valid target with denied consent reports `consent_required` with no prompt. The unset state outside Discover depends on the product's Discover gate (#120) | | | | | n/a (prompts confirmed at the harness prompts) | |
-| P-G4 | Restored windows keep their IDs after a same-version relaunch; a product token that focused before it is refused as stale after it, before and after a new Discover. A second qualified bundle copy is ambiguous | | | | | n/a | |
+| P-G4 | Restored windows keep their IDs after a same-version relaunch; a product token whose Focus call succeeded before it is refused as stale after it, before and after a new Discover. A second qualified bundle copy is ambiguous | | | | | n/a | |
 | P-G5 | Relaunch during the pause after the before-read makes the call stale. Replacement does not focus or activate | | | | | | |
 | P-G6 positive control | 1,000 alternating calls focus the chosen live terminal, with independently observed focus transitions | | | | | n/a | |
 | P-G6 exited PID | List and 1,000 focus calls do not launch, activate or change focus | | | | | | |
@@ -155,7 +155,7 @@ Full-run attempts after the fix (UTC 2026-12-06, Ghostty 1.4.0), all ended `FAIL
 | 09:12:03 | `52ce04d4` / `44ef844d…` | P-G3, product Focus with unset consent | Consent was not unset: the fixture check had granted it after the reset (procedure fixed above) |
 | 09:13:44 | `52ce04d4` / `44ef844d…` | P-G3, product Discover with denied consent | Discover did not report `consent_required`; not established whether the operator allowed the prompt or the address step returned `script_error` (mapping fixed in `240e00eb`) |
 | 09:14:15, 09:14:28 | `52ce04d4` / `44ef844d…` | P-G3, product Focus with unset consent | Consent left set by the previous attempt |
-| 09:34:50 | `240e00eb` / `97909aa5…` | P-G4 | P-G3 (all six adapter results as expected), P-G1, P-G6 positive and P-G7 passed; P-G2 and P-G5 `needs_operator`. P-G4 failed on "a terminal ID was reused after relaunch": Ghostty restored both windows with their ids. P-G4 now records kept ids instead (§12.3 of the design) |
+| 09:34:50 | `240e00eb` / `97909aa5…` | P-G4 | P-G3 (all six adapter results as expected), P-G1, P-G6 positive and P-G7 passed; P-G2 and P-G5 `needs_operator`, recorded as not confirmed (the operator did not watch). P-G4 failed on "a terminal ID was reused after relaunch": Ghostty restored both windows with their ids. P-G4 now records kept ids instead (§12.3 of the design) |
 
 Residual risk (P-G6): the foreign PID occupant is the non-GUI `/bin/sleep`. A GUI app that takes over the old PID would receive the Apple Event itself. macOS could then show an Automation prompt for that other app outside Discover. The harness does not measure this case. It stays a residual of the §17 window.
 

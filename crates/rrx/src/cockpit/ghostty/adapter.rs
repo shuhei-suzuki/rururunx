@@ -6,8 +6,8 @@ use crate::cockpit::{
     assoc,
     binding::{Candidates as BindingCandidates, Display},
     limits::{
-        COCKPIT_LIST_BYTES, COCKPIT_OBSERVATION_TTL, COCKPIT_OVERVIEW_PAGE_BYTES,
-        GHOSTTY_PROVEN_VERSIONS, GHOSTTY_SCRIPT_TIMEOUT,
+        COCKPIT_HEADER_TIMEOUT, COCKPIT_LIST_BYTES, COCKPIT_OBSERVATION_TTL,
+        COCKPIT_OVERVIEW_PAGE_BYTES, GHOSTTY_PROVEN_VERSIONS, GHOSTTY_SCRIPT_TIMEOUT,
     },
     projection::OverviewClient,
     server::{Refusal, TargetToken},
@@ -583,8 +583,14 @@ impl<'v> Adapter<'v> {
             return Err(Refusal::TargetStale);
         }
         // The List sends an Apple Event, like Focus: consent must be granted
-        // now, so no prompt appears outside Discover.
+        // now, so no prompt appears outside Discover. The caller waits one
+        // script timeout plus its margin: a consent check slower than the
+        // margin refuses, so no List starts that could outlast the wait.
+        let checking = Instant::now();
         self.check_consent(current.pid)?;
+        if checking.elapsed() > COCKPIT_HEADER_TIMEOUT {
+            return Err(Refusal::Unavailable);
+        }
         let rows = self
             .run_checked(Script::List, &current, &mut skipped, &|| true)?
             .ok_or(Refusal::Unavailable)?;

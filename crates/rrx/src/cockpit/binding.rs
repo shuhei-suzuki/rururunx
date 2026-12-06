@@ -1079,10 +1079,10 @@ impl Control {
             TerminalBindingTarget::Ghostty { .. } => {
                 let ghostty = state.ghostty.clone().ok_or("target_unavailable")?;
                 let target = target.clone();
-                // The consent check and the List are each bounded by the
-                // script timeout; the wait covers both.
+                // The adapter refuses a consent check slower than the header
+                // timeout, so the check and the List fit this wait.
                 time::timeout(
-                    GHOSTTY_SCRIPT_TIMEOUT * 2 + COCKPIT_HEADER_TIMEOUT,
+                    GHOSTTY_SCRIPT_TIMEOUT + COCKPIT_HEADER_TIMEOUT,
                     task::spawn_blocking(move || ghostty.binding_observation(&target)),
                 )
                 .await

@@ -784,13 +784,15 @@ fn qualify() -> Result<()> {
     let versions = [original.version.as_str()];
     let adapter = Adapter::qualification_fixture(&versions);
     let old_tokens = product_tokens(&harness, &original, &adapter)?;
-    // The kept tokens are valid before the relaunch: their later refusal
-    // comes from the generation, not from the tokens themselves.
+    // The kept tokens' Focus calls return success before the relaunch
+    // (whether the window moved is not observed here; P-G6 positive
+    // observes script focus). A later refusal therefore follows the
+    // relaunch, not a token the adapter never accepted.
     for (_, token) in &old_tokens {
         adapter
             .focus(Uuid::nil(), *token, &|| true)
             .map_err(|refusal| {
-                anyhow::anyhow!("P-G4 token did not focus before the relaunch: {refusal:?}")
+                anyhow::anyhow!("P-G4 token Focus call failed before the relaunch: {refusal:?}")
             })?;
     }
     let old_id = &initial.terminals[0].id;
@@ -1217,9 +1219,9 @@ fn product_tokens(
 }
 
 /// Ghostty restores saved windows with their ids. The ids must be kept
-/// (else the case is not produced), and a token that focused before the
-/// relaunch must be refused as stale after it, before and after a new
-/// Discover. Where it is refused (before any script) is a unit-test fact.
+/// (else the case is not produced), and a token whose Focus call succeeded
+/// before the relaunch must be refused as stale after it, before and after
+/// a new Discover. Where it is refused (before any script) is a unit-test fact.
 fn id_and_instance_tests(
     harness: &Harness,
     initial: &ScriptReply,
@@ -1238,19 +1240,27 @@ fn id_and_instance_tests(
         "not produced: Ghostty did not restore both windows with their ids"
     );
     let live = || true;
-    let refused = || {
-        old_tokens.iter().all(|(_, token)| {
-            adapter.focus(Uuid::nil(), *token, &live) == Err(Refusal::TargetStale)
-        })
+    let results = || -> Vec<Result<(), Refusal>> {
+        old_tokens
+            .iter()
+            .map(|(_, token)| adapter.focus(Uuid::nil(), *token, &live))
+            .collect()
     };
+    let stale = |found: &[Result<(), Refusal>]| {
+        found
+            .iter()
+            .all(|result| *result == Err(Refusal::TargetStale))
+    };
+    let after_relaunch = results();
     ensure!(
-        refused(),
-        "a token from before the relaunch was not refused as stale"
+        stale(&after_relaunch),
+        "old tokens after the relaunch: expected target_stale, got {after_relaunch:?}"
     );
     product_tokens(harness, generation, adapter)?;
+    let after_discover = results();
     ensure!(
-        refused(),
-        "a token from before the relaunch was accepted after a new Discover"
+        stale(&after_discover),
+        "old tokens after a new Discover: expected target_stale, got {after_discover:?}"
     );
     emit(json!({
         "condition": "P-G4",
@@ -1416,7 +1426,7 @@ fn foreign_reuse(harness: &mut Harness) -> Result<()> {
                 // address-step reply passes.
                 ensure!(
                     status(&reply) == "process_gone",
-                    "non-Ghostty recipient did not fail at the address step"
+                    "non-Ghostty recipient did not reply process_gone"
                 );
                 Ok(())
             })()
