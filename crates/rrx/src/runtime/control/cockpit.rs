@@ -496,9 +496,10 @@ mod tests {
         )
         .unwrap();
         // Two raw Project keys sort after every UUID key: a representable
-        // one, and one over its size. The first Projects page holds the
-        // stored Project with the representable key as its lookahead, and a
-        // page after that key reaches the long key.
+        // one, `y`, and one over the key size. The first Projects page reads
+        // only UUID keys (its lookahead is a UUID-keyed Project added here);
+        // `y` is a valid cursor, and the page after it reaches the long key,
+        // which the Projects refusal below expects.
         let before_long = "y";
         let long_project = "z".repeat(crate::cockpit::limits::COCKPIT_KEY_BYTES + 1);
         for (key, root) in [
