@@ -1,8 +1,10 @@
 #!/bin/bash
 
 main() {
-    # Remove the GitHub tokens before any command runs, so no helper,
-    # wrapper or inherited function started by this entry can read them.
+    # Remove the GitHub tokens before any command runs, so no helper or
+    # wrapper started by this entry can read them. The caller's environment
+    # is trusted: shell functions or BASH_ENV it exports run before this line
+    # and already hold whatever the caller holds.
     unset GITHUB_TOKEN GH_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN
     local script_path="${BASH_SOURCE[0]}"
     local script_dir=.
