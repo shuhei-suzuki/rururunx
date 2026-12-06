@@ -1079,12 +1079,11 @@ impl Control {
             TerminalBindingTarget::Ghostty { .. } => {
                 let ghostty = state.ghostty.clone().ok_or("target_unavailable")?;
                 let target = target.clone();
-                // The deadline bounds this request's decision, not the worker:
-                // a result not accepted by the deadline is dropped, so this
-                // request refuses (inside the CLI's reply timeout) and writes
-                // nothing. An abandoned worker keeps the adapter's lock until
-                // its own script waits end, so a retry meanwhile is refused as
-                // unavailable; a native call may outlast its wait.
+                // The deadline bounds which observation this request may use,
+                // not the worker: a result first seen after it is dropped and
+                // nothing is written. An abandoned worker holds the adapter's
+                // lock until its observation returns, so a retry meanwhile is
+                // refused as unavailable; a native call may outlast its wait.
                 let deadline = Instant::now() + GHOSTTY_SCRIPT_TIMEOUT + COCKPIT_HEADER_TIMEOUT;
                 let observed = time::timeout_at(
                     deadline,
