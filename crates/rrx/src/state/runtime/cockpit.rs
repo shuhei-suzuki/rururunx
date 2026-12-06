@@ -2843,7 +2843,7 @@ mod tests {
         no_values: &'static [&'static str],
         /// Whether the program may sort.
         sorts: bool,
-        /// Whether the program must read only an index, never the table.
+        /// Whether the program must read only indexes, never a table b-tree.
         index_only: bool,
     }
 
@@ -3169,8 +3169,8 @@ mod tests {
             matches!(op.opcode.as_str(), "OpenRead" | "ReopenIdx")
                 && db
                     .query_row(
-                        "SELECT type='table' AND tbl_name=?2 FROM sqlite_schema WHERE rootpage=?1",
-                        params![op.p2, probe.table],
+                        "SELECT type='table' FROM sqlite_schema WHERE rootpage=?1",
+                        [op.p2],
                         |row| row.get::<_, bool>(0),
                     )
                     .unwrap()
@@ -3272,6 +3272,10 @@ mod tests {
     // - `project-exists-version`: `AND version>=1` added to the existence
     //   check of a Project, which must read only the id index (a column
     //   stored after a large root would load overflow pages).
+    // - `project-exists-other-table`: the same check also probes `goals`;
+    //   an index-only probe opens no table b-tree at all.
+    // - `goal-authority-version`: `AND version=1` added to the Goal
+    //   authority existence check, which is index-only like the Project's.
     // - `goal-body-unguarded`: Goal body selects `body` without its CASE.
     // - `projects-root-guard-dropped`: the Projects page decides version
     //   without `octet_length(root)<=:root_cap`.
@@ -3355,10 +3359,12 @@ mod tests {
             },
             Probe {
                 no_values: &["project_id", "definition_sha256", "policy_sha256"],
+                index_only: true,
                 ..Probe::new("Goal authority flag", GOAL_FLAGS_SQL, "goal_authority")
             },
             Probe {
                 no_values: &["project_id", "body"],
+                index_only: true,
                 ..Probe::new(
                     "Goal profile flag",
                     GOAL_FLAGS_SQL,
@@ -3515,6 +3521,24 @@ mod tests {
             "project-exists-version",
             "Project exists",
             ("id=?1", "id=?1 AND version>=1"),
+            "opens the table",
+        );
+        mutated(
+            "project-exists-other-table",
+            "Project exists",
+            (
+                "id=?1",
+                "id=?1 AND NOT EXISTS(SELECT 1 FROM goals WHERE project_id=?1 AND version<1)",
+            ),
+            "opens the table",
+        );
+        mutated(
+            "goal-authority-version",
+            "Goal authority flag",
+            (
+                "FROM goal_authority WHERE goal_id=?1",
+                "FROM goal_authority WHERE goal_id=?1 AND version=1",
+            ),
             "opens the table",
         );
         mutated(
