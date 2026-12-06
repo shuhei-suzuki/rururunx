@@ -385,7 +385,8 @@ mod tests {
     /// stays a script error. The catch body is pinned whole, so its error
     /// table (consent, unavailable, gone) cannot drift either.
     // Mutations: set `addressed` after the first query, reset it in the
-    // catch, map -2700 in the switch or in an inner catch, return
+    // catch, map -2700 in the switch or in an inner catch, rethrow a query
+    // error under another code from an inner catch, return
     // `process_gone` for every error before addressing, drop
     // `errorNumber`, or remap a consent code.
     #[test]
@@ -431,9 +432,17 @@ mod tests {
             let app = at("const app = Application(pid);");
             assert_eq!(lines[app - 2..app], ["let addressed = false;", "try {"]);
             assert_eq!(lines[app + 1], "addressed = true;");
-            // Counted over the whole script, so no other catch or branch can
-            // add a gone mapping.
-            for (word, count) in [("addressed", 3), ("-2700", 1), ("process_gone", 2)] {
+            // Counted over the whole script: one try and one catch, no throw,
+            // so no inner catch or rethrow can reshape an error before the
+            // pinned catch, and no other branch can add a gone mapping.
+            for (word, count) in [
+                ("try", 1),
+                ("catch", 1),
+                ("throw", 0),
+                ("addressed", 3),
+                ("-2700", 1),
+                ("process_gone", 2),
+            ] {
                 assert_eq!(
                     lines.iter().filter(|line| line.contains(word)).count(),
                     count,

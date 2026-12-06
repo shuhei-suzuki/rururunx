@@ -1,6 +1,9 @@
 #!/bin/bash
 
 main() {
+    # Remove the GitHub tokens before any command runs, so no helper,
+    # wrapper or inherited function started by this entry can read them.
+    unset GITHUB_TOKEN GH_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN
     local script_path="${BASH_SOURCE[0]}"
     local script_dir=.
     if [[ $script_path == */* ]]; then

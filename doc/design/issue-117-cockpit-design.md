@@ -1244,10 +1244,12 @@ JavaScript-for-Automation file run as
 - What the post-check cannot undo: a focus already performed on the same pid.
   The post-check only reports; it is not what keeps a wrong focus from
   happening. What must keep it from happening is proven by P-G6, on the
-  product script path: when the pid has exited, the event fails and nothing is
-  started; when the pid belongs to a non-Ghostty process, the script either
-  cannot address it (`process_gone`, for a process that is not an
-  application) or finds no terminal, and does nothing; when it belongs to a new Ghostty generation,
+  product script path: when the pid has exited, addressing it fails with
+  -2700 before any event is sent and nothing is started; when the pid
+  belongs to a non-Ghostty process that is not an application (P-G6 uses
+  `/bin/sleep`), addressing fails the same way and nothing is sent (a GUI
+  application taking over the pid is not measured and stays the residual
+  recorded in the #118 verification record); when it belongs to a new Ghostty generation,
   `focus.js` counts zero terminals with the old `terminal_id` (ids are not
   reused across a relaunch, P-G1–P-G4) and does nothing. If P-G6 does not show all
   three together with its positive control, the Ghostty focus path stops
@@ -1512,7 +1514,8 @@ The entry MUST:
 - call only tracked files and fixed tools (`cargo test -p rrx --locked … -- --ignored --test-threads=1`,
   the fixed tmux path, `/usr/bin/osascript` for Ghostty names, and
   `/usr/bin/caffeinate -d -i` around the cargo command for Ghostty names), with
-  the four GitHub token variables removed by `env -u` before any of them starts;
+  the four GitHub token variables unset before the entry runs any command, and
+  removed again by `/usr/bin/env -u` for each cargo run;
 - read no secret (`.env`, keys, tokens, credential stores) and connect only to
   `127.0.0.1` and tmux servers it started itself (Ghostty names also send Apple
   Events to the local Ghostty app, nothing else);
