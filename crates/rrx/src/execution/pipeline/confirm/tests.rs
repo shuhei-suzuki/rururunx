@@ -7,7 +7,7 @@ fn result() -> Value {
     json!({"schema":"rrx.confirm.v1","labels":[{"id":"F1","label":"confirmed","evidence":{"file":"src/code.rs","line":4,"quote":"abcdefgh"},"reason":"checked"}]})
 }
 fn snapshot() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
     std::fs::create_dir(dir.path().join("src")).unwrap();
     std::fs::write(
         dir.path().join("src/code.rs"),

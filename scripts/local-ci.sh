@@ -102,7 +102,7 @@ host_cargo() {
 if [[ $(uname -s) == Darwin ]]; then
     run_step host-fmt host_cargo fmt --all -- --check
     run_step host-clippy host_cargo clippy --locked --workspace --all-targets -- -D warnings
-    run_step host-test host_cargo test --locked --workspace --no-fail-fast
+    run_step host-test host_cargo test --locked --workspace --no-fail-fast -- --test-threads=4
     run_step host-release host_cargo build --locked --release --workspace
 else
     for name in host-fmt host-clippy host-test host-release; do
@@ -167,6 +167,8 @@ else
         --env HOME=/home/local-ci --env TMPDIR=/tmp --env USER=local-ci --env LOGNAME=local-ci \
         --env CARGO_HOME=/cargo \
         --env CARGO_TARGET_DIR=/target/target --env CARGO_INCREMENTAL=0 \
+        --env CARGO_PROFILE_DEV_DEBUG=line-tables-only \
+        --env CARGO_BUILD_JOBS=2 \
         rust:1.91.1 flock --exclusive --close /target/.local-ci.lock bash -c '
             set -u
             failed=0

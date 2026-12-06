@@ -1424,7 +1424,14 @@ async fn b9_startup_reconciles_retired_launch_probe() {
         assert_eq!(wait.state, "probing");
         assert_eq!(wait.probe_run.as_deref(), Some(id.as_str()));
     }
+    // The fixture Runtime's aborted IPC task still holds the owner until Tokio drops it.
+    let released = Arc::downgrade(&f.owner);
     drop(f.owner);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while released.upgrade().is_some() {
+        assert!(tokio::time::Instant::now() < deadline, "owner retained");
+        tokio::task::yield_now().await;
+    }
     let owner = RuntimeOwner::open_mode(&state, crate::config::ExecutionMode::CliPipeline).unwrap();
     assert!(owner.epoch > old);
     model_pipeline_qualification(&owner, &config);

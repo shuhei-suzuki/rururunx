@@ -123,22 +123,30 @@ async fn b2_all_insert_epochs() {
     for table in PIPELINE_TABLES {
         let f = populated(table).await;
         let mut store = f.store();
+        let same_key = copy(&store.connection, table, &[]);
+        // The same-key positive control gets past epoch fencing to no_replace.
+        rejected(
+            &store.connection,
+            &same_key,
+            "pipeline row cannot be replaced",
+        );
         if *table == "pipeline_test_cleanup" {
-            rejected(
-                &store.connection,
-                &copy(&store.connection, table, &[]),
-                "pipeline row cannot be replaced",
-            );
             store.begin_execution_epoch().unwrap();
-            rejected(
-                &store.connection,
-                &copy(&store.connection, table, &[]),
-                "test cleanup owner retired",
-            );
+            rejected(&store.connection, &same_key, "test cleanup owner retired");
             rejected(
                 &store.connection,
                 "UPDATE pipeline_test_cleanup SET state=state",
                 "test cleanup owner retired",
+            );
+            continue;
+        }
+        if *table == "pipeline_task_bindings" {
+            // Retire the epoch without breaking the binding's match to its profile.
+            store.begin_execution_epoch().unwrap();
+            rejected(
+                &store.connection,
+                &same_key,
+                "pipeline record owner retired",
             );
             continue;
         }
@@ -148,8 +156,6 @@ async fn b2_all_insert_epochs() {
             "pipeline_goal_completions" => "completed_epoch",
             _ => "owner_epoch",
         };
-        // The same-key positive control gets past epoch fencing to no_replace.
-        rejected(c, &copy(c, table, &[]), "pipeline row cannot be replaced");
         let body = format!("json_set(body,'$.epoch',{})", f.owner.epoch + 1);
         let value = (f.owner.epoch + 1).to_string();
         let sql = copy(c, table, &[(epoch, &value), ("body", &body)]);

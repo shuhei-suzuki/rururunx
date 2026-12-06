@@ -121,9 +121,15 @@ impl Observer {
             reader: Some(reader),
             marks: 0,
         };
+        let started = observer.replies.recv_timeout(OBSERVER_TIMEOUT)?;
+        ensure!(started["started"] == true, "observer did not start");
+        // P-G6 cannot be observed without Accessibility; stop before the
+        // operator spends the consent steps on a run that cannot finish.
         ensure!(
-            observer.replies.recv_timeout(OBSERVER_TIMEOUT)?["started"] == true,
-            "observer did not start"
+            started["trusted"] == true,
+            "observer is not Accessibility-trusted: macOS was asked to add the terminal app \
+             that runs this harness to System Settings → Privacy & Security → Accessibility; \
+             turn it on there, quit it with Cmd+Q, reopen it and run again"
         );
         Ok(observer)
     }
@@ -144,41 +150,80 @@ impl Drop for Observer {
     }
 }
 
-fn operator(instruction: &str) -> Result<()> {
+/// How one operator line is read. Only the exact expected word advances;
+/// `stop` ends B3; `not-watched` fails an observation; anything else asks again.
+#[derive(Debug, PartialEq, Eq)]
+enum Answer {
+    Expected,
+    Stop,
+    NotWatched,
+    Retry,
+}
+
+fn ready_answer(answer: &str) -> Answer {
+    match answer.trim() {
+        "ready" => Answer::Expected,
+        "stop" => Answer::Stop,
+        _ => Answer::Retry,
+    }
+}
+
+fn observed_answer(answer: &str, expected: &str) -> Answer {
+    match answer.trim() {
+        a if a == expected => Answer::Expected,
+        "not-watched" => Answer::NotWatched,
+        "stop" => Answer::Stop,
+        _ => Answer::Retry,
+    }
+}
+
+/// Write `prompt`, then read lines until `classify` gives a final answer. A
+/// typo asks again instead of ending B3; end of input ends B3.
+fn ask(prompt: &str, retry: &str, classify: impl Fn(&str) -> Answer) -> Result<Answer> {
     // Cargo logs stdout/stderr; use the controlling tty for explicit fixture
     // coordination. Neither the tty response nor screen data enters the log.
     let mut tty = File::options().read(true).write(true).open("/dev/tty")?;
-    writeln!(
-        tty,
-        "rrx #118 — {instruction}\nType ready to continue or anything else to stop B3."
+    writeln!(tty, "{prompt}")?;
+    let mut reader = BufReader::new(tty.try_clone()?);
+    loop {
+        let mut answer = String::new();
+        ensure!(
+            reader.read_line(&mut answer)? > 0,
+            "operator input ended; B3 stops"
+        );
+        match classify(&answer) {
+            Answer::Retry => writeln!(tty, "rrx #118 — Not recognized. {retry}")?,
+            final_answer => return Ok(final_answer),
+        }
+    }
+}
+
+fn operator(instruction: &str) -> Result<()> {
+    let answer = ask(
+        &format!("rrx #118 — {instruction}\nType ready to continue, or stop to end B3."),
+        "Type ready to continue, or stop to end B3.",
+        ready_answer,
     )?;
-    let mut answer = String::new();
-    BufReader::new(tty).read_line(&mut answer)?;
     ensure!(
-        answer.trim() == "ready",
+        answer == Answer::Expected,
         "operator did not produce or observe the fixture case"
     );
     Ok(())
 }
 
 /// The operator's report of a screen observation. Only the exact `expected`
-/// answer passes; `ready`, an empty line or any other text fails the case, so
-/// an unwatched step cannot pass by continuing.
+/// answer passes; `ready`, an empty line or any other text asks again, so an
+/// unwatched step cannot pass by continuing, and `not-watched` fails the case.
 /// Mutation: accept `ready` here, or accept any answer.
 fn operator_observed(question: &str, expected: &str) -> Result<()> {
-    let mut tty = File::options().read(true).write(true).open("/dev/tty")?;
-    writeln!(
-        tty,
-        "rrx #118 — {question}\nType {expected} only if you watched the whole step and that is what you saw; anything else fails this case."
-    )?;
-    let mut answer = String::new();
-    BufReader::new(tty).read_line(&mut answer)?;
-    observed_answer(&answer, expected)
-}
-
-fn observed_answer(answer: &str, expected: &str) -> Result<()> {
+    let retry = format!(
+        "Type {expected} only if you watched the whole step and that is what you saw; type not-watched if you did not watch it or saw something else, or stop to end B3."
+    );
+    let answer = ask(&format!("rrx #118 — {question}\n{retry}"), &retry, |a| {
+        observed_answer(a, expected)
+    })?;
     ensure!(
-        answer.trim() == expected,
+        answer == Answer::Expected,
         "operator did not confirm the observation ({expected})"
     );
     Ok(())
@@ -520,7 +565,9 @@ impl Harness {
         let registration = self.observer.request(&begin_request(&required))?;
         ensure!(
             registered(&registration, &required, self.observer.child.id()),
-            "unobservable: {case} watches were not registered before the script; B3 stops"
+            "unobservable: {case} watches were not registered before the script; B3 stops \
+             (required {required:?}, observer {}, reply {registration})",
+            self.observer.child.id()
         );
         // This path runs the product invocation through the harness runner,
         // not the product adapter; the record names the JXA reply and the
@@ -700,7 +747,16 @@ fn qualify() -> Result<()> {
         harness.evidence.display()
     );
 
-    condition("P-G3", || consent(&original.version))?;
+    if resume_after_consent() {
+        // A resumed run proves nothing about consent; P-G3 and its watch
+        // interval come only from a full run with the same harness hash.
+        operator(
+            "Resumed run: P-G3 is not run. Automation consent for Ghostty must already be granted. The next steps move Ghostty focus automatically: do not touch the mouse or keyboard until the next question.",
+        )?;
+        emit(json!({"condition": "P-G3", "status": "not_run", "reason": "resumed_after_consent"}));
+    } else {
+        condition("P-G3", || consent(&original.version))?;
+    }
     let initial = harness.fixture_list(&original);
     condition("P-G1", || {
         ensure!(
@@ -736,6 +792,15 @@ fn qualify() -> Result<()> {
     operator_condition("P-G6-ghostty-reuse", || ghostty_reuse(&mut harness))?;
     emit(json!({"condition": "P-G6", "status": operator_status(true), "cases": 4}));
     Ok(())
+}
+
+/// The outside entry `cockpit-ghostty-qualify-granted` sets this to skip P-G3.
+fn resume_after_consent() -> bool {
+    resume_flag(std::env::var_os("RRX_QUALIFY_GHOSTTY_RESUME").as_deref())
+}
+
+fn resume_flag(value: Option<&std::ffi::OsStr>) -> bool {
+    value == Some(std::ffi::OsStr::new("1"))
 }
 
 fn consent(version: &str) -> Result<()> {
@@ -1420,9 +1485,40 @@ mod tests {
     #[test]
     fn t_ghostty_qualify_observation_needs_the_exact_answer() {
         // Mutations: accept `ready` or any answer for a screen observation.
-        assert!(observed_answer("no-prompt\n", "no-prompt").is_ok());
+        assert_eq!(
+            observed_answer("no-prompt\n", "no-prompt"),
+            Answer::Expected
+        );
+        assert_eq!(
+            observed_answer("not-watched\n", "no-prompt"),
+            Answer::NotWatched
+        );
+        assert_eq!(observed_answer("stop\n", "no-prompt"), Answer::Stop);
         for answer in ["ready\n", "\n", "yes\n", "prompt\n", "no-prompt?\n"] {
-            assert!(observed_answer(answer, "no-prompt").is_err(), "{answer:?}");
+            assert_eq!(
+                observed_answer(answer, "no-prompt"),
+                Answer::Retry,
+                "{answer:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn t_ghostty_qualify_resume_needs_exactly_one() {
+        // Mutation: treat any set value as a resume.
+        assert!(resume_flag(Some(std::ffi::OsStr::new("1"))));
+        for value in [None, Some(""), Some("0"), Some("true"), Some("1 ")] {
+            assert!(!resume_flag(value.map(std::ffi::OsStr::new)), "{value:?}");
+        }
+    }
+
+    #[test]
+    fn t_ghostty_qualify_ready_needs_the_exact_answer() {
+        // Mutation: accept any answer as ready.
+        assert_eq!(ready_answer(" ready\n"), Answer::Expected);
+        assert_eq!(ready_answer("stop\n"), Answer::Stop);
+        for answer in ["readt\n", "\n", "no-prompt\n", "yes\n"] {
+            assert_eq!(ready_answer(answer), Answer::Retry, "{answer:?}");
         }
     }
 

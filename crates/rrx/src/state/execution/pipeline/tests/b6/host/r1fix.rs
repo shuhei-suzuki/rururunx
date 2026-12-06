@@ -58,7 +58,7 @@ async fn b6_f1_forged_gitdir() {
         .await
         .err()
         .expect("forged checkout reused");
-    assert!(error.to_string().contains("gitfile changed"), "{error:#}");
+    assert_eq!(error.to_string(), "git_control_changed", "{error:#}");
     std::fs::write(gitfile, original).unwrap();
     let project = f.store().project(f.project).unwrap().unwrap();
     PipelineTestRunner::remove(&project.root, config, &step)
