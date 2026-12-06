@@ -1079,18 +1079,25 @@ impl Control {
             TerminalBindingTarget::Ghostty { .. } => {
                 let ghostty = state.ghostty.clone().ok_or("target_unavailable")?;
                 let target = target.clone();
-                // The wait bounds the decision, not the worker: a slower
-                // consent check or List is abandoned and its result dropped,
-                // so the request refuses (inside the CLI's reply timeout) and
-                // nothing is written. Both scripts only read, and each stops
-                // at its own script timeout, so a late finish changes nothing.
-                time::timeout(
-                    GHOSTTY_SCRIPT_TIMEOUT + COCKPIT_HEADER_TIMEOUT,
+                // The deadline bounds this request's decision, not the worker:
+                // a result not accepted by the deadline is dropped, so this
+                // request refuses (inside the CLI's reply timeout) and writes
+                // nothing. An abandoned worker keeps the adapter's lock until
+                // its own script waits end, so a retry meanwhile is refused as
+                // unavailable; a native call may outlast its wait.
+                let deadline = Instant::now() + GHOSTTY_SCRIPT_TIMEOUT + COCKPIT_HEADER_TIMEOUT;
+                let observed = time::timeout_at(
+                    deadline,
                     task::spawn_blocking(move || ghostty.binding_observation(&target)),
                 )
                 .await
                 .map_err(|_| "target_unavailable")?
-                .map_err(|_| "target_unavailable")?
+                .map_err(|_| "target_unavailable")?;
+                // A result ready but first polled after the deadline is refused too.
+                if Instant::now() > deadline {
+                    return Err("target_unavailable");
+                }
+                observed
             }
         }
         .map_err(|refusal| match refusal {
