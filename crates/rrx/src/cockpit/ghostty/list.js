@@ -6,8 +6,10 @@ function run(argv) {
     if (pid > 2147483647) {
         return JSON.stringify({status: "invalid"});
     }
+    let addressed = false;
     try {
         const app = Application(pid);
+        addressed = true;
         const terminals = app.terminals().map(terminal => ({
             id: terminal.id(),
             title: terminal.name(),
@@ -19,7 +21,13 @@ function run(argv) {
         return JSON.stringify({status: "ok", terminals, frontmostId});
     } catch (error) {
         const code = String(error).match(/\((-\d+)\)$/);
-        switch (Number(error.errorNumber || error.number || (code && code[1]))) {
+        const number = Number(error.errorNumber || error.number || (code && code[1]));
+        if (!addressed) {
+            // Addressing the pid sends no event; it fails with -2700 when no
+            // process has this pid. A later -2700 stays a script error.
+            return JSON.stringify({status: number === -2700 ? "process_gone" : "script_error"});
+        }
+        switch (number) {
         case -600:
         case -609: return JSON.stringify({status: "process_gone"});
         case -1743:

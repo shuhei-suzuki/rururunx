@@ -128,7 +128,7 @@ mod tests {
     fn step(line: &str, defined: &mut bool, calls: &mut usize) -> Step {
         match line {
             // The application is addressed by pid only (§12).
-            "const app = Application(pid);" => Step::Next,
+            "const app = Application(pid);" | "addressed = true;" => Step::Next,
             MATCHES => {
                 assert!(!*defined, "matches defined twice");
                 *defined = true;
@@ -164,7 +164,7 @@ mod tests {
             index += 1;
             match line {
                 "try {" => break,
-                "const pid = Number(argv[0]);" => {}
+                "const pid = Number(argv[0]);" | "let addressed = false;" => {}
                 _ if line.starts_with("if (") => {
                     let mut head = line;
                     while !head.ends_with(") {") {
@@ -378,6 +378,49 @@ mod tests {
             Script::Focus("TERM-1").invocation(42).unwrap().argv,
             ["-l", "JavaScript", "-", "42", "TERM-1"].map(OsString::from)
         );
+    }
+
+    /// A pid with no process reads as `process_gone` only from the address
+    /// step, which sends no event: -2700 there means no process has the pid,
+    /// while a -2700 from a later query stays a script error.
+    // Mutations: set `addressed` after the first query, map -2700 in the
+    // switch, or return `process_gone` for every error before addressing.
+    #[test]
+    fn t_ghostty_gone_pid_only_at_address() {
+        for script in [Script::List, Script::Focus("TERM-1")] {
+            let source = script.source();
+            let lines: Vec<&str> = source
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty() && !line.starts_with("//"))
+                .collect();
+            let at = |wanted: &str| {
+                lines
+                    .iter()
+                    .position(|line| *line == wanted)
+                    .unwrap_or_else(|| panic!("missing: {wanted}"))
+            };
+            let app = at("const app = Application(pid);");
+            assert_eq!(lines[app - 2..app], ["let addressed = false;", "try {"]);
+            assert_eq!(lines[app + 1], "addressed = true;");
+            assert_eq!(source.matches("addressed = ").count(), 2);
+            let guard = at("if (!addressed) {");
+            assert!(guard > at("} catch (error) {"));
+            let gone = lines
+                .iter()
+                .enumerate()
+                .filter(|(_, line)| line.contains("-2700"))
+                .map(|(index, _)| index)
+                .collect::<Vec<_>>();
+            assert_eq!(gone, [guard + 1]);
+            assert_eq!(
+                lines[guard + 1..guard + 3],
+                [
+                    "return JSON.stringify({status: number === -2700 ? \"process_gone\" : \"script_error\"});",
+                    "}",
+                ]
+            );
+        }
     }
 
     // L3 mutations: give the child `Stdio::null()` (or any other stdin) in
