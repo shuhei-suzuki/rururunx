@@ -153,7 +153,8 @@ implementation does not close, with the reason.
 - **T-A-PURE refusals.** The repeated refusals include each reader's typed
   refusal: a stale or missing cursor for each scope, the Projects, Goals and Tasks
   `ReadKeyUnrepresentable` (for Goals, a Project of its own whose only
-  Goal key is over its size), and the Tasks `ReadProjectionTooLarge`.
+  Goal key is over its size; added and verified under #125, see
+  [issue-125.md](issue-125.md)), and the Tasks `ReadProjectionTooLarge`.
 - **T-A-COMPAT.** The existing reader tests are bound to the final SHA by
   running them there and by an empty `git diff --stat` of their files, recorded
   below.
