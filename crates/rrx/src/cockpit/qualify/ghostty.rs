@@ -1422,8 +1422,9 @@ fn foreign_reuse(harness: &mut Harness) -> Result<()> {
                     live_identity(current.pid)? == before,
                     "foreign process changed during observation"
                 );
-                // §12.3 claims addressing fails before any event: only the
-                // address-step reply passes.
+                // §12.3 claims no application receives an event: the script's
+                // own reply must be process_gone (which code it got is not
+                // distinguished).
                 ensure!(
                     status(&reply) == "process_gone",
                     "non-Ghostty recipient did not reply process_gone"
