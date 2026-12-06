@@ -6,7 +6,7 @@ results stay bound to their own SHA in [issue-119.md](issue-119.md).
 
 ## Host checks
 
-Code SHA `d60b5e7d` (branch `fix/issue-125`), macOS host, `CARGO_TARGET_DIR`
+Code SHA `272d1e7f` (branch `fix/issue-125`), macOS host, `CARGO_TARGET_DIR`
 outside the repository.
 
 | Command | Result |
