@@ -1219,8 +1219,11 @@ JavaScript-for-Automation file run as
 - Both scripts create the application object only from the numeric `pid`
   argument (`Application(<pid>)`); the script text contains no application name,
   bundle id or path. An Apple Event addressed to a process id cannot start an
-  application; when the process has exited, the script fails with
-  `process_gone` — this is a condition to prove (P-G6), not an assumption.
+  application; when no application process has the pid (it exited, or a
+  process that is not an application holds it), addressing it fails with
+  -2700 before any event and the script reports `process_gone` — this is a
+  condition to prove (P-G6), not an assumption. A -2700 after addressing stays
+  `script_error`.
 - `list.js` → `{id, title, working directory}` per terminal.
 - `focus.js <pid> <id>` counts terminals whose id equals `<id>`. Exactly one →
   that terminal's dedicated focus verb. Zero → `stale`. More → `ambiguous`.
@@ -1242,8 +1245,9 @@ JavaScript-for-Automation file run as
   The post-check only reports; it is not what keeps a wrong focus from
   happening. What must keep it from happening is proven by P-G6, on the
   product script path: when the pid has exited, the event fails and nothing is
-  started; when the pid belongs to a non-Ghostty process, the script finds no
-  terminal and does nothing; when it belongs to a new Ghostty generation,
+  started; when the pid belongs to a non-Ghostty process, the script either
+  cannot address it (`process_gone`, for a process that is not an
+  application) or finds no terminal, and does nothing; when it belongs to a new Ghostty generation,
   `focus.js` counts zero terminals with the old `terminal_id` (ids are not
   reused across a relaunch, P-G1–P-G4) and does nothing. If P-G6 does not show all
   three together with its positive control, the Ghostty focus path stops

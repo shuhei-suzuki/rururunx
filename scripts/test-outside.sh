@@ -129,7 +129,7 @@ main() {
         fi
         if ! TMPDIR="$temp" RRX_QUALIFY_TEMP="$temp" RRX_QUALIFY_COMMIT="$sha" \
             RRX_QUALIFY_EVIDENCE="$evidence" RRX_QUALIFY_GHOSTTY_RESUME="$resume" \
-            env -u GITHUB_TOKEN -u GH_TOKEN \
+            /usr/bin/env -u GITHUB_TOKEN -u GH_TOKEN \
             -u GH_ENTERPRISE_TOKEN -u GITHUB_ENTERPRISE_TOKEN \
             "${runner[@]}" cargo test -p rrx --locked --offline --lib -- --ignored --test-threads=1 --exact \
             --show-output "$test_name" >>"$log" 2>&1; then
@@ -178,7 +178,7 @@ main() {
     for name in "$@"; do
         log=$(mktemp "$log_dir/run.XXXXXX") || return 2
         printf '%s\n' "$log"
-        if ! TMPDIR="$outside_temp" env -u GITHUB_TOKEN -u GH_TOKEN \
+        if ! TMPDIR="$outside_temp" /usr/bin/env -u GITHUB_TOKEN -u GH_TOKEN \
             -u GH_ENTERPRISE_TOKEN -u GITHUB_ENTERPRISE_TOKEN \
             cargo test -p rrx --locked --offline --lib -- --test-threads=1 --exact \
             "${endpoint_tests[@]}" >"$log" 2>&1; then
@@ -238,7 +238,7 @@ main() {
         local log ran=0 test_name
         log=$(mktemp "$log_dir/run.XXXXXX") || return 2
         printf '%s\n' "$log"
-        if ! TMPDIR="$outside_temp" env -u GITHUB_TOKEN -u GH_TOKEN \
+        if ! TMPDIR="$outside_temp" /usr/bin/env -u GITHUB_TOKEN -u GH_TOKEN \
             -u GH_ENTERPRISE_TOKEN -u GITHUB_ENTERPRISE_TOKEN \
             cargo test -p rrx --locked --offline --lib -- --test-threads=1 --exact \
             "${cockpit_tests[@]}" >"$log" 2>&1; then
@@ -331,7 +331,7 @@ main() {
         fi
 
         if ! TMPDIR="$temp" RRX_QUALIFY_TEMP="$temp" RRX_QUALIFY_COMMIT="$sha" \
-            env -u GITHUB_TOKEN -u GH_TOKEN -u GH_ENTERPRISE_TOKEN -u GITHUB_ENTERPRISE_TOKEN \
+            /usr/bin/env -u GITHUB_TOKEN -u GH_TOKEN -u GH_ENTERPRISE_TOKEN -u GITHUB_ENTERPRISE_TOKEN \
             cargo test -p rrx --locked --offline --lib -- --ignored --test-threads=1 --exact \
             --show-output "${adapter_tests[@]}" >>"$log" 2>&1; then
             return 1
