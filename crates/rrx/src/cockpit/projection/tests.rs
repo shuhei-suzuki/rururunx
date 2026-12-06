@@ -820,21 +820,17 @@ async fn t_sweep_cancelled_exchange_leaves_the_turn_queued() {
     assert!(sweep.snapshot.projects.published.is_some());
 }
 
-/// Distinct rows and serialised bytes a scope holds, counted directly from
-/// both generations rather than through the sweep's own counters.
-fn held<R: ProjectionRow>(read: &ReadScope<R>) -> (usize, usize) {
-    let mut ids = BTreeSet::new();
-    let mut bytes = 0;
-    for row in read
-        .published
+/// Distinct rows a scope holds, counted directly from both generations
+/// rather than through the sweep's own counters (`assert_caps` measures the
+/// bytes).
+fn held<R: ProjectionRow>(read: &ReadScope<R>) -> usize {
+    read.published
         .iter()
         .flat_map(|chain| &chain.rows)
         .chain(read.partial.iter().flat_map(|(chain, _)| &chain.rows))
-    {
-        ids.insert(row.value.id());
-        bytes += encoded_len(&row.value).unwrap();
-    }
-    (ids.len(), bytes)
+        .map(|row| row.value.id())
+        .collect::<BTreeSet<_>>()
+        .len()
 }
 
 /// Rows and serialised bytes of one chain, counted directly.
@@ -1020,7 +1016,7 @@ async fn t_sweep_rotation_bound_and_overview_at_caps() {
             .snapshot
             .tasks
             .values()
-            .map(|read| held(&read.scope).0)
+            .map(|read| held(&read.scope))
             .sum::<usize>(),
         COCKPIT_CACHE_TASKS
     );
@@ -1042,7 +1038,7 @@ async fn t_sweep_rotation_bound_and_overview_at_caps() {
             .snapshot
             .goals
             .values()
-            .map(|read| held(&read.scope).0)
+            .map(|read| held(&read.scope))
             .sum::<usize>(),
         COCKPIT_CACHE_GOALS
     );

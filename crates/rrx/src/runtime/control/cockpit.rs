@@ -511,6 +511,23 @@ mod tests {
             )
             .unwrap();
         }
+        // A Project of its own whose only Goal key is over its size, so the
+        // Goals reader refuses it typed. Its UUID key sorts after the
+        // stored Project and before the raw keys above.
+        let goal_key_project = ProjectId(uuid::Uuid::from_u128(u128::MAX - 2));
+        db.execute(
+            "INSERT INTO projects VALUES(?1,?2,1,'{}')",
+            rusqlite::params![goal_key_project.to_string(), "/cockpit-pure-goal-key"],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO goals VALUES(?1,?2,1,'{}')",
+            rusqlite::params![
+                "z".repeat(crate::cockpit::limits::COCKPIT_KEY_BYTES + 1),
+                goal_key_project.to_string()
+            ],
+        )
+        .unwrap();
         let epoch = f.owner.epoch();
         let baseline = f.store().lock().unwrap().cockpit_test_fingerprint();
         let ingress = HumanIngress::from_connection(&f.runtime, &f.socket).unwrap();
@@ -550,6 +567,14 @@ mod tests {
                         after: CockpitKey::try_from(String::from(before_long)).unwrap(),
                     }),
                     maximum: 1,
+                },
+                Some(UnavailableReason::ReadKeyUnrepresentable),
+            ),
+            (
+                ControlAction::CockpitGoals {
+                    project: goal_key_project,
+                    after: None,
+                    maximum: crate::cockpit::limits::COCKPIT_PAGE_MAXIMUM,
                 },
                 Some(UnavailableReason::ReadKeyUnrepresentable),
             ),
@@ -667,9 +692,19 @@ mod tests {
             f.store().lock().unwrap().cockpit_test_fingerprint(),
             baseline
         );
-        // ProjectList decodes every stored Project, so the two raw rows are
+        // ProjectList decodes every stored Project, so the raw rows are
         // removed first; the list must then still write (its reconcile).
-        for key in [before_long, long_project.as_str()] {
+        let goal_key_project = goal_key_project.to_string();
+        db.execute(
+            "DELETE FROM goals WHERE project_id=?1",
+            [goal_key_project.as_str()],
+        )
+        .unwrap();
+        for key in [
+            before_long,
+            long_project.as_str(),
+            goal_key_project.as_str(),
+        ] {
             db.execute("DELETE FROM projects WHERE id=?1", [key])
                 .unwrap();
         }
