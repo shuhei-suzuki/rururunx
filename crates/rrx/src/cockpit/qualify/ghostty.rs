@@ -781,11 +781,14 @@ fn qualify() -> Result<()> {
         Ok(())
     })?;
     p_g7(&harness, &original)?;
+    let versions = [original.version.as_str()];
+    let adapter = Adapter::qualification_fixture(&versions);
+    let old_tokens = product_tokens(&harness, &original, &adapter)?;
     let old_id = &initial.terminals[0].id;
     operator_condition("P-G5", || restart_boundary(&mut harness, &original, old_id))?;
     let relaunched = harness.current().context("relaunch fixture missing")?;
     condition("P-G4", || {
-        id_and_instance_tests(&harness, &initial, &relaunched)
+        id_and_instance_tests(&harness, &initial, &relaunched, &adapter, &old_tokens)
     })?;
     operator_condition("P-G6-exited", || exited(&mut harness, &relaunched))?;
     operator_condition("P-G6-foreign-reuse", || foreign_reuse(&mut harness))?;
@@ -1141,7 +1144,7 @@ fn restart_boundary(harness: &mut Harness, original: &Generation, old_id: &str) 
     let mut attempted = None;
     let product = checked_call(original, lookup, || -> Result<()> {
         operator(
-            "Quit the fixture completely and relaunch the same version. Restore the two synthetic windows before continuing. This is the injected pause after the before-read.",
+            "Quit the fixture completely (Cmd+Q) and relaunch the same version. Let Ghostty restore its two windows and do not open new ones; in each restored window set its synthetic title again as in the fixture setup. This is the injected pause after the before-read.",
         )?;
         let next = harness.current().context("relaunch case not produced")?;
         ensure!(&next != original, "old generation is still running");
@@ -1171,23 +1174,84 @@ fn restart_boundary(harness: &mut Harness, original: &Generation, old_id: &str) 
     Ok(())
 }
 
+/// The product tokens of one Discover of `generation`, by synthetic title.
+fn product_tokens(
+    harness: &Harness,
+    generation: &Generation,
+    adapter: &Adapter<'_>,
+) -> Result<Vec<(String, TargetToken)>> {
+    let discovery = checked_call(
+        generation,
+        || harness.current(),
+        || adapter.discover(Uuid::nil()),
+    )
+    .map_err(|_| anyhow::anyhow!("Ghostty generation changed during Discover"))?
+    .map_err(|failure| anyhow::anyhow!("Discover refused: {:?}", failure.error))?;
+    let reply = serde_json::to_value(discovery)?;
+    let terminals = reply["terminals"].as_array().context("missing terminals")?;
+    let mut tokens = Vec::new();
+    for title in [TITLE_A, TITLE_B] {
+        let terminal = terminals
+            .iter()
+            .find(|terminal| terminal["title"] == title)
+            .context("Discover did not return the synthetic terminals")?;
+        tokens.push((
+            title.to_owned(),
+            serde_json::from_value(terminal["target_token"].clone())?,
+        ));
+    }
+    Ok(tokens)
+}
+
+/// Ghostty restores saved windows with their ids. The ids must be kept
+/// (else the case is not produced), a token from before the relaunch must
+/// stop at the generation pre-check, and a new Discover's tokens must
+/// focus the restored terminals.
 fn id_and_instance_tests(
     harness: &Harness,
     initial: &ScriptReply,
     generation: &Generation,
+    adapter: &Adapter<'_>,
+    old_tokens: &[(String, TargetToken)],
 ) -> Result<()> {
-    // Ghostty restores saved windows with their ids, so a kept id is
-    // recorded, not failed: the generation reads refuse old tokens (§12.3).
     let after = harness.fixture_list(generation)?;
     let kept = initial
         .terminals
         .iter()
         .filter(|old| after.terminals.iter().any(|new| old.id == new.id))
         .count();
+    ensure!(
+        kept == initial.terminals.len(),
+        "not produced: Ghostty did not restore both windows with their ids"
+    );
+    let live = || true;
+    for (_, token) in old_tokens {
+        ensure!(
+            adapter.focus(Uuid::nil(), *token, &live) == Err(Refusal::TargetStale),
+            "a token from before the relaunch was not refused as stale"
+        );
+    }
+    for (title, token) in product_tokens(harness, generation, adapter)? {
+        adapter
+            .focus(Uuid::nil(), token, &live)
+            .map_err(|refusal| anyhow::anyhow!("new token Focus refused: {refusal:?}"))?;
+        let front = harness.fixture_list(generation)?;
+        let expected = front
+            .terminals
+            .iter()
+            .find(|terminal| terminal.title == title)
+            .map(|terminal| &terminal.id);
+        ensure!(
+            expected.is_some() && front.frontmost_id.as_ref() == expected,
+            "a new token did not focus its restored terminal"
+        );
+    }
     emit(json!({
         "condition": "P-G4",
         "ids_before": initial.terminals.len(),
         "ids_kept_after_relaunch": kept,
+        "old_tokens": "target_stale",
+        "new_tokens": "focused",
     }));
     operator(
         "Launch a second copy of the same fixture bundle from a different path, keeping the first running. Do not replace the first copy.",
@@ -1342,9 +1406,11 @@ fn foreign_reuse(harness: &mut Harness) -> Result<()> {
                     live_identity(current.pid)? == before,
                     "foreign process changed during observation"
                 );
+                // §12.3 claims addressing fails before any event: only the
+                // address-step reply passes.
                 ensure!(
-                    matches!(status(&reply), "stale" | "unavailable" | "process_gone"),
-                    "non-Ghostty recipient did not refuse the focus"
+                    status(&reply) == "process_gone",
+                    "non-Ghostty recipient did not fail at the address step"
                 );
                 Ok(())
             })()
