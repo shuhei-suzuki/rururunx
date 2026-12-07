@@ -467,6 +467,164 @@ async fn p_t8_snapshot_modes_size_and_markers() -> Result<()> {
     anyhow::bail!("P-T8 not proven: no Ghostty visual comparison evidence for this run")
 }
 
+/// Ask on the controlling terminal until the answer is one of `accepted`.
+/// End of input is an error, so a closed terminal cannot pass a step.
+fn operator_answer(prompt: &str, accepted: &[&str]) -> Result<String> {
+    use std::io::{BufRead, BufReader};
+    let mut tty = fs::File::options()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")?;
+    writeln!(tty, "rrx #120 — {prompt}")?;
+    let mut reader = BufReader::new(tty.try_clone()?);
+    loop {
+        let mut answer = String::new();
+        ensure!(
+            reader.read_line(&mut answer)? > 0,
+            "operator input ended; P-T8 stops"
+        );
+        let answer = answer.trim();
+        if accepted.contains(&answer) {
+            return Ok(answer.to_owned());
+        }
+        writeln!(
+            tty,
+            "rrx #120 — Not recognized. Type {}.",
+            accepted.join(", ")
+        )?;
+    }
+}
+
+/// Show the product snapshot of one mode and ask whether the operator's
+/// Ghostty client of the same server shows the same pane.
+fn compare_with_ghostty(mode: &str, screen: &Screen) -> Result<bool> {
+    let lines: Vec<&str> = screen.cells.lines().collect();
+    let mut frame = format!(
+        "P-T8 {mode}: the product snapshot of the pane that started with fixture-t8v, \
+         {}x{} (columns x rows), {} lines between the rulers:\n----\n",
+        screen.width,
+        screen.height,
+        lines.len()
+    );
+    for line in &lines {
+        frame.push_str(line);
+        frame.push_str("\x1b[0m\n");
+    }
+    frame.push_str(
+        "----\nCompare that pane in the Ghostty window (text, colours and size). \
+         Type same if Ghostty shows the same, different if not, or stop.",
+    );
+    let answer = operator_answer(&frame, &["same", "different", "stop"])?;
+    ensure!(answer != "stop", "operator stopped P-T8");
+    Ok(answer == "same")
+}
+
+// P-T8 visual part: a Ghostty client attached to the fixture server is the
+// reference. The operator compares the product snapshot with it in the normal
+// screen, the alternate screen, copy mode, and after resizing the pane while
+// it is not active. Mutation: emit pass when one mode is different.
+#[tokio::test]
+#[ignore = "isolated real tmux and an operator Ghostty client; use scripts/test-outside.sh cockpit-tmux-visual"]
+async fn p_t8_ghostty_visual_comparison() -> Result<()> {
+    let dir = qualify::directory()?;
+    let (fixture, target) = fixture(&dir, "t8v", "P-T8").await?;
+    let id = target.pane_id.as_str();
+    let sibling = fixture.server.split(id, "t8v-other")?;
+    loop {
+        operator_answer(
+            &format!(
+                "Open a new Ghostty window and run\n  {TMUX} -S {} attach-session\n\
+                 Do not type into that window afterwards. Type ready when it shows the \
+                 two fixture panes, or stop.",
+                fixture.server.socket
+            ),
+            &["ready", "stop"],
+        )
+        .and_then(|answer| {
+            ensure!(answer == "ready", "operator stopped P-T8");
+            Ok(())
+        })?;
+        let clients = fixture
+            .server
+            .fixture(&["list-clients", "-F", "#{client_tty}"])?;
+        if !clients.is_empty() {
+            break;
+        }
+        operator_answer(
+            "No client is attached to the fixture server yet. Type ready to look again, or stop.",
+            &["ready", "stop"],
+        )
+        .and_then(|answer| {
+            ensure!(answer == "ready", "operator stopped P-T8");
+            Ok(())
+        })?;
+    }
+
+    let mut results = Vec::new();
+    let normal = wait_screen(&fixture, |screen| {
+        !screen.alternate_on && !screen.mode_on && screen.cells.contains("fixture-t8v")
+    })
+    .await?;
+    results.push(("normal", compare_with_ghostty("normal screen", &normal)?));
+
+    write_screen(
+        &fixture.server,
+        id,
+        b"\x1b[?1049h\x1b[2J\x1b[H\x1b[1;32malternate-fixture\x1b[0m",
+    )?;
+    let alternate = wait_screen(&fixture, |screen| {
+        screen.alternate_on && screen.cells.contains("alternate-fixture")
+    })
+    .await?;
+    results.push((
+        "alternate",
+        compare_with_ghostty("alternate screen", &alternate)?,
+    ));
+    write_screen(&fixture.server, id, b"\x1b[?1049l")?;
+    wait_screen(&fixture, |screen| {
+        !screen.alternate_on && screen.cells.contains("fixture-t8v")
+    })
+    .await?;
+
+    fixture.server.fixture(&["copy-mode", "-t", id])?;
+    let mode = wait_screen(&fixture, |screen| screen.mode_on).await?;
+    results.push(("copy_mode", compare_with_ghostty("copy mode", &mode)?));
+    fixture
+        .server
+        .fixture(&["send-keys", "-X", "-t", id, "cancel"])?;
+
+    fixture
+        .server
+        .fixture(&["select-pane", "-t", &sibling.pane.pane_id])?;
+    fixture
+        .server
+        .fixture(&["resize-pane", "-t", id, "-y", "7"])?;
+    let resized = wait_screen(&fixture, |screen| !screen.mode_on && screen.height == 7).await?;
+    results.push((
+        "resized_inactive",
+        compare_with_ghostty("resized while not active", &resized)?,
+    ));
+
+    fixture.server.kill()?;
+    let all_same = results.iter().all(|(_, same)| *same);
+    let modes: serde_json::Map<_, _> = results
+        .iter()
+        .map(|(mode, same)| {
+            (
+                (*mode).to_owned(),
+                json!(if *same { "same" } else { "different" }),
+            )
+        })
+        .collect();
+    qualify::emit(json!({
+        "condition": "P-T8",
+        "ghostty_visual_comparison": modes,
+        "status": if all_same { "pass" } else { "fail" },
+    }));
+    ensure!(all_same, "a mode differed from the Ghostty client");
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "isolated real tmux; use scripts/test-outside.sh cockpit-tmux-adapter"]
 async fn p_t9_maximum_frame() -> Result<()> {

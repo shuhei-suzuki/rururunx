@@ -14,7 +14,7 @@ main() {
     CDPATH= cd -P -- "$script_dir/.." || return 2
 
     local LC_ALL=C
-    local available='Available tests: rrxd-endpoint cockpit-serve cockpit-tmux-qualify cockpit-ghostty-qualify cockpit-ghostty-qualify-granted cockpit-tmux-adapter'
+    local available='Available tests: rrxd-endpoint cockpit-serve cockpit-tmux-qualify cockpit-ghostty-qualify cockpit-ghostty-qualify-granted cockpit-tmux-adapter cockpit-tmux-visual'
     local name names_pattern='^[A-Za-z0-9][A-Za-z0-9_.:=/-]{0,127}$'
     if [ "$#" -eq 0 ] || [ "$#" -gt 8 ]; then
         printf '%s\n' "$available" >&2
@@ -26,7 +26,7 @@ main() {
             return 2
         fi
         case "$name" in
-            rrxd-endpoint|cockpit-serve|cockpit-tmux-qualify|cockpit-ghostty-qualify|cockpit-ghostty-qualify-granted|cockpit-tmux-adapter) ;;
+            rrxd-endpoint|cockpit-serve|cockpit-tmux-qualify|cockpit-ghostty-qualify|cockpit-ghostty-qualify-granted|cockpit-tmux-adapter|cockpit-tmux-visual) ;;
             *) printf '%s\n' "$available" >&2; return 2 ;;
         esac
     done
@@ -50,8 +50,12 @@ main() {
         log=$(mktemp "$evidence/run.XXXXXX") || return 2
         printf '%s\n' "$log"
         case "$name" in
-            cockpit-tmux-qualify)
+            cockpit-tmux-qualify|cockpit-tmux-visual)
                 test_name=cockpit::qualify::tmux::cockpit_tmux_qualify
+                # The visual P-T8 part needs the operator's Ghostty client of
+                # the fixture server; it runs from the controlling terminal.
+                [ "$name" != cockpit-tmux-visual ] ||
+                    test_name=cockpit::tmux::outside::p_t8_ghostty_visual_comparison
                 case "$(/usr/bin/uname -s):$(/usr/bin/uname -m)" in
                     Darwin:arm64) tool=/opt/homebrew/bin/tmux ;;
                     Darwin:*) tool=/usr/local/bin/tmux ;;
@@ -372,7 +376,7 @@ main() {
                     status=1
                 fi
                 ;;
-            cockpit-tmux-qualify|cockpit-ghostty-qualify|cockpit-ghostty-qualify-granted)
+            cockpit-tmux-qualify|cockpit-tmux-visual|cockpit-ghostty-qualify|cockpit-ghostty-qualify-granted)
                 if qualify "$name"; then
                     printf '%s PASS (1 test)\n' "$name"
                 else
