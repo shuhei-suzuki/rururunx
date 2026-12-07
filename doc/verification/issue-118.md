@@ -148,7 +148,7 @@ Granted-entry attempts at commit a914a31e (harness `3b4f8df6…`, Ghostty 1.4.0)
 
 An earlier full run at the same commit failed P-G6 positive after about 677 iterations, when the display slept and window capture failed. Operator checks for P-G2 and P-G5 were not recorded for attempts 1 to 3. For attempt 4 the operator said they thought neither the front window nor any application changed, which is recorded as not confirmed. The next full run must include P-G3, because the fix changes the harness hash.
 
-Full-run attempts after the fix (UTC 2026-12-06, Ghostty 1.4.0), all ended `FAIL` and none supplies a passing record:
+Full-run attempts after the fix (UTC, from 2026-12-06 09:12 to 2026-12-07 06:06; rows from 00:41 on are 2026-12-07; Ghostty 1.4.0), all ended `FAIL` and none supplies a passing record. Logs are under `.rrx/test-outside/cockpit-ghostty-qualify/` (full) and `.rrx/test-outside/cockpit-ghostty-qualify-granted/` (granted), not committed:
 
 | Start | Commit / harness | Ended at | Cause |
 |---|---|---|---|
