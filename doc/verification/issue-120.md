@@ -90,6 +90,15 @@ that digest before adding a pin.
 | `cockpit-tmux-adapter` | `df0e0efe` | P-T4, P-T7, P-T7 restricted, P-T9, P-T14 and P-T8-adapter pass; P-T8 fails as not proven (no Ghostty comparison), as intended; 4 of 5 tests passed |
 | `cockpit-tmux-qualify` (#118 harness with the nested guard) | `df0e0efe`, harness SHA-256 `aa8bef621b34fcb1edd3617c86fe01e2d2339e055d7e02bbda0c9c23d970f399` | B1 (measured), P-T1, P-T5, B2 view, P-T6 and P-T13 pass; P-T2 not proven (`0:1` not produced; accepted residual), so B2 fails. P-T5 over 7 cohorts of 10,000 deliveries: 0 wrong proofs and 0 invalid bytes; the server-restart cohort was refused as `refused-generation` (6,576) and the pane cohorts as `refused-pane` (respawn 7,949, kill pane 8,418, window sync 7,498, pane sync 7,510, copy mode 7,495, input off 7,515), so the nested guard separates the two on the real server |
 
+### Host runs (2026-12-07, macOS, tmux 3.8, same binary SHA-256, at the #123 merge `85d0f0dbbd84a20b009c7cd79232f862f2cfa9ec`)
+
+Limits digests: unrestricted `4b4c3de08ef28213e5888082883651c03f1d87ee8a6e3017cc98f817ff1f7d23`, restricted `d7d5fd6e6ed717c84ba716fefbfb9dd7cc2634351360fdf01ed9678b5f77e17e`. Logs are under `.rrx/test-outside/` (not committed).
+
+| Entry | Result |
+| --- | --- |
+| `cockpit-tmux-qualify`, harness SHA-256 `23d6a9854216790c7d51f2e75e9ba2df41914f68b46ca364d1e23e571203b1b0` | Entry `FAIL`, as on `df0e0efe`: B1, P-T1, P-T5, B2 view, P-T6 and P-T13 pass; P-T2 not proven (`0:1` not produced; accepted residual), so B2 fails. P-T5 over 7 cohorts of 10,000 deliveries: 0 wrong proofs and 0 invalid bytes; restart refused as `refused-generation` 6,316 (and `refused-pane` 1), the pane cohorts as `refused-pane` (7,209 to 7,537) |
+| `cockpit-tmux-adapter` | Entry `FAIL`, as intended: P-T4, P-T7 restricted, P-T9, P-T14 and P-T8-adapter pass (4 of 5 tests); P-T8 not proven (no Ghostty visual comparison) |
+
 ## Implementation review round 1 (fixed at `d67b8102`)
 
 Fixes from the initial implementation review. All tests and mutations below
