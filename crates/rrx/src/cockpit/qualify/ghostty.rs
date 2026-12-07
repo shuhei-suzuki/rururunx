@@ -47,7 +47,7 @@ struct ScriptReply {
     frontmost_id: Option<String>,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(Clone, serde::Deserialize)]
 struct Terminal {
     id: String,
     title: String,
@@ -210,43 +210,67 @@ fn operator(instruction: &str) -> Result<()> {
     Ok(())
 }
 
-/// An operator step whose fixture state the harness can check. `ready` is
-/// accepted only when `missing` finds nothing; otherwise the harness says
-/// what is missing and asks again, so an early `ready` is not a case
-/// result. `stop` still ends B3. Mutation: return after the first `ready`.
-fn operator_until(instruction: &str, mut missing: impl FnMut() -> Option<String>) -> Result<()> {
+/// An operator step whose fixture state the harness can check: `ready` is
+/// accepted only when `missing` finds nothing; otherwise the gap is shown
+/// and the step is asked again, so an early `ready` is not a case result.
+/// `stop`, or an error from `missing` (a state no retry repairs), ends it.
+fn operator_until(
+    instruction: &str,
+    missing: impl FnMut() -> Result<Option<String>>,
+) -> Result<()> {
+    gate(
+        || operator(instruction),
+        missing,
+        |gap| {
+            let mut tty = File::options().write(true).open("/dev/tty")?;
+            writeln!(tty, "rrx #118 — Not ready yet: {gap}")?;
+            Ok(())
+        },
+    )
+}
+
+/// The loop of `operator_until`, with its prompt and notice injected.
+/// Mutation: return after the first answer.
+fn gate(
+    mut ask: impl FnMut() -> Result<()>,
+    mut missing: impl FnMut() -> Result<Option<String>>,
+    mut notify: impl FnMut(&str) -> Result<()>,
+) -> Result<()> {
     loop {
-        operator(instruction)?;
-        let Some(gap) = missing() else {
-            return Ok(());
-        };
-        let mut tty = File::options().write(true).open("/dev/tty")?;
-        writeln!(tty, "rrx #118 — Not ready yet: {gap}")?;
+        ask()?;
+        match missing()? {
+            None => return Ok(()),
+            Some(gap) => notify(&gap)?,
+        }
     }
 }
 
-/// What is missing from the two synthetic terminals of `generation`, each
-/// in its expected directory (compared after resolving links, as Ghostty
-/// reports the path the shell used). Sends one List, so call it only once
-/// consent is granted.
+/// `check` applied to one List of `generation`. A List that fails is a gap
+/// while `generation` is still the running one, and ends the step once it
+/// is not: no retry brings a generation back. Use it only where the step
+/// already sends a List to `generation`.
 fn fixture_gap(
     harness: &Harness,
     generation: &Generation,
-    expected: [(&str, &std::path::Path); 2],
-) -> Option<String> {
+    check: impl Fn(&[Terminal]) -> Option<String>,
+) -> Result<Option<String>> {
     match harness.list(generation) {
-        Ok(reply) => terminals_gap(&reply.terminals, expected),
-        Err(error) => Some(format!("Ghostty list failed: {error}")),
+        Ok(reply) => Ok(check(&reply.terminals)),
+        Err(_) if harness.current().as_ref() != Some(generation) => {
+            anyhow::bail!("not produced: the Ghostty generation of this step is gone")
+        }
+        Err(error) => Ok(Some(format!("Ghostty list failed: {error}"))),
     }
 }
 
-/// What is missing from `terminals` for the two expected titles and
-/// directories. Mutation: compare titles only, or accept a third terminal.
+/// What is missing from `terminals` for the two expected titles, each in
+/// its directory. Paths are compared as reported (no link resolution), as
+/// the case records them. Mutation: compare titles only, or accept a third
+/// terminal.
 fn terminals_gap(
     terminals: &[Terminal],
     expected: [(&str, &std::path::Path); 2],
 ) -> Option<String> {
-    let resolved = |path: &std::path::Path| std::fs::canonicalize(path).ok();
     let mut gaps = Vec::new();
     if terminals.len() != 2 {
         gaps.push(format!(
@@ -257,15 +281,59 @@ fn terminals_gap(
     for (title, directory) in expected {
         let named: Vec<_> = terminals.iter().filter(|t| t.title == title).collect();
         match named.as_slice() {
-            [terminal]
-                if resolved(std::path::Path::new(&terminal.cwd)).is_some()
-                    && resolved(std::path::Path::new(&terminal.cwd)) == resolved(directory) => {}
+            [terminal] if std::path::Path::new(&terminal.cwd) == directory => {}
             [_] => gaps.push(format!("{title} is not in {}", directory.display())),
             [] => gaps.push(format!("no terminal is titled {title}")),
             _ => gaps.push(format!("more than one terminal is titled {title}")),
         }
     }
     (!gaps.is_empty()).then(|| gaps.join("; "))
+}
+
+/// The P-G5 fixture after a relaunch: both titles in `/tmp`, and the
+/// restored window with `old_id` still there (P-G4 needs it).
+/// Mutation: drop the old-id check.
+fn relaunch_gap(terminals: &[Terminal], old_id: &str) -> Option<String> {
+    let tmp = std::path::Path::new("/tmp");
+    let mut gaps: Vec<String> = terminals_gap(terminals, [(TITLE_A, tmp), (TITLE_B, tmp)])
+        .into_iter()
+        .collect();
+    if !terminals.iter().any(|t| t.id == old_id) {
+        gaps.push("a restored window is missing (was it closed and reopened?)".to_owned());
+    }
+    (!gaps.is_empty()).then(|| gaps.join("; "))
+}
+
+/// The P-G6 Ghostty-reuse fixture: two fresh windows in `/tmp`, none with
+/// an id of the replaced generation. Mutation: drop the old-id check.
+fn reuse_gap(terminals: &[Terminal], old_ids: &[&str]) -> Option<String> {
+    let tmp = std::path::Path::new("/tmp");
+    let mut gaps: Vec<String> = terminals_gap(terminals, [(TITLE_A, tmp), (TITLE_B, tmp)])
+        .into_iter()
+        .collect();
+    if terminals.iter().any(|t| old_ids.contains(&t.id.as_str())) {
+        gaps.push("a restored window is still open (its id is an old one)".to_owned());
+    }
+    (!gaps.is_empty()).then(|| gaps.join("; "))
+}
+
+/// Where a P-G5 relaunch stands. Mutation: classify a same-pid generation
+/// as `New`.
+#[derive(Debug, PartialEq, Eq)]
+enum Relaunch {
+    Missing,
+    Original,
+    SamePid,
+    New(Generation),
+}
+
+fn relaunch(current: Option<Generation>, original: &Generation) -> Relaunch {
+    match current {
+        None => Relaunch::Missing,
+        Some(next) if &next == original => Relaunch::Original,
+        Some(next) if next.pid == original.pid => Relaunch::SamePid,
+        Some(next) => Relaunch::New(next),
+    }
 }
 
 /// The operator's report of a screen observation. Only the exact `expected`
@@ -762,13 +830,15 @@ fn qualify() -> Result<()> {
     // count is checked here; the titles are checked by the first List.
     operator_until(
         "Use a dedicated GUI session with no real terminal data. Start one fixture instance with precisely two visible windows named rrx-118-a and rrx-118-b. Start with Automation consent unset. Enable Accessibility and window capture for the observer host. Watch the screen during every case the harness reports as needs_operator, and record for each whether the frontmost window changed or an application launched.",
-        || match candidates() {
-            Ok(found) if found.len() == 1 => None,
-            Ok(found) => Some(format!(
-                "{} Ghostty processes are running, expected 1",
-                found.len()
-            )),
-            Err(_) => Some("cannot enumerate Ghostty".to_owned()),
+        || {
+            Ok(match candidates() {
+                Ok(found) if found.len() == 1 => None,
+                Ok(found) => Some(format!(
+                    "{} Ghostty processes are running, expected 1",
+                    found.len()
+                )),
+                Err(_) => Some("cannot enumerate Ghostty".to_owned()),
+            })
         },
     )?;
     let mut found = candidates().map_err(|_| anyhow::anyhow!("cannot enumerate Ghostty"))?;
@@ -863,8 +933,15 @@ fn qualify() -> Result<()> {
             })?;
     }
     let old_id = &initial.terminals[0].id;
-    operator_condition("P-G5", || restart_boundary(&mut harness, &original, old_id))?;
-    let relaunched = harness.current().context("relaunch fixture missing")?;
+    let mut relaunched = None;
+    operator_condition("P-G5", || {
+        restart_boundary(&mut harness, &original, old_id, &mut relaunched)
+    })?;
+    let relaunched = relaunched.context("relaunch fixture missing")?;
+    ensure!(
+        harness.current().as_ref() == Some(&relaunched),
+        "the Ghostty generation changed after P-G5"
+    );
     condition("P-G4", || {
         id_and_instance_tests(&harness, &initial, &relaunched, &adapter, &old_tokens)
     })?;
@@ -1167,15 +1244,13 @@ fn p_g7(harness: &Harness, generation: &Generation) -> Result<()> {
             let before_dir = root.join(P_G7_BEFORE);
             operator_until(
                 &format!(
-                    "P-G7: In {TITLE_A}, cd to {} and restore the synthetic title if needed.",
+                    "P-G7: In {TITLE_A}, cd to {} and restore the synthetic title if needed; keep {TITLE_B} in /tmp.",
                     before_dir.display()
                 ),
                 || {
-                    fixture_gap(
-                        harness,
-                        generation,
-                        [(TITLE_A, &before_dir), (TITLE_B, tmp)],
-                    )
+                    fixture_gap(harness, generation, |t| {
+                        terminals_gap(t, [(TITLE_A, &before_dir), (TITLE_B, tmp)])
+                    })
                 },
             )?;
             before = Some(Pg7Observation::from_reply(&discover().await?, &root));
@@ -1183,10 +1258,14 @@ fn p_g7(harness: &Harness, generation: &Generation) -> Result<()> {
             let after_dir = root.join(P_G7_AFTER);
             operator_until(
                 &format!(
-                    "P-G7: In the same terminal, cd to {} and keep its synthetic title.",
+                    "P-G7: In the same terminal, cd to {} and keep its synthetic title; keep {TITLE_B} in /tmp.",
                     after_dir.display()
                 ),
-                || fixture_gap(harness, generation, [(TITLE_A, &after_dir), (TITLE_B, tmp)]),
+                || {
+                    fixture_gap(harness, generation, |t| {
+                        terminals_gap(t, [(TITLE_A, &after_dir), (TITLE_B, tmp)])
+                    })
+                },
             )?;
             after = Some(Pg7Observation::from_reply(&discover().await?, &root));
             Ok::<_, anyhow::Error>(())
@@ -1231,32 +1310,48 @@ fn p_g7_record(
         "expected_project": project, "before": before, "after": after})
 }
 
-fn restart_boundary(harness: &mut Harness, original: &Generation, old_id: &str) -> Result<()> {
+fn restart_boundary(
+    harness: &mut Harness,
+    original: &Generation,
+    old_id: &str,
+    relaunched: &mut Option<Generation>,
+) -> Result<()> {
     let version = harness.version.clone();
     let lookup = || select(candidates().ok()?, &[&version]).ok();
     let mut attempted = None;
     let mut reason = None;
     let product = checked_call(original, lookup, || -> Result<()> {
-        let tmp = std::path::Path::new("/tmp");
         let step = (|| -> Result<()> {
+            // The generation found ready is the one measured, and the one
+            // P-G4 uses (`relaunched`).
+            let mut ready = None;
             operator_until(
-                "Quit the fixture completely (Cmd+Q) and relaunch the same version. Let Ghostty restore its two windows and do not open new ones; in each restored window rerun the fixture setup commands, starting with the exec of /bin/zsh -f that sets its title. This is the injected pause after the before-read.",
-                || match harness.current() {
-                    None => Some("no single Ghostty of the fixture version is running".to_owned()),
-                    Some(next) if &next == original => {
-                        Some("the original Ghostty is still running".to_owned())
+                "Quit the fixture completely (Cmd+Q) and relaunch the same version. Let Ghostty restore its two windows and do not open new ones; in each restored window rerun the fixture setup commands, starting with the exec of /bin/zsh -f that sets its title, then cd /tmp. This is the injected pause after the before-read.",
+                || match relaunch(harness.current(), original) {
+                    Relaunch::Missing => Ok(Some(
+                        "no single Ghostty of the fixture version is running".to_owned(),
+                    )),
+                    Relaunch::Original => {
+                        Ok(Some("the original Ghostty is still running".to_owned()))
                     }
-                    // The same pid is a case result (the §17 exception), not a gap.
-                    Some(next) if next.pid == original.pid => None,
-                    Some(next) => fixture_gap(harness, &next, [(TITLE_A, tmp), (TITLE_B, tmp)]),
+                    Relaunch::SamePid => anyhow::bail!(
+                        "not produced: the relaunch took the old pid; this run cannot measure P-G5"
+                    ),
+                    Relaunch::New(next) => {
+                        let gap = fixture_gap(harness, &next, |t| relaunch_gap(t, old_id))?;
+                        if gap.is_none() {
+                            ready = Some(next);
+                        }
+                        Ok(gap)
+                    }
                 },
             )?;
-            let next = harness.current().context("relaunch case not produced")?;
-            ensure!(&next != original, "old generation is still running");
+            let next = ready.context("relaunch case not produced")?;
             ensure!(
-                next.pid != original.pid,
-                "not produced: the relaunch took the old pid (the §17 exception, not P-G5)"
+                harness.current().as_ref() == Some(&next),
+                "not produced: the Ghostty generation changed after it was found ready"
             );
+            *relaunched = Some(next.clone());
             let reply = harness.observed(
                 "P-G5",
                 Some(&next),
@@ -1569,33 +1664,20 @@ fn ghostty_reuse(harness: &mut Harness) -> Result<()> {
                 current.pid,
                 Some(&current.executable_path),
             )?);
-            let tmp = std::path::Path::new("/tmp");
             let old_ids: Vec<&str> = old.terminals.iter().map(|t| t.id.as_str()).collect();
             operator_until(
-                "Close every window Ghostty restored in the harness-launched replacement, then set up two fresh synthetic windows. Continue only when exactly those two are visible.",
+                "Close every window Ghostty restored in the harness-launched replacement, then set up two fresh synthetic windows in /tmp. Continue only when exactly those two are visible.",
                 || {
-                    let Some(next) = harness.current() else {
-                        return Some(
-                            "no single Ghostty of the fixture version is running".to_owned(),
-                        );
-                    };
-                    if let Some(gap) = fixture_gap(harness, &next, [(TITLE_A, tmp), (TITLE_B, tmp)])
-                    {
-                        return Some(gap);
-                    }
-                    match harness.list(&next) {
-                        Ok(reply)
-                            if reply
-                                .terminals
-                                .iter()
-                                .any(|t| old_ids.contains(&t.id.as_str())) =>
+                    // Only the harness-launched replacement receives a List.
+                    match harness.current() {
+                        Some(next)
+                            if next.pid == current.pid && next.start_time != current.start_time =>
                         {
-                            Some(
-                                "a restored window is still open (its id is an old one)".to_owned(),
-                            )
+                            fixture_gap(harness, &next, |t| reuse_gap(t, &old_ids))
                         }
-                        Ok(_) => None,
-                        Err(error) => Some(format!("Ghostty list failed: {error}")),
+                        _ => anyhow::bail!(
+                            "not produced: the harness-launched replacement Ghostty is not running"
+                        ),
                     }
                 },
             )?;
@@ -1803,42 +1885,123 @@ mod tests {
         );
     }
 
-    /// The readiness gate passes only both titles, once each, in their directories.
+    fn terminal(id: &str, title: &str, cwd: &str) -> Terminal {
+        Terminal {
+            id: id.to_owned(),
+            title: title.to_owned(),
+            cwd: cwd.to_owned(),
+        }
+    }
+
+    /// The readiness check passes only both titles, once each, each in its
+    /// directory as reported.
     #[test]
     fn t_ghostty_qualify_gate_requires_both_titles_in_their_directories() {
-        let base = std::env::temp_dir().join(format!("rrx-gate-{}", Uuid::new_v4()));
-        let before = base.join("before");
-        let after = base.join("after");
-        std::fs::create_dir_all(&before).unwrap();
-        std::fs::create_dir_all(&after).unwrap();
+        let before = std::path::Path::new("/private/var/f/cwd-fixture/before");
         let tmp = std::path::Path::new("/tmp");
-        let terminal = |title: &str, cwd: &std::path::Path| Terminal {
-            id: Uuid::new_v4().to_string(),
-            title: title.to_owned(),
-            cwd: cwd.display().to_string(),
-        };
-        let expected = [(TITLE_A, before.as_path()), (TITLE_B, tmp)];
-        // /tmp is a link; it still matches after resolving.
+        let expected = [(TITLE_A, before), (TITLE_B, tmp)];
+        let a_before = terminal("1", TITLE_A, "/private/var/f/cwd-fixture/before");
+        let b_tmp = terminal("2", TITLE_B, "/tmp");
         assert_eq!(
-            terminals_gap(
-                &[terminal(TITLE_A, &before), terminal(TITLE_B, tmp)],
-                expected
-            ),
+            terminals_gap(&[a_before.clone(), b_tmp.clone()], expected),
             None
         );
         for terminals in [
-            vec![terminal(TITLE_A, &after), terminal(TITLE_B, tmp)],
-            vec![terminal(TITLE_A, &before), terminal(TITLE_A, tmp)],
-            vec![terminal(TITLE_A, &before)],
             vec![
-                terminal(TITLE_A, &before),
-                terminal(TITLE_B, tmp),
-                terminal("other", tmp),
+                terminal("1", TITLE_A, "/private/var/f/cwd-fixture/after"),
+                b_tmp.clone(),
+            ],
+            // A link-equivalent spelling is not the path the case records.
+            vec![
+                terminal("1", TITLE_A, "/var/f/cwd-fixture/before"),
+                b_tmp.clone(),
+            ],
+            vec![a_before.clone(), terminal("2", TITLE_A, "/tmp")],
+            vec![a_before.clone()],
+            vec![
+                a_before.clone(),
+                b_tmp.clone(),
+                terminal("3", "other", "/tmp"),
             ],
         ] {
             assert!(terminals_gap(&terminals, expected).is_some());
         }
-        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// A gap asks again; only a state without a gap, `stop`, or an
+    /// unrepairable state ends the step.
+    #[test]
+    fn t_ghostty_qualify_gate_asks_until_ready() {
+        let (mut asked, mut notices) = (0, Vec::new());
+        let mut gaps = vec![None, Some("rrx-118-b is not in /tmp".to_owned())];
+        gate(
+            || {
+                asked += 1;
+                Ok(())
+            },
+            || Ok(gaps.pop().unwrap()),
+            |gap| {
+                notices.push(gap.to_owned());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!((asked, notices.len()), (2, 1));
+
+        let mut checked = false;
+        assert!(
+            gate(
+                || anyhow::bail!("stop"),
+                || {
+                    checked = true;
+                    Ok(None)
+                },
+                |_| Ok(()),
+            )
+            .is_err()
+        );
+        assert!(!checked);
+        assert!(gate(|| Ok(()), || anyhow::bail!("gone"), |_| Ok(())).is_err());
+    }
+
+    /// P-G5 measures only a new generation at a new pid, with the restored
+    /// window; P-G6 reuse accepts only fresh windows.
+    #[test]
+    fn t_ghostty_qualify_relaunch_and_reuse_states() {
+        let original = Generation {
+            pid: 10,
+            start_time: (1, 0),
+            executable_path: "/Applications/Ghostty.app/Contents/MacOS/ghostty".into(),
+            version: "1.4.0".to_owned(),
+        };
+        let at = |pid, start| Generation {
+            pid,
+            start_time: (start, 0),
+            ..original.clone()
+        };
+        assert_eq!(relaunch(None, &original), Relaunch::Missing);
+        assert_eq!(
+            relaunch(Some(original.clone()), &original),
+            Relaunch::Original
+        );
+        assert_eq!(relaunch(Some(at(10, 2)), &original), Relaunch::SamePid);
+        assert_eq!(
+            relaunch(Some(at(11, 2)), &original),
+            Relaunch::New(at(11, 2))
+        );
+
+        let fresh = [
+            terminal("n1", TITLE_A, "/tmp"),
+            terminal("n2", TITLE_B, "/tmp"),
+        ];
+        let restored = [
+            terminal("o1", TITLE_A, "/tmp"),
+            terminal("n2", TITLE_B, "/tmp"),
+        ];
+        assert_eq!(relaunch_gap(&restored, "o1"), None);
+        assert!(relaunch_gap(&fresh, "o1").is_some());
+        assert_eq!(reuse_gap(&fresh, &["o1", "o2"]), None);
+        assert!(reuse_gap(&restored, &["o1", "o2"]).is_some());
     }
 
     #[test]
