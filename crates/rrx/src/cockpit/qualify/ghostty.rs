@@ -1639,7 +1639,7 @@ fn foreign_reuse(harness: &mut Harness) -> Result<()> {
     let product = checked_call(&current, lookup, || {
         detail = Some((|| -> Result<()> {
             operator(
-                "Quit the Ghostty fixture. The harness will try bounded PID cycling with an owned shell fixture; that can take up to 15 minutes with no visible change, so keep watching until the next notice.",
+                "Quit the Ghostty fixture. The harness will try bounded PID cycling with an owned shell fixture; that can take up to 15 minutes with no visible change; keep watching until the notice that this case ended with a tool status.",
             )?;
             ensure!(
                 !process_ids()?.contains(&current.pid) && harness.current().is_none(),
@@ -1697,7 +1697,7 @@ fn ghostty_reuse(harness: &mut Harness) -> Result<()> {
     let product = checked_call(&current, lookup, || {
         detail = Some((|| -> Result<()> {
             operator(
-                "Quit the original instance. The harness will cycle owned shell processes and exec the same Ghostty binary when one receives the old PID; that can take up to 15 minutes with no visible change, so keep watching until the next notice.",
+                "Quit the original instance. The harness will cycle owned shell processes and exec the same Ghostty binary when one receives the old PID; that can take up to 15 minutes with no visible change; keep watching until the notice that this case ended with a tool status.",
             )?;
             ensure!(
                 !process_ids()?.contains(&current.pid) && harness.current().is_none(),
