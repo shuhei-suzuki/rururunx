@@ -27,6 +27,9 @@ const OBSERVER_TIMEOUT: Duration = Duration::from_secs(10);
 const FOCUS_RUNS: usize = 1_000;
 const EXITED_RUNS: usize = 1_000;
 const PID_ATTEMPTS: usize = 130_000;
+/// macOS hands out PIDs in order up to 99,998, so reaching a just-freed PID
+/// takes about one full wrap; at about 5 ms per owned spawn that is about 500 s.
+const PID_CYCLE_TIME: Duration = Duration::from_secs(900);
 const TITLE_A: &str = "rrx-118-a";
 const TITLE_B: &str = "rrx-118-b";
 
@@ -1578,7 +1581,7 @@ fn exited(harness: &mut Harness, original: &Generation) -> Result<()> {
 }
 
 fn cycle_pid(dir: &Path, pid: u32, ghostty: Option<&Path>) -> Result<OwnedFixture> {
-    let deadline = Instant::now() + Duration::from_secs(120);
+    let deadline = Instant::now() + PID_CYCLE_TIME;
     let (program, snippet) = match ghostty {
         Some(path) => (
             path,
