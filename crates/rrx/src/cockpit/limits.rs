@@ -88,7 +88,8 @@ pub(crate) const DELIVERY_RING: usize = 1024;
 pub(crate) const TMUX_RESTRICTED_INPUT_BYTES: std::ops::RangeInclusive<u8> = 0..=0x7e;
 pub(crate) const TMUX_PROVEN_VERSIONS: &[super::tmux::ProvenVersion] = &[];
 pub(crate) const TMUX_LAST_OUTPUT_PROVEN_VERSIONS: &[&str] = &[];
-pub(crate) const GHOSTTY_PROVEN_VERSIONS: &[&str] = &[];
+// Each entry has a passing B3 and P-G1 to P-G7 record in doc/verification/issue-118.md.
+pub(crate) const GHOSTTY_PROVEN_VERSIONS: &[&str] = &["1.4.0"];
 
 // CLI issuances and live sessions can outlast their TCP connection.
 pub(crate) const COCKPIT_LAUNCH_CODES: usize = 1024;
