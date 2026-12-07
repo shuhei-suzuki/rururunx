@@ -7,8 +7,10 @@ function run(argv) {
     if (pid > 2147483647) {
         return JSON.stringify({status: "invalid"});
     }
+    let addressed = false;
     try {
         const app = Application(pid);
+        addressed = true;
         const matches = app.terminals().filter(terminal => terminal.id() === argv[1]);
         if (matches.length === 0) {
             return JSON.stringify({status: "stale"});
@@ -20,7 +22,16 @@ function run(argv) {
         return JSON.stringify({status: "ok"});
     } catch (error) {
         const code = String(error).match(/\((-\d+)\)$/);
-        switch (Number(error.errorNumber || error.number || (code && code[1]))) {
+        const number = Number(error.errorNumber || error.number || (code && code[1]));
+        if (!addressed && number === -2700) {
+            // Measured: when no application process has this pid (it exited,
+            // or a process that is not an application holds it), addressing
+            // it fails with -2700 before any event is sent. The caller's
+            // generation check decides staleness. A later -2700 stays a
+            // script error; every other code, at any step, uses the table.
+            return JSON.stringify({status: "process_gone"});
+        }
+        switch (number) {
         case -600:
         case -609: return JSON.stringify({status: "process_gone"});
         case -1708:

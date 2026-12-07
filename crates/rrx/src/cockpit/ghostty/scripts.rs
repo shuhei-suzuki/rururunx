@@ -128,7 +128,7 @@ mod tests {
     fn step(line: &str, defined: &mut bool, calls: &mut usize) -> Step {
         match line {
             // The application is addressed by pid only (§12).
-            "const app = Application(pid);" => Step::Next,
+            "const app = Application(pid);" | "addressed = true;" => Step::Next,
             MATCHES => {
                 assert!(!*defined, "matches defined twice");
                 *defined = true;
@@ -164,7 +164,7 @@ mod tests {
             index += 1;
             match line {
                 "try {" => break,
-                "const pid = Number(argv[0]);" => {}
+                "const pid = Number(argv[0]);" | "let addressed = false;" => {}
                 _ if line.starts_with("if (") => {
                     let mut head = line;
                     while !head.ends_with(") {") {
@@ -378,6 +378,84 @@ mod tests {
             Script::Focus("TERM-1").invocation(42).unwrap().argv,
             ["-l", "JavaScript", "-", "42", "TERM-1"].map(OsString::from)
         );
+    }
+
+    /// No application process at the pid reads as `process_gone` only from
+    /// the address step, which sends no event; a -2700 from a later query
+    /// stays a script error. The catch body is pinned whole, so its error
+    /// table (consent, unavailable, gone) cannot drift either.
+    // Mutations: set `addressed` after the first query, reset it in the
+    // catch, map -2700 in the switch or in an inner catch, rethrow a query
+    // error under another code from an inner catch, return
+    // `process_gone` for every error before addressing, drop
+    // `errorNumber`, or remap a consent code.
+    #[test]
+    fn t_ghostty_gone_pid_only_at_address() {
+        const HEAD: [&str; 5] = [
+            "const code = String(error).match(/\\((-\\d+)\\)$/);",
+            // JXA puts the number in `errorNumber` with no suffix in the text.
+            "const number = Number(error.errorNumber || error.number || (code && code[1]));",
+            "if (!addressed && number === -2700) {",
+            "return JSON.stringify({status: \"process_gone\"});",
+            "}",
+        ];
+        const GONE: [&str; 3] = [
+            "switch (number) {",
+            "case -600:",
+            "case -609: return JSON.stringify({status: \"process_gone\"});",
+        ];
+        const UNAVAILABLE: [&str; 2] = [
+            "case -1708:",
+            "case -1728: return JSON.stringify({status: \"unavailable\"});",
+        ];
+        const TAIL: [&str; 6] = [
+            "case -1743:",
+            "case -1744: return JSON.stringify({status: \"consent_required\"});",
+            "default: return JSON.stringify({status: \"script_error\"});",
+            "}",
+            "}",
+            "}",
+        ];
+        for script in [Script::List, Script::Focus("TERM-1")] {
+            let lines: Vec<&str> = script
+                .source()
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty() && !line.starts_with("//"))
+                .collect();
+            let at = |wanted: &str| {
+                lines
+                    .iter()
+                    .position(|line| *line == wanted)
+                    .unwrap_or_else(|| panic!("missing: {wanted}"))
+            };
+            let app = at("const app = Application(pid);");
+            assert_eq!(lines[app - 2..app], ["let addressed = false;", "try {"]);
+            assert_eq!(lines[app + 1], "addressed = true;");
+            // Counted over the whole script: one try and one catch, no throw,
+            // so no inner catch or rethrow can reshape an error before the
+            // pinned catch, and no other branch can add a gone mapping.
+            for (word, count) in [
+                ("try", 1),
+                ("catch", 1),
+                ("throw", 0),
+                ("addressed", 3),
+                ("-2700", 1),
+                ("process_gone", 2),
+            ] {
+                assert_eq!(
+                    lines.iter().filter(|line| line.contains(word)).count(),
+                    count,
+                    "{word}"
+                );
+            }
+            let mut expected = [HEAD.as_slice(), GONE.as_slice()].concat();
+            if matches!(script, Script::Focus(_)) {
+                expected.extend(UNAVAILABLE);
+            }
+            expected.extend(TAIL);
+            assert_eq!(lines[at("} catch (error) {") + 1..], expected);
+        }
     }
 
     // L3 mutations: give the child `Stdio::null()` (or any other stdin) in
