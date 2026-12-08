@@ -1654,9 +1654,12 @@ Synthetic markers and the `cockpit-accept` fixtures only, screenshots for each:
    and their results, with the completion list, give the expected bytes: the
    bytes appended to the pane are exactly the deliveries reported
    `accepted_by_tmux` and each delivery listed `unknown` at most once or not at
-   all, and nothing else. A marker typed right after the click, before the
-   `revoked` result appears, produces no sent `input` frame in DevTools and no
-   bytes. If the frames or results cannot be obtained, the step is not proven. The view of a revoked session is cleared and shows no frame after
+   all, and nothing else. Right after the click, before the `revoked` result
+   appears, the operator clicks the pane's input area and types a marker: the
+   input area is already disabled, and DevTools shows no sent `input` frame
+   for it and the pane gets no bytes; a run in which that window could not be
+   observed is not proven. If the frames or results cannot be obtained, the
+   step is not proven. The view of a revoked session is cleared and shows no frame after
    `revoked`.
 6. Regrant on the same tab, then send a frame carrying the old grant id (DevTools):
    refused; the new grant's input arrives.

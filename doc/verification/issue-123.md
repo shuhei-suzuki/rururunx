@@ -123,15 +123,17 @@ screenshots, Network captures and notes.
    `check-bytes` and record its result and the two Project groups.
 5. Note both recorder lengths and keep DevTools open on the WebSocket to
    record the sent input frames (bytes per `(connection_id, delivery_id)`) and
-   their results. Revoke while input is in flight. Record immediate disablement, the
+   their results. Revoke while input is in flight. Right after the click,
+   before the `revoked` result appears, click the pane's input area and type
+   a marker; record that the input area was already disabled. If that window
+   could not be observed, record the step as not proven. Then record the
    completion's `accepted_by_tmux` (arrived) and `unknown` (may still arrive)
-   outcomes, and the view clearing with no frame after `revoked`. Compare
-   the bytes appended since the noted length with the frames and results:
+   outcomes and the view clearing with no frame after `revoked`, confirm in
+   DevTools that no `input` frame was sent for the marker, and compare the
+   bytes appended since the noted length with the frames and results:
    exactly the `accepted_by_tmux` deliveries and each `unknown` delivery at
-   most once, and nothing else. Type a marker right after the click, before
-   the `revoked` result appears, and confirm in DevTools that no `input` frame
-   was sent for it and that it produced no bytes. Without the frames or
-   results, record the step as not proven.
+   most once, and nothing else (the marker produced no bytes). Without the
+   frames or results, record the step as not proven.
 6. Regrant on the same tab. In DevTools, send a synthetic frame carrying the
    old grant ID. Record refusal and bytes delivered using the new grant.
 7. Grant A and B in two tabs, then run `revoke --all` while typing in both.
