@@ -552,7 +552,10 @@ fn ghostty_client(clients: &[String]) -> std::result::Result<String, String> {
 
 // Mutations: accept a second client, a writable client, a client that
 // reports another terminal, `TERM=xterm-ghostty` without a reported type, a
-// reported type without a version, or a client without an identity.
+// reported type without a version (or only spaces), or a client without an
+// identity. Telling a re-attached client apart (same tty, other pid or
+// creation time) is the row comparison in `compare_with_ghostty`, checked
+// only on the host.
 #[test]
 fn p_t8_reference_is_one_read_only_ghostty_client() {
     let line = |term: &str, kind: &str, readonly: &str| {
@@ -561,6 +564,7 @@ fn p_t8_reference_is_one_read_only_ghostty_client() {
     for valid in [
         line("xterm-ghostty", "ghostty 1.4.0", "1"),
         line("xterm-256color", "ghostty 1.4.0", "1"),
+        line("xterm-256color", "Ghostty 1.4.0", "1"),
     ] {
         assert_eq!(
             ghostty_client(std::slice::from_ref(&valid)),
@@ -578,6 +582,7 @@ fn p_t8_reference_is_one_read_only_ghostty_client() {
         vec![line("xterm-ghostty", "iTerm2 3.5.0", "1")],
         vec![line("xterm-256color", "ghostty", "1")],
         vec![line("xterm-256color", "ghostty ", "1")],
+        vec![line("xterm-256color", "ghostty   ", "1")],
         vec![line("xterm-256color", "ghosttyx 1.0", "1")],
         vec!["\txterm-ghostty\tghostty 1.4.0\t1\t4242\t1765100000".to_owned()],
         vec!["ttys9\txterm-ghostty\tghostty 1.4.0\t1\t\t1765100000".to_owned()],
