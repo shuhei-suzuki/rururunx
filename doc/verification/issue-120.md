@@ -114,6 +114,19 @@ P-T8 passes for client `tmux 3.8`, server `3.8` and this digest: `P-T8-adapter` 
 
 B4 status for this pair and digest: not yet met. P-T13 has passed only its template part (pane loss, client loss, deliberate failure); its handed-then-lost part with revocation (1,000 counted runs, bytes read after the completion matched against the completion list, design §18.3.1, in `cockpit-tmux-adapter`) has not run on any route (`revocation: not_run_product_path_required` in the qualify log). No tmux entry is pinned until that part is recorded.
 
+### Host run of the P-T13 handed-then-lost part (2026-12-08, macOS, tmux 3.8, same binary SHA-256, at `47907be8419353498dc4d1b036402e826520f5d7`)
+
+Command: `/bin/bash scripts/test-outside.sh cockpit-tmux-adapter` from a clean worktree. Limits digest: unrestricted `4b4c3de08ef28213e5888082883651c03f1d87ee8a6e3017cc98f817ff1f7d23`. Harness SHA-256 `e24bd3c3b894d2f40d82d004dd006dd764b9b0448e95b8886e8c8ba35a61e45d`. Log under `.rrx/test-outside/` (not committed).
+
+| Entry | Result |
+| --- | --- |
+| `cockpit-tmux-adapter` (2026-12-08T05:01:44Z) | Entry `FAIL`, as intended: 5 of 6 tests pass (P-T4, P-T7, P-T7 restricted, P-T9, P-T14, `P-T8-adapter` and `P-T13-handed-then-lost`); `P-T8-visual-required` not proven by that entry |
+| `P-T13-handed-then-lost` | `pass`: 10 control runs (insertion only, each delivery accepted and received once), swap control rejected by the judge, 1,000 counted runs, 0 not produced. In every counted run both clients were killed by the harness stop and reaped before the revocation returned, the completion listed exactly the two deliveries as `unknown`, and each pane's bytes, read only after the completion, were its own delivery's payload once |
+
+Two harness defects found by the first host runs at `1c3f273a` and `7c43113e` were fixed before this run, and neither changes the product: the test-only view recorded its first frame as seen only after asking for the grant (refused `FrameStale`), and a recorder whose pane process was `cat` itself could not stay stopped because the tmux server resumes a stopped pane process (the recorder's `cat` is now a child of the pane's shell).
+
+The P-T13 handed-then-lost part is now recorded for client `tmux 3.8`, server `3.8` and the unrestricted digest at this commit. Its harness hash differs from the 2026-12-08 records above, so the pin change re-runs the tmux entries at its own commit before B4 is assessed.
+
 ## Implementation review round 1 (fixed at `d67b8102`)
 
 Fixes from the initial implementation review. All tests and mutations below
