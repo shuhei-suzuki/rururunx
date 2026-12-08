@@ -120,7 +120,7 @@ Command: `/bin/bash scripts/test-outside.sh cockpit-tmux-adapter` from a clean w
 
 | Entry | Result |
 | --- | --- |
-| `cockpit-tmux-adapter` (2026-12-08T05:01:44Z) | Entry `FAIL`, as intended: 5 of 6 tests pass (P-T4, P-T7, P-T7 restricted, P-T9, P-T14, `P-T8-adapter` and `P-T13-handed-then-lost`); `P-T8-visual-required` not proven by that entry |
+| `cockpit-tmux-adapter` (2026-12-08T05:01:44Z) | Entry `FAIL`, as intended: 5 of 6 tests pass (P-T4, P-T7 with its restricted set, P-T9, P-T14 and P-T13 handed-then-lost); the P-T8 test fails because `P-T8-visual-required` is not proven by that entry, although its `P-T8-adapter` condition passes |
 | `P-T13-handed-then-lost` | `pass`: 10 control runs (insertion only, each delivery accepted and received once), swap control rejected by the judge, 1,000 counted runs, 0 not produced. In every counted run both clients were killed by the harness stop and reaped before the revocation returned, the completion listed exactly the two deliveries as `unknown`, and each pane's bytes, read only after the completion, were its own delivery's payload once |
 
 Two harness defects found by the first host runs at `1c3f273a` and `7c43113e` were fixed before this run, and neither changes the product: the test-only view recorded its first frame as seen only after asking for the grant (refused `FrameStale`), and a recorder whose pane process was `cat` itself could not stay stopped because the tmux server resumes a stopped pane process (the recorder's `cat` is now a child of the pane's shell).

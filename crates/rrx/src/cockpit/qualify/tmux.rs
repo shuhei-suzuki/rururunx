@@ -289,8 +289,9 @@ impl Server<'_> {
         }
     }
 
-    /// `ps -o <field>= -p <pid>` for a fixture process, bounded.
-    pub(in crate::cockpit) fn process(&self, pid: &str, field: &str) -> Result<String> {
+    /// `ps -o <field>= -p <pid>` for a fixture process, bounded: `None`
+    /// when no process has the pid.
+    pub(in crate::cockpit) fn process(&self, pid: &str, field: &str) -> Result<Option<String>> {
         ensure!(
             !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()),
             "invalid pid"
@@ -298,8 +299,17 @@ impl Server<'_> {
         let mut ps = command(Path::new("/bin/ps"), self.dir);
         ps.args(["-o", &format!("{field}="), "-p", pid]);
         let reply = run(ps, self.dir, 4096, TMUX_COMMAND_TIMEOUT)?;
-        ensure!(reply.status.is_some(), "ps did not finish");
-        Ok(String::from_utf8(reply.stdout)?)
+        let status = reply.status.context("ps did not finish")?;
+        if status.success() {
+            return Ok(Some(String::from_utf8(reply.stdout)?));
+        }
+        // `ps -p` exits 1 with no output when no process has the pid; any
+        // other failure is not an observation of absence.
+        ensure!(
+            status.code() == Some(1) && reply.stdout.is_empty() && reply.stderr.is_empty(),
+            "ps failed"
+        );
+        Ok(None)
     }
 
     fn fixture_reply(&self, args: &[&str]) -> Result<Reply> {

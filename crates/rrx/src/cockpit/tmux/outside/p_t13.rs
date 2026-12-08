@@ -10,7 +10,7 @@ use crate::cockpit::{
     },
     tmux::{
         Adapter, identity,
-        spawn::{Client, Executable, Kill, Probe, Request, Spawner, System},
+        spawn::{Client, Ending, Executable, Kill, Probe, Request, Spawner, System},
         template::{Invocation, PaneIdentity},
     },
 };
@@ -51,6 +51,11 @@ fn payload(run: usize, pane: usize, kind: u8) -> [u8; PAYLOAD] {
 
 fn refused(refusal: Refusal) -> anyhow::Error {
     anyhow!("refused: {refusal:?}")
+}
+
+/// The collector gave up at its deadline, or reaped at or after `limit`.
+fn late(ending: &Ending, limit: Instant) -> bool {
+    ending.kill == Some(Kill::Deadline) || ending.reaped.is_some_and(|reaped| reaped >= limit)
 }
 
 #[derive(Clone)]
@@ -179,7 +184,7 @@ fn with_fault(invocation: &Invocation, fault: &Fault) -> Result<Vec<String>> {
 }
 
 /// One started delivery of a run, with the outcome its record reported and
-/// the kill cause its client's probe reported, once the run has settled.
+/// how its client's collector ended, once the run has settled.
 #[derive(Clone, Copy)]
 struct Started {
     pane: usize,
@@ -187,7 +192,7 @@ struct Started {
     delivery: u64,
     payload: [u8; PAYLOAD],
     outcome: Option<Outcome>,
-    kill: Option<Kill>,
+    ending: Option<Ending>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -260,9 +265,10 @@ fn matcher(
 /// them: every delivery has an outcome; a killed client's delivery is
 /// `unknown` (so an accepted one's client was not killed); a control run's
 /// deliveries are accepted; a counted run's are `unknown` after the
-/// harness's stop and its completion lists exactly them, `unknown`; a
-/// completion of a run set aside lists exactly its deliveries with the
-/// outcomes their records reported.
+/// harness's own stop killed their clients with `SIGKILL`, and its
+/// completion lists exactly them, `unknown`; a completion of a run set
+/// aside lists only its deliveries (those still in flight at the locked
+/// step), once each, with the outcomes their records reported.
 // Mutation: skip `matcher`; the swap control then passes and the test fails.
 fn judge(
     bytes: &[Vec<u8>; 2],
@@ -274,8 +280,9 @@ fn judge(
     matcher(bytes, started, refused, completion, expect)?;
     for started in started {
         let outcome = started.outcome.context("a delivery has no outcome")?;
+        let ending = started.ending.context("a delivery's client did not end")?;
         ensure!(
-            started.kill.is_none() || outcome == Outcome::Unknown,
+            ending.kill.is_none() || outcome == Outcome::Unknown,
             "a killed client's delivery is not unknown"
         );
         match expect {
@@ -284,29 +291,34 @@ fn judge(
                 "a control delivery was not accepted"
             ),
             Expect::Counted => ensure!(
-                outcome == Outcome::Unknown && started.kill == Some(Kill::Stop),
+                outcome == Outcome::Unknown && ending.stopped_by_probe(),
                 "a counted delivery was not lost to the harness's stop"
             ),
             Expect::SetAside => {}
         }
     }
-    let listed = |completion: &[(Uuid, u64, Outcome)], outcome: &dyn Fn(&Started) -> Outcome| {
-        completion.len() == started.len()
-            && started.iter().all(|started| {
-                completion.contains(&(started.connection, started.delivery, outcome(started)))
-            })
+    let entry = |started: &Started| {
+        (
+            started.connection,
+            started.delivery,
+            started.outcome.unwrap_or(Outcome::Unknown),
+        )
     };
     match (expect, completion) {
-        (Expect::Counted, None) => bail!("a counted run has a completion"),
+        (Expect::Counted, None) => bail!("a counted run has no completion"),
         (Expect::Counted, Some(completion)) => ensure!(
-            listed(completion, &|_| Outcome::Unknown),
+            completion.len() == started.len()
+                && started
+                    .iter()
+                    .all(|started| completion.contains(&entry(started))),
             "the completion does not list exactly the started deliveries as unknown"
         ),
         (Expect::SetAside, Some(completion)) => ensure!(
-            listed(completion, &|started| started
-                .outcome
-                .unwrap_or(Outcome::Unknown)),
-            "the completion does not list the started deliveries with their outcomes"
+            completion.iter().enumerate().all(|(index, listed)| {
+                started.iter().any(|started| entry(started) == *listed)
+                    && !completion[..index].contains(listed)
+            }),
+            "the completion lists a delivery not started, twice or with another outcome"
         ),
         _ => {}
     }
@@ -423,7 +435,7 @@ impl Reader {
     /// Whether the pid is still this reader's `cat`.
     fn is_cat(&self, server: &Server<'_>) -> Result<bool> {
         let comm = server.process(&self.cat, "comm")?;
-        Ok(comm.trim_end().ends_with("cat"))
+        Ok(comm.is_some_and(|comm| matches!(comm.trim_end(), "/bin/cat" | "cat")))
     }
 
     /// The pane is live with the same shell, and the child pid is still a
@@ -442,7 +454,9 @@ impl Reader {
         );
         ensure!(self.is_cat(server)?, "the reader pid is not cat");
         ensure!(
-            server.process(&self.cat, "ppid")?.trim() == self.identity.pane_pid,
+            server
+                .process(&self.cat, "ppid")?
+                .is_some_and(|ppid| ppid.trim() == self.identity.pane_pid),
             "the reader cat is not the pane shell's child"
         );
         Ok(())
@@ -453,11 +467,11 @@ impl Reader {
         kill_process(self.pid, Signal::STOP)?;
         let deadline = Instant::now() + WAIT;
         loop {
-            let stat = server.process(&self.cat, "stat")?;
+            let stat = server.process(&self.cat, "stat")?.unwrap_or_default();
+            ensure!(Instant::now() < deadline, "the reader did not stop");
             if stat.trim_start().starts_with('T') {
                 return Ok(());
             }
-            ensure!(Instant::now() < deadline, "the reader did not stop");
             thread::sleep(Duration::from_millis(2));
         }
     }
@@ -468,19 +482,16 @@ impl Reader {
     }
 
     /// After its pane or the server is gone: wait until the `cat` has
-    /// exited (it reads end of file), killing it if it does not.
+    /// exited (it reads end of file). One that does not is a failure and is
+    /// not signalled: once its pane is gone it cannot be told apart from
+    /// another process that reuses the pid.
     fn wait_gone(&self, server: &Server<'_>) -> Result<()> {
         let deadline = Instant::now() + SETTLE;
         while self.is_cat(server)? {
-            if Instant::now() >= deadline {
-                let _ = kill_process(self.pid, Signal::CONT);
-                kill_process(self.pid, Signal::KILL)?;
-                ensure!(
-                    !self.is_cat(server)?,
-                    "a reader did not exit after its pane closed"
-                );
-                bail!("a reader had to be killed after its pane closed");
-            }
+            ensure!(
+                Instant::now() < deadline,
+                "a reader did not exit after its pane closed"
+            );
             thread::sleep(Duration::from_millis(5));
         }
         Ok(())
@@ -575,21 +586,25 @@ impl Harness<'_> {
     /// Replace the recorder panes, drain each new one once (its input queue
     /// is empty before any run), and resolve them.
     async fn new_readers(&mut self) -> Result<()> {
-        for reader in std::mem::take(&mut self.readers) {
+        // A reader leaves the list only once its exit is seen, and joins it
+        // as soon as it exists, so `cleanup` sees every reader on failure.
+        while let Some(reader) = self.readers.last() {
             reader.resume(self.server)?;
             self.server
                 .fixture(&["kill-pane", "-t", &reader.identity.pane_id])?;
             reader.wait_gone(self.server)?;
+            self.readers.pop();
         }
         self.generation += 1;
         for side in ["a", "b"] {
             let tag = format!("p13-{}{side}", self.generation);
-            let mut reader = Reader::split(self.server, &self.base, &tag)?;
+            self.readers
+                .push(Reader::split(self.server, &self.base, &tag)?);
+            let reader = self.readers.last_mut().expect("just added");
             ensure!(
                 reader.drain(self.server)?.is_empty(),
                 "a new reader received bytes before any run"
             );
-            self.readers.push(reader);
         }
         self.refresh_panes().await
     }
@@ -675,7 +690,7 @@ impl Harness<'_> {
                 delivery: 1,
                 payload: bytes,
                 outcome: None,
-                kill: None,
+                ending: None,
             });
             handles.push(viewer.deliver(&mut delivery));
             committed.push(delivery);
@@ -688,8 +703,8 @@ impl Harness<'_> {
         })
     }
 
-    /// The outcome of each record and the kill cause of each delivery's
-    /// client probe, by pane.
+    /// The outcome of each record and how each delivery's client collector
+    /// ended, by pane.
     async fn settle_table(
         &self,
         started: &mut [Started],
@@ -709,7 +724,7 @@ impl Harness<'_> {
                 .find(|(pane, _)| pane == pane_id)
                 .context("a delivery has no client")?;
             started.outcome = delivery.outcome().await;
-            started.kill = probe.ending().context("a client was not reaped")?.kill;
+            started.ending = probe.ending();
         }
         Ok(())
     }
@@ -794,22 +809,26 @@ impl Harness<'_> {
         Ok(())
     }
 
-    /// A delivery finished before the harness stopped its client: only its
-    /// collector's deadline or a late reap sets the run aside.
-    async fn finished_early(&mut self, flight: Flight, limit: Instant) -> Result<Run> {
-        let probes = self.spawner.take_probes();
-        let late = probes.iter().chain(&flight.probes).any(|(_, probe)| {
-            probe.ending().is_some_and(|ending| {
-                ending.kill == Some(Kill::Deadline)
-                    || ending.reaped.is_some_and(|reaped| reaped >= limit)
-            })
-        });
-        ensure!(
-            late,
-            "a delivery finished before the harness stopped its client"
-        );
-        let mut flight = flight;
-        flight.probes.extend(probes);
+    /// A delivery finished before the harness stopped its client: the run
+    /// is set aside only if every finished delivery's own client collector
+    /// ended by its deadline or with a late reap.
+    async fn finished_early(&mut self, mut flight: Flight, limit: Instant) -> Result<Run> {
+        flight.probes.extend(self.spawner.take_probes());
+        for (started, delivery) in flight.started.iter().zip(&flight.committed) {
+            if delivery.outcome().await.is_none() {
+                continue;
+            }
+            let pane_id = &self.readers[started.pane].identity.pane_id;
+            let excused = flight
+                .probes
+                .iter()
+                .filter(|(pane, _)| pane == pane_id)
+                .any(|(_, probe)| probe.ending().is_some_and(|ending| late(&ending, limit)));
+            ensure!(
+                excused,
+                "a delivery finished before the harness stopped its client"
+            );
+        }
         self.set_aside(flight, "deadline").await
     }
 
@@ -905,17 +924,19 @@ impl Harness<'_> {
             .iter()
             .filter_map(|(_, probe)| probe.ending())
             .collect();
-        if endings.iter().any(|ending| {
-            ending.kill == Some(Kill::Deadline)
-                || ending.reaped.is_some_and(|reaped| reaped >= limit)
-        }) {
+        // Another kill cause, no kill or no reap fails before any reason to
+        // set the run aside is considered.
+        ensure!(
+            endings.iter().all(|ending| ending.reaped.is_some()
+                && matches!(ending.kill, Some(Kill::Stop | Kill::Deadline))),
+            "a client ended other than by a stop or its deadline"
+        );
+        if endings.iter().any(|ending| late(ending, limit)) {
             return self.set_aside(flight, "deadline").await;
         }
         ensure!(
-            endings
-                .iter()
-                .all(|ending| ending.kill == Some(Kill::Stop) && ending.reaped.is_some()),
-            "a client was not killed by the harness's stop and reaped"
+            endings.iter().all(Ending::stopped_by_probe),
+            "a client was not killed by the harness's stop"
         );
 
         // 4. The completion, returned after both reaps.
@@ -992,7 +1013,11 @@ impl Harness<'_> {
                 .probes
                 .iter()
                 .all(|(_, probe)| probe.ending().is_some_and(|ending| ending.reaped.is_some()));
-            if delivered && revoked && reaped {
+            let mut recorded = true;
+            for delivery in &flight.committed {
+                recorded &= delivery.outcome().await.is_some();
+            }
+            if delivered && revoked && reaped && recorded {
                 break;
             }
             ensure!(
@@ -1009,14 +1034,14 @@ impl Harness<'_> {
             None => None,
         };
         self.inputs_as_expected()?;
+        let mut started = std::mem::take(&mut flight.started);
+        self.settle_table(&mut started, &flight.committed, &flight.probes)
+            .await?;
         self.release(&flight.channels)?;
         for reader in &self.readers {
             reader.resume(self.server)?;
         }
         let bytes = self.drain_all().await?;
-        let mut started = std::mem::take(&mut flight.started);
-        self.settle_table(&mut started, &flight.committed, &flight.probes)
-            .await?;
         judge(
             &bytes,
             &started,
@@ -1132,7 +1157,15 @@ mod tests {
     use super::*;
     use crate::cockpit::tmux::template::{Nonce, ServerGeneration, Template};
 
+    /// Two deliveries with this outcome; a killed client ended by
+    /// `SIGKILL`, and a stop is the harness's own.
     fn started(outcome: Outcome, kill: Option<Kill>) -> Vec<Started> {
+        let ending = Ending {
+            kill,
+            reaped: Some(Instant::now()),
+            signal: kill.map(|_| Signal::KILL.as_raw()),
+            requested: kill == Some(Kill::Stop),
+        };
         (0..2)
             .map(|pane| Started {
                 pane,
@@ -1140,7 +1173,7 @@ mod tests {
                 delivery: 1,
                 payload: payload(7, pane, b'D'),
                 outcome: Some(outcome),
-                kill,
+                ending: Some(ending),
             })
             .collect()
     }
@@ -1215,6 +1248,46 @@ mod tests {
         assert!(judge(&none, &unknown_stop, &[], Some(&wrong), Expect::SetAside).is_err());
         let right = completion(&unknown_stop);
         assert!(judge(&none, &unknown_stop, &[], Some(&right), Expect::SetAside).is_ok());
+        // Set aside: only the deliveries still in flight at the locked step.
+        assert!(
+            judge(
+                &none,
+                &unknown_stop,
+                &[],
+                Some(&right[1..]),
+                Expect::SetAside
+            )
+            .is_ok()
+        );
+        let twice = [right[0], right[0]];
+        assert!(judge(&none, &unknown_stop, &[], Some(&twice), Expect::SetAside).is_err());
+        let unstarted = [(Uuid::from_u128(9), 1, Outcome::Unknown)];
+        assert!(
+            judge(
+                &none,
+                &unknown_stop,
+                &[],
+                Some(&unstarted),
+                Expect::SetAside
+            )
+            .is_err()
+        );
+        // Counted: the stop must be the harness's own, ending by `SIGKILL`.
+        let own_stop = [
+            unknown_stop[0].payload.to_vec(),
+            unknown_stop[1].payload.to_vec(),
+        ];
+        assert!(judge(&own_stop, &unknown_stop, &[], Some(&right), Expect::Counted).is_ok());
+        for change in [
+            |ending: &mut Ending| ending.requested = false,
+            |ending: &mut Ending| ending.signal = None,
+        ] {
+            let mut other = unknown_stop.clone();
+            other
+                .iter_mut()
+                .for_each(|s| change(s.ending.as_mut().unwrap()));
+            assert!(judge(&own_stop, &other, &[], Some(&right), Expect::Counted).is_err());
+        }
         let control = [accepted[0].payload.to_vec(), accepted[1].payload.to_vec()];
         assert!(judge(&control, &accepted, &[], None, Expect::Accepted).is_ok());
         let control_unknown = started(Outcome::Unknown, None);

@@ -137,8 +137,8 @@ enum Cause {
 }
 
 /// A collection with how it ended: the result, why gathering gave up (if
-/// it did), and whether waiting for the child succeeded.
-type Traced = (Result<Output, Failure>, Option<Cause>, bool);
+/// it did), and the child's exit status if waiting for it succeeded.
+type Traced = (Result<Output, Failure>, Option<Cause>, Option<ExitStatus>);
 
 /// Why a probed collector killed its child (test only).
 #[cfg(test)]
@@ -152,13 +152,29 @@ pub(in crate::cockpit) enum Kill {
     Other,
 }
 
-/// How a probed collector ended: the kill cause, if it killed the child,
-/// and the instant waiting for the child succeeded, if it did (test only).
+/// How a probed collector ended: the kill cause, if it killed the child;
+/// the instant waiting for the child succeeded and the signal that ended
+/// it, if waiting succeeded; and whether the probe had asked for the stop
+/// by then (test only).
 #[cfg(test)]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(in crate::cockpit) struct Ending {
     pub kill: Option<Kill>,
     pub reaped: Option<Instant>,
+    pub signal: Option<i32>,
+    pub requested: bool,
+}
+
+#[cfg(test)]
+impl Ending {
+    /// The collector chose the stop the probe asked for, and the child
+    /// was reaped ended by `SIGKILL`.
+    pub(in crate::cockpit) fn stopped_by_probe(&self) -> bool {
+        self.kill == Some(Kill::Stop)
+            && self.requested
+            && self.reaped.is_some()
+            && self.signal == Some(rustix::process::Signal::KILL.as_raw())
+    }
 }
 
 /// A handle on one product collector (test only): it can set the
@@ -167,12 +183,16 @@ pub(in crate::cockpit) struct Ending {
 #[derive(Clone)]
 pub(in crate::cockpit) struct Probe {
     flag: Arc<AtomicBool>,
+    requested: Arc<AtomicBool>,
     ending: Arc<std::sync::Mutex<Option<Ending>>>,
 }
 
 #[cfg(test)]
 impl Probe {
+    /// Marks the request as the probe's own before setting the flag the
+    /// product also sets, so a stop the product made is not counted.
     pub(in crate::cockpit) fn stop(&self) {
+        self.requested.store(true, Ordering::SeqCst);
         self.flag.store(true, Ordering::SeqCst);
     }
 
@@ -251,7 +271,7 @@ impl Owned {
     /// for the child succeeded.
     fn collect_traced(mut self, limit: usize, deadline: Instant, stop: &AtomicBool) -> Traced {
         let Some(mut child) = self.child.take() else {
-            return (Err(Failure::Unavailable), None, false);
+            return (Err(Failure::Unavailable), None, None);
         };
         let gathered = match self.stdout.take() {
             Some(stdout) => gather(&mut child, File::from(stdout), limit, deadline, stop),
@@ -262,7 +282,7 @@ impl Owned {
         }
         // After a successful gather the status is already reaped and cached.
         let status = child.wait();
-        let reaped = status.is_ok();
+        let reaped = status.as_ref().ok().copied();
         let cause = gathered.as_ref().err().map(|(_, cause)| *cause);
         let result = match (gathered, status) {
             (Err((failure, _)), _) => Err(failure),
@@ -372,20 +392,27 @@ impl Process {
     /// decided, and the instant its wait for the child succeeded.
     #[cfg(test)]
     fn launch_probed(command: Command, limit: usize) -> io::Result<(Self, Probe)> {
+        use std::os::unix::process::ExitStatusExt;
         let ending = Arc::new(std::sync::Mutex::new(None));
-        let recorded = ending.clone();
-        let process = Self::start(command, limit, move |(result, cause, reaped)| {
+        let requested = Arc::new(AtomicBool::new(false));
+        let (recorded, asked) = (ending.clone(), requested.clone());
+        let process = Self::start(command, limit, move |(result, cause, status)| {
             let kill = cause.map(|cause| match cause {
                 Cause::Stop => Kill::Stop,
                 Cause::Deadline => Kill::Deadline,
                 Cause::Other => Kill::Other,
             });
-            let reaped = reaped.then(Instant::now);
-            *recorded.lock().expect("probe mutex") = Some(Ending { kill, reaped });
+            *recorded.lock().expect("probe mutex") = Some(Ending {
+                kill,
+                reaped: status.map(|_| Instant::now()),
+                signal: status.and_then(|status| status.signal()),
+                requested: asked.load(Ordering::SeqCst),
+            });
             result
         })?;
         let probe = Probe {
             flag: process.stop.clone(),
+            requested,
             ending,
         };
         Ok((process, probe))
@@ -607,19 +634,27 @@ mod tests {
         let ending = probe.ending().unwrap();
         assert_eq!(ending.kill, Some(Kill::Stop));
         assert!(ending.reaped.is_some_and(|reaped| reaped >= stopped));
+        assert!(ending.stopped_by_probe());
 
         let (mut process, probe) = Process::launch_probed(shell("printf ok"), 16).unwrap();
         assert!(process.wait().await.unwrap().success);
         let ending = probe.ending().unwrap();
-        assert_eq!(ending.kill, None);
-        assert!(ending.reaped.is_some());
+        assert_eq!((ending.kill, ending.signal), (None, None));
+        assert!(ending.reaped.is_some() && !ending.stopped_by_probe());
 
-        // Too much output, with the stop flag set afterwards: not a stop.
+        // The product's own stop sets the same flag: not the probe's stop.
+        let (mut process, probe) = Process::launch_probed(shell("exec /bin/sleep 30"), 16).unwrap();
+        process.stop().await;
+        let ending = probe.ending().unwrap();
+        assert_eq!(ending.kill, Some(Kill::Stop));
+        assert!(!ending.requested && !ending.stopped_by_probe());
+
+        // Too much output: the collector kills the child for that reason.
         let (mut process, probe) =
             Process::launch_probed(shell("printf 0123456789; exec /bin/sleep 30"), 4).unwrap();
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        probe.stop();
         assert_eq!(process.wait().await.err(), Some(Failure::TooLarge));
-        assert_eq!(probe.ending().unwrap().kill, Some(Kill::Other));
+        let ending = probe.ending().unwrap();
+        assert_eq!(ending.kill, Some(Kill::Other));
+        assert!(!ending.stopped_by_probe());
     }
 }
