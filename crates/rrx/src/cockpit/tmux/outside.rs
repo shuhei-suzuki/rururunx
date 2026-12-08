@@ -529,13 +529,20 @@ fn ghostty_client(clients: &[String]) -> std::result::Result<String, String> {
         ));
     };
     let fields: Vec<&str> = client.split('\t').collect();
-    let [_, termname, termtype, readonly, _, _] = fields[..] else {
+    let [tty, termname, termtype, readonly, pid, created] = fields[..] else {
         return Err("the client listing was not understood".to_owned());
     };
+    if tty.is_empty() || pid.is_empty() || created.is_empty() {
+        return Err("the client has no tty, pid or creation time to identify it".to_owned());
+    }
     if readonly != "1" {
         return Err("the client is not read-only; attach with the printed command".to_owned());
     }
-    if !termtype.to_ascii_lowercase().starts_with("ghostty ") {
+    let version = termtype
+        .get(..8)
+        .filter(|name| name.eq_ignore_ascii_case("ghostty "))
+        .map(|_| termtype[8..].trim());
+    if version.is_none_or(str::is_empty) {
         return Err(format!(
             "the client does not look like Ghostty (TERM {termname:?}, type {termtype:?})"
         ));
@@ -544,7 +551,8 @@ fn ghostty_client(clients: &[String]) -> std::result::Result<String, String> {
 }
 
 // Mutations: accept a second client, a writable client, a client that
-// reports another terminal, or `TERM=xterm-ghostty` without a reported type.
+// reports another terminal, `TERM=xterm-ghostty` without a reported type, a
+// reported type without a version, or a client without an identity.
 #[test]
 fn p_t8_reference_is_one_read_only_ghostty_client() {
     let line = |term: &str, kind: &str, readonly: &str| {
@@ -568,6 +576,12 @@ fn p_t8_reference_is_one_read_only_ghostty_client() {
         vec![line("xterm-256color", "", "1")],
         vec![line("xterm-ghostty", "", "1")],
         vec![line("xterm-ghostty", "iTerm2 3.5.0", "1")],
+        vec![line("xterm-256color", "ghostty", "1")],
+        vec![line("xterm-256color", "ghostty ", "1")],
+        vec![line("xterm-256color", "ghosttyx 1.0", "1")],
+        vec!["\txterm-ghostty\tghostty 1.4.0\t1\t4242\t1765100000".to_owned()],
+        vec!["ttys9\txterm-ghostty\tghostty 1.4.0\t1\t\t1765100000".to_owned()],
+        vec!["ttys9\txterm-ghostty\tghostty 1.4.0\t1\t4242\t".to_owned()],
         vec!["ttys9\txterm-ghostty".to_owned()],
     ] {
         assert!(ghostty_client(&invalid).is_err(), "{invalid:?}");
@@ -581,18 +595,19 @@ async fn fresh_screen(fixture: &Fixture<'_>, test: impl Fn(&Screen) -> bool) -> 
     wait_screen(fixture, test).await
 }
 
-/// Show the product snapshot of one mode and ask whether the operator's
-/// Ghostty client of the same server shows the same pane. The answer counts
-/// only if the same client stays attached and the pane is unchanged after it.
 struct Shown<'s> {
     key: &'s str,
     mode: &'s str,
     // What the operator can find in that pane in this mode.
     hint: &'s str,
-    // Ghostty draws the cursor only in the active pane.
+    // The tmux client puts the terminal cursor in the active pane only.
     cursor_compared: bool,
 }
 
+/// Show the product snapshot of one mode and ask whether the operator's
+/// Ghostty client of the same server shows the same pane. The answer counts
+/// only if the same client is attached before the frame and after the
+/// fresh capture that follows the answer, and the pane is unchanged.
 async fn compare_with_ghostty(
     fixture: &Fixture<'_>,
     client: &str,
@@ -639,12 +654,11 @@ async fn compare_with_ghostty(
     ));
     let answer = operator_answer(&frame, &["same", "different", "stop"])?;
     ensure!(answer != "stop", "operator stopped P-T8");
-    let clients = attached_clients(&fixture.server)?;
+    let after = fresh_screen(fixture, |_| true).await?;
     ensure!(
-        clients == [client.to_owned()],
+        attached_clients(&fixture.server)? == [client.to_owned()],
         "the reference client changed during the {mode} comparison"
     );
-    let after = fresh_screen(fixture, |_| true).await?;
     ensure!(
         after.cells == screen.cells
             && (after.width, after.height, after.cursor)
