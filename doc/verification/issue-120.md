@@ -98,8 +98,21 @@ Limits digests: unrestricted `4b4c3de08ef28213e5888082883651c03f1d87ee8a6e3017cc
 
 | Entry | Result |
 | --- | --- |
-| `cockpit-tmux-qualify`, harness SHA-256 `23d6a9854216790c7d51f2e75e9ba2df41914f68b46ca364d1e23e571203b1b0` | Entry `FAIL`, as on `df0e0efe`: B1, P-T1, P-T5, B2 view, P-T6 and P-T13 pass; P-T2 not proven (`0:1` not produced; accepted residual), so B2 fails. P-T5 over 7 cohorts of 10,000 deliveries: 0 wrong proofs and 0 invalid bytes; restart refused as `refused-generation` 6,316 (and `refused-pane` 1), the pane cohorts as `refused-pane` (7,209 to 7,537) |
-| `cockpit-tmux-adapter` | Entry `FAIL`, as intended: P-T4, P-T7 restricted, P-T9, P-T14 and P-T8-adapter pass (4 of 5 tests); P-T8 not proven (no Ghostty visual comparison) |
+| `cockpit-tmux-qualify`, harness SHA-256 `23d6a9854216790c7d51f2e75e9ba2df41914f68b46ca364d1e23e571203b1b0` | Entry `FAIL`, as on `df0e0efe`: B1, P-T1, P-T5, B2 view, P-T6 and the P-T13 template part pass (the handed-then-lost part is not run); P-T2 not proven (`0:1` not produced; accepted residual), so B2 fails. P-T5 over 7 cohorts of 10,000 deliveries: 0 wrong proofs and 0 invalid bytes; restart refused as `refused-generation` 6,316 (and `refused-pane` 1), the pane cohorts as `refused-pane` (7,209 to 7,537) |
+| `cockpit-tmux-adapter` | Entry `FAIL`, as intended: P-T4, P-T7, P-T7 restricted, P-T9, P-T14 and P-T8-adapter pass (4 of 5 tests); P-T8 not proven (no Ghostty visual comparison) |
+
+### Host runs (2026-12-08, macOS, tmux 3.8, same binary SHA-256, at `d667a6fe6e5b13bb897cace78c77f4672223066b`)
+
+Limits digest: unrestricted `4b4c3de08ef28213e5888082883651c03f1d87ee8a6e3017cc98f817ff1f7d23`. Harness SHA-256 `35239644005128360b1875ce2549018e4357afe208fd55c28adaeae4ff452548` for both entries. Logs are under `.rrx/test-outside/` (not committed).
+
+| Entry | Result |
+| --- | --- |
+| `cockpit-tmux-visual` (2026-12-08T00:51:28Z) | `PASS (1 test)`: one read-only client, `client_termname` `xterm-ghostty`, `client_termtype` `ghostty 1.4.0` (the Ghostty version with a passing B3 record in `issue-118.md`). Answers `same` for normal (60x27, cursor 0,0), alternate (60x27, cursor 0,0), copy mode (60x27, cursor 0,0) and resized while not active (60x7, cursor not compared); `P-T8-visual` pass |
+| `cockpit-tmux-adapter` (2026-12-08T00:59:34Z) | Entry `FAIL`, as intended: P-T4, P-T7, P-T7 restricted, P-T9, P-T14 and `P-T8-adapter` pass (4 of 5 tests); `P-T8-visual-required` not proven by that entry |
+
+P-T8 passes for client `tmux 3.8`, server `3.8` and this digest: `P-T8-adapter` and `P-T8-visual` both pass at this commit.
+
+B4 status for this pair and digest: not yet met. P-T13 has passed only its template part (pane loss, client loss, deliberate failure); its handed-then-lost part with revocation (1,000 runs, byte arrival times against the revocation completion) has not run on any route (`revocation: not_run_product_path_required` in the qualify log). No tmux entry is pinned until that part is recorded.
 
 ## Implementation review round 1 (fixed at `d67b8102`)
 
