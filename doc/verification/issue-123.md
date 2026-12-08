@@ -128,8 +128,10 @@ screenshots, Network captures and notes.
    outcomes, and the view clearing with no frame after `revoked`. Compare
    the bytes appended since the noted length with the frames and results:
    exactly the `accepted_by_tmux` deliveries and each `unknown` delivery at
-   most once, and nothing else; a marker typed after the revoke produces no
-   bytes. Without the frames or results, record the step as not proven.
+   most once, and nothing else. Type a marker right after the click, before
+   the `revoked` result appears, and confirm in DevTools that no `input` frame
+   was sent for it and that it produced no bytes. Without the frames or
+   results, record the step as not proven.
 6. Regrant on the same tab. In DevTools, send a synthetic frame carrying the
    old grant ID. Record refusal and bytes delivered using the new grant.
 7. Grant A and B in two tabs, then run `revoke --all` while typing in both.
@@ -137,8 +139,9 @@ screenshots, Network captures and notes.
    Record in-flight outcomes by connection. Each pane's appended bytes are
    exactly its `accepted_by_tmux` deliveries and each of its `unknown`
    deliveries at most once, and nothing else. After the CLI reports
-   completion, type a confirmation marker in each tab and verify it produces
-   no bytes. Without the frames or results, record the step as not proven.
+   completion, type a confirmation marker in each tab and confirm in DevTools
+   that no `input` frame was sent for it and that it produced no bytes.
+   Without the frames or results, record the step as not proven.
 8. Turn `synchronize-panes` on from the Ghostty fixture client. Record
    `target_stale` on the next input and confirm B's recorder did not grow.
    Turn synchronization off on the fixture.
