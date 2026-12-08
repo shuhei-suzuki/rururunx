@@ -124,14 +124,16 @@ screenshots, Network captures and notes.
 5. Revoke while input is in flight. Record immediate disablement, the
    completion's `accepted_by_tmux` (arrived) and `unknown` (may still arrive)
    outcomes, and the view clearing with no frame after `revoked`. Compare
-   recorder bytes and confirm unknown deliveries arrive at most once and no
-   post-revoke keys arrive.
+   recorder bytes: the pane holds exactly the `accepted_by_tmux` deliveries
+   and each `unknown` delivery at most once, and nothing else; keys typed
+   after the revoke produce no bytes.
 6. Regrant on the same tab. In DevTools, send a synthetic frame carrying the
    old grant ID. Record refusal and bytes delivered using the new grant.
 7. Grant A and B in two tabs, then run `revoke --all` while typing in both.
-   Record in-flight outcomes by connection. After completion, only bytes
-   from `unknown` deliveries may arrive, each at most once. Verify that keys
-   typed after revocation produce no bytes.
+   Record in-flight outcomes by connection. Each pane holds exactly its
+   `accepted_by_tmux` deliveries and each of its `unknown` deliveries at most
+   once, and nothing else. Verify that keys typed after revocation produce no
+   bytes.
 8. Turn `synchronize-panes` on from the Ghostty fixture client. Record
    `target_stale` on the next input and confirm B's recorder did not grow.
    Turn synchronization off on the fixture.
