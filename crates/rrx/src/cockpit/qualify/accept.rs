@@ -298,11 +298,22 @@ impl<'a> Fixture<'a> {
             println!(
                 "Product tmux admission refuses unproven versions. Run the printed CLI command to see the refusal."
             );
-            // The proven lists are empty until the operator records exist and
-            // gain entries in a later change; the check must survive that change.
-            #[allow(clippy::const_is_empty)]
-            let no_tmux_pins = TMUX_PROVEN_VERSIONS.is_empty();
-            if no_tmux_pins {
+            // An unproven client is refused before first contact, whatever
+            // the list holds. A proven client with an unproven server is
+            // refused only after the operator's `y` and first query.
+            let client_proven = TMUX_PROVEN_VERSIONS.iter().any(|pin| {
+                pin.client == version && pin.limits_digest == limits_digest(pin.restricted_input)
+            });
+            if client_proven {
+                println!(
+                    "The tmux client is proven but the server is not: `rrx cockpit admit {}` asks for y, then refuses with unsupported_version.",
+                    self.name
+                );
+                emit(json!({
+                    "condition": "unproven-tmux-refusal", "reason": "unsupported_version",
+                    "status": "operator",
+                }));
+            } else {
                 let mut admit = self.rrx();
                 admit.args(["cockpit", "admit", &self.name]);
                 let reply = run(admit, self.dir, 4096, STARTUP)?;
@@ -312,7 +323,10 @@ impl<'a> Fixture<'a> {
                     "condition": "unproven-tmux-refusal", "reason": "client_unsupported",
                     "status": if refused {"pass"} else {"fail"},
                 }));
-                ensure!(refused, "product CLI did not refuse empty tmux pins");
+                ensure!(
+                    refused,
+                    "product CLI did not refuse an unproven tmux client"
+                );
             }
         }
         #[allow(clippy::const_is_empty)]
