@@ -569,6 +569,10 @@ fn p_t8_re_attached_client_is_another_client() {
         vec![row("4243", "1765100000")],
         vec![row("4242", "1765100001")],
         vec![reference.clone(), reference.clone()],
+        vec![
+            reference.clone(),
+            row("4243", "1765100002").replace("ttys9", "ttys8"),
+        ],
         vec![],
     ] {
         assert!(!same_reference(&other, &reference), "{other:?}");
