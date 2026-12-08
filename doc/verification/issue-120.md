@@ -129,6 +129,45 @@ Re-run after the round 2 review fixes at `ad2fff0e0acadb4a20d6dbedabf8b4defaf6f6
 
 Re-run after the round 3 review fixes at `82a59835e7a6ec2abdb6dae61ba70f8772aead0e` (2026-12-08T08:31:43Z, harness SHA-256 `d0fce5e6062abdb39caf8a2c28400f2a271f6499c247e57e5dd3ee6eea602f12`, same command, tmux binary and limits digest): the same result, entry `FAIL` only through the P-T8 visual condition, and `P-T13-handed-then-lost` `pass` with 10 control runs, the swap control rejected, 1,000 counted runs and 0 not produced. A stop now counts as the harness's own only if the probe set the shared flag first.
 
+Final re-run after the round 4 review fixes at `a576f3fd03fd51bcec60db0d33940dac54294916` (2026-12-08T08:50:19Z, harness SHA-256 `543a0b36136314e167716e6bbf9ab2532a492243a70786e264b70bbbedc36a1e`, same command, tmux binary and limits digest): the same result, entry `FAIL` only through the P-T8 visual condition, and `P-T13-handed-then-lost` `pass` with 10 control runs, the swap control rejected, 1,000 counted runs and 0 not produced.
+
+Local checks at `a576f3fd`: `cargo fmt --all -- --check` and `cargo clippy --locked --workspace --all-targets -- -D warnings` pass; the 5 harness unit tests pass (`p_t13_judge_matches_bytes_to_the_completion`, `p_t13_judge_matches_outcomes_to_kill_causes`, `p_t13_listed_clients_reaped_before_the_return`, `p_t13_fault_follows_send_keys`, `t_spawn_probe_reports_stop_and_reap`); the cockpit library tests passed (241) at `1c3f273a`, before the later harness-only changes.
+
+Harness mutations at `a576f3fd`, each run against the unit tests named in its row (21 of 21 caught):
+
+| Mutation | Result |
+| --- | --- |
+| The judge skips the matcher | caught |
+| The matcher accepts bytes of any delivery | caught |
+| The matcher drops the refused-disjoint check | caught |
+| The matcher drops the repeat check | caught |
+| The matcher drops the per-pane exactly-once check | caught |
+| The judge drops the counted completion listing | caught |
+| The judge drops killed-means-unknown | caught |
+| The judge drops the counted stop cause | caught |
+| A set-aside completion accepts an unstarted entry | caught |
+| A set-aside completion accepts a repeat | caught |
+| `stopped_by_probe` ignores the request | caught |
+| `stopped_by_probe` ignores the signal | caught |
+| The probe claims a stop the product asked for first | caught |
+| The set-aside reap check ignores the return | caught |
+| The probe never records the request | caught |
+| The judge drops the control accepted check | caught |
+| The judge drops the set-aside completion check | caught |
+| The fault is inserted after the begin line | caught |
+| The probe reports a stop for any other failure | caught |
+| The probe reports a stop for a child that exited by itself | caught |
+| The probe reports the deadline for a requested stop | caught |
+
+Implementation review of the harness: round 1 by Sol (implementation) and Opus (security and contract), rounds 2 to 5 on the fix diffs. Opus approved at round 2 (no exploitable weakness; the product `spawn.rs` returns the same results and kills and reaps children as before). Sol's round 5 left two Low items, recorded with the other items not fixed below; none affects the judge's evidence for a counted run.
+
+Items not fixed (harness only, no product change):
+
+- A recorder whose pane was created but whose start check then failed is not tracked, so its `cat` exit is not confirmed (the server stop ends it). Medium, cleanup on a path that has already failed.
+- `ps` calls in the recorder stop check get the fixed command bound rather than the time left. Low.
+- A `ready` seen only after the 1 s bound is accepted rather than set aside; that run is still judged in full. Low.
+- The reap-before-return negative control uses equal reap instants for both deliveries. Low.
+
 The P-T13 handed-then-lost part is now recorded for client `tmux 3.8`, server `3.8` and the unrestricted digest at these commits. Its harness hash differs from the 2026-12-08 records above, so the pin change re-runs the tmux entries at its own commit before B4 is assessed.
 
 ## Implementation review round 1 (fixed at `d67b8102`)
