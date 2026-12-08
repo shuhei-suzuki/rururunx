@@ -813,12 +813,17 @@ impl Harness<'_> {
     /// is set aside only if every finished delivery's own client collector
     /// ended by its deadline or with a late reap.
     async fn finished_early(&mut self, mut flight: Flight, limit: Instant) -> Result<Run> {
-        flight.probes.extend(self.spawner.take_probes());
+        // Outcomes first: a client registers its probe before its record
+        // can have an outcome, so the probes taken next include theirs.
+        let mut finished = Vec::new();
         for (started, delivery) in flight.started.iter().zip(&flight.committed) {
-            if delivery.outcome().await.is_none() {
-                continue;
+            if delivery.outcome().await.is_some() {
+                finished.push(started.pane);
             }
-            let pane_id = &self.readers[started.pane].identity.pane_id;
+        }
+        flight.probes.extend(self.spawner.take_probes());
+        for pane in finished {
+            let pane_id = &self.readers[pane].identity.pane_id;
             let excused = flight
                 .probes
                 .iter()
@@ -926,18 +931,18 @@ impl Harness<'_> {
             .collect();
         // Another kill cause, no kill or no reap fails before any reason to
         // set the run aside is considered.
+        // A stop that is not the harness's own `SIGKILL` fails too.
         ensure!(
-            endings.iter().all(|ending| ending.reaped.is_some()
-                && matches!(ending.kill, Some(Kill::Stop | Kill::Deadline))),
-            "a client ended other than by a stop or its deadline"
+            endings.iter().all(|ending| match ending.kill {
+                Some(Kill::Stop) => ending.stopped_by_probe(),
+                Some(Kill::Deadline) => ending.reaped.is_some(),
+                _ => false,
+            }),
+            "a client ended other than by the harness's stop or its deadline"
         );
         if endings.iter().any(|ending| late(ending, limit)) {
             return self.set_aside(flight, "deadline").await;
         }
-        ensure!(
-            endings.iter().all(Ending::stopped_by_probe),
-            "a client was not killed by the harness's stop"
-        );
 
         // 4. The completion, returned after both reaps.
         let revoke = flight.revoke.take().expect("revoke started");
@@ -1017,13 +1022,15 @@ impl Harness<'_> {
             for delivery in &flight.committed {
                 recorded &= delivery.outcome().await.is_some();
             }
-            if delivered && revoked && reaped && recorded {
-                break;
-            }
+            // Everything must have settled within the bound, not merely be
+            // seen settled at a later look.
             ensure!(
                 Instant::now() < deadline,
                 "a run set aside did not settle ({reason})"
             );
+            if delivered && revoked && reaped && recorded {
+                break;
+            }
             time::sleep(Duration::from_millis(5)).await;
         }
         for handle in flight.handles.drain(..) {
@@ -1051,6 +1058,20 @@ impl Harness<'_> {
                 .map(|completion| completion.entries.as_slice()),
             Expect::SetAside,
         )?;
+        // A delivery the revocation waited for was reaped before it returned.
+        if let Some(completion) = &completion {
+            for listed in &completion.entries {
+                let reaped = started
+                    .iter()
+                    .find(|started| (started.connection, started.delivery) == (listed.0, listed.1))
+                    .and_then(|started| started.ending)
+                    .and_then(|ending| ending.reaped);
+                ensure!(
+                    reaped.is_some_and(|reaped| reaped <= completion.returned),
+                    "revoke returned before a listed client was reaped"
+                );
+            }
+        }
         self.spawner.disarm();
         for viewer in flight.viewers {
             viewer.close().await;

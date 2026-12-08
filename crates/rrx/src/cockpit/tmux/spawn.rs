@@ -189,11 +189,18 @@ pub(in crate::cockpit) struct Probe {
 
 #[cfg(test)]
 impl Probe {
-    /// Marks the request as the probe's own before setting the flag the
-    /// product also sets, so a stop the product made is not counted.
+    /// Sets the flag the product also sets, and marks the request as the
+    /// probe's own only if the probe set it first: a stop the product asked
+    /// for earlier keeps its origin. Marking after setting can only miss
+    /// the probe's own stop (the run then fails), never claim another's.
     pub(in crate::cockpit) fn stop(&self) {
-        self.requested.store(true, Ordering::SeqCst);
-        self.flag.store(true, Ordering::SeqCst);
+        if self
+            .flag
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            self.requested.store(true, Ordering::SeqCst);
+        }
     }
 
     pub(in crate::cockpit) fn ending(&self) -> Option<Ending> {
@@ -642,8 +649,11 @@ mod tests {
         assert_eq!((ending.kill, ending.signal), (None, None));
         assert!(ending.reaped.is_some() && !ending.stopped_by_probe());
 
-        // The product's own stop sets the same flag: not the probe's stop.
+        // The product's own stop sets the same flag: not the probe's stop,
+        // even when the probe asks too before the collector records.
         let (mut process, probe) = Process::launch_probed(shell("exec /bin/sleep 30"), 16).unwrap();
+        process.stop.store(true, Ordering::SeqCst);
+        probe.stop();
         process.stop().await;
         let ending = probe.ending().unwrap();
         assert_eq!(ending.kill, Some(Kill::Stop));
