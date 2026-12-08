@@ -258,7 +258,7 @@ fn matcher(
 
 /// The one decision of a run. All byte checks are in `matcher`. Besides
 /// them: every delivery has an outcome; a killed client's delivery is
-/// `unknown` and an accepted one's client was not killed; a control run's
+/// `unknown` (so an accepted one's client was not killed); a control run's
 /// deliveries are accepted; a counted run's are `unknown` after the
 /// harness's stop and its completion lists exactly them, `unknown`; a
 /// completion of a run set aside lists exactly its deliveries with the
@@ -277,10 +277,6 @@ fn judge(
         ensure!(
             started.kill.is_none() || outcome == Outcome::Unknown,
             "a killed client's delivery is not unknown"
-        );
-        ensure!(
-            outcome != Outcome::AcceptedByTmux || started.kill.is_none(),
-            "an accepted delivery's client was killed"
         );
         match expect {
             Expect::Accepted => ensure!(
