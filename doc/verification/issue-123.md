@@ -26,7 +26,7 @@ UTC 2026-12-02T02:56:48Z, harness SHA-256
 | P-T5 (7 cohorts × 10,000 deliveries) | pass in every cohort; `wrong_proofs` 0 and `invalid_bytes` 0 everywhere |
 | B2-view | pass |
 | P-T6 (10,000 panes created and killed) | pass |
-| P-T13 (template, pane and client loss, 1,000 runs each) | pass; the handed-then-lost revocation part needs the product path (#123 §18.4) |
+| P-T13 (template, pane and client loss, 1,000 runs each) | pass; the handed-then-lost revocation part did not run there (it runs in `cockpit-tmux-adapter`, design §18.3.1) |
 | P-T2 | **not proven**: tmux 3.8 cannot produce the effective-only state `0:1`; the window, pane, both and `pane_synchronized` configurations are refused and the sync-off control reaches only the target. The owner accepted this residual on 2026-11-29 |
 | B2 | fail only because it includes P-T2 |
 
@@ -121,19 +121,24 @@ screenshots, Network captures and notes.
 4. Run `open --allow-input`, grant A and type `RRX123-A` once without pressing
    Enter. Record the marker in A and in the Ghostty fixture tmux client. Run
    `check-bytes` and record its result and the two Project groups.
-5. Revoke while input is in flight. Record immediate disablement, the
+5. Note both recorder lengths and keep DevTools open on the WebSocket to
+   record the sent input frames (bytes per `(connection_id, delivery_id)`) and
+   their results. Revoke while input is in flight. Record immediate disablement, the
    completion's `accepted_by_tmux` (arrived) and `unknown` (may still arrive)
    outcomes, and the view clearing with no frame after `revoked`. Compare
-   recorder bytes: the pane holds exactly the `accepted_by_tmux` deliveries
-   and each `unknown` delivery at most once, and nothing else; keys typed
-   after the revoke produce no bytes.
+   the bytes appended since the noted length with the frames and results:
+   exactly the `accepted_by_tmux` deliveries and each `unknown` delivery at
+   most once, and nothing else; a marker typed after the revoke produces no
+   bytes. Without the frames or results, record the step as not proven.
 6. Regrant on the same tab. In DevTools, send a synthetic frame carrying the
    old grant ID. Record refusal and bytes delivered using the new grant.
 7. Grant A and B in two tabs, then run `revoke --all` while typing in both.
-   Record in-flight outcomes by connection. Each pane holds exactly its
-   `accepted_by_tmux` deliveries and each of its `unknown` deliveries at most
-   once, and nothing else. Verify that keys typed after revocation produce no
-   bytes.
+   Note the recorder lengths and record the sent frames and results first.
+   Record in-flight outcomes by connection. Each pane's appended bytes are
+   exactly its `accepted_by_tmux` deliveries and each of its `unknown`
+   deliveries at most once, and nothing else. After the CLI reports
+   completion, type a confirmation marker in each tab and verify it produces
+   no bytes. Without the frames or results, record the step as not proven.
 8. Turn `synchronize-panes` on from the Ghostty fixture client. Record
    `target_stale` on the next input and confirm B's recorder did not grow.
    Turn synchronization off on the fixture.

@@ -918,7 +918,8 @@ report completion with [{connection_id, delivery_id, outcome} for R in W]
   by tmux after completion is reported — at most once, because it is never
   re-sent. Here, in the UI ("arrived", "may still arrive") and in §18.4, a
   delivery arrives when tmux runs its `send-keys` and takes the bytes for the
-  pane, which is what the end line after `send-keys` shows. When tmux writes them
+  pane, which the matching begin and end lines with exit status 0 show
+  (§10.6). When tmux writes them
   to the pane's terminal and when the program in the pane reads them come later
   and are outside this contract: a full terminal or a slow reader can delay
   both past the completion for a delivery that arrived before it. The completion list and the UI show `unknown` deliveries separately
@@ -1628,10 +1629,10 @@ The test `cockpit::server::outside::p_t13_handed_then_lost_revocation` runs in `
 2. It starts `revoke(None)` and waits until both views are invalidated (the locked step has run). Both records must still be in flight. From each old grant it tries a `commit` with a new delivery ID and its own payload: both are refused `revoked`, and the spawn count is unchanged.
 3. It sets both probes' stop flags. Each probe must report the kill cause "stop flag" and a reap instant before `T0 + TMUX_COMMAND_TIMEOUT`.
 4. When `revoke` returns (instant `C`, same clock, after both reap instants), the completion lists exactly the two original `(connection_id, delivery_id)` pairs, each `unknown`, and both records read `unknown`. Each recorder file still holds none of the run's bytes.
-5. After `C` the harness releases both channels and must take each lock again (both queues have passed or dropped their commands), then releases them, resumes both recorders (`SIGCONT`) and drains each. All bytes read in this step were read after the completion.
+5. After `C` both `deliver` tasks have returned. The harness releases both channels and must take each lock again (both queues have passed or dropped their commands), then releases them, resumes both recorders (`SIGCONT`) and drains each. All bytes read in this step were read after the completion.
 6. The judge accepts the run, and the spawn count rose by exactly two.
 
-**Not produced and recovery.** A run is **not produced** only when an observation could not be made: a bounded wait (1 s) for `ready` or for the invalidation expired, or a probe reported the deadline or a reap at or after `T0 + TMUX_COMMAND_TIMEOUT`. Before such a run is set aside, the harness sets the stop flag of every started client and waits for each probe to report the reap, waits for `revoke` if it was started, releases the locks and must take each again, resumes both recorders and drains them, and passes the bytes to the judge with the run's started deliveries (and the completion list if `revoke` returned). A lock that cannot be taken again, a recorder that cannot be drained, or bytes the judge rejects fail the test; such a run is never set aside. Only after a clean drain does it close the views, kill both recorder panes and split new ones (new pane IDs), and go on. The test runs until 1,000 runs are counted and fails at the first failing run or after 100 runs not produced. It emits the counted and not produced counts; every counted run has bytes read after the completion.
+**Not produced and recovery.** A run is **not produced** only when an observation could not be made: a bounded wait (1 s) for `ready` or for the invalidation expired, or a probe reported the deadline or a reap at or after `T0 + TMUX_COMMAND_TIMEOUT`. Before such a run is set aside, the harness sets the stop flag of every started client, waits for `revoke` if it was started, and waits (bounded) until every committed delivery's `deliver` task has returned, so each record has its outcome and none can still spawn, and every started client's probe has reported the reap; only then does it release the locks and take each again, resumes both recorders and drains them, and passes the bytes to the judge with the run's started deliveries (and the completion list if `revoke` returned). Deliveries or clients that do not settle within the bound, a lock that cannot be taken again, a recorder that cannot be drained, or bytes the judge rejects fail the test; such a run is never set aside. Only after a clean drain does it close the views, kill both recorder panes and split new ones (new pane IDs), and go on. The test runs until 1,000 runs are counted and fails at the first failing run or after 100 runs not produced. It emits the counted and not produced counts; every counted run has bytes read after the completion.
 
 ### 18.4 Headed Chrome verification (#123; product path)
 
@@ -1648,17 +1649,24 @@ Synthetic markers and the `cockpit-accept` fixtures only, screenshots for each:
    in a Ghostty `tmux attach` client of that fixture server), not in B.
 5. Revoke: input disabled immediately; the completion lists the deliveries
    that were in flight, `accepted_by_tmux` as "arrived" and `unknown` as "may
-   still arrive"; the pane receives exactly the deliveries reported
+   still arrive". Before the step the operator notes the recorder's length;
+   the browser's sent input frames (bytes per `(connection_id, delivery_id)`)
+   and their results, with the completion list, give the expected bytes: the
+   bytes appended to the pane are exactly the deliveries reported
    `accepted_by_tmux` and each delivery listed `unknown` at most once or not at
-   all, and nothing else; no key typed after the revoke click is sent. The view of a revoked session is cleared and shows no frame after
+   all, and nothing else. A marker typed after the revoke is not sent. If the
+   frames or results cannot be obtained, the step is not proven. The view of a revoked session is cleared and shows no frame after
    `revoked`.
 6. Regrant on the same tab, then send a frame carrying the old grant id (DevTools):
    refused; the new grant's input arrives.
 7. Two tabs on A and B with grants; `rrx cockpit revoke --all` while typing in
-   both: the completion lists the deliveries in flight with their connection;
-   each pane receives exactly the deliveries reported `accepted_by_tmux` for it
-   and each delivery listed `unknown` for it at most once, and nothing else; no
-   key typed after the click is sent.
+   both: the completion lists the deliveries in flight with their connection.
+   With the recorder lengths noted before the step and the sent frames and
+   results matched by `(connection_id, delivery_id)` as in step 5, each pane's
+   appended bytes are exactly its `accepted_by_tmux` deliveries and each of its
+   listed `unknown` deliveries at most once, and nothing else. After the CLI
+   reports completion, a confirmation marker typed in each tab is not sent. If
+   the frames or results cannot be obtained, the step is not proven.
 8. Toggle `synchronize-panes` on from Ghostty: the next input is refused with
    `target_stale`; B receives nothing.
 9. Kill and respawn pane A: the view shows `target_stale` and clears; no byte
@@ -1773,7 +1781,7 @@ closures, and the items marked "follow-up Issue" are not closed here.
 | # | Finding | Exists? (evidence) | Closure | Test |
 | --- | --- | --- | --- | --- |
 | 1 High | `admit`'s checked socket and the connected server can differ; `unadmit` does not stop prepared sends | Yes (design): `lstat` and `tmux -S` connect are separate operations; the first query is unguarded; the previous §17 named only inode reuse; the previous §10.2 had no commit point for admissions | The directory check (root-owned sticky `/tmp`, UID-owned 0700 `tmux-<uid>`, recorded `(dev, ino)`) before first contact and every command, so only same-UID or root can swap; the swap window at first contact and later commands is a stated Q8 residual (§10.2, §17); the `admit` warning states that hooks and aliases can change the meaning of guards, operations and replies; admissions live in the Authority, each command commits under the lock just before spawn, and `unadmit` completes only after in-flight commands end (§10.2) | T-ADMIT (directory changes, `unadmit` with prepared and committed commands, warning text) |
-| 2 High | Revocation completion cannot prove tmux finished an `unknown` send | Yes (design): the previous contract said no command carrying the input "is running or can start" after completion; a killed client does not withdraw a command tmux already queued | Completion guarantees only "no new send starts" and "every started send has an outcome"; `unknown` may still be executed by tmux, at most once; same wording in AC10, §9.5, §17, §18.4 steps 5 and 7 and the UI ("may still arrive") | T-COMMIT (handed-then-lost on two targets during `revoke --all`), P-T13 (handed-then-lost with arrival times vs completion) |
+| 2 High | Revocation completion cannot prove tmux finished an `unknown` send | Yes (design): the previous contract said no command carrying the input "is running or can start" after completion; a killed client does not withdraw a command tmux already queued | Completion guarantees only "no new send starts" and "every started send has an outcome"; `unknown` may still be executed by tmux, at most once; same wording in AC10, §9.5, §17, §18.4 steps 5 and 7 and the UI ("may still arrive") | T-COMMIT (handed-then-lost on two targets during `revoke --all`), P-T13 (handed-then-lost with arrival times vs completion; current method §18.3.1) |
 | 3 Medium | Ghostty focus generation is not fixed by the pid; post-run `stale` cannot undo a focus | Yes (design): `focus.js` receives only the pid; the previous P-G6 covered only exited pids | P-G6 rewritten: positive control with the product script, exited pid, pid taken over by a non-Ghostty process, pid taken over by a new Ghostty generation; observation of focus/activation before and after; a post-run `stale` alone passes nothing; not produced or not observed → §19.1 B3 (§12.3, §18.3) | P-G6, B3 |
 | 4 Medium | SQLite reads the body (and `root`) before the budget decision | Yes (design): the previous §5.4–§5.6 used `length(CAST(c AS BLOB))` and selected `root` in the Projects scan; rusqlite 0.37 `bundled` (`Cargo.toml:17`), `libsqlite3-sys` 0.35.0 (`Cargo.lock:434–435`) | Sizes only by `octet_length(c)`, text only by `CASE WHEN octet_length(c) <= cap THEN c END`; `root` fetched with the body for admitted rows only; Task key sizes checked before the key sort; long keys on a seek path stated as a same-UID residual; `sqlite_version()` ≥ 3.43.0 asserted (§5.3–§5.6, §5.9, §17). T-A-PURE-SRC becomes an allowlist of reachable items with alias resolution | T-A-WORK (64 × cap body, `root`, worktree, branch, keys; mutations `length(CAST …)`, `root` in scan, sort before size check), T-A-PURE-SRC (mutation `reconcile_one as settle` via a helper) |
 | 5 Medium | Empty key skipped on the first page; lookahead rule contradicts the decode plan | Yes: primary keys are plain `TEXT` (`src/state/schema.sql:2`, `:8`, `:15`), so `''` can be stored, and the previous first-page bound `id > ''` excluded it; the previous steps 6 and 9 conflicted | First page has no key condition, continuation pages `id > after`; candidates are raw rows 1..=`maximum`, the lookahead is raw row `maximum + 1` whether valid or not; invalid rows (incl. `''`) counted once on the consuming page (§5.2–§5.6) | T-A-PAGE (`maximum = 1` with `''`, bad version, valid rows; mutations `id > ''` and lookahead after valid rows) |

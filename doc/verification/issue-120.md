@@ -112,7 +112,7 @@ Limits digest: unrestricted `4b4c3de08ef28213e5888082883651c03f1d87ee8a6e3017cc9
 
 P-T8 passes for client `tmux 3.8`, server `3.8` and this digest: `P-T8-adapter` and `P-T8-visual` both pass at this commit.
 
-B4 status for this pair and digest: not yet met. P-T13 has passed only its template part (pane loss, client loss, deliberate failure); its handed-then-lost part with revocation (1,000 runs, byte arrival times against the revocation completion) has not run on any route (`revocation: not_run_product_path_required` in the qualify log). No tmux entry is pinned until that part is recorded.
+B4 status for this pair and digest: not yet met. P-T13 has passed only its template part (pane loss, client loss, deliberate failure); its handed-then-lost part with revocation (1,000 counted runs, bytes read after the completion matched against the completion list, design §18.3.1, in `cockpit-tmux-adapter`) has not run on any route (`revocation: not_run_product_path_required` in the qualify log). No tmux entry is pinned until that part is recorded.
 
 ## Implementation review round 1 (fixed at `d67b8102`)
 
