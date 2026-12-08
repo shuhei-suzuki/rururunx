@@ -927,6 +927,9 @@ mod tests {
         let other_run = [payload(8, 0, b'D').to_vec(), own[1].clone()];
         assert!(judged(other_run, &completion, Expect::SetAside).is_err());
         assert!(judged(own.clone(), &completion[..1], Expect::Counted).is_err());
+        let mut extra = completion.clone();
+        extra.push((Uuid::from_u128(9), 1, Outcome::Unknown));
+        assert!(judged(own.clone(), &extra, Expect::Counted).is_err());
         let accepted: Vec<_> = completion
             .iter()
             .map(|(c, d, _)| (*c, *d, Outcome::AcceptedByTmux))
