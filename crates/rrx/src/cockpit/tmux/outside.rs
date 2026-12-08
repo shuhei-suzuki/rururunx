@@ -28,6 +28,8 @@ use std::{
 };
 use tokio::time::{self, Instant};
 
+mod p_t13;
+
 #[derive(Default)]
 struct MeasuredSpawner(AtomicUsize);
 
@@ -74,9 +76,9 @@ fn create_server(dir: &Path) -> Result<Server<'_>> {
     Ok(Server { dir, socket })
 }
 
-async fn adapter(
+async fn adapter<S: Spawner + 'static>(
     dir: &Path,
-    spawner: Arc<MeasuredSpawner>,
+    spawner: Arc<S>,
     generation: &ServerGeneration,
     restricted: bool,
     condition: &str,

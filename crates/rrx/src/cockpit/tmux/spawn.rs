@@ -77,7 +77,7 @@ pub(super) trait Spawner: Send + Sync {
 
 pub(super) struct System;
 
-fn command(request: Request<'_>) -> (Command, usize) {
+fn base_command() -> Command {
     let mut command = Command::new(TMUX);
     command
         .current_dir("/")
@@ -87,6 +87,11 @@ fn command(request: Request<'_>) -> (Command, usize) {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    command
+}
+
+fn command(request: Request<'_>) -> (Command, usize) {
+    let mut command = base_command();
     let limit = match request {
         Request::Version => {
             command.arg("-V");
@@ -117,6 +122,66 @@ impl Spawner for System {
     fn spawn(&self, request: Request<'_>) -> io::Result<Box<dyn Client>> {
         let (command, limit) = command(request);
         Ok(Box::new(Process::launch(command, limit)?))
+    }
+}
+
+/// Why a probed collector killed its child (test only).
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::cockpit) enum Kill {
+    /// The probe's stop was requested before the collector's deadline.
+    Stop,
+    /// The collector's deadline passed with no earlier stop request.
+    Deadline,
+}
+
+/// How a probed collector ended: the kill cause, if it killed the child,
+/// and the instant it had finished waiting for it (test only).
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+pub(in crate::cockpit) struct Ending {
+    pub kill: Option<Kill>,
+    pub reaped: Instant,
+}
+
+/// A handle on one product collector (test only): it can set the
+/// collector's stop flag and read how the collector ended.
+#[cfg(test)]
+#[derive(Clone)]
+pub(in crate::cockpit) struct Probe {
+    flag: Arc<AtomicBool>,
+    requested: Arc<std::sync::Mutex<Option<Instant>>>,
+    ending: Arc<std::sync::Mutex<Option<Ending>>>,
+}
+
+#[cfg(test)]
+impl Probe {
+    /// Records when the stop was requested, then sets the collector's flag.
+    pub(in crate::cockpit) fn stop(&self) {
+        self.requested
+            .lock()
+            .expect("probe mutex")
+            .get_or_insert_with(Instant::now);
+        self.flag.store(true, Ordering::SeqCst);
+    }
+
+    pub(in crate::cockpit) fn ending(&self) -> Option<Ending> {
+        *self.ending.lock().expect("probe mutex")
+    }
+}
+
+#[cfg(test)]
+impl System {
+    /// Launches `argv` exactly as `spawn` launches a product invocation, and
+    /// returns a probe on its collector.
+    pub(super) fn spawn_probed(
+        argv: &[String],
+        limit: usize,
+    ) -> io::Result<(Box<dyn Client>, Probe)> {
+        let mut command = base_command();
+        command.args(argv);
+        let (process, probe) = Process::launch_probed(command, limit)?;
+        Ok((Box::new(process), probe))
     }
 }
 
@@ -265,6 +330,44 @@ impl Process {
             stop,
             job: Some(job),
         })
+    }
+
+    /// `launch` with a probe: the same deadline, collector and stop flag;
+    /// after `collect` returns it records the kill cause and the reap time.
+    #[cfg(test)]
+    fn launch_probed(command: Command, limit: usize) -> io::Result<(Self, Probe)> {
+        let runtime = Handle::try_current().map_err(io::Error::other)?;
+        let deadline = Instant::now() + TMUX_COMMAND_TIMEOUT;
+        let child = Owned::piped(command)?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let probe = Probe {
+            flag: stop.clone(),
+            requested: Arc::default(),
+            ending: Arc::default(),
+        };
+        let watched = probe.clone();
+        let job = runtime.spawn_blocking(move || {
+            let result = child.collect(limit, deadline, &watched.flag);
+            let reaped = Instant::now();
+            let requested = *watched.requested.lock().expect("probe mutex");
+            // The collector stops at its first look after the flag or the
+            // deadline, whichever came first; another failure is no kill.
+            let kill = match (&result, requested) {
+                (Ok(_), _) => None,
+                (Err(_), Some(at)) if at < deadline => Some(Kill::Stop),
+                (Err(_), _) if reaped >= deadline => Some(Kill::Deadline),
+                (Err(_), _) => None,
+            };
+            *watched.ending.lock().expect("probe mutex") = Some(Ending { kill, reaped });
+            result
+        });
+        Ok((
+            Self {
+                stop,
+                job: Some(job),
+            },
+            probe,
+        ))
     }
 }
 
@@ -469,5 +572,22 @@ mod tests {
         let output = process.wait().await.unwrap();
         assert_eq!(output.stdout, b"ok");
         assert!(process.job.is_none());
+    }
+
+    /// A probe reports a stop it requested as the kill cause, after the reap.
+    // Mutation: record `Stop` for a child that exited by itself.
+    #[tokio::test]
+    async fn t_spawn_probe_reports_stop_and_reap() {
+        let (mut process, probe) = Process::launch_probed(shell("exec /bin/sleep 30"), 16).unwrap();
+        let stopped = Instant::now();
+        probe.stop();
+        assert_eq!(process.wait().await.err(), Some(Failure::Unavailable));
+        let ending = probe.ending().unwrap();
+        assert_eq!(ending.kill, Some(Kill::Stop));
+        assert!(ending.reaped >= stopped);
+
+        let (mut process, probe) = Process::launch_probed(shell("printf ok"), 16).unwrap();
+        assert!(process.wait().await.unwrap().success);
+        assert_eq!(probe.ending().unwrap().kill, None);
     }
 }

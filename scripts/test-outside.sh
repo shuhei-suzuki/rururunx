@@ -277,6 +277,7 @@ main() {
             cockpit::tmux::outside::p_t8_snapshot_modes_size_and_markers
             cockpit::tmux::outside::p_t9_maximum_frame
             cockpit::tmux::outside::p_t14_last_output_time
+            cockpit::tmux::outside::p_t13::p_t13_handed_then_lost_revocation
         )
         local evidence="$log_root/cockpit-tmux-adapter"
         [ ! -L "$evidence" ] || return 2

@@ -264,6 +264,25 @@ impl Server<'_> {
         Ok(reply.stdout)
     }
 
+    /// A fixture command with its own bound: `false` if it did not finish
+    /// within it (the client is then killed and waited for).
+    pub(in crate::cockpit) fn fixture_within(
+        &self,
+        args: &[&str],
+        bound: Duration,
+    ) -> Result<bool> {
+        let mut cmd = command(Path::new(TMUX), self.dir);
+        cmd.args(["-N", "-S", &self.socket]).args(args);
+        let reply = run(cmd, self.dir, COCKPIT_LIST_BYTES, bound)?;
+        match reply.status {
+            None => Ok(false),
+            Some(status) => {
+                ensure!(status.success(), "fixture tmux command failed: {}", args[0]);
+                Ok(true)
+            }
+        }
+    }
+
     fn fixture_reply(&self, args: &[&str]) -> Result<Reply> {
         let mut cmd = command(Path::new(TMUX), self.dir);
         cmd.args(["-N", "-S", &self.socket]).args(args);

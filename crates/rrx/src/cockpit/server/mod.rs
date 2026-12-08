@@ -5,6 +5,8 @@ mod listener;
 mod ws;
 
 #[cfg(test)]
+pub(in crate::cockpit) mod outside;
+#[cfg(test)]
 mod tests;
 
 use super::{
