@@ -6,7 +6,7 @@ use crate::cockpit::{
     qualify::{self, tmux::Server},
     server::{
         Outcome, Pane, Refusal, TargetToken,
-        outside::{self as product, Committed, Viewer},
+        outside::{self as product, Committed, Completion, Viewer},
     },
     tmux::{
         Adapter, identity,
@@ -14,14 +14,13 @@ use crate::cockpit::{
         template::{Invocation, PaneIdentity},
     },
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use rustix::process::{Pid, Signal, kill_process};
 use serde_json::json;
 use std::{
     collections::HashMap,
     fs, io,
     path::PathBuf,
-    process::{Command, Stdio},
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -50,6 +49,10 @@ fn payload(run: usize, pane: usize, kind: u8) -> [u8; PAYLOAD] {
     text.into_bytes().try_into().expect("16-byte payload")
 }
 
+fn refused(refusal: Refusal) -> anyhow::Error {
+    anyhow!("refused: {refusal:?}")
+}
+
 #[derive(Clone)]
 struct Fault {
     ready: String,
@@ -61,7 +64,7 @@ struct Fault {
 #[derive(Default)]
 struct FaultSpawner {
     faults: Mutex<HashMap<String, Fault>>,
-    probes: Mutex<Vec<Probe>>,
+    probes: Mutex<Vec<(String, Probe)>>,
     inputs: AtomicUsize,
 }
 
@@ -77,11 +80,14 @@ impl FaultSpawner {
         self.faults.lock().expect("faults").clear();
     }
 
+    /// Input clients launched since the harness started, in all runs.
     fn inputs(&self) -> usize {
         self.inputs.load(Ordering::SeqCst)
     }
 
-    fn take_probes(&self) -> Vec<Probe> {
+    /// The probes of the input clients launched since the last call, with
+    /// the pane each was sent to.
+    fn take_probes(&self) -> Vec<(String, Probe)> {
         std::mem::take(&mut *self.probes.lock().expect("probes"))
     }
 }
@@ -105,7 +111,7 @@ impl Spawner for FaultSpawner {
                         .ok_or_else(|| io::Error::other("input to a pane with no fault"))?;
                     let argv = with_fault(invocation, &fault).map_err(io::Error::other)?;
                     let (client, probe) = System::spawn_probed(&argv, invocation.stdout_limit)?;
-                    self.probes.lock().expect("probes").push(probe);
+                    self.probes.lock().expect("probes").push((pane, probe));
                     Ok(client)
                 }
                 None => System.spawn(Request::Command(invocation)),
@@ -123,7 +129,8 @@ fn input_target(argv: &[String]) -> Option<String> {
 }
 
 /// A copy of the product input argv with the fault inserted right after
-/// `send-keys`, before the end line. The product invocation is unchanged.
+/// the `send-keys` command, which the end line must follow directly. The
+/// product invocation is unchanged.
 fn with_fault(invocation: &Invocation, fault: &Fault) -> Result<Vec<String>> {
     let end = format!(
         "display-message -p \"{}\"",
@@ -141,8 +148,15 @@ fn with_fault(invocation: &Invocation, fault: &Fault) -> Result<Vec<String>> {
     );
     ensure!(branch.matches(&end).count() == 1, "expected one end line");
     let send = branch.find("send-keys ").context("send-keys")?;
-    let at = branch.find(&end).context("end line")?;
-    ensure!(send < at, "the end line precedes send-keys");
+    let at = send
+        + branch[send..]
+            .find(" ; ")
+            .context("send-keys is the last command")?
+        + " ; ".len();
+    ensure!(
+        branch[at..].starts_with(&end),
+        "the end line does not directly follow send-keys"
+    );
     let inserted = format!(
         "wait-for -S {ready} ; wait-for -L {channel} ; wait-for -U {channel} ; ",
         ready = fault.ready,
@@ -164,12 +178,16 @@ fn with_fault(invocation: &Invocation, fault: &Fault) -> Result<Vec<String>> {
     Ok(argv)
 }
 
+/// One started delivery of a run, with the outcome its record reported and
+/// the kill cause its client's probe reported, once the run has settled.
 #[derive(Clone, Copy)]
 struct Started {
     pane: usize,
     connection: Uuid,
     delivery: u64,
     payload: [u8; PAYLOAD],
+    outcome: Option<Outcome>,
+    kill: Option<Kill>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -238,9 +256,13 @@ fn matcher(
     Ok(())
 }
 
-/// The one decision of a run. All byte checks are in `matcher`; besides it
-/// a counted run's completion must list exactly the started deliveries,
-/// each `unknown`.
+/// The one decision of a run. All byte checks are in `matcher`. Besides
+/// them: every delivery has an outcome; a killed client's delivery is
+/// `unknown` and an accepted one's client was not killed; a control run's
+/// deliveries are accepted; a counted run's are `unknown` after the
+/// harness's stop and its completion lists exactly them, `unknown`; a
+/// completion of a run set aside lists exactly its deliveries with the
+/// outcomes their records reported.
 // Mutation: skip `matcher`; the swap control then passes and the test fails.
 fn judge(
     bytes: &[Vec<u8>; 2],
@@ -250,17 +272,47 @@ fn judge(
     expect: Expect,
 ) -> Result<()> {
     matcher(bytes, started, refused, completion, expect)?;
-    if expect == Expect::Counted {
-        let completion = completion.context("a counted run has a completion")?;
+    for started in started {
+        let outcome = started.outcome.context("a delivery has no outcome")?;
         ensure!(
-            completion.len() == started.len()
-                && started.iter().all(|started| completion.contains(&(
-                    started.connection,
-                    started.delivery,
-                    Outcome::Unknown
-                ))),
-            "the completion does not list exactly the started deliveries as unknown"
+            started.kill.is_none() || outcome == Outcome::Unknown,
+            "a killed client's delivery is not unknown"
         );
+        ensure!(
+            outcome != Outcome::AcceptedByTmux || started.kill.is_none(),
+            "an accepted delivery's client was killed"
+        );
+        match expect {
+            Expect::Accepted => ensure!(
+                outcome == Outcome::AcceptedByTmux,
+                "a control delivery was not accepted"
+            ),
+            Expect::Counted => ensure!(
+                outcome == Outcome::Unknown && started.kill == Some(Kill::Stop),
+                "a counted delivery was not lost to the harness's stop"
+            ),
+            Expect::SetAside => {}
+        }
+    }
+    let listed = |completion: &[(Uuid, u64, Outcome)], outcome: &dyn Fn(&Started) -> Outcome| {
+        completion.len() == started.len()
+            && started.iter().all(|started| {
+                completion.contains(&(started.connection, started.delivery, outcome(started)))
+            })
+    };
+    match (expect, completion) {
+        (Expect::Counted, None) => bail!("a counted run has a completion"),
+        (Expect::Counted, Some(completion)) => ensure!(
+            listed(completion, &|_| Outcome::Unknown),
+            "the completion does not list exactly the started deliveries as unknown"
+        ),
+        (Expect::SetAside, Some(completion)) => ensure!(
+            listed(completion, &|started| started
+                .outcome
+                .unwrap_or(Outcome::Unknown)),
+            "the completion does not list the started deliveries with their outcomes"
+        ),
+        _ => {}
     }
     Ok(())
 }
@@ -276,12 +328,17 @@ struct Reader {
 
 impl Reader {
     fn split(server: &Server<'_>, base: &PaneIdentity, tag: &str) -> Result<Self> {
-        let dir = server.dir.to_str().context("fixture path")?;
+        ensure!(
+            tag.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'),
+            "invalid reader tag"
+        );
+        // Relative to the private fixture working directory, as the other
+        // recorders are.
         let path = server.dir.join(format!("{tag}.bytes"));
         let ready = server.dir.join(format!("{tag}.ready"));
         let command = format!(
             "trap '' HUP TERM; stty raw -echo || exit 1; \
-             printf '%s' \"$$\" > {dir}/{tag}.ready; exec /bin/cat >> {dir}/{tag}.bytes",
+             printf '%s' \"$$\" > {tag}.ready; exec /bin/cat >> {tag}.bytes",
         );
         let id = server.fixture(&[
             "split-window",
@@ -344,17 +401,37 @@ impl Reader {
         Ok(self.data()?.len() - self.offset)
     }
 
-    fn stop(&self) -> Result<()> {
+    /// Whether the pid is still this reader's `cat`.
+    fn is_cat(&self, server: &Server<'_>) -> Result<bool> {
+        let comm = server.process(&self.identity.pane_pid, "comm")?;
+        Ok(comm.trim_end().ends_with("cat"))
+    }
+
+    /// The pane is live with this pid, and the pid is still `cat`: only
+    /// then is it signalled.
+    fn verify(&self, server: &Server<'_>) -> Result<()> {
+        let current = server.fixture(&[
+            "display-message",
+            "-p",
+            "-t",
+            &self.identity.pane_id,
+            "#{pane_pid} #{pane_dead}",
+        ])?;
+        ensure!(
+            String::from_utf8(current)?.trim_end() == format!("{} 0", self.identity.pane_pid),
+            "the reader pane is dead or has another process"
+        );
+        ensure!(self.is_cat(server)?, "the reader pid is not cat");
+        Ok(())
+    }
+
+    fn stop(&self, server: &Server<'_>) -> Result<()> {
+        self.verify(server)?;
         kill_process(self.pid, Signal::STOP)?;
         let deadline = Instant::now() + WAIT;
         loop {
-            let mut ps = Command::new("/bin/ps");
-            ps.args(["-o", "stat=", "-p", &self.pid.as_raw_nonzero().to_string()])
-                .env_clear()
-                .stdin(Stdio::null())
-                .stderr(Stdio::null());
-            let stat = rrx_spawn_hygiene::output_std(ps)?;
-            if stat.stdout.trim_ascii_start().starts_with(b"T") {
+            let stat = server.process(&self.identity.pane_pid, "stat")?;
+            if stat.trim_start().starts_with('T') {
                 return Ok(());
             }
             ensure!(Instant::now() < deadline, "the reader did not stop");
@@ -362,8 +439,28 @@ impl Reader {
         }
     }
 
-    fn resume(&self) -> Result<()> {
+    fn resume(&self, server: &Server<'_>) -> Result<()> {
+        self.verify(server)?;
         Ok(kill_process(self.pid, Signal::CONT)?)
+    }
+
+    /// After its pane or the server is gone: wait until the `cat` has
+    /// exited (it reads end of file), killing it if it does not.
+    fn wait_gone(&self, server: &Server<'_>) -> Result<()> {
+        let deadline = Instant::now() + SETTLE;
+        while self.is_cat(server)? {
+            if Instant::now() >= deadline {
+                let _ = kill_process(self.pid, Signal::CONT);
+                kill_process(self.pid, Signal::KILL)?;
+                ensure!(
+                    !self.is_cat(server)?,
+                    "a reader did not exit after its pane closed"
+                );
+                bail!("a reader had to be killed after its pane closed");
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        Ok(())
     }
 
     /// Everything the reader wrote since the last drain, up to the sentinel
@@ -404,17 +501,6 @@ impl Reader {
     }
 }
 
-fn tmux_within(server: &Server<'_>, args: &[&str], bound: Duration) -> Result<bool> {
-    server.fixture_within(args, bound)
-}
-
-/// The deliveries a run committed and handed to the product `deliver`.
-struct Handed {
-    committed: Vec<Committed>,
-    handles: Vec<JoinHandle<()>>,
-    started: Vec<Started>,
-}
-
 enum Run {
     Counted,
     NotProduced(&'static str),
@@ -427,9 +513,25 @@ struct Flight {
     handles: Vec<JoinHandle<()>>,
     started: Vec<Started>,
     refused: Vec<[u8; PAYLOAD]>,
-    probes: Vec<Probe>,
-    revoke: Option<JoinHandle<Vec<(Uuid, u64, Outcome)>>>,
+    probes: Vec<(String, Probe)>,
+    revoke: Option<JoinHandle<Completion>>,
     channels: [String; 2],
+}
+
+/// The deliveries a run committed and handed to the product `deliver`.
+struct Handed {
+    committed: Vec<Committed>,
+    handles: Vec<JoinHandle<()>>,
+    started: Vec<Started>,
+}
+
+#[derive(Default)]
+struct Counts {
+    controls: usize,
+    swap_rejected: bool,
+    counted: usize,
+    not_produced: usize,
+    reasons: HashMap<&'static str, usize>,
 }
 
 struct Harness<'a> {
@@ -441,21 +543,36 @@ struct Harness<'a> {
     readers: Vec<Reader>,
     panes: Vec<(Pane, TargetToken)>,
     generation: usize,
+    /// Input clients the harness expects launched so far, in all runs.
+    expected_inputs: usize,
+    counts: Counts,
 }
 
 impl Harness<'_> {
+    /// Replace the recorder panes, drain each new one once (its input queue
+    /// is empty before any run), and resolve them.
     async fn new_readers(&mut self) -> Result<()> {
-        for reader in self.readers.drain(..) {
-            reader.resume()?;
+        for reader in std::mem::take(&mut self.readers) {
+            reader.resume(self.server)?;
             self.server
                 .fixture(&["kill-pane", "-t", &reader.identity.pane_id])?;
+            reader.wait_gone(self.server)?;
         }
         self.generation += 1;
         for side in ["a", "b"] {
             let tag = format!("p13-{}{side}", self.generation);
-            self.readers
-                .push(Reader::split(self.server, &self.base, &tag)?);
+            let mut reader = Reader::split(self.server, &self.base, &tag)?;
+            ensure!(
+                reader.drain(self.server)?.is_empty(),
+                "a new reader received bytes before any run"
+            );
+            self.readers.push(reader);
         }
+        self.refresh_panes().await
+    }
+
+    /// A fresh observation of both recorder panes, outside any measured step.
+    async fn refresh_panes(&mut self) -> Result<()> {
         self.adapter.refresh().await;
         self.panes = self
             .readers
@@ -470,13 +587,16 @@ impl Harness<'_> {
         Ok(())
     }
 
-    async fn viewers(&self) -> Result<Vec<Viewer>> {
+    /// One new session with a view, a frame and a grant on each pane.
+    async fn viewers(&mut self) -> Result<Vec<Viewer>> {
+        self.refresh_panes().await?;
+        let session = product::session(&self.state).map_err(refused)?;
         let mut viewers = Vec::new();
         for (pane, token) in &self.panes {
             viewers.push(
-                Viewer::open(&self.state, *pane, *token)
+                Viewer::open(&self.state, session, *pane, *token)
                     .await
-                    .map_err(|refusal| anyhow::anyhow!("view refused: {refusal:?}"))?,
+                    .map_err(refused)?,
             );
         }
         Ok(viewers)
@@ -494,7 +614,8 @@ impl Harness<'_> {
         for channel in channels {
             self.server.fixture(&["wait-for", "-U", channel])?;
             ensure!(
-                tmux_within(self.server, &["wait-for", "-L", channel], SETTLE)?,
+                self.server
+                    .fixture_within(&["wait-for", "-L", channel], SETTLE)?,
                 "a lock could not be taken again"
             );
             self.server.fixture(&["wait-for", "-U", channel])?;
@@ -518,29 +639,66 @@ impl Harness<'_> {
         channels
     }
 
-    fn commit_all(&self, run: usize, kind: u8, viewers: &[Viewer]) -> Result<Handed> {
+    fn commit_all(&mut self, run: usize, kind: u8, viewers: &[Viewer]) -> Result<Handed> {
         let mut committed = Vec::new();
         let mut handles = Vec::new();
         let mut started = Vec::new();
         for (pane, viewer) in viewers.iter().enumerate() {
             let bytes = payload(run, pane, kind);
-            let mut delivery = viewer
-                .commit(1, &bytes)
-                .map_err(|refusal| anyhow::anyhow!("commit refused: {refusal:?}"))?;
+            let mut delivery = viewer.commit(1, &bytes).map_err(refused)?;
             started.push(Started {
                 pane,
                 connection: viewer.connection(),
                 delivery: 1,
                 payload: bytes,
+                outcome: None,
+                kill: None,
             });
             handles.push(viewer.deliver(&mut delivery));
             committed.push(delivery);
+            self.expected_inputs += 1;
         }
         Ok(Handed {
             committed,
             handles,
             started,
         })
+    }
+
+    /// The outcome of each record and the kill cause of each delivery's
+    /// client probe, by pane.
+    async fn settle_table(
+        &self,
+        started: &mut [Started],
+        committed: &[Committed],
+        probes: &[(String, Probe)],
+    ) -> Result<()> {
+        ensure!(
+            probes.len() == started.len(),
+            "{} clients for {} deliveries",
+            probes.len(),
+            started.len()
+        );
+        for (started, delivery) in started.iter_mut().zip(committed) {
+            let pane_id = &self.readers[started.pane].identity.pane_id;
+            let (_, probe) = probes
+                .iter()
+                .find(|(pane, _)| pane == pane_id)
+                .context("a delivery has no client")?;
+            started.outcome = delivery.outcome().await;
+            started.kill = probe.ending().context("a client was not reaped")?.kill;
+        }
+        Ok(())
+    }
+
+    fn inputs_as_expected(&self) -> Result<()> {
+        ensure!(
+            self.spawner.inputs() == self.expected_inputs,
+            "input clients launched: {}, expected {}",
+            self.spawner.inputs(),
+            self.expected_inputs
+        );
+        Ok(())
     }
 
     async fn drain_all(&mut self) -> Result<[Vec<u8>; 2]> {
@@ -558,12 +716,12 @@ impl Harness<'_> {
         let Handed {
             committed,
             handles,
-            started,
+            mut started,
         } = self.commit_all(run, b'C', &viewers)?;
         for index in 0..2 {
             let ready = format!("rrxp13c{run}r{index}");
             ensure!(
-                tmux_within(self.server, &["wait-for", &ready], SETTLE)?,
+                self.server.fixture_within(&["wait-for", &ready], SETTLE)?,
                 "control client did not reach the fault point"
             );
         }
@@ -574,39 +732,62 @@ impl Harness<'_> {
             "control spawned {} clients",
             probes.len()
         );
-        for (delivery, probe) in committed.iter().zip(&probes) {
+        for delivery in &committed {
             ensure!(
-                delivery.outcome().await.is_none() && probe.ending().is_none(),
-                "control client did not wait on the held lock"
+                delivery.outcome().await.is_none(),
+                "control delivery finished on a held lock"
             );
         }
+        ensure!(
+            probes.iter().all(|(_, probe)| probe.ending().is_none()),
+            "control client did not wait on the held lock"
+        );
         for channel in &channels {
             self.server.fixture(&["wait-for", "-U", channel])?;
         }
         for handle in handles {
-            time::timeout(SETTLE, handle).await??;
+            time::timeout(SETTLE, handle)
+                .await
+                .context("control delivery did not return")??;
         }
-        for delivery in &committed {
-            ensure!(
-                delivery.outcome().await == Some(Outcome::AcceptedByTmux),
-                "control delivery was not accepted"
-            );
-        }
+        self.settle_table(&mut started, &committed, &probes).await?;
         for channel in &channels {
             ensure!(
-                tmux_within(self.server, &["wait-for", "-L", channel], SETTLE)?,
+                self.server
+                    .fixture_within(&["wait-for", "-L", channel], SETTLE)?,
                 "control lock could not be taken again"
             );
             self.server.fixture(&["wait-for", "-U", channel])?;
         }
         let bytes = self.drain_all().await?;
         judge(&bytes, &started, &[], None, Expect::Accepted)?;
+        self.inputs_as_expected()?;
         for viewer in viewers {
             viewer.close().await;
         }
         product::revoke_all(self.state.clone()).await;
         self.spawner.disarm();
+        self.counts.controls += 1;
         Ok(())
+    }
+
+    /// A delivery finished before the harness stopped its client: only its
+    /// collector's deadline or a late reap sets the run aside.
+    async fn finished_early(&mut self, flight: Flight, limit: Instant) -> Result<Run> {
+        let probes = self.spawner.take_probes();
+        let late = probes.iter().chain(&flight.probes).any(|(_, probe)| {
+            probe.ending().is_some_and(|ending| {
+                ending.kill == Some(Kill::Deadline)
+                    || ending.reaped.is_some_and(|reaped| reaped >= limit)
+            })
+        });
+        ensure!(
+            late,
+            "a delivery finished before the harness stopped its client"
+        );
+        let mut flight = flight;
+        flight.probes.extend(probes);
+        self.set_aside(flight, "deadline").await
     }
 
     async fn counted(&mut self, run: usize, swap_control: bool) -> Result<Run> {
@@ -614,9 +795,8 @@ impl Harness<'_> {
         let channels = self.arm(run, 'n');
         self.lock(&channels)?;
         for reader in &self.readers {
-            reader.stop()?;
+            reader.stop(self.server)?;
         }
-        let before = self.spawner.inputs();
         let t0 = Instant::now();
         let limit = t0 + TMUX_COMMAND_TIMEOUT;
         let Handed {
@@ -639,15 +819,13 @@ impl Harness<'_> {
         // 1. Both clients ran send-keys and wait on the held lock.
         for index in 0..2 {
             let ready = format!("rrxp13n{run}r{index}");
-            if !tmux_within(self.server, &["wait-for", &ready], WAIT)? {
+            if !self.server.fixture_within(&["wait-for", &ready], WAIT)? {
                 return self.set_aside(flight, "ready").await;
             }
         }
         for delivery in &flight.committed {
             if delivery.outcome().await.is_some() {
-                return self
-                    .set_aside(flight, "finished before the revocation")
-                    .await;
+                return self.finished_early(flight, limit).await;
             }
         }
 
@@ -662,7 +840,7 @@ impl Harness<'_> {
         }
         for delivery in &flight.committed {
             if delivery.outcome().await.is_some() {
-                return self.set_aside(flight, "finished before the stop").await;
+                return self.finished_early(flight, limit).await;
             }
         }
         for (pane, viewer) in flight.viewers.iter().enumerate() {
@@ -674,52 +852,64 @@ impl Harness<'_> {
                 ),
             }
         }
+        self.inputs_as_expected()?;
         ensure!(
-            self.spawner.inputs() == before + 2,
-            "a refused commit or a re-send spawned a client"
+            !flight.revoke.as_ref().is_some_and(JoinHandle::is_finished),
+            "revoke returned before the clients were stopped"
         );
 
-        // 3. The harness stops both clients before either deadline.
+        // 3. The harness stops both clients.
         flight.probes = self.spawner.take_probes();
         ensure!(
             flight.probes.len() == 2,
-            "{} probes for two deliveries",
+            "{} clients for two deliveries",
             flight.probes.len()
         );
-        for probe in &flight.probes {
+        for (_, probe) in &flight.probes {
             probe.stop();
         }
         let deadline = Instant::now() + SETTLE;
-        while flight.probes.iter().any(|probe| probe.ending().is_none()) {
+        while flight
+            .probes
+            .iter()
+            .any(|(_, probe)| probe.ending().is_none())
+        {
             ensure!(Instant::now() < deadline, "a stopped client was not reaped");
             time::sleep(Duration::from_millis(1)).await;
         }
-        let endings: Vec<_> = flight.probes.iter().filter_map(Probe::ending).collect();
-        if endings
+        let endings: Vec<_> = flight
+            .probes
             .iter()
-            .any(|ending| ending.kill != Some(Kill::Stop) || ending.reaped >= limit)
-        {
+            .filter_map(|(_, probe)| probe.ending())
+            .collect();
+        if endings.iter().any(|ending| {
+            ending.kill == Some(Kill::Deadline)
+                || ending.reaped.is_some_and(|reaped| reaped >= limit)
+        }) {
             return self.set_aside(flight, "deadline").await;
         }
+        ensure!(
+            endings
+                .iter()
+                .all(|ending| ending.kill == Some(Kill::Stop) && ending.reaped.is_some()),
+            "a client was not killed by the harness's stop and reaped"
+        );
 
-        // 4. The completion.
+        // 4. The completion, returned after both reaps.
         let revoke = flight.revoke.take().expect("revoke started");
         let completion = time::timeout(SETTLE, revoke)
             .await
             .context("revoke did not return")??;
-        let completed = Instant::now();
         ensure!(
-            endings.iter().all(|ending| ending.reaped <= completed),
+            endings.iter().all(|ending| ending
+                .reaped
+                .is_some_and(|reaped| reaped <= completion.returned)),
             "revoke returned before a client was reaped"
         );
-        for delivery in &flight.committed {
-            ensure!(
-                delivery.outcome().await == Some(Outcome::Unknown),
-                "a lost delivery is not unknown"
-            );
-        }
         for handle in flight.handles.drain(..) {
-            time::timeout(SETTLE, handle).await??;
+            time::timeout(SETTLE, handle)
+                .await
+                .context("a delivery did not return")??;
         }
         for reader in &self.readers {
             ensure!(reader.unread()? == 0, "a stopped reader wrote bytes");
@@ -728,62 +918,57 @@ impl Harness<'_> {
         // 5. Only now release the queues and resume the readers.
         self.release(&flight.channels)?;
         for reader in &self.readers {
-            reader.resume()?;
+            reader.resume(self.server)?;
         }
         let bytes = self.drain_all().await?;
         self.spawner.disarm();
+        let mut started = std::mem::take(&mut flight.started);
+        self.settle_table(&mut started, &flight.committed, &flight.probes)
+            .await?;
 
         // 6. The judge.
-        if swap_control {
+        let judged = |bytes: &[Vec<u8>; 2]| {
             judge(
-                &bytes,
-                &flight.started,
+                bytes,
+                &started,
                 &flight.refused,
-                Some(&completion),
+                Some(&completion.entries),
                 Expect::Counted,
-            )?;
-            let swapped = [bytes[1].clone(), bytes[0].clone()];
+            )
+        };
+        judged(&bytes)?;
+        if swap_control {
             ensure!(
-                judge(
-                    &swapped,
-                    &flight.started,
-                    &flight.refused,
-                    Some(&completion),
-                    Expect::Counted,
-                )
-                .is_err(),
+                judged(&[bytes[1].clone(), bytes[0].clone()]).is_err(),
                 "the judge accepted the panes' bytes exchanged"
             );
+            self.counts.swap_rejected = true;
         }
-        judge(
-            &bytes,
-            &flight.started,
-            &flight.refused,
-            Some(&completion),
-            Expect::Counted,
-        )?;
-        ensure!(
-            self.spawner.inputs() == before + 2,
-            "a delivery was re-sent"
-        );
+        self.inputs_as_expected()?;
         for viewer in flight.viewers {
             viewer.close().await;
         }
         Ok(Run::Counted)
     }
 
-    /// Settle everything the run started, drain and judge its bytes, and
-    /// only then replace the readers. Any failure here fails the test.
+    /// Settle everything the run started within one bound, then release,
+    /// resume, drain and judge, and only then replace the readers. Any
+    /// failure here fails the test.
     async fn set_aside(&mut self, mut flight: Flight, reason: &'static str) -> Result<Run> {
         let deadline = Instant::now() + SETTLE;
         loop {
-            flight.probes.extend(self.spawner.take_probes());
-            for probe in &flight.probes {
-                probe.stop();
-            }
+            // Every client is launched inside `deliver`: once all deliver
+            // tasks have returned, the probes taken next are all of them.
             let delivered = flight.handles.iter().all(JoinHandle::is_finished);
             let revoked = flight.revoke.as_ref().is_none_or(JoinHandle::is_finished);
-            let reaped = flight.probes.iter().all(|probe| probe.ending().is_some());
+            flight.probes.extend(self.spawner.take_probes());
+            for (_, probe) in &flight.probes {
+                probe.stop();
+            }
+            let reaped = flight
+                .probes
+                .iter()
+                .all(|(_, probe)| probe.ending().is_some_and(|ending| ending.reaped.is_some()));
             if delivered && revoked && reaped {
                 break;
             }
@@ -793,20 +978,29 @@ impl Harness<'_> {
             );
             time::sleep(Duration::from_millis(5)).await;
         }
+        for handle in flight.handles.drain(..) {
+            handle.await.context("a delivery task failed")?;
+        }
         let completion = match flight.revoke.take() {
-            Some(revoke) => Some(revoke.await?),
+            Some(revoke) => Some(revoke.await.context("the revoke task failed")?),
             None => None,
         };
+        self.inputs_as_expected()?;
         self.release(&flight.channels)?;
         for reader in &self.readers {
-            reader.resume()?;
+            reader.resume(self.server)?;
         }
         let bytes = self.drain_all().await?;
+        let mut started = std::mem::take(&mut flight.started);
+        self.settle_table(&mut started, &flight.committed, &flight.probes)
+            .await?;
         judge(
             &bytes,
-            &flight.started,
+            &started,
             &flight.refused,
-            completion.as_deref(),
+            completion
+                .as_ref()
+                .map(|completion| completion.entries.as_slice()),
             Expect::SetAside,
         )?;
         self.spawner.disarm();
@@ -816,6 +1010,34 @@ impl Harness<'_> {
         product::revoke_all(self.state.clone()).await;
         self.new_readers().await?;
         Ok(Run::NotProduced(reason))
+    }
+
+    fn not_produced(&mut self, reason: &'static str) -> Result<()> {
+        self.counts.not_produced += 1;
+        *self.counts.reasons.entry(reason).or_default() += 1;
+        ensure!(
+            self.counts.not_produced < NOT_PRODUCED_LIMIT,
+            "{NOT_PRODUCED_LIMIT} runs not produced"
+        );
+        Ok(())
+    }
+
+    /// Resume every reader (whatever state a failure left it in), stop the
+    /// server, and wait until each reader has exited.
+    fn cleanup(&mut self) -> Result<()> {
+        let mut result = Ok(());
+        for reader in &self.readers {
+            if let Err(error) = reader.resume(self.server) {
+                result = result.and(Err(error));
+            }
+        }
+        result = result.and(self.server.kill());
+        for reader in &self.readers {
+            if let Err(error) = reader.wait_gone(self.server) {
+                result = result.and(Err(error));
+            }
+        }
+        result
     }
 }
 
@@ -843,13 +1065,19 @@ async fn p_t13_handed_then_lost_revocation() -> Result<()> {
         readers: Vec::new(),
         panes: Vec::new(),
         generation: 0,
+        expected_inputs: 0,
+        counts: Counts::default(),
     };
     let result = run(&mut harness).await;
+    let cleanup = harness.cleanup();
+    let result = result.and(cleanup);
+    let counts = &harness.counts;
     qualify::emit(json!({
-        "condition": "P-T13-handed-then-lost",
+        "condition": "P-T13-handed-then-lost", "controls": counts.controls,
+        "swap_control_rejected": counts.swap_rejected, "counted": counts.counted,
+        "not_produced": counts.not_produced, "not_produced_reasons": counts.reasons,
         "status": if result.is_ok() { "pass" } else { "fail" },
     }));
-    server.kill()?;
     result
 }
 
@@ -858,27 +1086,21 @@ async fn run(harness: &mut Harness<'_>) -> Result<()> {
     for run in 0..CONTROL_RUNS {
         harness.control(run).await?;
     }
-    let (mut counted, mut not_produced, mut attempt) = (0, 0, 0);
-    let mut reasons: HashMap<&str, usize> = HashMap::new();
-    while counted < COUNTED_RUNS {
-        match harness.counted(attempt, counted == 0).await? {
-            Run::Counted => counted += 1,
-            Run::NotProduced(reason) => {
-                not_produced += 1;
-                *reasons.entry(reason).or_default() += 1;
-                ensure!(
-                    not_produced <= NOT_PRODUCED_LIMIT,
-                    "more than {NOT_PRODUCED_LIMIT} runs not produced"
-                );
-            }
+    let mut attempt = 0;
+    // The swap control: one run as counted, not counted itself.
+    while !harness.counts.swap_rejected {
+        if let Run::NotProduced(reason) = harness.counted(attempt, true).await? {
+            harness.not_produced(reason)?;
         }
         attempt += 1;
     }
-    qualify::emit(json!({
-        "condition": "P-T13-handed-then-lost", "controls": CONTROL_RUNS,
-        "swap_control": "rejected", "counted": counted, "not_produced": not_produced,
-        "not_produced_reasons": reasons, "read_after_completion": counted,
-    }));
+    while harness.counts.counted < COUNTED_RUNS {
+        match harness.counted(attempt, false).await? {
+            Run::Counted => harness.counts.counted += 1,
+            Run::NotProduced(reason) => harness.not_produced(reason)?,
+        }
+        attempt += 1;
+    }
     Ok(())
 }
 
@@ -887,21 +1109,23 @@ mod tests {
     use super::*;
     use crate::cockpit::tmux::template::{Nonce, ServerGeneration, Template};
 
-    fn started() -> Vec<Started> {
+    fn started(outcome: Outcome, kill: Option<Kill>) -> Vec<Started> {
         (0..2)
             .map(|pane| Started {
                 pane,
                 connection: Uuid::from_u128(pane as u128 + 1),
                 delivery: 1,
                 payload: payload(7, pane, b'D'),
+                outcome: Some(outcome),
+                kill,
             })
             .collect()
     }
 
-    fn completion() -> Vec<(Uuid, u64, Outcome)> {
-        started()
+    fn completion(started: &[Started]) -> Vec<(Uuid, u64, Outcome)> {
+        started
             .iter()
-            .map(|s| (s.connection, s.delivery, Outcome::Unknown))
+            .map(|s| (s.connection, s.delivery, s.outcome.unwrap()))
             .collect()
     }
 
@@ -910,9 +1134,9 @@ mod tests {
     // Mutations: drop the refused, repeat, listing or per-pane check.
     #[test]
     fn p_t13_judge_matches_bytes_to_the_completion() {
-        let started = started();
+        let started = started(Outcome::Unknown, Some(Kill::Stop));
         let refused = [payload(7, 0, b'R'), payload(7, 1, b'R')];
-        let completion = completion();
+        let completion = completion(&started);
         let own = [started[0].payload.to_vec(), started[1].payload.to_vec()];
         let judged = |bytes: [Vec<u8>; 2], completion: &[(Uuid, u64, Outcome)], expect| {
             judge(&bytes, &started, &refused, Some(completion), expect)
@@ -944,8 +1168,51 @@ mod tests {
         assert!(judged([Vec::new(), own[1].clone()], &completion, Expect::Counted).is_err());
     }
 
-    /// The fault sits after send-keys and before the end line, and the copy
-    /// differs from the product argv only by it.
+    /// The judge checks each delivery's outcome against its client's kill
+    /// cause, and a set-aside completion against the records' outcomes.
+    // Mutations: drop the killed-means-unknown, accepted-means-not-killed,
+    // counted-stop or set-aside completion check.
+    #[test]
+    fn p_t13_judge_matches_outcomes_to_kill_causes() {
+        let none: [Vec<u8>; 2] = [Vec::new(), Vec::new()];
+        let accepted_killed = started(Outcome::AcceptedByTmux, Some(Kill::Stop));
+        assert!(judge(&none, &accepted_killed, &[], None, Expect::SetAside).is_err());
+        let accepted = started(Outcome::AcceptedByTmux, None);
+        assert!(judge(&none, &accepted, &[], None, Expect::SetAside).is_ok());
+        let unknown_deadline = started(Outcome::Unknown, Some(Kill::Deadline));
+        let own = [
+            unknown_deadline[0].payload.to_vec(),
+            unknown_deadline[1].payload.to_vec(),
+        ];
+        let listed = completion(&unknown_deadline);
+        assert!(judge(&own, &unknown_deadline, &[], Some(&listed), Expect::Counted).is_err());
+        let unknown_stop = started(Outcome::Unknown, Some(Kill::Stop));
+        let mut wrong = completion(&unknown_stop);
+        wrong[0].2 = Outcome::AcceptedByTmux;
+        assert!(judge(&none, &unknown_stop, &[], Some(&wrong), Expect::SetAside).is_err());
+        let right = completion(&unknown_stop);
+        assert!(judge(&none, &unknown_stop, &[], Some(&right), Expect::SetAside).is_ok());
+        let control = [accepted[0].payload.to_vec(), accepted[1].payload.to_vec()];
+        assert!(judge(&control, &accepted, &[], None, Expect::Accepted).is_ok());
+        let control_unknown = started(Outcome::Unknown, None);
+        let control_bytes = [
+            control_unknown[0].payload.to_vec(),
+            control_unknown[1].payload.to_vec(),
+        ];
+        assert!(
+            judge(
+                &control_bytes,
+                &control_unknown,
+                &[],
+                None,
+                Expect::Accepted
+            )
+            .is_err()
+        );
+    }
+
+    /// The fault directly follows send-keys, the end line directly follows
+    /// the fault, and the copy differs from the product argv only by it.
     // Mutation: insert after the begin line.
     #[test]
     fn p_t13_fault_follows_send_keys() {
@@ -967,17 +1234,12 @@ mod tests {
         };
         let argv = with_fault(&invocation, &fault).unwrap();
         let branch = &argv[argv.len() - 2];
-        let send = branch.find("send-keys -H -t %9 61 62").unwrap();
-        let wait = branch
-            .find("wait-for -S r1 ; wait-for -L l1 ; wait-for -U l1")
-            .unwrap();
-        let end = branch
-            .find(&format!(
-                "display-message -p \"{}\"",
-                invocation.test_markers().unwrap().end
-            ))
-            .unwrap();
-        assert!(send < wait && wait < end);
+        let expected = format!(
+            "send-keys -H -t %9 61 62 ; wait-for -S r1 ; wait-for -L l1 ; wait-for -U l1 ; \
+             display-message -p \"{}\"",
+            invocation.test_markers().unwrap().end
+        );
+        assert!(branch.contains(&expected), "{branch}");
         assert_eq!(input_target(invocation.argv()).as_deref(), Some("%9"));
         assert_eq!(input_target(&argv).as_deref(), Some("%9"));
     }

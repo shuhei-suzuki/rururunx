@@ -12,13 +12,20 @@ use uuid::Uuid;
 
 pub(in crate::cockpit) use super::authority::State;
 
-/// The product state with the tmux adapter wired, as `serve` builds it.
+/// The product state with the tmux adapter wired (`with_terminals` without
+/// Ghostty).
 pub(in crate::cockpit) fn state(adapter: Arc<Adapter>) -> Arc<State> {
     State::with_tmux(adapter)
 }
 
-/// One input-eligible session with one view on `pane`, a delivered frame
-/// captured through the product backend, and a grant.
+/// One new input-eligible session: a launch code issued and exchanged.
+pub(in crate::cockpit) fn session(state: &State) -> Result<Uuid, Refusal> {
+    let exchanged = state.exchange(&state.issue(true)?.code)?;
+    state.authenticate(&exchanged.token)
+}
+
+/// One view of `session` on `pane`, a delivered frame captured through the
+/// product backend, and a grant.
 pub(in crate::cockpit) struct Viewer {
     state: Arc<State>,
     view: View,
@@ -36,11 +43,10 @@ pub(in crate::cockpit) struct Committed {
 impl Viewer {
     pub(in crate::cockpit) async fn open(
         state: &Arc<State>,
+        session: Uuid,
         pane: Pane,
         token: TargetToken,
     ) -> Result<Self, Refusal> {
-        let exchanged = state.exchange(&state.issue(true)?.code)?;
-        let session = state.authenticate(&exchanged.token)?;
         let (view, events) = state.open_view(session, token, pane)?;
         let capture = state.backend.capture(pane).await?;
         state.offer(view, capture, tokio::time::Instant::now())?;
@@ -108,14 +114,21 @@ impl Committed {
     }
 }
 
-/// The product `revoke(None)` (`revoke --all`), as `(connection, delivery,
-/// outcome)` triples in the completion's order.
-pub(in crate::cockpit) async fn revoke_all(state: Arc<State>) -> Vec<(Uuid, u64, Outcome)> {
-    state
-        .revoke(None)
-        .await
+/// The completion of a `revoke --all` and the instant the call returned.
+pub(in crate::cockpit) struct Completion {
+    pub entries: Vec<(Uuid, u64, Outcome)>,
+    pub returned: std::time::Instant,
+}
+
+/// The product `revoke(None)` (`revoke --all`), its completion as
+/// `(connection, delivery, outcome)` triples in the completion's order.
+pub(in crate::cockpit) async fn revoke_all(state: Arc<State>) -> Completion {
+    let result = state.revoke(None).await;
+    let returned = std::time::Instant::now();
+    let entries = result
         .expect("revoke --all is never refused")
         .into_iter()
         .map(|entry| (entry.connection_id, entry.delivery_id, entry.outcome))
-        .collect()
+        .collect();
+    Completion { entries, returned }
 }

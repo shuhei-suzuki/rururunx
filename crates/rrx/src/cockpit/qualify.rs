@@ -82,6 +82,8 @@ pub(super) fn provenance(
             include_bytes!("tmux/outside/p_t13.rs"),
             include_bytes!("server/outside.rs"),
             include_bytes!("server/authority.rs"),
+            include_bytes!("server/auth.rs"),
+            include_bytes!("server/mod.rs"),
             include_bytes!("qualify/tmux.rs"),
             include_bytes!("tmux/template.rs"),
             include_bytes!("tmux/mod.rs"),

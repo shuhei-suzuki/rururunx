@@ -125,23 +125,40 @@ impl Spawner for System {
     }
 }
 
+/// Why `gather` gave up before the child's exit, recorded where it decided.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Cause {
+    /// It saw the stop flag set, with the deadline not yet reached.
+    Stop,
+    /// It saw the deadline reached.
+    Deadline,
+    /// The output was too large, or reading or waiting failed.
+    Other,
+}
+
+/// A collection with how it ended: the result, why gathering gave up (if
+/// it did), and whether waiting for the child succeeded.
+type Traced = (Result<Output, Failure>, Option<Cause>, bool);
+
 /// Why a probed collector killed its child (test only).
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(in crate::cockpit) enum Kill {
-    /// The probe's stop was requested before the collector's deadline.
+    /// The collector saw its stop flag before its deadline.
     Stop,
-    /// The collector's deadline passed with no earlier stop request.
+    /// The collector saw its deadline reached.
     Deadline,
+    /// The output was too large, or reading or waiting failed.
+    Other,
 }
 
 /// How a probed collector ended: the kill cause, if it killed the child,
-/// and the instant it had finished waiting for it (test only).
+/// and the instant waiting for the child succeeded, if it did (test only).
 #[cfg(test)]
 #[derive(Clone, Copy, Debug)]
 pub(in crate::cockpit) struct Ending {
     pub kill: Option<Kill>,
-    pub reaped: Instant,
+    pub reaped: Option<Instant>,
 }
 
 /// A handle on one product collector (test only): it can set the
@@ -150,18 +167,12 @@ pub(in crate::cockpit) struct Ending {
 #[derive(Clone)]
 pub(in crate::cockpit) struct Probe {
     flag: Arc<AtomicBool>,
-    requested: Arc<std::sync::Mutex<Option<Instant>>>,
     ending: Arc<std::sync::Mutex<Option<Ending>>>,
 }
 
 #[cfg(test)]
 impl Probe {
-    /// Records when the stop was requested, then sets the collector's flag.
     pub(in crate::cockpit) fn stop(&self) {
-        self.requested
-            .lock()
-            .expect("probe mutex")
-            .get_or_insert_with(Instant::now);
         self.flag.store(true, Ordering::SeqCst);
     }
 
@@ -228,29 +239,40 @@ impl Owned {
     /// failure the child is killed first. Either way the child has exited
     /// and been waited for when this returns.
     pub(in crate::cockpit) fn collect(
-        mut self,
+        self,
         limit: usize,
         deadline: Instant,
         stop: &AtomicBool,
     ) -> Result<Output, Failure> {
+        self.collect_traced(limit, deadline, stop).0
+    }
+
+    /// `collect`, also reporting why gathering gave up and whether the wait
+    /// for the child succeeded.
+    fn collect_traced(mut self, limit: usize, deadline: Instant, stop: &AtomicBool) -> Traced {
         let Some(mut child) = self.child.take() else {
-            return Err(Failure::Unavailable);
+            return (Err(Failure::Unavailable), None, false);
         };
-        let result = match self.stdout.take() {
+        let gathered = match self.stdout.take() {
             Some(stdout) => gather(&mut child, File::from(stdout), limit, deadline, stop),
-            None => Err(Failure::Unavailable),
+            None => Err((Failure::Unavailable, Cause::Other)),
         };
-        if result.is_err() {
+        if gathered.is_err() {
             let _ = child.kill();
         }
         // After a successful gather the status is already reaped and cached.
         let status = child.wait();
-        let (stdout, _) = result?;
-        let status = status.map_err(|_| Failure::Unavailable)?;
-        Ok(Output {
-            success: status.success(),
-            stdout,
-        })
+        let reaped = status.is_ok();
+        let cause = gathered.as_ref().err().map(|(_, cause)| *cause);
+        let result = match (gathered, status) {
+            (Err((failure, _)), _) => Err(failure),
+            (Ok(_), Err(_)) => Err(Failure::Unavailable),
+            (Ok((stdout, _)), Ok(status)) => Ok(Output {
+                success: status.success(),
+                stdout,
+            }),
+        };
+        (result, cause, reaped)
     }
 }
 
@@ -269,16 +291,19 @@ fn gather(
     limit: usize,
     deadline: Instant,
     stop: &AtomicBool,
-) -> Result<(Vec<u8>, ExitStatus), Failure> {
-    let flags = rustix::fs::fcntl_getfl(&stdout).map_err(|_| Failure::Unavailable)?;
-    rustix::fs::fcntl_setfl(&stdout, flags | rustix::fs::OFlags::NONBLOCK)
-        .map_err(|_| Failure::Unavailable)?;
+) -> Result<(Vec<u8>, ExitStatus), (Failure, Cause)> {
+    const OTHER: (Failure, Cause) = (Failure::Unavailable, Cause::Other);
+    let flags = rustix::fs::fcntl_getfl(&stdout).map_err(|_| OTHER)?;
+    rustix::fs::fcntl_setfl(&stdout, flags | rustix::fs::OFlags::NONBLOCK).map_err(|_| OTHER)?;
     let mut out = Vec::new();
     let mut chunk = [0_u8; 4096];
     let mut open = true;
     loop {
-        if stop.load(Ordering::SeqCst) || Instant::now() >= deadline {
-            return Err(Failure::Unavailable);
+        if Instant::now() >= deadline {
+            return Err((Failure::Unavailable, Cause::Deadline));
+        }
+        if stop.load(Ordering::SeqCst) {
+            return Err((Failure::Unavailable, Cause::Stop));
         }
         if open {
             // Read at most one byte past the limit: enough to know the
@@ -290,21 +315,21 @@ fn gather(
                     // The byte past the limit only signals the overflow; it
                     // is never kept.
                     if out.len() + read > limit {
-                        return Err(Failure::TooLarge);
+                        return Err((Failure::TooLarge, Cause::Other));
                     }
                     out.extend_from_slice(&chunk[..read]);
                     continue;
                 }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-                Err(_) => return Err(Failure::Unavailable),
+                Err(_) => return Err(OTHER),
             }
         }
         if !open {
             match child.try_wait() {
                 Ok(Some(status)) => return Ok((out, status)),
                 Ok(None) => {}
-                Err(_) => return Err(Failure::Unavailable),
+                Err(_) => return Err(OTHER),
             }
         }
         std::thread::sleep(POLL);
@@ -319,55 +344,51 @@ struct Process {
 
 impl Process {
     fn launch(command: Command, limit: usize) -> io::Result<Self> {
+        Self::start(command, limit, |(result, _, _)| result)
+    }
+
+    /// The one launch: deadline, child, stop flag and collector. `done`
+    /// sees how the collection ended, on the collector's thread.
+    fn start(
+        command: Command,
+        limit: usize,
+        done: impl FnOnce(Traced) -> Result<Output, Failure> + Send + 'static,
+    ) -> io::Result<Self> {
         // Checked before the launch: after it the child must be collected.
         let runtime = Handle::try_current().map_err(io::Error::other)?;
         let deadline = Instant::now() + TMUX_COMMAND_TIMEOUT;
         let child = Owned::piped(command)?;
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
-        let job = runtime.spawn_blocking(move || child.collect(limit, deadline, &flag));
+        let job =
+            runtime.spawn_blocking(move || done(child.collect_traced(limit, deadline, &flag)));
         Ok(Self {
             stop,
             job: Some(job),
         })
     }
 
-    /// `launch` with a probe: the same deadline, collector and stop flag;
-    /// after `collect` returns it records the kill cause and the reap time.
+    /// `launch` with a probe on its collector: the kill cause the collector
+    /// decided, and the instant its wait for the child succeeded.
     #[cfg(test)]
     fn launch_probed(command: Command, limit: usize) -> io::Result<(Self, Probe)> {
-        let runtime = Handle::try_current().map_err(io::Error::other)?;
-        let deadline = Instant::now() + TMUX_COMMAND_TIMEOUT;
-        let child = Owned::piped(command)?;
-        let stop = Arc::new(AtomicBool::new(false));
-        let probe = Probe {
-            flag: stop.clone(),
-            requested: Arc::default(),
-            ending: Arc::default(),
-        };
-        let watched = probe.clone();
-        let job = runtime.spawn_blocking(move || {
-            let result = child.collect(limit, deadline, &watched.flag);
-            let reaped = Instant::now();
-            let requested = *watched.requested.lock().expect("probe mutex");
-            // The collector stops at its first look after the flag or the
-            // deadline, whichever came first; another failure is no kill.
-            let kill = match (&result, requested) {
-                (Ok(_), _) => None,
-                (Err(_), Some(at)) if at < deadline => Some(Kill::Stop),
-                (Err(_), _) if reaped >= deadline => Some(Kill::Deadline),
-                (Err(_), _) => None,
-            };
-            *watched.ending.lock().expect("probe mutex") = Some(Ending { kill, reaped });
+        let ending = Arc::new(std::sync::Mutex::new(None));
+        let recorded = ending.clone();
+        let process = Self::start(command, limit, move |(result, cause, reaped)| {
+            let kill = cause.map(|cause| match cause {
+                Cause::Stop => Kill::Stop,
+                Cause::Deadline => Kill::Deadline,
+                Cause::Other => Kill::Other,
+            });
+            let reaped = reaped.then(Instant::now);
+            *recorded.lock().expect("probe mutex") = Some(Ending { kill, reaped });
             result
-        });
-        Ok((
-            Self {
-                stop,
-                job: Some(job),
-            },
-            probe,
-        ))
+        })?;
+        let probe = Probe {
+            flag: process.stop.clone(),
+            ending,
+        };
+        Ok((process, probe))
     }
 }
 
@@ -574,8 +595,9 @@ mod tests {
         assert!(process.job.is_none());
     }
 
-    /// A probe reports a stop it requested as the kill cause, after the reap.
-    // Mutation: record `Stop` for a child that exited by itself.
+    /// A probe reports the kill cause the collector decided, and the reap.
+    // Mutations: classify any failure seen after a stop request as `Stop`;
+    // report `Stop` for a child that exited by itself.
     #[tokio::test]
     async fn t_spawn_probe_reports_stop_and_reap() {
         let (mut process, probe) = Process::launch_probed(shell("exec /bin/sleep 30"), 16).unwrap();
@@ -584,10 +606,20 @@ mod tests {
         assert_eq!(process.wait().await.err(), Some(Failure::Unavailable));
         let ending = probe.ending().unwrap();
         assert_eq!(ending.kill, Some(Kill::Stop));
-        assert!(ending.reaped >= stopped);
+        assert!(ending.reaped.is_some_and(|reaped| reaped >= stopped));
 
         let (mut process, probe) = Process::launch_probed(shell("printf ok"), 16).unwrap();
         assert!(process.wait().await.unwrap().success);
-        assert_eq!(probe.ending().unwrap().kill, None);
+        let ending = probe.ending().unwrap();
+        assert_eq!(ending.kill, None);
+        assert!(ending.reaped.is_some());
+
+        // Too much output, with the stop flag set afterwards: not a stop.
+        let (mut process, probe) =
+            Process::launch_probed(shell("printf 0123456789; exec /bin/sleep 30"), 4).unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        probe.stop();
+        assert_eq!(process.wait().await.err(), Some(Failure::TooLarge));
+        assert_eq!(probe.ending().unwrap().kill, Some(Kill::Other));
     }
 }
