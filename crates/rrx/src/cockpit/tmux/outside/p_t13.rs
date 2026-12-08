@@ -194,6 +194,13 @@ fn matcher(
     completion: Option<&[(Uuid, u64, Outcome)]>,
     expect: Expect,
 ) -> Result<()> {
+    // A refused commit's bytes then match no started delivery below.
+    ensure!(
+        refused
+            .iter()
+            .all(|payload| started.iter().all(|started| started.payload != *payload)),
+        "a refused commit shares its payload with a started delivery"
+    );
     for (pane, received) in bytes.iter().enumerate() {
         ensure!(
             received.len() % PAYLOAD == 0,
@@ -201,10 +208,6 @@ fn matcher(
         );
         let mut seen = Vec::new();
         for chunk in received.chunks(PAYLOAD) {
-            ensure!(
-                !refused.iter().any(|payload| payload == chunk),
-                "pane {pane}: bytes of a refused commit"
-            );
             let delivery = started
                 .iter()
                 .find(|started| started.pane == pane && started.payload == chunk)
@@ -924,6 +927,8 @@ mod tests {
             own[1].clone(),
         ];
         assert!(judged(with_refused, &completion, Expect::SetAside).is_err());
+        let shared = [started[0].payload, refused[1]];
+        assert!(judge(&own, &started, &shared, Some(&completion), Expect::Counted).is_err());
         let other_run = [payload(8, 0, b'D').to_vec(), own[1].clone()];
         assert!(judged(other_run, &completion, Expect::SetAside).is_err());
         assert!(judged(own.clone(), &completion[..1], Expect::Counted).is_err());
