@@ -313,10 +313,15 @@ fn judge(
     Ok(())
 }
 
-/// A recorder whose pane process is `/bin/cat` itself, so it can be stopped.
+/// A recorder pane whose process is `/bin/sh` waiting for a `/bin/cat`
+/// child in its process group. tmux resumes a stopped pane process, so the
+/// harness stops the child, whose stop only its parent shell sees (and,
+/// without job control, does not act on).
 struct Reader {
     identity: PaneIdentity,
+    /// The `cat` child, and its pid as text for `ps`.
     pid: Pid,
+    cat: String,
     path: PathBuf,
     sentinels: usize,
     offset: usize,
@@ -332,9 +337,14 @@ impl Reader {
         // recorders are.
         let path = server.dir.join(format!("{tag}.bytes"));
         let ready = server.dir.join(format!("{tag}.ready"));
+        // A background list without job control stays in the shell's
+        // process group (the terminal's foreground group); its standard
+        // input is the terminal through the duplicated descriptor.
         let command = format!(
-            "trap '' HUP TERM; stty raw -echo || exit 1; \
-             printf '%s' \"$$\" > {tag}.ready; exec /bin/cat >> {tag}.bytes",
+            "exec /bin/sh -c 'trap \"\" HUP TERM; stty raw -echo || exit 1; \
+             exec 3<&0; /bin/cat <&3 3<&- >> {tag}.bytes & \
+             printf \"%s\\n\" \"$!\" > {tag}.pid; mv {tag}.pid {tag}.ready; \
+             exec 3<&-; wait'",
         );
         let id = server.fixture(&[
             "split-window",
@@ -364,16 +374,26 @@ impl Reader {
         };
         ensure!(pane_id == id, "the reader pane changed");
         let deadline = Instant::now() + TMUX_COMMAND_TIMEOUT;
-        while fs::read_to_string(&ready).ok().as_deref() != Some(pane_pid) || !path.is_file() {
+        let cat = loop {
+            let written = fs::read_to_string(&ready).unwrap_or_default();
+            if let Some(cat) = written.strip_suffix('\n')
+                && path.is_file()
+            {
+                break cat.to_owned();
+            }
             ensure!(Instant::now() < deadline, "the reader did not start");
             thread::sleep(Duration::from_millis(2));
-        }
-        let pid = pane_pid
+        };
+        ensure!(
+            !cat.is_empty() && cat.bytes().all(|b| b.is_ascii_digit()),
+            "invalid reader pid"
+        );
+        let pid = cat
             .parse()
             .ok()
             .and_then(Pid::from_raw)
             .context("reader pid")?;
-        Ok(Self {
+        let reader = Self {
             identity: PaneIdentity {
                 generation: base.generation.clone(),
                 session_id: session_id.into(),
@@ -382,10 +402,13 @@ impl Reader {
                 pane_pid: pane_pid.into(),
             },
             pid,
+            cat,
             path,
             sentinels: 0,
             offset: 0,
-        })
+        };
+        reader.verify(server)?;
+        Ok(reader)
     }
 
     fn data(&self) -> Result<Vec<u8>> {
@@ -399,12 +422,12 @@ impl Reader {
 
     /// Whether the pid is still this reader's `cat`.
     fn is_cat(&self, server: &Server<'_>) -> Result<bool> {
-        let comm = server.process(&self.identity.pane_pid, "comm")?;
+        let comm = server.process(&self.cat, "comm")?;
         Ok(comm.trim_end().ends_with("cat"))
     }
 
-    /// The pane is live with this pid, and the pid is still `cat`: only
-    /// then is it signalled.
+    /// The pane is live with the same shell, and the child pid is still a
+    /// `cat` whose parent is that shell: only then is it signalled.
     fn verify(&self, server: &Server<'_>) -> Result<()> {
         let current = server.fixture(&[
             "display-message",
@@ -418,6 +441,10 @@ impl Reader {
             "the reader pane is dead or has another process"
         );
         ensure!(self.is_cat(server)?, "the reader pid is not cat");
+        ensure!(
+            server.process(&self.cat, "ppid")?.trim() == self.identity.pane_pid,
+            "the reader cat is not the pane shell's child"
+        );
         Ok(())
     }
 
@@ -426,7 +453,7 @@ impl Reader {
         kill_process(self.pid, Signal::STOP)?;
         let deadline = Instant::now() + WAIT;
         loop {
-            let stat = server.process(&self.identity.pane_pid, "stat")?;
+            let stat = server.process(&self.cat, "stat")?;
             if stat.trim_start().starts_with('T') {
                 return Ok(());
             }
