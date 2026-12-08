@@ -654,6 +654,7 @@ mod tests {
         let (mut process, probe) = Process::launch_probed(shell("exec /bin/sleep 30"), 16).unwrap();
         process.stop.store(true, Ordering::SeqCst);
         probe.stop();
+        assert!(!probe.requested.load(Ordering::SeqCst));
         process.stop().await;
         let ending = probe.ending().unwrap();
         assert_eq!(ending.kill, Some(Kill::Stop));

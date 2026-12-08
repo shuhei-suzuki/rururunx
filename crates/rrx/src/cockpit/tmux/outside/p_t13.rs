@@ -325,6 +325,27 @@ fn judge(
     Ok(())
 }
 
+/// Every delivery a completion lists (the revocation waited for it) had
+/// its client reaped no later than the revocation returned.
+fn reaped_before(
+    started: &[Started],
+    listed: &[(Uuid, u64, Outcome)],
+    returned: Instant,
+) -> Result<()> {
+    for (connection, delivery, _) in listed {
+        let reaped = started
+            .iter()
+            .find(|started| (started.connection, started.delivery) == (*connection, *delivery))
+            .and_then(|started| started.ending)
+            .and_then(|ending| ending.reaped);
+        ensure!(
+            reaped.is_some_and(|reaped| reaped <= returned),
+            "revoke returned before a listed client was reaped"
+        );
+    }
+    Ok(())
+}
+
 /// A recorder pane whose process is `/bin/sh` waiting for a `/bin/cat`
 /// child in its process group. tmux resumes a stopped pane process, so the
 /// harness stops the child, whose stop only its parent shell sees (and,
@@ -879,9 +900,14 @@ impl Harness<'_> {
         // 2. The revocation's locked step, then commits from the old grants.
         flight.revoke = Some(tokio::spawn(product::revoke_all(self.state.clone())));
         let deadline = Instant::now() + WAIT;
-        while !flight.viewers.iter().all(Viewer::invalidated) {
+        loop {
+            let invalidated = flight.viewers.iter().all(Viewer::invalidated);
+            // Seen within the bound, not merely at a later look.
             if Instant::now() >= deadline {
                 return self.set_aside(flight, "invalidation").await;
+            }
+            if invalidated {
+                break;
             }
             time::sleep(Duration::from_millis(1)).await;
         }
@@ -1058,19 +1084,8 @@ impl Harness<'_> {
                 .map(|completion| completion.entries.as_slice()),
             Expect::SetAside,
         )?;
-        // A delivery the revocation waited for was reaped before it returned.
         if let Some(completion) = &completion {
-            for listed in &completion.entries {
-                let reaped = started
-                    .iter()
-                    .find(|started| (started.connection, started.delivery) == (listed.0, listed.1))
-                    .and_then(|started| started.ending)
-                    .and_then(|ending| ending.reaped);
-                ensure!(
-                    reaped.is_some_and(|reaped| reaped <= completion.returned),
-                    "revoke returned before a listed client was reaped"
-                );
-            }
+            reaped_before(&started, &completion.entries, completion.returned)?;
         }
         self.spawner.disarm();
         for viewer in flight.viewers {
@@ -1326,6 +1341,21 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    /// A listed delivery's client must be reaped no later than the return.
+    // Mutation: drop the comparison with the return.
+    #[test]
+    fn p_t13_listed_clients_reaped_before_the_return() {
+        let started = started(Outcome::Unknown, Some(Kill::Stop));
+        let listed = completion(&started);
+        let reaped = started[0].ending.unwrap().reaped.unwrap();
+        assert!(reaped_before(&started, &listed, reaped).is_ok());
+        assert!(reaped_before(&started, &listed[1..], reaped).is_ok());
+        let early = reaped - Duration::from_millis(1);
+        assert!(reaped_before(&started, &listed, early).is_err());
+        let unstarted = [(Uuid::from_u128(9), 1, Outcome::Unknown)];
+        assert!(reaped_before(&started, &unstarted, reaped).is_err());
     }
 
     /// The fault directly follows send-keys, the end line directly follows
