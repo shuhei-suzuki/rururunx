@@ -101,17 +101,6 @@ Limits digests: unrestricted `4b4c3de08ef28213e5888082883651c03f1d87ee8a6e3017cc
 | `cockpit-tmux-qualify`, harness SHA-256 `23d6a9854216790c7d51f2e75e9ba2df41914f68b46ca364d1e23e571203b1b0` | Entry `FAIL`, as on `df0e0efe`: B1, P-T1, P-T5, B2 view, P-T6 and P-T13 pass; P-T2 not proven (`0:1` not produced; accepted residual), so B2 fails. P-T5 over 7 cohorts of 10,000 deliveries: 0 wrong proofs and 0 invalid bytes; restart refused as `refused-generation` 6,316 (and `refused-pane` 1), the pane cohorts as `refused-pane` (7,209 to 7,537) |
 | `cockpit-tmux-adapter` | Entry `FAIL`, as intended: P-T4, P-T7 restricted, P-T9, P-T14 and P-T8-adapter pass (4 of 5 tests); P-T8 not proven (no Ghostty visual comparison) |
 
-### Host runs (2026-12-08, macOS, tmux 3.8, same binary SHA-256, at `d667a6fe6e5b13bb897cace78c77f4672223066b`)
-
-Limits digest: unrestricted `4b4c3de08ef28213e5888082883651c03f1d87ee8a6e3017cc98f817ff1f7d23`. Harness SHA-256 `35239644005128360b1875ce2549018e4357afe208fd55c28adaeae4ff452548` for both entries. Logs are under `.rrx/test-outside/` (not committed).
-
-| Entry | Result |
-| --- | --- |
-| `cockpit-tmux-visual` (2026-12-08T00:51:28Z) | `PASS (1 test)`: one read-only client, `client_termname` `xterm-ghostty`, `client_termtype` `ghostty 1.4.0` (the Ghostty version with a passing B3 record in `issue-118.md`). Answers `same` for normal (60x27, cursor 0,0), alternate (60x27, cursor 0,0), copy mode (60x27, cursor 0,0) and resized while not active (60x7, cursor not compared); `P-T8-visual` pass |
-| `cockpit-tmux-adapter` (2026-12-08T00:59:34Z) | Entry `FAIL`, as intended: P-T4, P-T7, P-T7 restricted, P-T9, P-T14 and `P-T8-adapter` pass (4 of 5 tests); `P-T8-visual-required` not proven by that entry |
-
-P-T8 passes for tmux 3.8, server 3.8 and this digest: `P-T8-adapter` and `P-T8-visual` both pass at this commit.
-
 ## Implementation review round 1 (fixed at `d67b8102`)
 
 Fixes from the initial implementation review. All tests and mutations below
@@ -219,23 +208,6 @@ shipped pin without such a record.
 
 | Client | Server | Restricted input | Limits digest | Evidence |
 | --- | --- | --- | --- | --- |
-| `tmux 3.8` | `3.8` | `false` | `4b4c3de08ef28213e5888082883651c03f1d87ee8a6e3017cc98f817ff1f7d23` | `E-tmux-3-8` |
-
-### E-tmux-3-8
-
-- Client: `tmux 3.8`
-- Server: `3.8`
-- Restricted input: `false`
-- Limits digest: `4b4c3de08ef28213e5888082883651c03f1d87ee8a6e3017cc98f817ff1f7d23`
-- Commit: `d667a6fe6e5b13bb897cace78c77f4672223066b`
-
-Tool: `/opt/homebrew/bin/tmux`, SHA-256 `dfbb8c547d6df2aafdf3d106bff3480b7e9a751753f9e77da0257897c629998b`.
-
-| Condition | Result | Record |
-| --- | --- | --- |
-| B1, B2, P-T1, P-T2, P-T5, P-T6, P-T13 | B1, P-T1, P-T5, B2 view, P-T6, P-T13 pass; P-T2 `0:1` not proven, accepted as a residual by the owner (2026-11-29, `issue-118.md`), so B2 counts with that residual | `cockpit-tmux-qualify`, harness `23d6a9854216790c7d51f2e75e9ba2df41914f68b46ca364d1e23e571203b1b0`, at `85d0f0dbbd84a20b009c7cd79232f862f2cfa9ec` (Host runs 2026-12-07). From that commit to the pin commit only the test-only `tmux/outside.rs`, the `test-outside.sh` dispatch and documents changed; the qualify harness, the product code and the digest are the same |
-| P-T4, P-T7, P-T7 restricted, P-T9, P-T14 | pass | `cockpit-tmux-adapter` at the pin commit (Host runs 2026-12-08) |
-| P-T8 | pass (`P-T8-adapter` and `P-T8-visual`) | `cockpit-tmux-adapter` and `cockpit-tmux-visual` at the pin commit (Host runs 2026-12-08) |
 
 ## Step A mutations observed at `fe927e56`
 
