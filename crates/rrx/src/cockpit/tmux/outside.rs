@@ -550,12 +550,35 @@ fn ghostty_client(clients: &[String]) -> std::result::Result<String, String> {
     Ok(client.clone())
 }
 
+/// The reference is still attached and is the only client: the whole row,
+/// so a client re-attached on the same tty (other pid or creation time) is
+/// another client.
+fn same_reference(clients: &[String], client: &str) -> bool {
+    matches!(clients, [only] if only == client)
+}
+
+// Mutations: compare the tty only, or accept a second client.
+#[test]
+fn p_t8_re_attached_client_is_another_client() {
+    let row = |pid: &str, created: &str| {
+        format!("ttys9\txterm-ghostty\tghostty 1.4.0\t1\t{pid}\t{created}")
+    };
+    let reference = row("4242", "1765100000");
+    assert!(same_reference(std::slice::from_ref(&reference), &reference));
+    for other in [
+        vec![row("4243", "1765100000")],
+        vec![row("4242", "1765100001")],
+        vec![reference.clone(), reference.clone()],
+        vec![],
+    ] {
+        assert!(!same_reference(&other, &reference), "{other:?}");
+    }
+}
+
 // Mutations: accept a second client, a writable client, a client that
 // reports another terminal, `TERM=xterm-ghostty` without a reported type, a
-// reported type without a version (or only spaces), or a client without an
-// identity. Telling a re-attached client apart (same tty, other pid or
-// creation time) is the row comparison in `compare_with_ghostty`, checked
-// only on the host.
+// reported type without a version (or only spaces), a case-sensitive type
+// match, or a client without an identity.
 #[test]
 fn p_t8_reference_is_one_read_only_ghostty_client() {
     let line = |term: &str, kind: &str, readonly: &str| {
@@ -626,7 +649,7 @@ async fn compare_with_ghostty(
         cursor_compared,
     } = shown;
     ensure!(
-        attached_clients(&fixture.server)? == [client.to_owned()],
+        same_reference(&attached_clients(&fixture.server)?, client),
         "the reference client changed before the {mode} comparison"
     );
     let lines: Vec<&str> = screen.cells.lines().collect();
@@ -661,7 +684,7 @@ async fn compare_with_ghostty(
     ensure!(answer != "stop", "operator stopped P-T8");
     let after = fresh_screen(fixture, |_| true).await?;
     ensure!(
-        attached_clients(&fixture.server)? == [client.to_owned()],
+        same_reference(&attached_clients(&fixture.server)?, client),
         "the reference client changed during the {mode} comparison"
     );
     ensure!(
