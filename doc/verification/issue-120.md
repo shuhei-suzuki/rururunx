@@ -127,6 +127,8 @@ Two harness defects found by the first host runs at `1c3f273a` and `7c43113e` we
 
 Re-run after the round 2 review fixes at `ad2fff0e0acadb4a20d6dbedabf8b4defaf6f6b7` (2026-12-08T08:04:28Z, harness SHA-256 `0d76052e1cd8b4ad210c218b4142859ef23c62ffc1bfad047d112f20dc6002d9`, same command, tmux binary and limits digest): the same result, entry `FAIL` only through the P-T8 visual condition, and `P-T13-handed-then-lost` `pass` with 10 control runs, the swap control rejected, 1,000 counted runs and 0 not produced. Each counted client was now also required to have been stopped at the harness's own request and to have ended by `SIGKILL`.
 
+Re-run after the round 3 review fixes at `82a59835e7a6ec2abdb6dae61ba70f8772aead0e` (2026-12-08T08:31:43Z, harness SHA-256 `d0fce5e6062abdb39caf8a2c28400f2a271f6499c247e57e5dd3ee6eea602f12`, same command, tmux binary and limits digest): the same result, entry `FAIL` only through the P-T8 visual condition, and `P-T13-handed-then-lost` `pass` with 10 control runs, the swap control rejected, 1,000 counted runs and 0 not produced. A stop now counts as the harness's own only if the probe set the shared flag first.
+
 The P-T13 handed-then-lost part is now recorded for client `tmux 3.8`, server `3.8` and the unrestricted digest at these commits. Its harness hash differs from the 2026-12-08 records above, so the pin change re-runs the tmux entries at its own commit before B4 is assessed.
 
 ## Implementation review round 1 (fixed at `d67b8102`)
