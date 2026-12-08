@@ -52,6 +52,9 @@ impl Viewer {
         state.offer(view, capture, tokio::time::Instant::now())?;
         let (frame, mut mark) = state.begin_frame(view).ok_or(Refusal::FrameStale)?;
         mark.delivered();
+        // The frame counts as seen when the write mark is dropped, as after
+        // a frame written to a socket; only then can a grant follow.
+        drop(mark);
         let grant = state.grant(view, token)?;
         Ok(Self {
             state: state.clone(),
