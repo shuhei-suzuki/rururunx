@@ -86,8 +86,19 @@ pub(crate) const GHOSTTY_SCRIPT_TIMEOUT: Duration = Duration::from_secs(45);
 pub(crate) const COCKPIT_API_BODY_BYTES: usize = 16 * 1024;
 pub(crate) const DELIVERY_RING: usize = 1024;
 pub(crate) const TMUX_RESTRICTED_INPUT_BYTES: std::ops::RangeInclusive<u8> = 0..=0x7e;
-pub(crate) const TMUX_PROVEN_VERSIONS: &[super::tmux::ProvenVersion] = &[];
-pub(crate) const TMUX_LAST_OUTPUT_PROVEN_VERSIONS: &[&str] = &[];
+// Each entry has a record in the qualified pin index of
+// doc/verification/issue-120.md (design §18.3 B4: B1, B2, P-T1, P-T2,
+// P-T4 to P-T9, P-T13). The tmux 3.8 entry uses the version-limited P-T2
+// exception of B4 (owner-accepted unproduced `0:1`, issue-118.md).
+pub(crate) const TMUX_PROVEN_VERSIONS: &[super::tmux::ProvenVersion] =
+    &[super::tmux::ProvenVersion {
+        client: "tmux 3.8",
+        server: "3.8",
+        restricted_input: false,
+        limits_digest: "4b4c3de08ef28213e5888082883651c03f1d87ee8a6e3017cc98f817ff1f7d23",
+    }];
+// Server versions with a passing P-T14 record in doc/verification/issue-120.md.
+pub(crate) const TMUX_LAST_OUTPUT_PROVEN_VERSIONS: &[&str] = &["3.8"];
 // Each entry has a passing B3 and P-G1 to P-G7 record in doc/verification/issue-118.md.
 pub(crate) const GHOSTTY_PROVEN_VERSIONS: &[&str] = &["1.4.0"];
 

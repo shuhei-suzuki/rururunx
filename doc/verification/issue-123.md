@@ -52,8 +52,10 @@ UTC 2026-12-02T03:37:26Z, harness SHA-256
 - The product-path acceptance (§18.4 steps 1–14, P-T10–P-T12, P-C1–P-C2):
   after the entries exist.
 
-`TMUX_PROVEN_VERSIONS` and `GHOSTTY_PROVEN_VERSIONS` stay empty until those
-records exist.
+These were the open items at the time of that run. Ghostty 1.4.0 is now in
+`GHOSTTY_PROVEN_VERSIONS` (B3 and P-G1 to P-G7, `issue-118.md`), and tmux 3.8
+is in `TMUX_PROVEN_VERSIONS` with its `E-tmux-3-8` record in `issue-120.md`;
+the product-path acceptance below is what remains.
 
 ## `cockpit-accept`
 

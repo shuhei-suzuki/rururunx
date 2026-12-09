@@ -170,6 +170,18 @@ Items not fixed (harness only, no product change):
 
 The P-T13 handed-then-lost part is now recorded for client `tmux 3.8`, server `3.8` and the unrestricted digest at these commits. Its harness hash differs from the 2026-12-08 records above, so the pin change re-runs the tmux entries at its own commit before B4 is assessed.
 
+### Host runs for the pin (2026-12-08 and 2026-12-09, macOS, tmux 3.8, same binary SHA-256, at `a324fcca6601429af703f75d98b6d46d88f1e4ed`)
+
+Limits digest: unrestricted `4b4c3de08ef28213e5888082883651c03f1d87ee8a6e3017cc98f817ff1f7d23`. Logs are under `.rrx/test-outside/` (not committed).
+
+| Entry | Result |
+| --- | --- |
+| `cockpit-tmux-qualify` (2026-12-08T09:45:59Z), harness SHA-256 `72d9d8d5504903d92ff8a11735473decd5a1050b430a0ea3457075771f078376` | Entry `FAIL`, as before: B1 (205 positive controls), P-T1, P-T5, B2 view, P-T6 and `P-T13-template` pass; P-T2 not proven (`0:1` not produced; accepted residual), so B2 fails. P-T5 over 7 cohorts of 10,000 deliveries: 0 wrong proofs and 0 invalid bytes; restart refused as `refused-generation` 6,576 (and `refused-pane` 2), the pane cohorts as `refused-pane` (7,499 to 8,213). The template part's revocation case is recorded there as `not_run_product_path_required`; it is the handed-then-lost part of the adapter entry |
+| `cockpit-tmux-adapter` (2026-12-08T10:08:22Z), harness SHA-256 `543a0b36136314e167716e6bbf9ab2532a492243a70786e264b70bbbedc36a1e` | Entry `FAIL`, as intended: 5 of 6 tests pass (P-T4, P-T7 with 256 of 256 bytes and its restricted set, P-T9, P-T14 with an advancing decimal value, and `P-T13-handed-then-lost` with 10 control runs, the swap control rejected, 1,000 counted runs and 0 not produced); the P-T8 test fails because `P-T8-visual-required` is not proven by that entry, although `P-T8-adapter` passes |
+| `cockpit-tmux-visual` (2026-12-09T08:15:39Z), harness SHA-256 `543a0b36136314e167716e6bbf9ab2532a492243a70786e264b70bbbedc36a1e` | `PASS (1 test)`: one read-only client, `client_termname` `xterm-ghostty`, `client_termtype` `ghostty 1.4.0` (the Ghostty version with a passing B3 record in `issue-118.md`). Answers `same` for normal (60x27, cursor 0,0), alternate (60x27, cursor 0,0), copy mode (60x27, cursor 0,0) and resized while not active (60x7, cursor not compared); `P-T8-visual` pass |
+
+P-T8 passes for client `tmux 3.8`, server `3.8` and this digest: `P-T8-adapter` and `P-T8-visual` both pass at this commit. P-T13 passes: the template part and the handed-then-lost part, both at this commit.
+
 ## Implementation review round 1 (fixed at `d67b8102`)
 
 Fixes from the initial implementation review. All tests and mutations below
@@ -277,6 +289,25 @@ shipped pin without such a record.
 
 | Client | Server | Restricted input | Limits digest | Evidence |
 | --- | --- | --- | --- | --- |
+| `tmux 3.8` | `3.8` | `false` | `4b4c3de08ef28213e5888082883651c03f1d87ee8a6e3017cc98f817ff1f7d23` | `E-tmux-3-8` |
+
+### E-tmux-3-8
+
+- Client: `tmux 3.8`
+- Server: `3.8`
+- Restricted input: `false`
+- Limits digest: `4b4c3de08ef28213e5888082883651c03f1d87ee8a6e3017cc98f817ff1f7d23`
+- Commit: `a324fcca6601429af703f75d98b6d46d88f1e4ed`
+
+Tool: `/opt/homebrew/bin/tmux`, SHA-256 `dfbb8c547d6df2aafdf3d106bff3480b7e9a751753f9e77da0257897c629998b`. Every condition below ran at the commit above, the measured commit; the change that adds this pin changes only `limits.rs` and records. Runs are in "Host runs for the pin".
+
+| Condition | Result | Record |
+| --- | --- | --- |
+| B1, B2, P-T1, P-T2, P-T5, P-T6, P-T13 template part | B1, P-T1, P-T5, B2 view, P-T6 and `P-T13-template` pass; P-T2 `0:1` not proven and B2 failed only through it, the version-limited exception of design §18.3 B4 (owner acceptance 2026-11-29, `issue-118.md`) | `cockpit-tmux-qualify`, harness `72d9d8d5504903d92ff8a11735473decd5a1050b430a0ea3457075771f078376` |
+| P-T4, P-T7, P-T7 restricted, P-T9, P-T14, P-T13 handed-then-lost part, `P-T8-adapter` | pass (P-T13: 10 control runs, swap control rejected, 1,000 counted runs, 0 not produced) | `cockpit-tmux-adapter`, harness `543a0b36136314e167716e6bbf9ab2532a492243a70786e264b70bbbedc36a1e` |
+| `P-T8-visual` | pass (Ghostty 1.4.0, read-only client, four modes `same`) | `cockpit-tmux-visual`, harness `543a0b36136314e167716e6bbf9ab2532a492243a70786e264b70bbbedc36a1e` |
+
+P-T14 passed for server `3.8`, so the same change adds `3.8` to `TMUX_LAST_OUTPUT_PROVEN_VERSIONS` and last activity is shown for it.
 
 ## Step A mutations observed at `fe927e56`
 
