@@ -298,9 +298,6 @@ impl<'a> Fixture<'a> {
         self.start_cockpit().await?;
         self.check_unadmitted().await?;
         if !self.tmux_qualified {
-            println!(
-                "Product tmux admission refuses unproven versions. Run the printed CLI command to see the refusal."
-            );
             // An unproven client is refused before first contact, whatever
             // the list holds. A proven client with an unproven server is
             // refused only after the operator's `y` and first query.
@@ -309,14 +306,16 @@ impl<'a> Fixture<'a> {
             });
             if client_proven {
                 // The fixture server runs the client's own binary, so this pair
-                // is not expected; its refusal follows the operator's `y` and
-                // is not observed here. Stop rather than end with a PASS.
+                // is not expected. The product's refusal (its reason depends on
+                // the server's reply) follows the operator's `y` and is not
+                // observed here, so stop rather than end with a PASS. The server
+                // version is in the `product-path-versions` record above.
                 emit(json!({
-                    "condition": "unproven-tmux-refusal", "reason": "unsupported_version",
+                    "condition": "unproven-tmux-refusal", "reason": "not_observed",
                     "status": "not_proven",
                 }));
                 bail!(
-                    "the tmux client is proven but the fixture server ({server}) is not; the unsupported_version refusal is not observed by the fixture"
+                    "the tmux client is proven but the fixture server is not; the product refusal is not observed by the fixture"
                 );
             } else {
                 let mut admit = self.rrx();

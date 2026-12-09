@@ -304,7 +304,7 @@ Tool: `/opt/homebrew/bin/tmux`, SHA-256 `dfbb8c547d6df2aafdf3d106bff3480b7e9a751
 | Condition | Result | Record |
 | --- | --- | --- |
 | B1, B2, P-T1, P-T2, P-T5, P-T6, P-T13 template part | B1, P-T1, P-T5, B2 view, P-T6 and `P-T13-template` pass; P-T2 `0:1` not proven and B2 failed only through it, the version-limited exception of design §18.3 B4 (owner acceptance 2026-11-29, `issue-118.md`) | `cockpit-tmux-qualify`, harness `72d9d8d5504903d92ff8a11735473decd5a1050b430a0ea3457075771f078376` |
-| P-T4, P-T7, P-T7 restricted, P-T9, P-T14, P-T13 handed-then-lost part, `P-T8-adapter` | pass (P-T13: 10 control runs, swap control rejected, 1,000 counted runs, 0 not produced) | `cockpit-tmux-adapter`, harness `543a0b36136314e167716e6bbf9ab2532a492243a70786e264b70bbbedc36a1e` |
+| P-T4, P-T7, P-T9, P-T14, P-T13 handed-then-lost part, `P-T8-adapter` | pass (P-T13: 10 control runs, swap control rejected, 1,000 counted runs, 0 not produced) | `cockpit-tmux-adapter`, harness `543a0b36136314e167716e6bbf9ab2532a492243a70786e264b70bbbedc36a1e` |
 | `P-T8-visual` | pass (Ghostty 1.4.0, read-only client, four modes `same`) | `cockpit-tmux-visual`, harness `543a0b36136314e167716e6bbf9ab2532a492243a70786e264b70bbbedc36a1e` |
 
 P-T14 passed for server `3.8`, so the same change adds `3.8` to `TMUX_LAST_OUTPUT_PROVEN_VERSIONS` and last activity is shown for it.

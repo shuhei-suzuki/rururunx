@@ -122,8 +122,10 @@ screenshots, Network captures and notes.
 
 1. Before admission, record the fixture and any other live sockets listed by
    name as `not_admitted`. Run the printed `admit` command for the fixture,
-   record the warning, confirm with `y` and record the generation. With empty
-   pins, record the expected `client_unsupported` refusal instead.
+   record the warning, confirm with `y` and record the generation. This step
+   is for a qualified pair only; with an unproven client the fixture has
+   already recorded the `client_unsupported` refusal, and the admission steps
+   stay **not proven**.
 2. Run the printed `open` command. Record both Projects, worktrees, panes,
    source labels, and the matching CLI and page-header session label. Record
    the static 421 page at `localhost` on the same port.
