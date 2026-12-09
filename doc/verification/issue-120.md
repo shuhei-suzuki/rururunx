@@ -168,11 +168,11 @@ Items not fixed (harness only, no product change):
 - A `ready` seen only after the 1 s bound is accepted rather than set aside; that run is still judged in full. Low.
 - The reap-before-return negative control uses equal reap instants for both deliveries. Low.
 
-The P-T13 handed-then-lost part is now recorded for client `tmux 3.8`, server `3.8` and the unrestricted digest at these commits. Its harness hash differs from the 2026-12-08 records above, so the pin change re-runs the tmux entries at its own commit before B4 is assessed.
+The P-T13 handed-then-lost part is now recorded for client `tmux 3.8`, server `3.8` and the unrestricted digest at these commits. Its harness hash differs from the 2026-12-08 records above, so the tmux entries were re-run at one commit (`a324fcca`, below) before B4 was assessed; the pin commit itself changes only `limits.rs` and records.
 
 ### Host runs for the pin (2026-12-08 and 2026-12-09, macOS, tmux 3.8, same binary SHA-256, at `a324fcca6601429af703f75d98b6d46d88f1e4ed`)
 
-Limits digest: unrestricted `4b4c3de08ef28213e5888082883651c03f1d87ee8a6e3017cc98f817ff1f7d23`. Logs are under `.rrx/test-outside/` (not committed).
+Limits digest: unrestricted `4b4c3de08ef28213e5888082883651c03f1d87ee8a6e3017cc98f817ff1f7d23`; the restricted P-T7 set in the adapter run is at the restricted digest `d7d5fd6e6ed717c84ba716fefbfb9dd7cc2634351360fdf01ed9678b5f77e17e` and is not part of the unrestricted `E-tmux-3-8` entry. Logs (not committed): `.rrx/test-outside/cockpit-tmux-qualify/run.cgergB`, `.rrx/test-outside/cockpit-tmux-adapter/run.LIxWtg`, `.rrx/test-outside/cockpit-tmux-visual/run.mMk4N1`.
 
 | Entry | Result |
 | --- | --- |

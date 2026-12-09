@@ -231,7 +231,9 @@ impl<'a> Fixture<'a> {
         let mut version = command(Path::new(TMUX), self.dir);
         version.arg("-V");
         let version = String::from_utf8(checked(version, self.dir, 4096, STARTUP)?)?;
-        let version = version.trim();
+        // Normalised as the product does (admission.rs `client_version`): only
+        // the final newline goes, so a pin matches here exactly when it does there.
+        let version = version.strip_suffix('\n').unwrap_or(&version);
         provenance(self.dir, "accept", "tmux", Path::new(TMUX), version)?;
 
         let mut daemon = self.rrx();
@@ -281,13 +283,14 @@ impl<'a> Fixture<'a> {
             .join(&self.name);
         self.start_tmux().await?;
         let server = String::from_utf8(self.tmux_cmd(&["display-message", "-p", "#{version}"])?)?;
+        let server = server.strip_suffix('\n').unwrap_or(&server);
         self.tmux_qualified = TMUX_PROVEN_VERSIONS.iter().any(|pin| {
             pin.client == version
-                && pin.server == server.trim()
+                && pin.server == server
                 && pin.limits_digest == limits_digest(pin.restricted_input)
         });
         emit(json!({
-            "condition": "product-path-versions", "tmux_client": version, "tmux_server": server.trim(),
+            "condition": "product-path-versions", "tmux_client": version, "tmux_server": server,
             "tmux": if self.tmux_qualified {"qualified"} else {"unproven"},
             "limits_sha256": limits_digest(false), "restricted_limits_sha256": limits_digest(true),
             "ghostty_pins": GHOSTTY_PROVEN_VERSIONS.len(),
@@ -305,14 +308,16 @@ impl<'a> Fixture<'a> {
                 pin.client == version && pin.limits_digest == limits_digest(pin.restricted_input)
             });
             if client_proven {
-                println!(
-                    "The tmux client is proven but the server is not: `rrx cockpit admit {}` asks for y, then refuses with unsupported_version.",
-                    self.name
-                );
+                // The fixture server runs the client's own binary, so this pair
+                // is not expected; its refusal follows the operator's `y` and
+                // is not observed here. Stop rather than end with a PASS.
                 emit(json!({
                     "condition": "unproven-tmux-refusal", "reason": "unsupported_version",
-                    "status": "operator",
+                    "status": "not_proven",
                 }));
+                bail!(
+                    "the tmux client is proven but the fixture server ({server}) is not; the unsupported_version refusal is not observed by the fixture"
+                );
             } else {
                 let mut admit = self.rrx();
                 admit.args(["cockpit", "admit", &self.name]);

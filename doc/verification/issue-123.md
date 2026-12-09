@@ -98,12 +98,21 @@ are also `not_admitted`. Stale socket paths can be `unconnectable`.
   the processes owned by the fixture. `restart-cockpit` kills the cockpit and
   starts it on the same port for the reconnect check.
 
-With empty proven lists, the fixture still starts and the product CLI refuses
-tmux admission as `client_unsupported`. Record the refusal and leave the
-admission-dependent checks **not proven**. The Ghostty P-T8 comparison and B3
-qualification remain pending. A fixture `PASS` can include `not_proven`
-condition records. B4 and the fixture have **not run** in the implementation
-session. The host run supplies their results.
+The fixture prints `"tmux":"qualified"` or `"unproven"` in its
+`product-path-versions` record, by the same exact match the product uses
+(client, server and limits digest against `TMUX_PROVEN_VERSIONS`):
+
+- Qualified pair (tmux 3.8 client and server at the pinned digest): run the
+  printed fixture `Admit` command and continue with the checklist.
+- Unproven client: the fixture runs the product CLI itself, requires the
+  `client_unsupported` refusal, and leaves the admission-dependent checks
+  **not proven**. A fixture `PASS` can include these `not_proven` records.
+- Proven client with an unproven server: the fixture server runs the client's
+  own binary, so this is not expected. The fixture records `not_proven` and
+  stops with an error instead of a `PASS`.
+
+Ghostty 1.4.0 has passed B3 and the P-T8 visual comparison (`issue-118.md`,
+`issue-120.md`).
 
 ### Operator checklist
 
