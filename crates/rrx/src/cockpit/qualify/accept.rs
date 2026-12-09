@@ -565,7 +565,10 @@ impl<'a> Fixture<'a> {
         );
         println!("Open:         {rrx} open");
         println!("Open input:   {rrx} open --allow-input");
-        println!("Admit:        {rrx} admit {}", self.name);
+        // An unproven client was already refused by the fixture itself.
+        if self.tmux_qualified {
+            println!("Admit:        {rrx} admit {}", self.name);
+        }
         println!("Revoke all:   {rrx} revoke --all");
         println!("Bind:         {rrx} bind <candidate> --project fixture-A");
         println!(
