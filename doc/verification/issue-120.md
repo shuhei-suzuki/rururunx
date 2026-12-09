@@ -309,6 +309,18 @@ Tool: `/opt/homebrew/bin/tmux`, SHA-256 `dfbb8c547d6df2aafdf3d106bff3480b7e9a751
 
 P-T14 passed for server `3.8`, so the same change adds `3.8` to `TMUX_LAST_OUTPUT_PROVEN_VERSIONS` and last activity is shown for it.
 
+### Pin review (`5dda2cb1` to `dd067de0`)
+
+| Round | Reviewer | Result |
+| --- | --- | --- |
+| 2 (`5dda2cb1`) | Opus, security and contract | Approved. Round 1 M1, L1, L3 and L4 fixed; records and the three logs agree on commit, harness, digest and versions |
+| 2 (`5dda2cb1`) | Sol | Medium: a proven client with an unproven fixture server ended without an observed refusal; fixed in `b9283cde` (records `not_proven` and stops). Three Lows fixed in the same commit |
+| 3 (`b9283cde`) | Sol | Medium closed; three Lows (operator text, restricted P-T7 row, error text) fixed in `4a043bd3` |
+| 4 (`4a043bd3`) | Sol | One Low (`Admit` printed for an unproven client), fixed in `dd067de0` |
+| 5 (`dd067de0`) | Sol | One Low (`restart-server` text), deferred to #138 |
+
+Deferred items: #138 (Medium 2, Low 7, Nit 1). Each fix round ran fmt, clippy (`-p rrx --all-targets`) and the 242 cockpit library tests; the full library run at the final commit is still to be recorded.
+
 ## Step A mutations observed at `fe927e56`
 
 2026-11-30, macOS. One mutation at a time in the product part of the file,
