@@ -439,17 +439,19 @@ pub fn repository_identity(root: &Path, base_branch: &str) -> Result<String> {
         resolve("--git-dir")? == common,
         "Project source root cannot be a linked worktree"
     );
-    let mut roots: Vec<String> = git_text(
+    let roots = git_text(
         root,
         &[
             "rev-list",
             "--max-parents=0",
             &format!("refs/heads/{base_branch}"),
         ],
-    )?
-    .lines()
-    .map(str::to_owned)
-    .collect();
+    )?;
+    encode_repository_identity(&common, &roots)
+}
+
+pub(crate) fn encode_repository_identity(common: &Path, roots: &str) -> Result<String> {
+    let mut roots: Vec<_> = roots.lines().collect();
     roots.sort();
     ensure!(!roots.is_empty(), "repository has no base history");
     Ok(serde_json::to_string(&(common, roots))?)

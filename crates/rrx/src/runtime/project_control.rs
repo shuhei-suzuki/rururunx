@@ -219,6 +219,22 @@ impl Runtime {
         let _admission = self.control_admission.lock().await;
         let (instance, epoch) = (self.owner.instance_id().to_owned(), self.owner.epoch());
         let stopping = self.stopping.clone();
+        let planned = project.clone();
+        // Resolve filesystem paths without holding the Store lock or transaction.
+        // The transaction below fails closed if its current row requires a check
+        // that this snapshot did not perform.
+        let checked_root = if let Some(pipeline) = &self.config.pipeline
+            && (planned.state == ProjectState::Registered
+                || self
+                    .project_snapshot()?
+                    .iter()
+                    .any(|row| row.id == planned.id && row.root != planned.root))
+        {
+            pipeline.check_project_root(&planned.root.canonicalize()?)?;
+            Some(planned.root.clone())
+        } else {
+            None
+        };
         // M1: the in-flight set stays locked until the write has committed,
         // so no preflight for this Project can register between the check
         // and the write. Lock order: in-flight set, then Store.
@@ -227,7 +243,6 @@ impl Runtime {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let in_flight = flights.contains(&project.id);
-        let planned = project.clone();
         let written = self
             .owner
             .store
@@ -246,6 +261,13 @@ impl Runtime {
                 }
                 if in_flight {
                     return Err(InFlight.into());
+                }
+                if self.config.pipeline.is_some()
+                    && (planned.state == ProjectState::Registered
+                        || current.is_some_and(|row| row.root != planned.root))
+                    && checked_root.as_ref() != Some(&planned.root)
+                {
+                    return Err(CurrencyChanged.into());
                 }
                 match (current, expected) {
                     (None, None) => Ok(()),
@@ -571,6 +593,71 @@ mod tests {
         Runtime::new(owner, Config::default()).unwrap()
     }
 
+    /// Registration and re-registration refuse private pipeline overlaps without changing rows.
+    #[tokio::test]
+    #[cfg(target_os = "macos")]
+    async fn b3_project_private_overlap() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = RuntimeOwner::open_mode(
+            &dir.path().join("state/state.db"),
+            crate::config::ExecutionMode::CliPipeline,
+        )
+        .unwrap();
+        let pipeline = crate::execution::pipeline::test_support::config(&owner, dir.path());
+        let config = Config {
+            execution: crate::config::ExecutionConfig {
+                mode: crate::config::ExecutionMode::CliPipeline,
+            },
+            pipeline: Some(pipeline.clone()),
+            ..Default::default()
+        };
+        let runtime = Runtime::new(owner.clone(), config).unwrap();
+        let source = dir.path().join("source");
+        std::fs::create_dir(&source).unwrap();
+        let mut project = Project::new(
+            "separate".into(),
+            source.canonicalize().unwrap(),
+            "fixture".into(),
+            "main".into(),
+        );
+        runtime.commit_project(&mut project, None).await.unwrap();
+        let before = serde_json::to_value(runtime.project_snapshot().unwrap()).unwrap();
+        for root in [
+            pipeline.work_root.clone(),
+            pipeline.work_root.parent().unwrap().to_path_buf(),
+            pipeline.clis.codex.codex_home.clone().unwrap(),
+        ] {
+            let mut new = Project::new(
+                "overlap".into(),
+                root.clone(),
+                "fixture".into(),
+                "main".into(),
+            );
+            assert!(
+                runtime
+                    .commit_project(&mut new, None)
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("Project overlaps")
+            );
+            let mut registered = project.clone();
+            registered.root = root;
+            assert!(
+                runtime
+                    .commit_project(&mut registered, Some(project.version))
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("Project overlaps")
+            );
+            assert_eq!(
+                serde_json::to_value(runtime.project_snapshot().unwrap()).unwrap(),
+                before
+            );
+        }
+    }
+
     /// C-S3d4 (Sol 6080740320 L1): the Runtime's own cut-off answers only
     /// after the killed child is reaped. The reap is delayed by 500 ms and
     /// the cut-off comes from `stopping`. Mutant: the cut-off only cancels
@@ -745,5 +832,117 @@ mod tests {
         );
         assert!(started.elapsed() < Duration::from_secs(5));
         assert!(runtime.project_preflights.try_lock().is_ok());
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod b3_fix2_tests {
+    use super::*;
+
+    /// A Blocked root change still checks pipeline overlap before any Store write.
+    #[tokio::test]
+    async fn b3_project_checked_root_overlap() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner =
+            crate::execution::RuntimeOwner::open(&dir.path().join("state/state.db")).unwrap();
+        let pipeline = crate::execution::pipeline::test_support::config(&owner, dir.path());
+        let config = crate::config::Config {
+            pipeline: Some(pipeline.clone()),
+            ..Default::default()
+        };
+        let runtime = Runtime::new(owner, config).unwrap();
+        let root = dir.path().join("source");
+        std::fs::create_dir(&root).unwrap();
+        let mut project = Project::new(
+            "source".into(),
+            root.canonicalize().unwrap(),
+            "fixture".into(),
+            "main".into(),
+        );
+        runtime.commit_project(&mut project, None).await.unwrap();
+        let before = serde_json::to_value(runtime.project_snapshot().unwrap()).unwrap();
+        project.state = ProjectState::Blocked;
+        project.root = pipeline.work_root.clone();
+        let expected = project.version;
+        assert!(
+            runtime
+                .commit_project(&mut project, Some(expected))
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("Project overlaps")
+        );
+        assert_eq!(
+            serde_json::to_value(runtime.project_snapshot().unwrap()).unwrap(),
+            before
+        );
+    }
+
+    async fn missing_root(remove: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let owner =
+            crate::execution::RuntimeOwner::open(&dir.path().join("state/state.db")).unwrap();
+        let config = crate::config::Config {
+            pipeline: Some(crate::execution::pipeline::test_support::config(
+                &owner,
+                dir.path(),
+            )),
+            ..Default::default()
+        };
+        let runtime = Runtime::new(owner.clone(), config).unwrap();
+        let root = dir.path().join("source");
+        std::fs::create_dir(&root).unwrap();
+        let mut project = Project::new(
+            "deleted".into(),
+            root.canonicalize().unwrap(),
+            "fixture".into(),
+            "main".into(),
+        );
+        runtime.commit_project(&mut project, None).await.unwrap();
+        std::fs::remove_dir(&root).unwrap();
+        if remove {
+            let request = ControlRequest {
+                request_id: uuid::Uuid::new_v4(),
+                instance: owner.instance_id().into(),
+                epoch: owner.epoch(),
+                action: ControlAction::ProjectRemove {
+                    project: project.id,
+                    expected_project: project.version,
+                },
+            };
+            assert!(matches!(
+                runtime.handle_project(&request).await.unwrap(),
+                Some(ControlResponse::ProjectSaved {
+                    project: Project {
+                        state: ProjectState::Removed,
+                        ..
+                    },
+                    changed: true
+                })
+            ));
+        } else {
+            let checked = runtime.reconcile_one(&project).await;
+            let saved = runtime
+                .project_snapshot()
+                .unwrap()
+                .into_iter()
+                .find(|p| p.id == project.id)
+                .unwrap();
+            assert_eq!(saved.state, ProjectState::Blocked);
+            assert_eq!(checked.mark, ReconcileMark::Checked);
+            assert_eq!(checked.version, saved.version);
+        }
+    }
+
+    /// Removing a missing Project root remains possible with pipeline configured.
+    #[tokio::test]
+    async fn b3_project_remove_missing_root() {
+        missing_root(true).await;
+    }
+
+    /// Reconciliation persists Blocked when a configured pipeline Project root disappears.
+    #[tokio::test]
+    async fn b3_project_block_missing_root() {
+        missing_root(false).await;
     }
 }

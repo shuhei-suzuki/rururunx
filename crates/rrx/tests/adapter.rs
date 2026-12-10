@@ -566,15 +566,17 @@ async fn immediate_stop_and_adapter_drop_do_not_leave_running_children() {
     assert_eq!(events.borrow().session.state, SessionState::Stopped);
 }
 
+/// The descendant is gone or a zombie within a bound: a group `SIGKILL` sent
+/// without waiting can leave it reading `R` while it exits.
 fn assert_process_dead(pid: i32) {
-    let output = rrx_spawn_hygiene::output_std({
-        let mut command = Command::new("ps");
-        command.args(["-o", "stat=", "-p", &pid.to_string()]);
-        command
-    })
-    .unwrap();
-    let state = String::from_utf8_lossy(&output.stdout);
-    let alive = !state.trim().is_empty() && !state.trim().starts_with('Z');
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let mut state = process_state(pid);
+    let mut alive = !state.is_empty() && !state.starts_with('Z');
+    while alive && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+        state = process_state(pid);
+        alive = !state.is_empty() && !state.starts_with('Z');
+    }
     // Clean a failed regression's known fixture child before asserting, so mutations
     // cannot leave an unrelated long-lived process behind.
     if alive {
@@ -584,6 +586,16 @@ fn assert_process_dead(pid: i32) {
         );
     }
     assert!(!alive, "fixture descendant still running: {state}");
+}
+
+fn process_state(pid: i32) -> String {
+    let output = rrx_spawn_hygiene::output_std({
+        let mut command = Command::new("ps");
+        command.args(["-o", "stat=", "-p", &pid.to_string()]);
+        command
+    })
+    .unwrap();
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
 }
 
 #[tokio::test]

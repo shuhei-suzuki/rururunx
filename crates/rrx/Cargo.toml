@@ -17,11 +17,15 @@ uuid.workspace = true
 tokio.workspace = true
 rustix.workspace = true
 sha2.workspace = true
+sha1 = "0.11"
 tokio-tungstenite.workspace = true
 futures-util.workspace = true
 tempfile.workspace = true
 rrx-process-tracker = { path = "../rrx-process-tracker", version = "0.1.0" }
 rrx-spawn-hygiene = { path = "../rrx-spawn-hygiene", version = "0.1.0" }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

@@ -298,6 +298,88 @@ Each phase declares:
 
 ## 6. Review policy
 
+The CLI pipeline exposes separate Runtime entry points to prepare, launch and adopt a
+Reviewer step. Preparation rebuilds a private snapshot from the selected commit through
+filter-checked Git plumbing, seals files and directories against writes, and verifies
+its Git tree digest. Launch uses the fixed Claude plan-mode template and the shared
+Agent custody, including a matching leader cookie and a 1,800-second wall-clock bound.
+Adoption requires certified death, retained output receipts and a second snapshot tree
+check under the control-admission boundary. The final Store transaction revalidates
+the owner, epoch, Goal lifecycle and run/step versions.
+
+The common launch boundary requires the exact snapshot path, a string tree digest,
+a verified lowercase nonce, the reconstructed and secret-scanned prompt, and the fixed
+schema before recording launch intent. Generic launches cannot bypass these checks.
+Paused Goals, retired owners and stale cursors return without changing the step;
+resuming permits preparation, launch or adoption to continue.
+Snapshot blobs are read in one bounded Git batch; blob and tree IDs are computed in
+process for SHA-1 and SHA-256 repositories. Directories shaped like implicit bare Git
+repositories are refused at any depth after removing HFS-ignorable code points and
+applying the control-name case folding. Review prompts above 512 KiB hold before
+launch with `review_prompt_too_large`. The effective snapshot limit is 100,000 entries
+(root, directories and files) or a 4 MiB `git ls-tree -r -z` listing, whichever is reached
+first. Exceeding either limit holds review with `review_snapshot_limit`.
+
+The decoded `rrx.review.v1` verdict is stored in `step.body.adoption.verdict` for later
+decision processing. Finding IDs must be unique. An `approve` verdict containing an
+explicit blocking finding or a finding at the Goal's immutable severity threshold is
+normalized to `request_changes`. Schema failures reject the step; envelope/model
+mismatches, snapshot drift and detected secrets hold it with fixed reasons. Secret
+receipts contain only a pattern ID and an offset digest. This adoption records a
+review result. Explicit round entry points filter it and plan confirmation, repairs,
+or a release step. Release intent requires a current planned step and a fresh
+release decision from the preceding adopted review or confirmation and the
+pinned tests at the same head and round. The Store writes the decision
+reference and pending journal in one transaction. A TestsProfile or Task scope
+that no longer verifies holds the release before a journal is created.
+Recovery rechecks both inputs before consuming a release attempt. The runtime
+release operation holds control admission while reading the Goal branch and
+its journal. Goal branch creation and release bind Git children to the
+registered canonical Git and worktree paths and verify the base branch history.
+The observed ref must name a readable commit whose content matches its OID.
+Release prepares a Git ref transaction with an explicit old OID, checks the
+direct ref, fast-forward ancestry, worktree use and approval, then sends commit.
+A checkout of the Goal branch or any pending rebase, bisect or sequencer in
+the same repository holds the release. Cancellation at the old OID
+verifies the ref under the same Git lock before aborting the journal.
+The Store can retry an unapplied held release on verified old-ref evidence
+and current approval. The retry reuses the journal on a new attempt.
+Release settles from a fresh ref observation even when the update command
+returns an error. A ref already at the new commit can be settled without
+another update. Recovery records an applied Goal branch creation before it
+checks the Task worktree path and materialization. Task and test checkout
+writes bind to the registered linked-worktree metadata and validate the
+on-disk links from the checkout to its metadata, back to the checkout, and
+to the common directory that an agent's Git will use. Initial materialization writes the index and files
+without resetting a branch through HEAD. A timed-out Git exchange closes stdin and
+allows bounded abort cleanup before forcing child termination. Automatic
+scheduling is separate.
+Verdict evidence carries its source result SHA-256, which the Store compares with the
+stdout receipt. Raw Unicode escapes are scanned before strict decoding can reject a
+frame; secret receipts survive a death-unconfirmed hold. A stream scanner failure
+holds with `secret_scan_failed` and stores only a `scan_failed` pattern marker.
+
+Blocking findings have either an explicit blocking flag or severity at least the
+accepted Goal threshold. Rule filtering records every failing blocking finding as
+invalid with a fixed reason. A candidate needs a normalized relative path present
+in the reviewed snapshot, a valid inclusive line range, membership in the
+base-to-head changed-file set, and whole-path Task scope matching. Imported-file
+inference is not available, so unchanged files are excluded. Nonblocking findings
+remain informational and never enter remediation.
+
+Confirmation rebuilds a separate sealed snapshot of the same commit with the same
+entry budget and tree-digest checks. The fixed Codex template uses `--sandbox
+read-only`, stdin input and an output schema, with a 1,200-second wall clock and
+matching-cookie Agent custody. The common launcher reconstructs the nonce-framed
+findings and diff, checks the schema, input digest and snapshot, and refuses
+substituted inputs. JSON decoding combines a bounded 256 KiB read, strict duplicate-key
+and resource limits, unknown-field rejection, and exact, duplicate-free label-ID
+equality. A confirmed label with a different file, invalid evidence line, fewer than
+eight non-whitespace quote characters, or no quote occurrence starting on the named
+line becomes unclear. Multiline and overlapping occurrences are matched by their
+start line. Raw output, discarded stderr, decoded strings and stored bodies are
+secret-scanned; a hit stores only its pattern ID and offset digest.
+
 Review policy is data, not hard-coded Triple Review logic.
 
 Example:
@@ -348,6 +430,38 @@ Review
 ```
 
 The workflow keeps round history rather than overwriting previous review results.
+
+The CLI pipeline starts at round zero and accepts a maximum of zero to two fix
+rounds. Planning a fix increments the run round by exactly one. Its nonce-framed
+input contains only confirmed findings and their IDs, or a bounded summary of stored
+test exit observations. Raw test logs do not enter that summary. The fix uses the
+Executor's workspace, fixed argv, 3,600-second custody bound and checked rrx-commit
+adoption. The adopted commit is re-tested with the admitted TestsProfile and, if all
+commands pass, reviewed again. A failed test skips review for its round.
+
+The decision is a deterministic ordered rule over stored decoded observations:
+
+1. Passing all tests, an approve verdict, and no confirmed or unclear blocking
+   labels plan a release step.
+2. Any unclear blocking label holds with `unclear_finding`.
+3. Request changes without a confirmed blocking label holds with
+   `unsupported_request_changes`.
+4. Failing tests or confirmed blocking labels plan the next fix while below the
+   limit; at the limit they hold with `round_limit`.
+
+Rejected labels are retained as records only. Round-specific test, review and
+confirmation adoption entry points validate and store evidence once while leaving
+the last step exited; the Store refuses immediate adoption of these Task-run steps
+and a second staging. The final decision transaction either adopts that step and
+inserts the next planned step, or moves that same exited step to held. It
+revalidates the current owner, epoch, Goal lifecycle and independent run/step
+versions under control admission. Outside the decision, planning accepts only an
+implement step after prepare, a test after an adopted implement or fix, and
+retries of an interrupted or limited attempt. No
+planner may supply Store-written round evidence such as adoption, filtering,
+snapshot or nonce-verification fields. Review, filtering and confirmation evidence
+is stored only if the body still fits the step limit after every later stamp, hold
+reason and recovery mark; otherwise the step holds with its storage-limit reason.
 
 ## 8. Impact analysis gate
 
@@ -474,6 +588,130 @@ A Goal may define minimum workflow constraints for all child Tasks, but project-
 
 ## 17. Implemented Rust contract
 
+Pipeline test commands use detached clean checkouts of the selected run head.
+`Runtime::launch_pipeline_test` prepares the checkout with `PipelineGit` driver,
+attribute, index and registration checks, then uses `StepLauncher` and
+`StepCustody`. Each command has its own `pipeline_steps` receipt with exit code,
+signal and retained stdout/stderr digests. Tests do not create native verification
+runs. Zero exit without timeout or output overflow passes; nonzero exit, timeout
+and overflow are recorded failures. Task runs stage each result for the round
+decision, which alone adopts it. A Goal check run instead holds the
+failing command's step with `goal_check_failed` before planning another command,
+so recovery retries that command. Missing observations hold the run. Adoption
+shares `control_admission` with controls and rechecks owner, Goal state and both
+run and step versions. Later Task-run commands come only from the round decision.
+For a passing intermediate Goal check, the adoption transaction records the
+result and cleanup obligation and inserts the next command from the pinned
+profile at the same head. A Goal check starts with the first profile command.
+At launch and adoption, the Store checks that its predecessors were adopted in
+profile order with passing evidence at the same head. An inconsistent sequence
+holds the run with `goal_check_sequence_invalid`. A run with an already
+adopted intermediate check and no successor can still plan the exact next
+profile command after the same checks. Recovery can abandon a run whose
+history fails the checks. Retrying requires the same passing history.
+The final passing check certifies Goal completion.
+
+The immutable Project catalog is read by the Goal's pinned profile digest at
+planning, launch intent and adoption. Every read hashes the stored body before
+decoding and validating it. A changed catalog holds the step with
+`tests_profile_changed`; each launch also rechecks the admitted executable bytes.
+Every Store transaction that reads the round context (decision, filtering, apply,
+fix input, confirmation preflight and launch checks) holds its current step, or the
+re-test it would plan, with the same reason in that transaction, so nothing later
+runs or is adopted.
+Tests execute through `/usr/bin/sandbox-exec` with network denied and writes
+restricted to the checkout, step TMPDIR and operator-declared caches. Their
+environment is built from the pipeline allowlist without `CODEX_HOME`.
+Retained-output secret hits hold adoption with `secret_detected` and only fixed
+pattern, filename and offset-digest metadata. Read failures and digest mismatches
+remain `test_evidence_incomplete`.
+
+Checkout paths include the attempt, and reuse checks the exact gitfile registration
+under the common Git directory. SQL keeps both command ID and command index
+immutable. Each test adoption records its independent cumulative cleanup obligation
+atomically. Cleanup is performed by the Runtime sweep described below.
+
+Seatbelt has no Mach lookup allowance. It permits fork/exec, self process
+information, same-sandbox signals and `/dev/null` data writes. Network denial
+includes localhost bind/listen and UNIX sockets; tests cannot use local sockets.
+All write grants exclude canonical CODEX_HOME, every PATH prefix and both CLI
+executables' real paths and parents, as well as managed state and repository
+namespaces. Caches remain shared across Projects, so poisoning can affect another
+Project's test results. Admission and recheck reject programs under work_root,
+caches or CODEX_HOME, and compute executable hashes on blocking workers.
+Protected namespaces remain subject to overlap checks before creation, by resolving
+the nearest existing canonical ancestor and appending normal components. Traversal,
+dangling aliases and non-NotFound errors are refused; executables and actual write
+grants must still exist.
+Write grants do not guarantee inode isolation. Creation of hardlinks to files
+outside write grants was refused for ln and Perl link(). Before checkout reuse,
+a filesystem walk without following symlinks covers regular files, including
+ignored and untracked files, excluding the .git gitfile itself. A link count of
+two or more, or any traversal failure, causes registered-worktree removal and
+rebuilding instead of reuse. TMPDIR is newly created for each attempt. Under these
+conditions and without concurrent outside modification, the checkout and TMPDIR
+residual is Low. Caches are disabled by default. Enabling them requires a new
+dedicated cache or removal of existing hardlinks to outside files, and prohibits
+use by outside tools, sharing hardlinks with outside files and concurrent outside
+modification. This operationally dependent cache residual is Medium.
+
+Tests cannot use POSIX IPC (for example Python multiprocessing.Lock) or /dev/tty.
+Cleanup never changes run state, cursor versions or terminal step receipts.
+Adoption, abandonment, retry and prelaunch abandonment atomically accumulate every
+death-confirmed test attempt in pipeline_test_cleanup, keyed by run/seq/attempt.
+Done rows remain receipts; a later commit cannot overwrite or requeue them.
+Runtime sweeps only runs with no launching/running step. Each obligation retries
+with exponential backoff from 2 seconds to 256 seconds, recording only the fixed
+checkout_remove/tmpdir_remove/cleanup_sweep class and rrx-derived path. Goal/run views expose
+pending_cleanup and its last failure class. Inventory errors record cleanup_sweep
+with the derived checkout path and the same backoff. Recording errors are logged;
+processing continues with other runs; the service loop continues. Adoption and launch do not
+perform cleanup. Terminal runs remain terminal. Only completed/abandoned runs
+use cleanup epoch takeover; running/held runs use full takeover with journals and
+limit waits. The independent table never changes launch/monitor CAS versions.
+Cleanup unlinks the derived entry under canonical private work_root/co without
+following links or trusting checkout gitfiles. Only its derived common-dir
+worktrees registration is removed, after checking a real directory and regular
+gitdir containing exactly the checkout .git path plus Git's newline. Mismatches
+retain the registration and record checkout_remove. Project-wide prune is never
+used. The same obligation reclaims its death-confirmed TMPDIR without following
+replacement links; unconfirmed deaths and new retry attempts retain their TMPDIR.
+
+Daemon start uses env_clear and a mode-specific fixed allowlist. Pipeline mode
+inherits only HOME, USER, LOGNAME, PATH, TMPDIR, LANG, LC_ALL, LC_CTYPE, LC_MESSAGES,
+TERM and XDG_CONFIG_HOME/XDG_DATA_HOME/XDG_STATE_HOME/XDG_CACHE_HOME. Managed native
+keeps its existing fixed list. The rrx CLI and direct serve must also start in a
+credential-free environment; startup name refusal remains an auxiliary check.
+
+An environment built from scratch prevents direct inheritance of secrets, but does
+not prevent reading arguments and environments available from other processes.
+Self-targeted process-info rules do not establish isolation from other processes:
+libproc proc_pidinfo(PROC_PIDTASKALLINFO) on the parent succeeded. Argument and
+environment reads go through the unconditioned (allow sysctl-read). Host measurements
+found that a subsequent deny for kern.procargs2, kern.procargs and the kern.proc.
+prefix, and an allowlist of sysctl-read names excluding kern.proc*, did not block
+MIB reads of KERN_PROCARGS2 or KERN_PROC_PID. Removing sysctl-read breaks Homebrew
+python3 and cargo.
+Under the adopted test Seatbelt profile, a nonsecret marker in the parent
+environment of a same-user Homebrew python3 process was successfully read.
+Apple platform binaries have their environments stripped; their arguments are
+not protected. The same read at the Agent stage remains unverified. Temporary
+credentials are also exposed. Network denial and secret scanning cannot guarantee
+prevention of leaks through output, caches or subsequent Agents. The impact is
+High when credentials are present. Stage 1 requires starting rrxd with only
+allowlisted variables, auxiliary startup refusal of token-like variable names,
+no coexistence with same-user processes carrying credentials in their environments
+or arguments (including short-lived processes), and the owner's written acceptance
+of this residual. Both daemon execution modes refuse names exactly GITHUB_TOKEN,
+GH_TOKEN, GH_ENTERPRISE_TOKEN or GITHUB_ENTERPRISE_TOKEN, names whose ASCII-uppercased form starts with AWS_,
+and names whose ASCII-uppercased form contains TOKEN, SECRET, PASSWORD or API_KEY.
+Errors name variables without values; nothing is unset. This auxiliary refusal is
+not a safety guarantee. A dedicated macOS-user isolation and verification unit is
+mandatory before B13 (the later hardening phase) begins. Completion requires separating Agent
+and test users from token-holding processes and helpers by UID and access rights,
+verifying boundaries with nonsecret markers, and a design that keeps tokens out
+of rrxd's and its children's environments and arguments.
+
 `workflow::WorkflowEngine` initializes one exact Task workflow, then `step` reserves
 and dispatches a phase or polls its stable native Session. QUICK, STANDARD and
 STRICT execute against `AgentAdapter`; formal requirements/design/impact phases
@@ -599,6 +837,33 @@ Durable irreversible holds publish held_reason/WaitingHuman/blocker and await ac
 Observation/audit metadata retain authority digests without copied Context Pack text.
 Cleanup freezes the reserved class/phases, independent of later runtime policy capture.
 Project risk-mapping recommendations can strengthen but cannot weaken runtime mappings.
+
+For a completed CLI pipeline Goal, `rrx pipeline pr-plan` prepares a draft
+from the Issue bound at Goal acceptance and the head recorded by the applied
+Git journal. The daemon rechecks the Goal check run, Task release approvals,
+registered repository identity, origin URLs and observed refs. The draft
+uses scoped evidence and records GitHub checks as pending. Preparation has
+no external effects.
+`rrx pipeline pr-authorize` records the operator's decision against the exact
+plan digest in an immutable, Goal-scoped intent. The daemon recomputes the
+digest and revalidates the scoped completion in the write transaction. An
+exact replay returns the retained receipt. Dispatch would require current
+verification and later GitHub outcome reconciliation.
+`rrx pipeline pr-status` observes the approved remote base, Goal branch, a
+unique matching PR and the exact head's GitHub check rollup. The optional
+runtime-global GitHub CLI uses a fixed GitHub query. `rrx pipeline pr-push`
+verifies the approved head's new Git objects and records its destination
+before sending a create-only ref update from an isolated Git repository.
+After dispatch, an exact GitHub read reconciles the result. `rrx pipeline pr-create`
+uses the approved plan to submit a draft from an already published Goal ref
+in a private repository. One durable dispatch binds the GitHub repository ID
+and attempt marker. Only the first claim can send the mutation. Subsequent
+calls reconcile the retained claim with the observed GitHub PR.
+`rrx pipeline pr-check` certifies a Pilot CI observation only when the
+requested GitHub Actions workflow is successful for the exact recorded PR,
+repository, and approved SHA, and GitHub's exact-head check rollup is also
+successful. The report includes the checked run attempt. Pending and
+unverified evidence cannot pass this gate.
 
 Issue #14 must reconcile orphaned undispatched attempts, dropped futures/crashes,
 inactive-owner preparation errors, definitive-decision publication conflicts,

@@ -1,13 +1,16 @@
 //! Accepted definitions originate at the actual local control ingress, not public Goal DTOs.
 use super::super::*;
+use super::read::ResumeInputs;
 use super::recorded::{self, GOAL_TASK_PAGE_BYTES};
 use crate::runtime::{
     control::{
         ControlAction, ControlRequest, ControlResponse, CriterionEvaluation, GoalReadView,
-        HumanIngress, RecordedGoalTaskPage, RunnableAdmission,
+        HumanIngress, PipelineGoalStatus, PipelineServiceState, RecordedGoalTaskPage,
+        RunnableAdmission, UnavailableReason,
     },
     goal::{CriterionEvaluator, ValidatedGoalPlan},
 };
+use crate::state::pipeline::status as pipeline_status;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
@@ -24,6 +27,28 @@ pub(super) fn owner_current(tx: &Transaction<'_>, ingress: &HumanIngress) -> Res
     );
     Ok(())
 }
+
+pub(super) fn pipeline_resume_refusal(
+    tx: &Transaction<'_>,
+    goal: &Goal,
+    project_state: ProjectState,
+    resume: &ResumeInputs<'_>,
+) -> Result<Option<UnavailableReason>> {
+    if resume.mode != crate::config::ExecutionMode::CliPipeline {
+        return Ok(Some(UnavailableReason::ExecutionModeMismatch));
+    }
+    if resume.stopping || project_state != ProjectState::Registered {
+        return Ok(Some(UnavailableReason::GoalResumeHeld));
+    }
+    let Some(clis_sha256) = resume.pipeline_clis_sha256 else {
+        return Ok(Some(UnavailableReason::GoalResumeHeld));
+    };
+    Ok(
+        (!crate::state::pipeline::pipeline_resume_policy_current(tx, goal, clis_sha256)?)
+            .then_some(UnavailableReason::GoalResumeHeld),
+    )
+}
+
 impl Store {
     pub(crate) fn accept_runtime_goal(
         &mut self,
@@ -32,10 +57,20 @@ impl Store {
         validated: &ValidatedGoalPlan,
         policy_sha256: &str,
     ) -> Result<ControlResponse> {
+        self.accept_runtime_goal_with_pipeline(ingress, request, validated, policy_sha256, None)
+    }
+    pub(in crate::state) fn accept_runtime_goal_with_pipeline(
+        &mut self,
+        ingress: &HumanIngress,
+        request: &ControlRequest,
+        validated: &ValidatedGoalPlan,
+        policy_sha256: &str,
+        pipeline: Option<&crate::state::pipeline::PipelineProfile>,
+    ) -> Result<ControlResponse> {
         let ControlAction::CreateGoal {
             project,
             expected_project,
-            ..
+            plan: source_plan,
         } = &request.action
         else {
             bail!("accepted Goal requires create action")
@@ -49,11 +84,16 @@ impl Store {
             policy_sha256.len() == 64 && policy_sha256.bytes().all(|b| b.is_ascii_hexdigit()),
             "policy digest invalid"
         );
-        let encoded = serde_json::to_vec(request)?;
+        let encoded = if let Some(profile) = pipeline {
+            serde_json::to_vec(&(request, profile))?
+        } else {
+            serde_json::to_vec(request)?
+        };
         ensure!(
             encoded.len() <= 1024 * 1024,
             "control request exceeds bound"
         );
+        validated.verify_source(source_plan)?;
         let action_sha256 = format!("{:x}", Sha256::digest(&encoded));
         let tx = self
             .connection
@@ -90,6 +130,20 @@ impl Store {
             "Project control currency changed"
         );
         let plan = validated.plan();
+        if let Some(profile) = pipeline {
+            crate::state::pipeline::validate_acceptance(
+                &tx,
+                *project,
+                plan,
+                profile,
+                policy_sha256,
+            )?;
+        } else {
+            ensure!(
+                plan.execution.is_none(),
+                "native Goal cannot carry execution"
+            );
+        }
         // The validated definition is immutable content. Native evaluation never consumes its booleans as evidence.
         let d = &plan.definition;
         ensure!(
@@ -133,7 +187,10 @@ impl Store {
             task.reviewers = definition.reviewers.clone();
             task.workflow = definition.workflow;
             task.risk = definition.risk;
-            keys.insert(definition.key.clone(), task.id);
+            ensure!(
+                keys.insert(definition.key.clone(), task.id).is_none(),
+                "duplicate plan Task key"
+            );
             goal.dag.nodes.push(task.id);
             tasks.push(task);
         }
@@ -188,6 +245,9 @@ impl Store {
             [sequence],
         )?;
         tx.execute("INSERT INTO goal_authority(goal_id,project_id,definition_sha256,accepted_epoch,ingress_uid,policy_sha256,version) VALUES(?1,?2,?3,?4,?5,?6,1)",params![goal.id.to_string(),project.to_string(),validated.definition_sha256(),epoch,uid,policy_sha256])?;
+        if let Some(profile) = pipeline {
+            crate::state::pipeline::accept_bindings(&tx, &goal, plan, profile, &keys, epoch)?;
+        }
         let response = ControlResponse::GoalAccepted {
             goal: goal.id,
             version: goal.version,
@@ -207,7 +267,11 @@ impl Store {
     }
 }
 
-pub(super) fn current_goal(tx: &Transaction<'_>, project: ProjectId, id: GoalId) -> Result<Goal> {
+pub(in crate::state) fn current_goal(
+    tx: &Transaction<'_>,
+    project: ProjectId,
+    id: GoalId,
+) -> Result<Goal> {
     let size: usize = tx.query_row(
         "SELECT length(CAST(body AS BLOB)) FROM goals WHERE id=?1 AND project_id=?2",
         params![id.to_string(), project.to_string()],
@@ -296,6 +360,21 @@ pub(super) fn scoped_tasks(tx: &Transaction<'_>, goal: &Goal) -> Result<Vec<Task
     goal.dag.hard_order()?;
     Ok(tasks)
 }
+
+fn observed_task_state(
+    tx: &Transaction<'_>,
+    goal: &Goal,
+    task: &Task,
+    pipeline: Option<&BTreeMap<TaskId, TaskState>>,
+) -> TaskState {
+    match pipeline {
+        Some(states) => states.get(&task.id).copied().unwrap_or(task.state),
+        None => {
+            super::waiting::effective_state(task, super::waiting::observe(tx, task, goal).as_ref())
+        }
+    }
+}
+
 impl Store {
     pub(crate) fn runtime_goal_facts(
         &self,
@@ -303,6 +382,7 @@ impl Store {
         project: ProjectId,
         id: GoalId,
         view: Option<GoalReadView>,
+        service: PipelineServiceState,
     ) -> Result<ControlResponse> {
         let tx = self.connection.unchecked_transaction()?;
         owner_current(&tx, ingress)?;
@@ -321,10 +401,17 @@ impl Store {
         }
         let goal = current_goal(&tx, project, id)?;
         let tasks = scoped_tasks(&tx, &goal)?;
+        let mut pipeline = pipeline_status::goal_status(&tx, project, id)?;
+        if let Some(status) = &mut pipeline {
+            pipeline_status::enrich_goal_status(&tx, &goal, ingress.identity().1, status)?;
+        }
+        let pipeline_states = pipeline
+            .as_ref()
+            .map(|status| pipeline_status::task_states(&tx, &goal, status.provider_wait.is_some()))
+            .transpose()?;
         let mut states = BTreeMap::new();
         for task in &tasks {
-            let observation = super::waiting::observe(&tx, task, &goal);
-            let state = super::waiting::effective_state(task, observation.as_ref());
+            let state = observed_task_state(&tx, &goal, task, pipeline_states.as_ref());
             *states
                 .entry(
                     serde_json::to_value(state)?
@@ -334,7 +421,17 @@ impl Store {
                 )
                 .or_insert(0) += 1;
         }
-        let project_limit_stored = project_limit_stored(&tx, project)?;
+        let current_project: Project =
+            read_tx(&tx, "projects", &project.to_string())?.context("unknown Project")?;
+        let project_limit_stored = limit_of(&current_project);
+        let attention = goal_attention(
+            &tx,
+            &goal,
+            &current_project,
+            ingress.identity().1,
+            pipeline.as_ref(),
+            service,
+        )?;
         let mut response = ControlResponse::GoalFacts {
             goal: id,
             version: goal.version,
@@ -342,15 +439,10 @@ impl Store {
             task_count: tasks.len(),
             states,
             recorded: None,
-            dispatch_available: false,
-            attention: goal_attention(
-                &tx,
-                project,
-                id,
-                ingress.identity().1,
-                project_limit_stored,
-            )?,
+            dispatch_available: attention == UnavailableReason::PipelineActive,
+            attention,
             project_limit_stored,
+            pipeline: pipeline.map(Box::new),
         };
         if view.is_some() {
             recorded::enrich_status(&mut response, &goal, project)?;
@@ -362,9 +454,9 @@ impl Store {
         &mut self,
         ingress: &HumanIngress,
         request: &ControlRequest,
-        policy_sha256: &str,
+        resume: &ResumeInputs<'_>,
     ) -> Result<ControlResponse> {
-        use crate::runtime::control::{GoalControl, UnavailableReason};
+        use crate::runtime::control::GoalControl;
         let ControlAction::SetGoalLifecycle {
             project,
             goal: id,
@@ -428,24 +520,36 @@ impl Store {
                     ),
                     "Goal not resumable"
                 );
-                let saved_policy: String = tx.query_row(
-                    "SELECT policy_sha256 FROM goal_authority WHERE goal_id=?1 AND project_id=?2",
-                    params![id.to_string(), project.to_string()],
-                    |r| r.get(0),
-                )?;
-                ensure!(
-                    saved_policy == policy_sha256,
-                    "Goal accepted policy changed; resume remains held"
-                );
-                // Only a genuinely never-prepared graph can resume here. A row,
-                // retired Unit or old Session is not a recovery capability.
-                if preparation_history(&tx, *project, *id)? > 0 {
+                let refusal = if pipeline_status::is_pipeline_goal(&tx, *project, *id)? {
+                    let project: Project = read_tx(&tx, "projects", &project.to_string())?
+                        .context("unknown project")?;
+                    pipeline_resume_refusal(&tx, &goal, project.state, resume)?
+                } else if resume.mode == crate::config::ExecutionMode::CliPipeline {
+                    Some(UnavailableReason::ExecutionModeMismatch)
+                } else {
+                    let saved_policy: String = tx.query_row(
+                        "SELECT policy_sha256 FROM goal_authority WHERE goal_id=?1 AND project_id=?2",
+                        params![id.to_string(), project.to_string()],
+                        |r| r.get(0),
+                    )?;
+                    ensure!(
+                        saved_policy == resume.policy_sha256,
+                        "Goal accepted policy changed; resume remains held"
+                    );
+                    // Only a genuinely never-prepared native graph can resume here.
+                    if preparation_history(&tx, *project, *id)? > 0 {
+                        Some(UnavailableReason::FreshBootstrapRecoveryUnavailable)
+                    } else {
+                        ensure_project_registered(&tx, *project)?;
+                        None
+                    }
+                };
+                if let Some(reason) = refusal {
                     return Ok(ControlResponse::Unavailable {
                         request_id: request.request_id,
-                        reason: UnavailableReason::FreshBootstrapRecoveryUnavailable,
+                        reason,
                     });
                 }
-                ensure_project_registered(&tx, *project)?;
                 GoalState::Running
             }
         };
@@ -541,6 +645,12 @@ impl Store {
             after.is_none_or(|a| all.iter().any(|t| t.id == a)),
             "Task cursor is foreign or no longer present"
         );
+        let pipeline_states = if pipeline_status::is_pipeline_goal(&tx, project, id)? {
+            let provider_wait = pipeline_status::provider_wait(&tx)?.is_some();
+            Some(pipeline_status::task_states(&tx, &goal, provider_wait)?)
+        } else {
+            None
+        };
         let eligible = all
             .iter()
             .filter(|t| after.is_none_or(|a| t.id > a))
@@ -575,17 +685,23 @@ impl Store {
             facts.push(TaskFacts {
                 scope: task.scope(),
                 version: task.version,
-                state: super::waiting::effective_state(
-                    task,
-                    super::waiting::observe(&tx, task, &goal).as_ref(),
-                ),
+                state: observed_task_state(&tx, &goal, task, pipeline_states.as_ref()),
                 phase: task.phase.clone(),
-                workflow_wait: super::waiting::workflow_wait(&tx, task).unwrap_or_else(|_| {
-                    Some(crate::runtime::control::WorkflowWait {
-                        kind: crate::runtime::control::WorkflowWaitKind::Held,
-                        detail: "workflow held".into(),
+                workflow_wait: if pipeline_states.is_none() {
+                    super::waiting::workflow_wait(&tx, task).unwrap_or_else(|_| {
+                        Some(crate::runtime::control::WorkflowWait {
+                            kind: crate::runtime::control::WorkflowWaitKind::Held,
+                            detail: "workflow held".into(),
+                        })
                     })
-                }),
+                } else {
+                    None
+                },
+                pipeline: if pipeline_states.is_some() {
+                    pipeline_status::run_status(&tx, &goal, Some(task.id), ingress.identity().1)?
+                } else {
+                    None
+                },
             });
             if let Some(page) = &mut enriched {
                 page.nodes.push(recorded::node(task, &goal, &lookup)?);
@@ -626,21 +742,23 @@ impl Store {
     }
 }
 
-/// The accepted Goal's typed attention, shared by `GoalStatus` and the S4
-/// queue (D6): the Project limit first, then an initial Driver without
-/// attention (continuation), else binding.
+/// The accepted Goal's typed attention, shared by `GoalStatus` and the S4 queue.
 pub(super) fn goal_attention(
     tx: &Transaction<'_>,
-    project: ProjectId,
-    id: GoalId,
+    goal: &Goal,
+    project: &Project,
     epoch: u64,
-    project_limit_stored: Option<usize>,
+    pipeline: Option<&PipelineGoalStatus>,
+    service: PipelineServiceState,
 ) -> Result<crate::runtime::control::UnavailableReason> {
     use crate::runtime::control::UnavailableReason;
-    if project_limit_stored.is_some() {
+    if limit_of(project).is_some() {
         return Ok(UnavailableReason::ProjectLimitUnsupported);
     }
-    let initial_driver:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM scheduler_tasks s JOIN task_drivers d ON d.task_id=s.task_id AND d.goal_id=s.goal_id AND d.project_id=s.project_id WHERE s.goal_id=?1 AND s.project_id=?2 AND s.attention IS NULL AND d.owner_epoch=?3 AND d.state='driving')",params![id.to_string(),project.to_string(),epoch],|r|r.get(0))?;
+    if let Some(status) = pipeline {
+        return pipeline_status::goal_attention(tx, goal, project.state, status, service);
+    }
+    let initial_driver:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM scheduler_tasks s JOIN task_drivers d ON d.task_id=s.task_id AND d.goal_id=s.goal_id AND d.project_id=s.project_id WHERE s.goal_id=?1 AND s.project_id=?2 AND s.attention IS NULL AND d.owner_epoch=?3 AND d.state='driving')",params![goal.id.to_string(),goal.project_id.to_string(),epoch],|r|r.get(0))?;
     Ok(if initial_driver {
         UnavailableReason::NativeContinuationUnavailable
     } else {

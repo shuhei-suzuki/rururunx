@@ -63,6 +63,48 @@ fn wire(value: &impl serde::Serialize) -> String {
     // Only fixed typed enums/booleans use this helper, never user text.
     serde_json::to_string(value).expect("typed enum serialization")
 }
+
+fn pipeline_run(output: &mut String, run: &PipelineRunStatus) -> Result<()> {
+    let cursor = &run.cursor;
+    writeln!(
+        output,
+        "Pipeline {} run {} version {} state {} round {} head {}",
+        quoted(&run.kind),
+        quoted(&cursor.run_id),
+        cursor.run_version,
+        quoted(&run.state),
+        run.round,
+        quoted(&run.head),
+    )?;
+    writeln!(
+        output,
+        "Pipeline step {} attempt {} version {} kind {} state {}",
+        cursor.seq,
+        cursor.attempt,
+        cursor.step_version,
+        quoted(&run.step_kind),
+        quoted(&run.step_state),
+    )?;
+    if run.wire_unmapped {
+        writeln!(output, "Pipeline wire profile: unmapped")?;
+    }
+    if run.recovery_target {
+        write!(
+            output,
+            "Recovery cursor: {} --seq {} --attempt {} --expected-run-version {} --expected-step-version {}",
+            quoted(&cursor.run_id),
+            cursor.seq,
+            cursor.attempt,
+            cursor.run_version,
+            cursor.step_version,
+        )?;
+        if let Some(version) = cursor.wait_version {
+            write!(output, " --expected-wait-version {version}")?;
+        }
+        writeln!(output)?;
+    }
+    Ok(())
+}
 fn counts(output: &mut String, dag: DagCounts) {
     writeln!(
         output,
@@ -115,6 +157,10 @@ pub fn render(response: &ControlResponse, json: bool) -> Result<String> {
             version,
             state,
             recorded: Some(r),
+            pipeline,
+            states,
+            attention,
+            dispatch_available,
             ..
         } => {
             writeln!(
@@ -152,6 +198,48 @@ pub fn render(response: &ControlResponse, json: bool) -> Result<String> {
                 )?,
             }
             counts(&mut output, r.dag);
+            if let Some(status) = pipeline {
+                writeln!(output, "Execution mode: {}", wire(&status.mode))?;
+                writeln!(output, "Pipeline attention: {}", wire(attention))?;
+                writeln!(output, "Pipeline dispatch available: {dispatch_available}")?;
+                writeln!(output, "Goal ref: {}", quoted(&status.goal_ref))?;
+                if let Some(head) = &status.journal_head {
+                    writeln!(output, "Goal journal head: {}", quoted(head))?;
+                }
+                if let Some(receipt) = &status.completion {
+                    writeln!(
+                        output,
+                        "Pipeline completion: head {} runs sha256 {} epoch {}",
+                        quoted(&receipt.head),
+                        quoted(&receipt.runs_sha256),
+                        receipt.epoch
+                    )?;
+                }
+                for (state, count) in states {
+                    writeln!(output, "Pipeline Tasks {}: {}", quoted(state), count)?;
+                }
+                for (state, count) in &status.runs {
+                    writeln!(output, "Pipeline runs {}: {}", quoted(state), count)?;
+                }
+                if let Some(run) = &status.goal_check {
+                    pipeline_run(&mut output, run)?;
+                }
+                writeln!(
+                    output,
+                    "Pipeline pending cleanup: {}",
+                    status.pending_cleanup
+                )?;
+                if let Some(wait) = &status.provider_wait {
+                    writeln!(
+                        output,
+                        "Pipeline provider wait: {} version {} not before {} backoff ms {}",
+                        quoted(&wait.state),
+                        wait.version,
+                        wait.not_before,
+                        wait.backoff_ms
+                    )?;
+                }
+            }
         }
         ControlResponse::GoalProposalFacts {
             goal,
@@ -204,6 +292,9 @@ pub fn render(response: &ControlResponse, json: bool) -> Result<String> {
                         wire(&wait.kind),
                         quoted(&wait.detail)
                     )?;
+                }
+                if let Some(run) = &t.pipeline {
+                    pipeline_run(&mut output, run)?;
                 }
                 writeln!(
                     output,

@@ -55,6 +55,8 @@ pub struct PlanDependency {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GoalPlan {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution: Option<serde_json::Value>,
     pub definition: GoalDefinition,
     pub tasks: Vec<TaskDefinition>,
     pub dependencies: Vec<PlanDependency>,
@@ -63,13 +65,33 @@ pub struct GoalPlan {
 pub struct ValidatedGoalPlan {
     plan: GoalPlan,
     definition_sha256: String,
+    source_sha256: [u8; 32],
 }
 impl ValidatedGoalPlan {
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn store_test_plan(plan: GoalPlan) -> Self {
+        let definition_sha256 = plan.definition.canonical_digest().expect("test definition");
+        let source_sha256 = Sha256::digest(serde_json::to_vec(&plan).expect("test plan")).into();
+        Self {
+            plan,
+            definition_sha256,
+            source_sha256,
+        }
+    }
     pub fn plan(&self) -> &GoalPlan {
         &self.plan
     }
     pub fn definition_sha256(&self) -> &str {
         &self.definition_sha256
+    }
+    /// Match the request before workflow normalization.
+    pub(crate) fn verify_source(&self, source: &GoalPlan) -> Result<()> {
+        let actual: [u8; 32] = Sha256::digest(serde_json::to_vec(source)?).into();
+        ensure!(
+            actual == self.source_sha256,
+            "validated Goal plan differs from request"
+        );
+        Ok(())
     }
 }
 fn text(value: &str) -> Result<()> {
@@ -174,6 +196,7 @@ impl GoalPlan {
             self.dependencies.len() <= TaskDag::MAX_EDGES,
             "Goal dependency limit"
         );
+        let source_sha256 = Sha256::digest(serde_json::to_vec(&self)?).into();
         let mut keys = BTreeMap::new();
         let mut dag = TaskDag::default();
         for (index, task) in self.tasks.iter_mut().enumerate() {
@@ -186,15 +209,28 @@ impl GoalPlan {
                 "Task needs explicit acceptance criteria"
             );
             texts(&task.reviewers, MAX_CRITERIA)?;
-            ensure!(
-                config.agents.contains_key(&task.executor),
-                "Task executor not configured"
-            );
-            for reviewer in &task.reviewers {
+            if config.execution.mode == crate::config::ExecutionMode::CliPipeline {
                 ensure!(
-                    config.agents.contains_key(reviewer),
-                    "Task reviewer not configured"
+                    config.pipeline.is_some()
+                        && task.executor == "codex"
+                        && task.reviewers == ["claude"],
+                    "pipeline Task providers not configured"
                 );
+            } else {
+                ensure!(
+                    self.execution.is_none(),
+                    "native Goal cannot carry execution"
+                );
+                ensure!(
+                    config.agents.contains_key(&task.executor),
+                    "Task executor not configured"
+                );
+                for reviewer in &task.reviewers {
+                    ensure!(
+                        config.agents.contains_key(reviewer),
+                        "Task reviewer not configured"
+                    );
+                }
             }
             let risk = match task.risk {
                 RiskClass::R0 => 0,
@@ -231,6 +267,7 @@ impl GoalPlan {
         Ok(ValidatedGoalPlan {
             plan: self,
             definition_sha256,
+            source_sha256,
         })
     }
 }

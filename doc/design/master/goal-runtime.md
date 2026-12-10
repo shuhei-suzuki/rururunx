@@ -155,6 +155,13 @@ A Goal may have tasks completed but remain incomplete.
 
 The MVP may begin with a Goal that references an existing Issue graph or explicit Task list.
 
+For a STANDARD or STRICT CLI pipeline, `rrx pipeline issue-create` can
+create a GitHub Issue from a structured operator specification in the
+registered private repository. The local publication journal binds the
+Issue receipt to the submitted specification and GitHub repository. The
+receipt supplies the GitHub source reference for the Goal plan. A Goal
+still requires explicit Tasks and completion criteria.
+
 Where planning is needed, rururunx may ask a configured planning-capable agent to propose:
 
 - Tasks
@@ -259,6 +266,34 @@ Goal view should show:
 - aggregate token/cost/time metrics
 
 ## 14. Persistence and recovery
+
+Accepted pipeline Goals have an immutable execution-profile row, written in the
+same transaction as their accepted definition. Goals without that row belong to
+native execution. Pipeline runs, versioned step attempts, ref journals, provider
+waits, qualifications, operator recovery records, and completion evidence persist
+in SQLite. Store writes validate the current Runtime instance and epoch inside
+an immediate transaction; advancing writes also require a Running Goal.
+
+The claim operation selects Tasks in the accepted DAG order, after their hard
+prerequisites have completed. Running and held runs occupy their Project's slot.
+The first Task pins the registered Project base, later Tasks use the settled Goal
+head, and a Goal check uses the final completed release and the first admitted
+test command. Claim writes recheck the Goal version, slot and dependency state.
+
+Recovery checks a saved request acknowledgement before examining current row
+versions. It then writes the acknowledgement, operator record, journal decision,
+abandoned step, updated run, and optional new attempt atomically. A repeated
+request returns the stored response. Unknown steps require operator recovery;
+takeover alone changes ownership and versions, without asserting process death.
+Retry may retain the same run's open Goal-creation journal for its next prepare;
+an open Task-release journal requires settlement before retry. An observed new ref
+is recorded as done even after cancellation; cancellation aborts an old ref.
+Cancellation without a ref observation may abort Goal creation only if prepare
+never ran. Held runs can be abandoned through an operator recovery record or a
+Cancelled Goal, after unresolved process and journal facts have been settled.
+The read-only mode inventory reports retained work and cookies for the caller to
+inspect. Startup reconciliation and command routing are not connected to these
+Store operations.
 
 Persist:
 
@@ -398,3 +433,42 @@ admission and finite-pass controls pass, along with the six existing compiled Go
 CLI controls. These are account-free wiring/admission controls. The genuine Source
 lane remains Held before its Native marker because a composed Workflow activation
 producer is absent; no Native execution or full Goal completion is established.
+
+### Pipeline Goal observation
+
+Accepted CLI-pipeline Goals expose an optional compact projection through the
+authenticated Goal status transaction. Run and pending test-cleanup counts are
+scoped to the exact Project and Goal. Provider wait state, version, deadline and
+backoff are daemon-global observations. The response omits probe references,
+raw bodies, account data, paths and process identifiers. Native Goals omit the
+pipeline field.
+
+Goal status and the attention queue share the same pipeline reason. Goal
+status reports dispatch available for a Running Goal in a registered Project
+when the daemon has current qualification, recognizes both CLI wire profiles,
+and has enabled the automatic sweep. Mode mismatch, held runs, inactive
+Projects, missing qualification, unmapped wire profiles, and planned Agent
+steps waiting on the provider are reported as distinct reasons. Running
+pipeline Goals that require attention also appear in the queue. These are
+read-time observations. Launch and recovery still check their own admission.
+The queue and lifecycle IPC allow Resume for an eligible paused or held Goal
+with a registered Project and a matching execution mode. For pipeline Goals,
+the daemon must be running with current CLI qualification. The Store verifies
+the accepted policy against the current CLI pins and the admitted TestsProfile
+before resuming the existing run. A mode mismatch returns
+`ExecutionModeMismatch`. An unavailable qualification or changed policy returns
+`GoalResumeHeld`.
+
+Goal status includes the Goal check run. Task pages include each Task's run.
+Both show the last step, its run and step versions, and the provider wait
+version when a wait row exists. The CLI prints a recovery cursor for a held
+run with an eligible tail. Use it with `rrx pipeline recover --abandon-step`,
+`--then retry|abandon-run`, and an explicit reason. A committed request can be
+replayed with its original `--request-id`. The daemon rechecks the cursor and
+observes process custody and any pending ref before committing the decision.
+
+The Goal read reports the intended Goal ref, the head from its applied Git
+journal, and the completion receipt. It does not run Git. Scoped events
+identify pipeline holds, step abandonment, takeover and completion by kind
+without exposing the stored event body. Native exhaustion detail and per-attempt
+cleanup obligations remain to be exposed.

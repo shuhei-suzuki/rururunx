@@ -27,6 +27,15 @@ futures-util = { version = "0.3", default-features = false, features = ["std", "
 [workspace.lints.rust]
 unsafe_code = "forbid"
 
+# Pinned CLI executables are re-hashed within the 5-second pre-launch bound; unoptimized hashing is too slow.
+[profile.dev.package.sha2]
+opt-level = 3
+
+# Cookie discovery shares a 2-second death-confirmation bound in production and a
+# 60-second bound in rrx unit-test builds.
+[profile.dev.package.rrx-process-tracker]
+opt-level = 3
+
 [profile.release]
 lto = "thin"
 strip = "debuginfo"

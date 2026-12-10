@@ -84,6 +84,39 @@ pub struct Identity {
     pub uid: u32,
     pub birth: (u64, u64),
 }
+/// Wall-clock launch boundary and boot identity, recorded before spawning.
+#[derive(Clone, Debug)]
+pub struct Launch {
+    pub wall: (u64, u64),
+    pub boot: Option<String>,
+    pub leader_birth: Option<(u64, u64)>,
+}
+pub fn launch_mark() -> io::Result<Launch> {
+    Ok(Launch {
+        wall: wall_time()?,
+        boot: platform::boot_id(),
+        leader_birth: None,
+    })
+}
+fn wall_time() -> io::Result<(u64, u64)> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(io::Error::other)?;
+    Ok((now.as_secs(), u64::from(now.subsec_micros())))
+}
+/// Observation of an unreaped child owned by the caller; no signal authority.
+#[derive(Clone, Copy, Debug)]
+pub struct OwnedLeader {
+    pub birth: (u64, u64),
+    pub zombie: bool,
+}
+pub fn owned_leader(pid: u32, cookie: &Cookie) -> io::Result<OwnedLeader> {
+    platform::owned_leader(pid, cookie, false)
+}
+/// A sandbox-exec test leader may have its environment removed by the platform.
+pub fn owned_test_leader(pid: u32, cookie: &Cookie) -> io::Result<OwnedLeader> {
+    platform::owned_leader(pid, cookie, true)
+}
 #[derive(Default, Debug)]
 pub struct Coverage {
     pub inspected: usize,
@@ -92,8 +125,18 @@ pub struct Coverage {
     pub identity_unavailable: usize,
     pub identity_changed: usize,
     pub handle_unavailable: usize,
+    pub zombie: usize,
+    pub vanished: usize,
+    pub reused: usize,
+    pub relistings: usize,
     pub truncated: bool,
     pub time_exceeded: bool,
+    pub environment_absent: usize,
+    pub environment_absent_elsewhere: usize,
+    pub ancestry_unconfirmed: usize,
+    pub ancestors_read: usize,
+    pub clock_behind: bool,
+    pub other_boot: bool,
 }
 impl Coverage {
     /// Completeness of this bounded observation only; never full Task membership.
@@ -104,6 +147,8 @@ impl Coverage {
             || self.handle_unavailable != 0
             || self.truncated
             || self.time_exceeded
+            || self.ancestry_unconfirmed != 0
+            || self.clock_behind
     }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -148,6 +193,15 @@ impl std::fmt::Debug for TrackedProcess {
 pub struct Discovery {
     pub processes: Vec<TrackedProcess>,
     pub coverage: Coverage,
+    pub unconfirmed: Vec<Identity>,
+}
+pub fn discover_launched(
+    cookie: &Cookie,
+    limits: Limits,
+    launch: &Launch,
+) -> io::Result<Discovery> {
+    limits.validate()?;
+    platform::discover_launched(cookie, limits, Instant::now(), launch)
 }
 pub fn discover(cookie: &Cookie, limits: Limits) -> io::Result<Discovery> {
     limits.validate()?;

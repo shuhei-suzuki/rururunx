@@ -17,6 +17,104 @@ fn config() -> Config {
     );
     c
 }
+
+/// Pipeline plans without execution fail acceptance without publishing a Goal or ack.
+#[tokio::test]
+#[cfg(target_os = "macos")]
+async fn f_k4_pipeline_goal_profile_required() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = RuntimeOwner::open_mode(
+        &dir.path().join("state/state.db"),
+        crate::config::ExecutionMode::CliPipeline,
+    )
+    .unwrap();
+    let mut config = config();
+    config.execution.mode = crate::config::ExecutionMode::CliPipeline;
+    config.pipeline = Some(crate::execution::pipeline::test_support::config(
+        &owner,
+        dir.path(),
+    ));
+    let runtime = Runtime::new(owner.clone(), config).unwrap();
+    let (socket, _peer) = tokio::net::UnixStream::pair().unwrap();
+    let project = crate::domain::ProjectId::new();
+    let request = ControlRequest {
+        request_id: Uuid::new_v4(),
+        instance: owner.instance_id().into(),
+        epoch: owner.epoch(),
+        action: ControlAction::CreateGoal {
+            project,
+            expected_project: 1,
+            plan: plan(),
+        },
+    };
+    let mut request = request;
+    if let ControlAction::CreateGoal { plan, .. } = &mut request.action {
+        plan.tasks[0].executor = "codex".into();
+        plan.tasks[0].reviewers = vec!["claude".into()];
+    }
+    assert_eq!(
+        runtime
+            .handle_control(&socket, request)
+            .await
+            .unwrap_err()
+            .to_string(),
+        "pipeline execution required"
+    );
+    assert!(
+        owner
+            .store
+            .lock()
+            .unwrap()
+            .goals(project)
+            .unwrap()
+            .is_empty()
+    );
+    let db = rusqlite::Connection::open_with_flags(
+        dir.path().join("state/state.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let acks: u64 = db
+        .query_row("SELECT count(*) FROM runtime_control_acks", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(acks, 0);
+}
+
+/// A stale Q is visible in RuntimeStatus after the sweep currency check fails.
+#[tokio::test]
+#[cfg(target_os = "macos")]
+async fn b3_pipeline_stale_q_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = RuntimeOwner::open_mode(
+        &dir.path().join("state/state.db"),
+        crate::config::ExecutionMode::CliPipeline,
+    )
+    .unwrap();
+    let pipeline = crate::execution::pipeline::test_support::config(&owner, dir.path());
+    crate::execution::pipeline::CliQualifier::qualify(&owner, &pipeline)
+        .await
+        .unwrap();
+    let mut config = config();
+    config.execution.mode = crate::config::ExecutionMode::CliPipeline;
+    config.pipeline = Some(pipeline);
+    let mut runtime = Runtime::new(owner.clone(), config).unwrap();
+    runtime.check_pipeline_currency().unwrap();
+    runtime.config.pipeline.as_mut().unwrap().clis.codex.model = "changed".into();
+    assert!(runtime.check_pipeline_currency().is_err());
+    let (socket, _peer) = tokio::net::UnixStream::pair().unwrap();
+    let request = ControlRequest {
+        request_id: Uuid::new_v4(),
+        instance: owner.instance_id().into(),
+        epoch: owner.epoch(),
+        action: ControlAction::RuntimeStatus,
+    };
+    let status = runtime.handle_control(&socket, request).await.unwrap();
+    assert!(
+        matches!(status, ControlResponse::RuntimeMetadata { pipeline_qualification_error: Some(reason), .. } if reason == "pipeline_qualification_stale")
+    );
+}
 fn definition() -> GoalDefinition {
     GoalDefinition {
         title: "t".into(),
@@ -33,6 +131,7 @@ fn definition() -> GoalDefinition {
 }
 pub(super) fn plan() -> GoalPlan {
     GoalPlan {
+        execution: None,
         definition: definition(),
         tasks: vec![TaskDefinition {
             key: "one".into(),

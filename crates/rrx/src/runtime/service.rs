@@ -2,6 +2,7 @@
 //! never a native phase, prepared owner, success or reconstructed Driver.
 use super::{
     Runtime,
+    pipeline::PipelineTick,
     stop::{ShutdownPending, ShutdownSite},
 };
 use anyhow::{Result, ensure};
@@ -20,6 +21,23 @@ impl Drop for Running {
 }
 
 impl Runtime {
+    pub(super) fn check_pipeline_currency(&self) -> Result<()> {
+        let result = crate::execution::pipeline::CliQualifier::current(
+            &self.owner,
+            self.config
+                .pipeline
+                .as_ref()
+                .expect("validated pipeline config"),
+        );
+        if result.is_err() {
+            *self
+                .pipeline_qualification_error
+                .lock()
+                .map_err(|_| anyhow::anyhow!("pipeline status poisoned"))? =
+                Some("pipeline_qualification_stale".into());
+        }
+        result
+    }
     pub(super) fn observe_task_drivers(&self) -> Result<usize> {
         #[cfg(test)]
         {
@@ -56,6 +74,43 @@ impl Runtime {
     /// Start exactly once on the existing owner. Missing native binding stays a
     /// named durable hold; the service does not instantiate another owner epoch.
     pub async fn start(self: &Arc<Self>) -> Result<()> {
+        self.qualify_pipeline_startup().await?;
+        self.start_qualified_service().await
+    }
+
+    pub(crate) async fn qualify_pipeline_startup(&self) -> Result<()> {
+        if self.config.execution.mode == crate::config::ExecutionMode::CliPipeline {
+            ensure!(
+                !self.started.load(Ordering::SeqCst),
+                "Runtime already started"
+            );
+            crate::execution::pipeline::CliQualifier::qualify(
+                &self.owner,
+                self.config
+                    .pipeline
+                    .as_ref()
+                    .expect("validated pipeline config"),
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// Starts the service only after current-epoch qualification has completed.
+    pub(crate) async fn start_qualified_service(self: &Arc<Self>) -> Result<()> {
+        self.start_service(true).await
+    }
+
+    // The component fixtures advance their own exact cursors through the public entry points.
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) async fn start_pipeline_fixture(self: &Arc<Self>) -> Result<()> {
+        self.start_service(false).await
+    }
+
+    async fn start_service(self: &Arc<Self>, dispatch_pipeline: bool) -> Result<()> {
+        if self.config.execution.mode == crate::config::ExecutionMode::CliPipeline {
+            self.check_pipeline_currency()?;
+        }
         let _admission = self.control_admission.lock().await;
         ensure!(
             !self.stopping.load(Ordering::SeqCst),
@@ -63,9 +118,22 @@ impl Runtime {
         );
         let mut slot = self.supervisor.lock().await;
         ensure!(
-            slot.is_none() && !self.started.swap(true, Ordering::SeqCst),
+            slot.is_none() && !self.started.load(Ordering::SeqCst),
             "Runtime already started"
         );
+        if self.config.execution.mode == crate::config::ExecutionMode::CliPipeline {
+            if dispatch_pipeline {
+                self.reconcile_pipeline_startup().await?;
+            }
+            self.owner
+                .store
+                .lock()
+                .map_err(|_| anyhow::anyhow!("state poisoned"))?
+                .pipeline_take_over_test_cleanup(&self.owner)?;
+        }
+        self.started.store(true, Ordering::SeqCst);
+        self.pipeline_dispatch_enabled
+            .store(dispatch_pipeline, Ordering::SeqCst);
         let retained = Arc::downgrade(self);
         let running = self.running.clone();
         running.store(true, Ordering::SeqCst);
@@ -73,6 +141,7 @@ impl Runtime {
             let _running = Running(running);
             let mut sequence = 0;
             let mut backoff = 0;
+            let mut pipeline_tick = PipelineTick::default();
             loop {
                 let Some(runtime) = retained.upgrade() else {
                     return Ok(());
@@ -81,6 +150,23 @@ impl Runtime {
                 super::stop::park::wait(runtime.owner.state_path());
                 if runtime.stopping.load(Ordering::SeqCst) {
                     return Ok(());
+                }
+                if runtime.config.execution.mode == crate::config::ExecutionMode::CliPipeline {
+                    if let Err(error) = runtime.check_pipeline_currency() {
+                        runtime.request_pipeline_stop(None).await;
+                        return Err(error);
+                    }
+                    if runtime.sweep_pipeline_test_cleanup().await.is_err() {
+                        eprintln!("test cleanup sweep failed: class=cleanup_sweep");
+                    }
+                    if dispatch_pipeline && runtime.pipeline_tick(&mut pipeline_tick).await.is_err()
+                    {
+                        eprintln!("pipeline sweep failed: class=pipeline_tick");
+                    }
+                    let wake = runtime.wake.clone();
+                    drop(runtime);
+                    tokio::select! { () = wake.notified() => {}, () = tokio::time::sleep(Duration::from_millis(250)) => {} }
+                    continue;
                 }
                 let (next, more) = runtime
                     .owner
@@ -175,7 +261,7 @@ impl Runtime {
         self.phases.close_unmarked();
         self.wake.notify_one();
         let mut slot = self.supervisor.lock().await;
-        if let Some(handle) = slot.as_mut() {
+        let supervisor_result = if let Some(handle) = slot.as_mut() {
             let completed = tokio::time::timeout(Duration::from_secs(5), handle)
                 .await
                 .map_err(|_| ShutdownPending::at(ShutdownSite::SupervisorJoin))?;
@@ -183,8 +269,14 @@ impl Runtime {
             // Take it before propagating that error; polling it again is invalid.
             // Timeout/caller Drop still leaves the pending handle in its owner.
             slot.take();
-            completed??;
-        }
+            completed
+                .map_err(anyhow::Error::from)
+                .and_then(|result| result)
+        } else {
+            Ok(())
+        };
+        self.join_pipeline_custody().await?;
+        supervisor_result?;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         while self.observe_task_drivers()? > 0 {
             ensure!(

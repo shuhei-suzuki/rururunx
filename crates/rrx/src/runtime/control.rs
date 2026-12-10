@@ -1,13 +1,18 @@
 //! Dedicated local controls. Public DTOs contain neither principal nor authority.
 use super::{Runtime, goal::GoalPlan};
 use crate::domain::{GoalId, GoalState, ProjectId, ProjectState, Scope, TaskId, TaskState};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, path::PathBuf, time::Duration};
 use tokio::net::UnixStream;
 use uuid::Uuid;
+mod issue;
+mod publication;
 mod read;
 mod recorded;
+pub use issue::*;
+pub use publication::*;
 pub use read::*;
 pub use recorded::*;
 
@@ -19,9 +24,63 @@ pub enum GoalControl {
     Cancel,
     Fail,
 }
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PipelineRecoveryAction {
+    Retry,
+    AbandonRun,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PipelineRecoveryRefusal {
+    ExecutionModeMismatch,
+    RuntimeUnavailable,
+    SnapshotChanged,
+    TaskScopeUnresolved,
+    ProcessAlive,
+    DiscoveryIncomplete,
+    WorkspaceUnverified,
+    RefUnverified,
+    Precondition,
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ControlAction {
+    PipelineIssueCreate {
+        request: Box<PipelineIssueRequest>,
+        reconcile_number: Option<u64>,
+    },
+    PipelinePrPlan {
+        query: PipelinePrPlanRequest,
+    },
+    PipelinePrAuthorize {
+        authorization: PipelinePrAuthorization,
+    },
+    PipelinePrStatus {
+        authorization: PipelinePrAuthorization,
+    },
+    PipelinePrCheck {
+        authorization: PipelinePrAuthorization,
+        workflow: String,
+    },
+    PipelinePrCreate {
+        authorization: PipelinePrAuthorization,
+    },
+    PipelinePrPush {
+        authorization: PipelinePrAuthorization,
+    },
+    PipelineRecover {
+        cursor: crate::state::pipeline::PipelineCursor,
+        then: PipelineRecoveryAction,
+        reason: String,
+    },
+    ProjectAdmitTests {
+        project: ProjectId,
+        expected_project: u64,
+        profile: crate::execution::verification::TestsProfile,
+    },
     ResolveProject {
         selector: Option<String>,
         cwd: PathBuf,
@@ -212,6 +271,36 @@ pub struct ControlRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "outcome", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ControlResponse {
+    PipelineIssueCreated {
+        receipt: PipelineIssueReceipt,
+    },
+    PipelinePrPlanned {
+        plan: Box<PipelinePrPlan>,
+    },
+    PipelinePrPlanRefused {
+        reason: PipelinePrPlanRefusal,
+    },
+    PipelinePrAuthorized {
+        intent: Box<PipelinePrIntent>,
+    },
+    PipelinePrObserved {
+        observation: Box<PipelinePrObservation>,
+    },
+    PipelinePrChecked {
+        report: Box<PipelinePrCheckReport>,
+    },
+    PipelineRecovered {
+        receipt: crate::state::pipeline::PipelineRecoveryResponse,
+    },
+    PipelineRecoveryRefused {
+        request_id: Uuid,
+        reason: PipelineRecoveryRefusal,
+        pids: Vec<u32>,
+    },
+    ProjectTestsAdmitted {
+        project: ProjectId,
+        digest: String,
+    },
     /// Sanitized refusal; rejected raw frames and internal errors are never echoed.
     Rejected {
         request_id: Option<Uuid>,
@@ -285,6 +374,9 @@ pub enum ControlResponse {
         /// Present only with `ProjectLimitUnsupported`: the stored limit.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         project_limit_stored: Option<usize>,
+        /// Sanitized pipeline observations; never a launch or completion grant.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pipeline: Option<Box<PipelineGoalStatus>>,
     },
     GoalLifecycleChanged {
         goal: GoalId,
@@ -339,6 +431,7 @@ pub enum ControlResponse {
         epoch: u64,
         operational: bool,
         service_running: bool,
+        pipeline_qualification_error: Option<String>,
         requested_global_sessions: usize,
         requested_tasks_per_project: usize,
     },
@@ -367,6 +460,58 @@ pub struct TaskFacts {
     /// Read-only Workflow wait derived from durable rows; never a grant.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workflow_wait: Option<WorkflowWait>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pipeline: Option<PipelineRunStatus>,
+}
+
+/// Compact observation of one accepted pipeline Goal, not its raw persistence model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PipelineGoalStatus {
+    pub mode: crate::config::ExecutionMode,
+    pub goal_ref: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub journal_head: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion: Option<PipelineGoalCompletion>,
+    pub runs: std::collections::BTreeMap<String, u64>,
+    pub pending_cleanup: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_wait: Option<PipelineWaitStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal_check: Option<PipelineRunStatus>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PipelineGoalCompletion {
+    pub head: String,
+    pub runs_sha256: String,
+    pub epoch: u64,
+}
+
+/// The current tail of one scoped run, including every version needed for recovery.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PipelineRunStatus {
+    pub cursor: crate::state::pipeline::PipelineCursor,
+    pub kind: String,
+    pub state: String,
+    pub round: u32,
+    pub head: String,
+    pub step_kind: String,
+    pub step_state: String,
+    pub recovery_target: bool,
+    pub wire_unmapped: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PipelineWaitStatus {
+    pub state: String,
+    pub version: u64,
+    pub not_before: i64,
+    pub backoff_ms: i64,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -387,8 +532,19 @@ pub struct WorkflowWait {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UnavailableReason {
+    PipelineContinuationUnavailable,
+    PipelineActive,
+    PipelineUnqualified,
+    PipelineWireProfileUnmapped,
+    PipelineProjectInactive,
+    PipelineHeld,
+    PipelineProviderWait,
+    /// The requested operation belongs to a different Goal execution mode.
+    ExecutionModeMismatch,
     TaskDriverUnavailable,
     PlanningUnavailable,
+    /// Pipeline Goal acceptance is not available yet.
+    PipelineGoalAcceptanceUnavailable,
     NativeBindingUnavailable,
     NativeContinuationUnavailable,
     FreshBootstrapRecoveryUnavailable,
@@ -420,6 +576,16 @@ pub enum UnavailableReason {
     GoalResumeHeld,
 }
 
+/// Process-local facts sampled before the authenticated Store read.
+#[derive(Clone, Copy)]
+pub(crate) enum PipelineServiceState {
+    ModeMismatch,
+    Inactive,
+    Unqualified,
+    Unmapped,
+    Active,
+}
+
 // Bounds the response wait; a timed-out filesystem worker is not claimed stopped.
 // It performs no native executable or Store writes and cannot publish routing later.
 async fn canonical_directory(path: PathBuf) -> Result<PathBuf> {
@@ -436,7 +602,7 @@ async fn canonical_directory(path: PathBuf) -> Result<PathBuf> {
 }
 
 /// Constructed solely from the actual accepted socket, never Deserialize/Clone/public constructor.
-pub(crate) struct HumanIngress {
+pub struct HumanIngress {
     uid: u32,
     instance: String,
     epoch: u64,
@@ -445,7 +611,7 @@ impl HumanIngress {
     pub(crate) fn identity(&self) -> (&str, u64, u32) {
         (&self.instance, self.epoch, self.uid)
     }
-    fn from_connection(runtime: &Runtime, stream: &UnixStream) -> Result<Self> {
+    pub(crate) fn from_connection(runtime: &Runtime, stream: &UnixStream) -> Result<Self> {
         let uid = stream.peer_cred()?.uid();
         ensure!(
             uid == rustix::process::getuid().as_raw(),
@@ -468,6 +634,13 @@ impl HumanIngress {
         Ok(())
     }
 }
+pub(crate) fn pipeline_clis_digest(config: &crate::config::PipelineConfig) -> Result<String> {
+    Ok(format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&serde_json::to_value(&config.clis)?)?)
+    ))
+}
+
 impl Runtime {
     /// Read-only Project routing by selector or CWD: the same route checks
     /// `ResolveProject` answers with, shared by S3's `ProjectStatus` (D8).
@@ -543,6 +716,39 @@ impl Runtime {
         ensure!(policy.len() <= 1024 * 1024, "Runtime policy exceeds bound");
         Ok(format!("{:x}", Sha256::digest(&policy)))
     }
+
+    fn observe_pipeline_service(&self) -> Result<(PipelineServiceState, Option<String>)> {
+        use crate::execution::pipeline::{CliQualifier, WireProvider, wire_profile};
+        use PipelineServiceState::*;
+        use std::sync::atomic::Ordering::SeqCst;
+        if self.config.execution.mode != crate::config::ExecutionMode::CliPipeline {
+            return Ok((ModeMismatch, None));
+        }
+        if self.stopping.load(SeqCst) {
+            return Ok((Inactive, None));
+        }
+        let config = self
+            .config
+            .pipeline
+            .as_ref()
+            .context("pipeline config missing")?;
+        if CliQualifier::current(&self.owner, config).is_err() {
+            return Ok((Unqualified, None));
+        }
+        if !self.service_running() {
+            return Ok((Inactive, None));
+        }
+        let status = if !self.pipeline_dispatch_enabled.load(SeqCst) {
+            Inactive
+        } else if wire_profile(WireProvider::Codex, &config.clis.codex.version).is_none()
+            || wire_profile(WireProvider::Claude, &config.clis.claude.version).is_none()
+        {
+            Unmapped
+        } else {
+            Active
+        };
+        Ok((status, Some(pipeline_clis_digest(config)?)))
+    }
     /// S4 (D1–D9): the read-only surface; `None` for every other action.
     /// Each reader holds only the short Store lock and performs no Git,
     /// process or native I/O.
@@ -579,11 +785,21 @@ impl Runtime {
                 maximum,
             } => {
                 let policy = self.policy_digest()?;
+                let (pipeline_service, pipeline_clis_sha256) = self.observe_pipeline_service()?;
                 let resume = crate::state::ResumeInputs {
                     policy_sha256: &policy,
                     stopping: self.stopping.load(std::sync::atomic::Ordering::SeqCst),
+                    mode: self.config.execution.mode,
+                    pipeline_clis_sha256: pipeline_clis_sha256.as_deref(),
                 };
-                store()?.runtime_attention_queue(ingress, *project, *after, *maximum, &resume)?
+                store()?.runtime_attention_queue(
+                    ingress,
+                    *project,
+                    *after,
+                    *maximum,
+                    &resume,
+                    pipeline_service,
+                )?
             }
             ControlAction::Events {
                 scope,
@@ -618,6 +834,88 @@ impl Runtime {
     ) -> Result<ControlResponse> {
         let ingress = HumanIngress::from_connection(self, accepted)?;
         ingress.check(&request)?;
+        if let ControlAction::PipelineIssueCreate {
+            request: issue,
+            reconcile_number,
+        } = &request.action
+        {
+            return Ok(self
+                .create_pipeline_issue(&ingress, request.request_id, issue, *reconcile_number)
+                .await);
+        }
+        if let ControlAction::PipelinePrPlan { query } = &request.action {
+            return Ok(self.prepare_pipeline_pr(&ingress, query).await);
+        }
+        if let ControlAction::PipelinePrAuthorize { authorization } = &request.action {
+            return Ok(self.authorize_pipeline_pr(&ingress, authorization).await);
+        }
+        if let ControlAction::PipelinePrStatus { authorization } = &request.action {
+            return Ok(self.observe_pipeline_pr(&ingress, authorization).await);
+        }
+        if let ControlAction::PipelinePrCheck {
+            authorization,
+            workflow,
+        } = &request.action
+        {
+            return Ok(self
+                .check_pipeline_pr(&ingress, authorization, workflow)
+                .await);
+        }
+        if let ControlAction::PipelinePrCreate { authorization } = &request.action {
+            return Ok(self.create_pipeline_pr(&ingress, authorization).await);
+        }
+        if let ControlAction::PipelinePrPush { authorization } = &request.action {
+            return Ok(self.push_pipeline_pr_branch(&ingress, authorization).await);
+        }
+        if let ControlAction::PipelineRecover {
+            cursor,
+            then,
+            reason,
+        } = request.action
+        {
+            let then_action = match then {
+                PipelineRecoveryAction::Retry => "retry",
+                PipelineRecoveryAction::AbandonRun => "abandon_run",
+            };
+            return self
+                .recover_pipeline_control(
+                    &ingress,
+                    crate::state::pipeline::PipelineRecoveryRequest {
+                        request_id: request.request_id,
+                        cursor,
+                        then_action: then_action.into(),
+                        reason,
+                    },
+                )
+                .await;
+        }
+        if let ControlAction::ProjectAdmitTests {
+            project,
+            expected_project,
+            profile,
+        } = &request.action
+        {
+            let _admission = self.control_admission.lock().await;
+            ensure!(
+                !self.stopping.load(std::sync::atomic::Ordering::SeqCst),
+                "Runtime stopping; test admission refused"
+            );
+            let sources = std::sync::Arc::new(
+                crate::execution::workflow_source::ManagedWorkflowSources::new(
+                    self.owner.clone(),
+                    self.config.clone(),
+                )?,
+            );
+            let verifier =
+                crate::execution::verification::ManagedVerifier::new(self.owner.clone(), sources)?;
+            let digest = verifier
+                .admit_tests(*project, *expected_project, profile.clone())
+                .await?;
+            return Ok(ControlResponse::ProjectTestsAdmitted {
+                project: *project,
+                digest,
+            });
+        }
         if let ControlAction::ResolveProject { selector, cwd } = &request.action {
             let selected = self.resolve_project_route(selector.as_deref(), cwd).await?;
             return Ok(ControlResponse::ProjectResolved {
@@ -630,12 +928,42 @@ impl Runtime {
         if let Some(response) = self.handle_project(&request).await? {
             return Ok(response);
         }
-        if let ControlAction::CreateGoal { plan, .. } = &request.action {
+        if let ControlAction::CreateGoal { project, plan, .. } = &request.action {
             ensure!(
                 !self.stopping.load(std::sync::atomic::Ordering::SeqCst),
                 "Runtime stopping; new Goal refused"
             );
             let validated = plan.clone().validate(&self.config)?;
+            let profile = if self.config.execution.mode == crate::config::ExecutionMode::CliPipeline
+            {
+                let body = validated
+                    .plan()
+                    .execution
+                    .clone()
+                    .context("pipeline execution required")?;
+                let config = self
+                    .config
+                    .pipeline
+                    .as_ref()
+                    .context("pipeline config missing")?;
+                crate::execution::pipeline::CliQualifier::current(&self.owner, config)?;
+                let tests_profile_digest = self
+                    .owner
+                    .store
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("state poisoned"))?
+                    .pipeline_tests_profile_digest(*project)?;
+                let mut profile = crate::state::pipeline::PipelineProfile {
+                    policy_sha256: String::new(),
+                    clis_sha256: pipeline_clis_digest(config)?,
+                    tests_profile_digest,
+                    body,
+                };
+                profile.policy_sha256 = profile.policy_digest()?;
+                Some(profile)
+            } else {
+                None
+            };
             let digest = self.policy_digest()?;
             // Same admission boundary as shutdown, retained through actual publication.
             let _admission = self.control_admission.lock().await;
@@ -654,12 +982,18 @@ impl Runtime {
                         .map_err(|_| anyhow::anyhow!("test admission observer closed"))?;
                 }
             }
-            let response = self
-                .owner
-                .store
-                .lock()
-                .map_err(|_| anyhow::anyhow!("state poisoned"))?
-                .accept_runtime_goal(&ingress, &request, &validated, &digest)?;
+            let response = {
+                let mut store = self
+                    .owner
+                    .store
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("state poisoned"))?;
+                if let Some(profile) = profile {
+                    store.pipeline_accept_goal(&ingress, &request, &validated, &profile)?
+                } else {
+                    store.accept_runtime_goal(&ingress, &request, &validated, &digest)?
+                }
+            };
             self.wake.notify_one();
             return Ok(response);
         }
@@ -682,12 +1016,13 @@ impl Runtime {
             view,
         } = &request.action
         {
+            let (pipeline_service, _) = self.observe_pipeline_service()?;
             return self
                 .owner
                 .store
                 .lock()
                 .map_err(|_| anyhow::anyhow!("state poisoned"))?
-                .runtime_goal_facts(&ingress, *project, *goal, *view);
+                .runtime_goal_facts(&ingress, *project, *goal, *view, pipeline_service);
         }
         if let ControlAction::GoalTasks {
             project,
@@ -707,27 +1042,59 @@ impl Runtime {
         if let Some(response) = self.handle_read(&ingress, &request)? {
             return Ok(response);
         }
-        if matches!(&request.action, ControlAction::SetGoalLifecycle { .. }) {
+        if let ControlAction::SetGoalLifecycle {
+            project, target, ..
+        } = &request.action
+        {
             let _admission = self.control_admission.lock().await;
-            if matches!(
-                &request.action,
-                ControlAction::SetGoalLifecycle {
-                    target: GoalControl::Resume,
-                    ..
-                }
-            ) {
-                ensure!(
-                    !self.stopping.load(std::sync::atomic::Ordering::SeqCst),
-                    "Runtime stopping; Goal resume refused"
-                );
-            }
+            let stopping = self.stopping.load(std::sync::atomic::Ordering::SeqCst);
+            let pipeline_clis_sha256 = if matches!(target, GoalControl::Resume) {
+                ensure!(!stopping, "Runtime stopping; Goal resume refused");
+                self.observe_pipeline_service()?.1
+            } else {
+                None
+            };
             let policy_digest = self.policy_digest()?;
-            let response = self
-                .owner
-                .store
-                .lock()
-                .map_err(|_| anyhow::anyhow!("state poisoned"))?
-                .set_runtime_goal_lifecycle(&ingress, &request, &policy_digest)?;
+            let resume = crate::state::ResumeInputs {
+                policy_sha256: &policy_digest,
+                stopping,
+                mode: self.config.execution.mode,
+                pipeline_clis_sha256: pipeline_clis_sha256.as_deref(),
+            };
+            let (response, stop) = {
+                let mut store = self
+                    .owner
+                    .store
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("state poisoned"))?;
+                let response = store.set_runtime_goal_lifecycle(&ingress, &request, &resume)?;
+                let stop = match &response {
+                    ControlResponse::GoalLifecycleChanged {
+                        goal,
+                        version,
+                        state,
+                    } if matches!(
+                        state,
+                        GoalState::Paused | GoalState::Cancelled | GoalState::Failed
+                    ) =>
+                    {
+                        // An acknowledgement can be replayed after a later lifecycle change.
+                        store
+                            .goal(*goal)?
+                            .filter(|current| {
+                                current.project_id == *project
+                                    && current.version == *version
+                                    && current.state == *state
+                            })
+                            .map(|current| current.id)
+                    }
+                    _ => None,
+                };
+                (response, stop)
+            };
+            if let Some(goal) = stop {
+                self.request_pipeline_stop(Some(goal)).await;
+            }
             self.wake.notify_one();
             return Ok(response);
         }
@@ -755,6 +1122,11 @@ impl Runtime {
                 epoch: self.owner.epoch(),
                 operational: false,
                 service_running: self.service_running(),
+                pipeline_qualification_error: self
+                    .pipeline_qualification_error
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("pipeline status poisoned"))?
+                    .clone(),
                 requested_global_sessions: self.config.scheduler.global_max_sessions,
                 requested_tasks_per_project: crate::config::MVP_PROJECT_TASKS,
             },

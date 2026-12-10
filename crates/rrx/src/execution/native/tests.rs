@@ -368,7 +368,11 @@ async fn workflow_source_bootstrap_file_reader_enforces_type_literal_path_and_si
     // The actual preparation qualifier refuses unsupported symlinks before
     // returning a capability. Do not bypass it to reach a reader-only assertion.
     std::os::unix::fs::symlink("answer.txt", source.join("link.txt")).unwrap();
-    results::git(&source, ["add", "--all"]).await.unwrap();
+    // Stage only the symlink: the preparation above left its own worktree
+    // under the project root, and committing it would add a gitlink.
+    results::git(&source, ["add", "--", "link.txt"])
+        .await
+        .unwrap();
     results::git(
         &source,
         [

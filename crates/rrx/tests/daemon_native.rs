@@ -104,6 +104,9 @@ impl Lane {
     }
     fn command(&self) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_rrx"));
+        command.env_clear().envs(rrx::cli::daemon::environment(
+            rrx::config::ExecutionMode::ManagedNative,
+        ));
         command
             .arg("--state")
             .arg(&self.state)
@@ -214,6 +217,7 @@ impl Lane {
         };
         let project: ProjectId = project;
         let plan = GoalPlan {
+            execution: None,
             definition: GoalDefinition {
                 title: "Goal".into(),
                 objective: "Explicit work".into(),

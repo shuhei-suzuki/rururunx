@@ -31,7 +31,7 @@ rururunx automates that supervision layer while preserving native agent behavior
 5. **Cross-agent review and approval** — an executor can be reviewed by other agents.
 6. **Human on escalation** — humans handle high-risk, unresolved, or disputed decisions.
 7. **Existing safety remains authoritative** — never bypass repository hooks, agent permissions, Git safety controls, or project rules.
-8. **CLI-first / local-first** — MVP requires no desktop app, web dashboard, or hosted control plane.
+8. **Local-first** — the CLI and local cockpit use the same runtime authority. Operation requires no hosted control plane.
 9. **Context-efficient by design** — parallelism must not blindly multiply repository/history tokens. Stable context is reused; detailed context is retrieved progressively; long sessions are condensed; re-review prefers deltas.
 10. **Quality before savings** — token reduction must never remove mandatory safety rules, hide required evidence, or weaken independent review.
 11. **High-performance runtime** — the MVP core runtime is implemented in **Rust** and must minimize orchestration overhead, idle resource usage, and process-management latency.
@@ -71,12 +71,43 @@ Optional work may land before MVP if it does not delay or destabilize the core p
 
 **Post-MVP**
 
-- iOS/iPadOS companion PWA and `rrx serve` remote status UI
+- iOS/iPadOS companion PWA and remote status UI
 - Tailscale-specific companion setup beyond documentation needed for later remote viewing
 - remote write actions such as approve/merge/deploy from a companion UI
 - hosted dashboard/control plane
 
-### 4.2 MVP critical path
+### 4.1a First release: local development cockpit
+
+Prioritize existing local development sessions on macOS. The first release is
+accepted when the following work together on one Mac:
+
+- Discover existing tmux sessions and regular Ghostty terminals. Group them by
+  registered repository and worktree. Keep ambiguous matches visible for the
+  operator to resolve.
+- Show the linked Project, Goal, Phase and GitHub Issue. Display the association
+  source as operator-confirmed, inferred or unknown. Show agent and model,
+  branch, last activity, elapsed time and PR details when available.
+- Surface active, waiting for human, stopped, failed and unknown states. A
+  provider event can establish a wait. An inference from terminal text must
+  be labelled as such.
+- Open the existing tmux pane in the browser, display its output, and deliver
+  intentional human input only to the chosen pane after authorization. The
+  same session remains usable in Ghostty. For a regular Ghostty terminal,
+  discover it and focus the exact terminal on demand.
+- Serve the cockpit on loopback. Authenticate view access and authorize
+  input per target. Test with two independent Projects and demonstrate that
+  input reaches the intended pane, reconnecting preserves the session, and
+  an unauthorized or stale target is refused.
+
+`rrxd` is the authority for Project, Goal and Task state. A detected session
+stays externally owned. Runtime launch, resume, stop and settlement require
+the existing proof of ownership.
+
+GitHub automatic sync, progress summaries, notifications and mobile access
+follow the local release. Full autonomous-workflow acceptance is tracked in
+[#16](https://github.com/shuhei-suzuki/rururunx/issues/16).
+
+### 4.2 Full runtime critical path
 
 Implementation priority is:
 
@@ -1017,8 +1048,7 @@ Do not require for MVP:
 - a new coding agent
 - a new LLM
 - desktop application
-- web dashboard or remote companion PWA
-- `rrx serve` / iOS remote status access
+- remote companion PWA and iOS remote status access
 - hosted SaaS requirement
 - proprietary IDE
 - proprietary cloud VM layer

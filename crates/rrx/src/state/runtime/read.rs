@@ -11,8 +11,9 @@ use super::goals::{
 use crate::runtime::control::{
     AttentionCursor, AttentionFact, AttentionItem, AttentionLane, AttentionOperationKind,
     AttentionOperationView, ControlResponse, EventKindView, EventView, GOAL_TITLE_BYTES, GoalView,
-    HumanIngress, OperationAvailability, READ_PAGE_MAXIMUM, ReviewCursor, ReviewDecisionView,
-    ReviewKind, ReviewRecordView, UnavailableReason, WorkflowWait, WorkflowWaitKind,
+    HumanIngress, OperationAvailability, PipelineServiceState, READ_PAGE_MAXIMUM, ReviewCursor,
+    ReviewDecisionView, ReviewKind, ReviewRecordView, UnavailableReason, WorkflowWait,
+    WorkflowWaitKind,
 };
 use crate::workflow::PhaseWaitingObservation;
 use std::collections::BTreeMap;
@@ -29,6 +30,8 @@ pub(crate) type ReadAnswer = std::result::Result<ControlResponse, UnavailableRea
 pub(crate) struct ResumeInputs<'a> {
     pub(crate) policy_sha256: &'a str,
     pub(crate) stopping: bool,
+    pub(crate) mode: crate::config::ExecutionMode,
+    pub(crate) pipeline_clis_sha256: Option<&'a str>,
 }
 
 pub(crate) enum Packed<T> {
@@ -545,6 +548,7 @@ impl Store {
         after: Option<AttentionCursor>,
         maximum: usize,
         resume: &ResumeInputs<'_>,
+        pipeline_service: PipelineServiceState,
     ) -> Result<ReadAnswer> {
         maximum_valid(maximum)?;
         #[cfg(test)]
@@ -599,7 +603,7 @@ impl Store {
                 break;
             }
             let stored = cached_project(&tx, &mut projects, goal_project)?;
-            let mut derived = goal_items(&tx, stored, goal, epoch, resume)?;
+            let mut derived = goal_items(&tx, stored, goal, epoch, resume, pipeline_service)?;
             if goals_evaluated == 0
                 && let Some(cursor @ AttentionCursor::Item { .. }) = after
             {
@@ -778,6 +782,7 @@ fn goal_items(
     goal: GoalId,
     epoch: u64,
     resume: &ResumeInputs<'_>,
+    pipeline_service: PipelineServiceState,
 ) -> Result<Vec<AttentionItem>> {
     let limit = limit_of(project);
     let accepted: bool = tx.query_row(
@@ -838,11 +843,19 @@ fn goal_items(
     let tasks = scoped_tasks(tx, &current)?;
     let mut items = Vec::new();
     let state_fact = goal_state_fact(current.state);
+    let pipeline = crate::state::pipeline::status::goal_status(tx, project.id, goal)?;
+    let pipeline_reason = pipeline
+        .as_ref()
+        .map(|status| goal_attention(tx, &current, project, epoch, Some(status), pipeline_service))
+        .transpose()?;
     // A terminal Goal has no Goal item or lifecycle operation, but its
     // Tasks' unresolved facts stay in the queue (S4-SOL-M2): cancelling or
     // failing a Goal does not resolve a Task's wait.
     if !goal_terminal(current.state)
-        && (tasks.is_empty() || state_fact.is_some() || limit.is_some())
+        && (tasks.is_empty()
+            || state_fact.is_some()
+            || limit.is_some()
+            || pipeline_reason.is_some_and(|reason| reason != UnavailableReason::PipelineActive))
     {
         let mut facts = Vec::new();
         if tasks.is_empty() {
@@ -851,9 +864,15 @@ fn goal_items(
         facts.extend(state_fact);
         match limit {
             Some(stored) => facts.push(limit_fact(stored)),
-            None => facts.push(AttentionFact::Unavailable {
-                reason: goal_attention(tx, project.id, goal, epoch, limit)?,
-            }),
+            None => {
+                let reason = match pipeline_reason {
+                    Some(reason) => reason,
+                    None => goal_attention(tx, &current, project, epoch, None, pipeline_service)?,
+                };
+                if reason != UnavailableReason::PipelineActive {
+                    facts.push(AttentionFact::Unavailable { reason });
+                }
+            }
         }
         let mut operations = goal_operations(tx, project, &current, resume)?;
         operations.extend(limit.map(|_| repair(goal)));
@@ -946,25 +965,37 @@ fn goal_operations(
         goal.state,
         GoalState::Paused | GoalState::Blocked | GoalState::WaitingHuman
     ) {
-        let saved_policy: String = tx.query_row(
-            "SELECT policy_sha256 FROM goal_authority WHERE goal_id=?1 AND project_id=?2",
-            params![goal.id.to_string(), project.id.to_string()],
-            |r| r.get(0),
-        )?;
-        let held = OperationAvailability::Unavailable {
-            reason: UnavailableReason::GoalResumeHeld,
-        };
-        let availability = if resume.stopping || saved_policy != resume.policy_sha256 {
-            held
-        } else if preparation_history(tx, project.id, goal.id)? > 0 {
-            OperationAvailability::Unavailable {
-                reason: UnavailableReason::FreshBootstrapRecoveryUnavailable,
-            }
-        } else if project.state != ProjectState::Registered {
-            held
-        } else {
-            OperationAvailability::Available
-        };
+        let availability =
+            if crate::state::pipeline::status::is_pipeline_goal(tx, project.id, goal.id)? {
+                match super::goals::pipeline_resume_refusal(tx, goal, project.state, resume)? {
+                    Some(reason) => OperationAvailability::Unavailable { reason },
+                    None => OperationAvailability::Available,
+                }
+            } else if resume.mode == crate::config::ExecutionMode::CliPipeline {
+                OperationAvailability::Unavailable {
+                    reason: UnavailableReason::ExecutionModeMismatch,
+                }
+            } else {
+                let saved_policy: String = tx.query_row(
+                    "SELECT policy_sha256 FROM goal_authority WHERE goal_id=?1 AND project_id=?2",
+                    params![goal.id.to_string(), project.id.to_string()],
+                    |r| r.get(0),
+                )?;
+                let held = OperationAvailability::Unavailable {
+                    reason: UnavailableReason::GoalResumeHeld,
+                };
+                if resume.stopping || saved_policy != resume.policy_sha256 {
+                    held
+                } else if preparation_history(tx, project.id, goal.id)? > 0 {
+                    OperationAvailability::Unavailable {
+                        reason: UnavailableReason::FreshBootstrapRecoveryUnavailable,
+                    }
+                } else if project.state != ProjectState::Registered {
+                    held
+                } else {
+                    OperationAvailability::Available
+                }
+            };
         operations.push(operation(AttentionOperationKind::GoalResume, availability));
     }
     Ok(operations)

@@ -71,6 +71,7 @@ async fn genuine_accepted_goal_cannot_enter_legacy_native_before_private_phase_e
                             project: project.id,
                             expected_project: project.version,
                             plan: GoalPlan {
+                                execution: None,
                                 definition: GoalDefinition {
                                     title: "protected".into(),
                                     objective: "preserve original phase".into(),

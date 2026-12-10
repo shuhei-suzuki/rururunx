@@ -29,7 +29,14 @@ use serde_json::{Value, json};
 
 use crate::domain::*;
 
-pub const SCHEMA_VERSION: i64 = 11;
+pub const SCHEMA_VERSION: i64 = 17;
+pub(crate) const PIPELINE_LAYOUT_VERSION: i64 = 12;
+pub(crate) const PIPELINE_SLOT_INDEX_VERSION: i64 = 13;
+pub(crate) const PIPELINE_PUBLICATION_VERSION: i64 = 14;
+pub(crate) const PIPELINE_PR_DISPATCH_VERSION: i64 = 15;
+pub(crate) const PIPELINE_BRANCH_DISPATCH_VERSION: i64 = 16;
+pub(crate) const PIPELINE_ISSUE_DISPATCH_VERSION: i64 = 17;
+pub(crate) const READ_INDEX_LAYOUT_VERSION: i64 = 11;
 /// The managed-binding layout was introduced at 10 and is unchanged at 11.
 pub(crate) const BINDING_LAYOUT_VERSION: i64 = 10;
 pub(crate) use execution::source_recovery::SourceReadBinding;
@@ -53,6 +60,7 @@ pub(crate) use execution::native_phase::{
     RegistrationProbe, SettledTerminalImages,
 };
 pub(crate) use execution::native_phase::{NativeLiveQuotaPlan, replan_shared_quota};
+pub use execution::pipeline;
 pub const APPLICATION_ID: i64 = 0x52525831; // ASCII RRX1.
 
 /// True when `error` is a lost snapshot CAS (`StateGuardError::SnapshotChanged`).
@@ -228,7 +236,42 @@ impl Store {
                 managed_binding::install_schema(&tx)?;
                 execution::install_schema(&tx)?;
                 install_read_indexes(&tx)?;
+                pipeline::install_schema(&tx, SCHEMA_VERSION)?;
                 tx.pragma_update(None, "application_id", APPLICATION_ID)?;
+                tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            } else if matches!(
+                locked_version,
+                PIPELINE_LAYOUT_VERSION
+                    | PIPELINE_SLOT_INDEX_VERSION
+                    | PIPELINE_PUBLICATION_VERSION
+                    | PIPELINE_PR_DISPATCH_VERSION
+                    | PIPELINE_BRANCH_DISPATCH_VERSION
+            ) {
+                let application: i64 =
+                    tx.pragma_query_value(None, "application_id", |row| row.get(0))?;
+                ensure!(application == APPLICATION_ID, "not an rrx state database");
+                managed_binding::schema::validate_layout(&tx, locked_version)?;
+                execution::install_writer_guards(&tx)?;
+                if locked_version < PIPELINE_PUBLICATION_VERSION {
+                    pipeline::publication::install_schema(&tx)?;
+                }
+                pipeline::publication::install_dispatch_schema(
+                    &tx,
+                    locked_version,
+                    SCHEMA_VERSION,
+                )?;
+                pipeline::install_writer_guards_at(&tx, SCHEMA_VERSION)?;
+                if locked_version == PIPELINE_LAYOUT_VERSION {
+                    pipeline::install_slot_index(&tx)?;
+                }
+                tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            } else if locked_version == READ_INDEX_LAYOUT_VERSION {
+                let application: i64 =
+                    tx.pragma_query_value(None, "application_id", |row| row.get(0))?;
+                ensure!(application == APPLICATION_ID, "not an rrx state database");
+                managed_binding::schema::validate_layout(&tx, READ_INDEX_LAYOUT_VERSION)?;
+                execution::install_writer_guards(&tx)?;
+                pipeline::install_schema(&tx, SCHEMA_VERSION)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             } else if locked_version == BINDING_LAYOUT_VERSION {
                 // S4 D6-R3 R8: a protected v10 is checked exactly first, and
@@ -240,6 +283,7 @@ impl Store {
                 managed_binding::validate_exact_v10_layout(&tx)?;
                 install_read_indexes(&tx)?;
                 execution::install_writer_guards(&tx)?;
+                pipeline::install_schema(&tx, SCHEMA_VERSION)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             } else {
                 ensure!(
@@ -283,11 +327,14 @@ impl Store {
                         execution::native_results::install_schema(&tx)?;
                         execution::install_writer_guards(&tx)?;
                     }
-                    if matches!(next, 7..=11) {
+                    if matches!(next, 7..=12) {
                         execution::install_writer_guards(&tx)?;
                     }
                     if next == 11 {
                         install_read_indexes(&tx)?;
+                    }
+                    if next == PIPELINE_LAYOUT_VERSION {
+                        pipeline::install_schema(&tx, SCHEMA_VERSION)?;
                     }
                     tx.pragma_update(None, "user_version", next)?;
                 }

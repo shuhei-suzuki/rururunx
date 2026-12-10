@@ -1,6 +1,6 @@
 # rururunx
 
-**rururunx** is a high-performance, local-first, CLI-first workflow runtime for coding agents. The MVP core runtime is written in **Rust**.
+**rururunx** is a high-performance, local-first workflow runtime for coding agents. The MVP core runtime is written in **Rust**.
 
 It does not replace Claude Code, Codex, Grok, Gemini, or open-source coding agents. It keeps them running in parallel, coordinates reviews and approvals, isolates work with Git worktrees, and escalates to a human only when needed.
 
@@ -178,7 +178,14 @@ rrx logs 201
 
 ## MVP scope and priority
 
-The release-blocking path is the supervision runtime itself:
+The first macOS release prioritizes the local development cockpit. It shows
+existing Claude Code and Codex sessions by Project, Goal and Issue, surfaces
+sessions waiting for a human, and lets the operator use an approved tmux pane
+from the browser and Ghostty. Regular Ghostty terminals can be discovered and
+focused. The cockpit runs on loopback and uses `rrxd` as the authority for
+Project and Goal state. See the [cockpit milestone](doc/requirements/product-requirements.md#41a-first-release-local-development-cockpit).
+
+The broader supervision runtime follows this path:
 
 ```text
 Claude / Codex / Grok adapters
@@ -198,7 +205,8 @@ Context Efficiency, multi-project isolation, verification gates, PR/merge/cleanu
 
 Adaptive Stagehand/Jev browser automation is **MVP Optional / Stretch**. MVP browser verification is backend-neutral and must have a deterministic headed path that does not require an LLM.
 
-The iOS/iPadOS companion PWA, `rrx serve`, and Tailscale remote status experience are **Post-MVP** and must not block the core runtime.
+The iOS/iPadOS companion PWA and Tailscale access follow the local cockpit.
+The full runtime and dogfood acceptance criteria still apply.
 
 ## MVP definition
 
@@ -341,10 +349,15 @@ cargo build --locked --workspace
 cargo run --locked -p rrx -- --help
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
-cargo test --locked --workspace
+cargo test --locked --workspace --no-fail-fast -- --test-threads=1
 cargo build --locked --release --workspace
 cargo install --locked --path crates/rrx
 ```
+
+The test command uses the macOS host settings from local CI. Tests run one at a
+time because tests that spawn many child processes and observe process groups
+within short windows interfere with each other when run concurrently. The host
+test step takes about an hour.
 
 Builds run from this checkout read `.cargo/config.toml`, which compiles the bundled
 SQLite without allocator statistics (Issue #87). `cargo install --git`, use as a

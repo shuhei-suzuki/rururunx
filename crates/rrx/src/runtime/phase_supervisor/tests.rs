@@ -158,6 +158,7 @@ async fn create(
                     project: project.id,
                     expected_project: project.version,
                     plan: GoalPlan {
+                        execution: None,
                         definition: GoalDefinition {
                             title: name.into(),
                             objective: "retained nongrant queue".into(),
