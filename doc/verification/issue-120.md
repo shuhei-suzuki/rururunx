@@ -319,7 +319,9 @@ P-T14 passed for server `3.8`, so the same change adds `3.8` to `TMUX_LAST_OUTPU
 | 4 (`4a043bd3`) | Sol | One Low (`Admit` printed for an unproven client), fixed in `dd067de0` |
 | 5 (`dd067de0`) | Sol | One Low (`restart-server` text), deferred to #138 |
 
-Deferred items: #138 (Medium 2, Low 7, Nit 1). Each fix round ran fmt, clippy (`-p rrx --all-targets`) and the 242 cockpit library tests; the full library run at the final commit is still to be recorded.
+Deferred items: #138 (Medium 2, Low 7, Nit 1). Each fix round ran fmt, clippy (`-p rrx --all-targets`) and the 242 cockpit library tests.
+
+Full library run at `a336ca4d` (2026-12-10, macOS, no other heavy job on the machine): `cargo fmt --all` left no change; `cargo clippy --locked -p rrx --all-targets -- -D warnings` passed; `cargo test --locked -p rrx --lib -- --test-threads=4` passed 1,779, failed 0, ignored 39. T-PROVEN mutation (the record's `Limits digest` changed by one character): `cockpit::tmux::tests` failed, so the mutation was caught; the record was restored and the worktree was clean.
 
 ## Step A mutations observed at `fe927e56`
 
