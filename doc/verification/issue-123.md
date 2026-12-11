@@ -254,6 +254,33 @@ page served on another loopback port (`http://127.0.0.1:<other port>`):
 | --- | --- |
 | 11 / P-C2 | pass: Origin `http://127.0.0.1:<other port>`. JSON `POST /api/session`: the preflight `OPTIONS` got 405 with no `Access-Control-Allow-Origin`, Chrome blocked the request (`PreflightMissingAllowOriginHeader`) and the page saw `TypeError: Failed to fetch`. A `no-cors` `text/plain` POST was blocked by the response (`ERR_BLOCKED_BY_RESPONSE.NotSameOrigin`, `corp-not-same-origin`). WebSocket to `/ws/pane`: error, close code 1006. Console and Network entries were read in the tab |
 
+Run 4 (commit `719d29c7`, UTC 2026-12-11T09:38:21Z) reached its limit before
+admission; nothing was proven.
+
+Run 5 (commit `719d29c7`, which changes only this record; UTC
+2026-12-11T19:17:49Z; same harness, release rrx and tmux hashes as above).
+Admission gave a fresh generation (tmux 3.8). Session label `726b08`. Sent
+and received WebSocket frames were captured in the tab by wrapping
+`WebSocket.prototype.send` (frame types, connection, grant and delivery IDs,
+outcomes and byte counts; no launch code or session token). The Ghostty
+fixture client was not attached and Ghostty was not running.
+
+| Step or condition | Result |
+| --- | --- |
+| 1 | pass: admission warning, `y`, new generation recorded |
+| 5 | **partial**: grant A, 40 typed bytes sent as deliveries 1 (1 byte) and 2 (39 bytes), both `accepted_by_tmux`, then Revoke. No delivery was in flight at revocation ("No delivery was in flight at revocation."), so the in-flight `unknown` case is **not proven**. After the click the input area was disabled and the marker typed into it sent no `input` frame; `revoked` arrived and the view cleared. `status`: a = 40 bytes, exactly the accepted deliveries |
+| 6 | pass: regranted on the same tab (pane B, new grant ID). A synthetic `input` frame carrying the old grant ID was refused with `grant_required` (the page then dropped its own grant; a second grant was taken). One byte typed with the new grant was `accepted_by_tmux`; `status`: b = 1 byte |
+| 7 | **not proven** (not run: a second tab could not be added in time) |
+| 9 | pass: with A viewed, `respawn-a` gave `revoked (target_stale)` and the view cleared; A's PID changed 38307 → 85203; a stayed 40 bytes with the same SHA-256 |
+| P-T12 | **partial**: tab closed, `restart-cockpit`; `status` before and after shows unchanged pane PIDs (85203, 38310) and recorder hashes; the restarted cockpit reported `fixture-not-admitted`, so fresh admission is needed. Killing the fixture Chrome process is **not proven** (only the operator's main Chrome was available) |
+| 12 | partial: reopened with a new launch code (session `6438f3`); no grant and no open pane. The uninterrupted Ghostty tmux client is **not proven** (no client attached) |
+| 10 | **partial**: after `restart-server` the server shows `not_admitted` and no pane is listed. The `(expired)` reason is **not proven**: `restart-cockpit` ran first, so the cockpit held no admission to expire |
+| 13 | **partial**: with Ghostty not running, Discover showed "0 Ghostty terminals" and Ghostty did not start. The consent prompt, deny message, list after allow, exact Focus and the working-directory reclassification are **not proven** |
+| 14, P-C1 DevTools part | **not proven** (not run). In the first tab `location.hash` was empty and `sessionStorage` held one key |
+
+The fixture's exit was `test result: ok`; its tmux socket and temporary
+directory were confirmed removed.
+
 Observations for follow-up (no acceptance result depends on them):
 `last_activity` shows the raw epoch value next to its source; the terminal
 cards show the Project ID rather than the Project name.
