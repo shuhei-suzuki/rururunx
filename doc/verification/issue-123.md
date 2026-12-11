@@ -208,3 +208,43 @@ The entry built the release binary and started the fixture; with no operator it 
 | P-T10 automated part, P-T11 recorder bytes | not proven (no operator, no admission) |
 
 Host checks with the diff: `cargo fmt --all -- --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings` and `cargo build --locked -p rrx --bins` pass; `cargo test --locked -p rrx --lib cockpit:: -- --test-threads=4` 228 passed, 0 failed, 8 ignored.
+
+### Operator runs at `e925bc10`
+
+Common fields: commit `e925bc10fd4b4956921ea4ebc88925ea904a350d` (clean tree),
+harness SHA-256 `b71f9e3f8d5253267dfb88b7fa72b0b79cfb206ddbc2a1b2f7c26ee1753df400`,
+release `rrx` SHA-256 `98a848b56780d4251dc996864b0b133ef39ab0b828ccf9dcf2e13beb3a2c148f`,
+tmux 3.8 (SHA-256 `dfbb8c54…998b`), macOS `Darwin 27.2.0`. Every run:
+B4 release override pass, `fixture-not-admitted` pass,
+`product-path-versions` tmux `qualified` (client `tmux 3.8`, server `3.8`),
+1 Ghostty pin, limits SHA-256 `4b4c3de0…7d23`, restricted `d7d5fd6e…7e17e`.
+The fixture ends at its 30-minute limit; afterwards the temporary directory
+and the fixture tmux socket were gone.
+
+Run 1 (UTC 2026-12-11T05:25:23Z): no operator step was taken before the limit;
+P-T10 and P-T11 recorded `not_proven`.
+
+Run 2 (UTC 2026-12-11T07:07:25Z). The Chrome steps used the operator's headed
+Chrome; screenshots are kept outside the repository with launch codes
+excluded.
+
+| Step or condition | Result |
+| --- | --- |
+| 1 Admission | pass: the warning names the unguarded first query, hooks and aliases, and same-UID socket replacement; confirmed with `y`; generation returned (server PID, start time, version `3.8`) |
+| 2 Overview | pass: `fixture-A` and `fixture-B` REGISTERED with their roots; one card per worktree (`a`, `b`) with source labels (`tmux_socket_inventory`, `tmux_list_panes`, `git_common_dir_and_base_roots`, `git_worktree_root`, `git_head_file`); page header session label equals the label `open` printed; `http://localhost:<port>/` shows the static `Misdirected request` (421) |
+| 3 View only | pass: pane A view shows `fixture-A` with advancing frames; "Allow input to this pane" disabled; keys typed on the view showed nothing; `status`: recorders A and B 0 bytes |
+| 4 Grant and input | pass: `open --allow-input`; the grant dialog lists target, server, session, window, cwd, Project and worktree; `RRX123-A` typed once without Enter appears in pane A, `delivery 1: arrived` |
+| P-T10 automated | pass (`view_interval_ms` 300, `hidden_view_interval_ms` 2000, `observe_interval_ms` 5000), Ghostty client attached |
+| P-T11 | pass: A 8 bytes `RRX123-A`, B 0 bytes |
+| 8 Synchronized panes | pass with a different route: `synchronize-panes` was set on the fixture window with the tmux CLI, not from the Ghostty client. Next input refused `target_stale`, the grant ended ("Input disabled: no grant"), A and B recorder sizes unchanged; synchronization turned off afterwards |
+| P-C1 reuse | pass: the same launch URL opened in a second tab after the first exchange shows "The launch code was refused (unauthorized)", session none, fragment removed from the address bar |
+| 5, 6, 7, 9 to 14, P-T12, P-C1 DevTools part, P-C2 | **not proven** (the run reached its limit) |
+
+Before step 8, keys typed in the Ghostty client (the tmux prefix did not
+take) went into the panes and split one; those bytes are operator input in
+the fixture, not product input, and the step 8 comparison uses the sizes
+after them.
+
+Observations for follow-up (no acceptance result depends on them):
+`last_activity` shows the raw epoch value next to its source; the terminal
+cards show the Project ID rather than the Project name.
