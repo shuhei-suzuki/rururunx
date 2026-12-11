@@ -450,8 +450,11 @@ Implementations must validate the persisted owner on status/resume and require
 checkpoint input Scope to equal Session Scope. Generic prepared payload size is
 observable in bytes; provider token/cache values remain unknown.
 
-On macOS, native /bin/ps inspection must be available. Its trusted direct-child
-observation and EOF/output are bounded by the post-spawn250ms budget with nonblocking drains; mandatory post-KILL direct-child reap is not hard bounded. Failed inspection preserves Lost reservations. Launch
+On macOS, native `/bin/ps` inspection must be available. Nonblocking drains and
+frame validation share a post-spawn deadline of 250 ms in production. `rrx`
+macOS unit-test builds allow 60 s for ordinary inspection and use 250 ms for
+real expiry fixtures. Mandatory post-KILL direct-child reap can outlast the
+observation deadline. Failed inspection preserves Lost reservations. Launch
 post-spawn executor cleanup diagnostics use scoped audit events and preserve
 Blocked Project native ownership metadata. Preflight/cancelled Lost may lack
 native PID evidence; generic reconnection is unsupported and explicit recovery
@@ -463,7 +466,8 @@ remains necessary.
 have two narrowed approvals; [component design](../issue-60-inspection-design.md) has
 two independent Design2 approvals. The diagnostic-only implementation now attaches
 finite value-free site/stream/EOF/status/cleanup facts at common inspector error exits,
-preserving selected argv/env,250ms observation, Unknown and original authority.
+with fixed argv and environment and bounded observation. Inspector failure
+stays Unknown and keeps the original error kind.
 Source2 twice approved scoped source with no C/H/M; final gates remain pending.
 Local release555 FAILED (inspector deadline, stdout EOF pending) remains open;
 cause and regression status unknown; not repaired.
@@ -571,9 +575,11 @@ STRICT [requirements](../../requirements/issue-46-requirements.md) and
 [design](../issue-46-design.md) define the implemented exact owned process-group query with
 bounded stderr and expected unreaped-leader evidence under explicit UNIX2003
 selection semantics. Empty/error/malformed or
-incomplete observations must remain Unknown; exit0 alone is insufficient.
-250ms, uncertainty and kill-before-reap remain authoritative. Published XNU still
-traverses/allocates against global processes. This contract does not explain prior
+incomplete observations must remain Unknown. A zero exit status alone is
+insufficient. Group inspection runs before leader reap. On observation failure,
+cleanup attempts to kill the inspector's direct child before waiting for it if the
+child is still owned and unreaped. Published XNU still traverses/allocates against
+global processes. This contract does not explain prior
 CI timeouts or contain detached native descendants. Non-atomic fork/exit sampling and existing partial-success
 KILL with non-signalable survivors remain residual limits; Linux cleanup semantics
 remain unchanged.
