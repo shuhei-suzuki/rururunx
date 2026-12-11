@@ -238,12 +238,21 @@ excluded.
 | P-T11 | pass: A 8 bytes `RRX123-A`, B 0 bytes |
 | 8 Synchronized panes | pass with a different route: `synchronize-panes` was set on the fixture window with the tmux CLI, not from the Ghostty client. Next input refused `target_stale`, the grant ended ("Input disabled: no grant"), A and B recorder sizes unchanged; synchronization turned off afterwards |
 | P-C1 reuse | pass: the same launch URL opened in a second tab after the first exchange shows "The launch code was refused (unauthorized)", session none, fragment removed from the address bar |
-| 5, 6, 7, 9 to 14, P-T12, P-C1 DevTools part, P-C2 | **not proven** (the run reached its limit) |
+| 5, 6, 7, 9 to 14, P-T12, P-C1 DevTools part, P-C2 | **not proven** in this run (the run reached its limit; step 11 and P-C2 passed in run 3) |
 
 Before step 8, keys typed in the Ghostty client (the tmux prefix did not
 take) went into the panes and split one; those bytes are operator input in
 the fixture, not product input, and the step 8 comparison uses the sizes
 after them.
+
+Run 3 (commit `211700a4`, which changes only this record; UTC
+2026-12-11T07:53:37Z). No operator step was taken before the limit. Step 11
+(P-C2) needs no admission and was run against this cockpit from a synthetic
+page served on another loopback port (`http://127.0.0.1:<other port>`):
+
+| Step or condition | Result |
+| --- | --- |
+| 11 / P-C2 | pass: Origin `http://127.0.0.1:<other port>`. JSON `POST /api/session`: the preflight `OPTIONS` got 405 with no `Access-Control-Allow-Origin`, Chrome blocked the request (`PreflightMissingAllowOriginHeader`) and the page saw `TypeError: Failed to fetch`. A `no-cors` `text/plain` POST was blocked by the response (`ERR_BLOCKED_BY_RESPONSE.NotSameOrigin`, `corp-not-same-origin`). WebSocket to `/ws/pane`: error, close code 1006. Console and Network entries were read in the tab |
 
 Observations for follow-up (no acceptance result depends on them):
 `last_activity` shows the raw epoch value next to its source; the terminal
