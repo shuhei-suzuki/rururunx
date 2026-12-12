@@ -78,16 +78,20 @@ mod tests {
         assert_eq!(mode & 0o077, 0, "mode {:o}", mode & 0o7777);
     }
 
-    /// Repair sets exactly mode 0700 even when owner bits were masked away.
+    /// Protection repairs masked owner bits to exactly 0700 and then rejects a non-directory.
     #[test]
-    fn restore_permissions_sets_exact_private_mode() {
+    fn protect_repairs_masked_mode_and_rejects_a_link() {
         let root = tempfile::tempdir().unwrap();
         let directory = root.path().join("directory");
         fs::create_dir(&directory).unwrap();
         fs::set_permissions(&directory, fs::Permissions::from_mode(0o500)).unwrap();
-        restore_permissions(&directory).unwrap();
+        protect(&directory).unwrap();
         let mode = fs::symlink_metadata(&directory).unwrap().mode();
         assert_eq!(mode & 0o7777, PRIVATE_MODE);
+
+        let link = root.path().join("link");
+        std::os::unix::fs::symlink(&directory, &link).unwrap();
+        assert!(protect(&link).is_err());
     }
 
     /// Discarding removes an empty directory that its owner cannot list.
@@ -98,7 +102,10 @@ mod tests {
         let path = directory.path().to_path_buf();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o300)).unwrap();
         discard(directory);
-        assert!(fs::symlink_metadata(&path).is_err());
+        assert_eq!(
+            fs::symlink_metadata(&path).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
     }
 
     /// Verification requires a real directory with exactly mode 0700.

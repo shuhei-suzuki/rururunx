@@ -510,6 +510,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let owner = RuntimeOwner::open(&dir.path().join("state.db")).unwrap();
         let socket_directory = owner.ipc_path().parent().unwrap();
+        // The owner must still hold the directory; the contract check would recreate a missing one.
+        assert!(
+            std::fs::symlink_metadata(socket_directory)
+                .unwrap()
+                .is_dir()
+        );
         crate::execution::pipeline::ensure_private_directory(socket_directory).unwrap();
     }
 
