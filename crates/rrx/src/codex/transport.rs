@@ -77,6 +77,29 @@ impl Drop for Reader {
     }
 }
 
+fn create_ipc_directory() -> AdapterResult<tempfile::TempDir> {
+    // Keep the socket path short on macOS and restrict access at creation.
+    let permissions = std::fs::Permissions::from_mode(0o700);
+    let directory = tempfile::Builder::new()
+        .prefix("rrx-")
+        .permissions(permissions.clone())
+        .tempdir_in("/tmp")
+        .map_err(|_| {
+            failure(
+                ErrorKind::LaunchFailure,
+                "private native IPC directory unavailable",
+            )
+        })?;
+    // Restore any owner bits masked by umask before using the directory.
+    std::fs::set_permissions(directory.path(), permissions).map_err(|_| {
+        failure(
+            ErrorKind::LaunchFailure,
+            "cannot protect native IPC directory",
+        )
+    })?;
+    Ok(directory)
+}
+
 pub(super) struct NativeServer {
     pub(super) rpc: NativeRpc,
     process: ProcessGroup,
@@ -156,24 +179,7 @@ impl NativeServer {
                 "native executable/CWD must be absolute; CWD must be UTF-8",
             ));
         }
-        // macOS's default TMPDIR can exceed Unix address limits; /tmp is the
-        // OS temporary namespace, and tempfile atomically creates an owned dir.
-        let directory = tempfile::Builder::new()
-            .prefix("rrx-")
-            .tempdir_in("/tmp")
-            .map_err(|_| {
-                failure(
-                    ErrorKind::LaunchFailure,
-                    "private native IPC directory unavailable",
-                )
-            })?;
-        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))
-            .map_err(|_| {
-                failure(
-                    ErrorKind::LaunchFailure,
-                    "cannot protect native IPC directory",
-                )
-            })?;
+        let directory = create_ipc_directory()?;
         let socket = directory
             .path()
             .canonicalize()
@@ -582,6 +588,15 @@ async fn connect_socket(path: &Path, leader: u32) -> AdapterResult<(UnixStream, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The native socket directory is owner-only before the server starts.
+    #[test]
+    fn native_ipc_directory_is_owner_only() {
+        let directory = create_ipc_directory().unwrap();
+        let mode = directory.path().metadata().unwrap().mode();
+        assert_eq!(mode & 0o7777, 0o700);
+    }
+
     #[test]
     fn dangling_owned_alias_waits_only_until_target_exists_and_keeps_privacy_checks() {
         let directory = tempfile::Builder::new()

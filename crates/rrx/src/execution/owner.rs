@@ -3,7 +3,7 @@ use crate::config::ExecutionMode;
 use crate::state::pipeline::{PipelineModeInventory, PipelineQuiescenceVerdict};
 use crate::{adapter::SharedStore, state::Store};
 use anyhow::{Context, Result, ensure};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::{
     collections::BTreeMap,
     fs::{File, OpenOptions},
@@ -300,7 +300,13 @@ impl RuntimeOwner {
             ))
         })?;
         let (instance, epoch) = store.begin_execution_epoch()?;
-        let ipc = tempfile::Builder::new().prefix("rrx-").tempdir_in("/tmp")?;
+        // Restrict access at creation, then restore owner bits masked by umask.
+        let permissions = std::fs::Permissions::from_mode(0o700);
+        let ipc = tempfile::Builder::new()
+            .prefix("rrx-")
+            .permissions(permissions.clone())
+            .tempdir_in("/tmp")?;
+        std::fs::set_permissions(ipc.path(), permissions)?;
         let socket = ipc.path().canonicalize()?.join("runtime.sock");
         ensure!(
             socket.as_os_str().len() < 100,
@@ -492,6 +498,17 @@ mod mode_inventory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The runtime socket directory is owner-only before the socket is bound.
+    #[test]
+    fn runtime_ipc_directory_is_owner_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = RuntimeOwner::open(&dir.path().join("state.db")).unwrap();
+        let socket_directory = owner.ipc_path().parent().unwrap();
+        let mode = socket_directory.metadata().unwrap().mode();
+        assert_eq!(mode & 0o7777, 0o700);
+    }
+
     #[test]
     fn database_aliases_cannot_create_a_second_owner_or_advance_epoch() {
         let dir = tempfile::tempdir().unwrap();
