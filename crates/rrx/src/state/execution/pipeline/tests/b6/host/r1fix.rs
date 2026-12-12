@@ -70,8 +70,13 @@ async fn reject_forged_gitdir(inside_namespace: bool, expected: &str) {
     std::fs::write(forged.join("gitdir"), gitfile.to_str().unwrap()).unwrap();
     std::fs::write(&gitfile, format!("gitdir: {}\n", forged.display())).unwrap();
     let reuse = PipelineTestRunner::prepare(&f.owner, config, &run, &step, profile).await;
-    std::fs::write(gitfile, original).unwrap();
-    std::fs::remove_dir_all(forged).unwrap();
+    let restore = std::fs::write(gitfile, original);
+    let remove = std::fs::remove_dir_all(forged);
+    assert!(
+        restore.is_ok() && remove.is_ok(),
+        "restore gitfile: {restore:?}, remove forged gitdir: {remove:?}, checkout reuse: {:?}",
+        reuse.as_ref().map(|_| ())
+    );
     let error = reuse.err().expect("forged checkout reused");
     assert_eq!(error.to_string(), expected, "{error:#}");
     let project = f.store().project(f.project).unwrap().unwrap();
