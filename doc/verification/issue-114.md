@@ -11,11 +11,11 @@
 | --- | --- |
 | metadata, main-contained | PASS |
 | host-fmt, host-clippy | PASS |
-| host-test (`--no-fail-fast -- --test-threads=1`) | PASS, 5,247 s. Sum of all `test result` lines: 1,808 passed, 0 failed, 35 ignored (the library binary: 1,517 passed, 29 ignored) |
+| host-test (`--no-fail-fast -- --test-threads=1`) | PASS, 5,247 s. All `test result` lines total 1,808 passed, 0 failed, 35 ignored (the library binary reports 1,517 passed, 29 ignored). Cargo-started harnesses and doctests account for 1,763 passed, 0 failed, 34 ignored. The audit child rerun accounts for 45 passed, 0 failed, 1 ignored. |
 | host-release | PASS |
 | linux-archive, linux-cache-setup, linux-image, linux-container | PASS |
 | linux-setup, linux-components, linux-fmt, linux-clippy | PASS |
-| linux-test | PASS, 396 s. Sum of all `test result` lines: 1,226 passed, 0 failed, 27 ignored |
+| linux-test | PASS, 396 s. All `test result` lines total 1,226 passed, 0 failed, 27 ignored. Cargo-started harnesses and doctests account for 1,184 passed, 0 failed, 26 ignored. The audit child rerun accounts for 42 passed, 0 failed, 1 ignored. |
 | source-unchanged | PASS |
 
 No other heavy job ran on the machine during this run.

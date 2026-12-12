@@ -1,13 +1,21 @@
+use anyhow::{Context, Result, ensure};
 use rrx::{adapter::*, config::Config, domain::*, state::Store};
 use serde_json::json;
 use std::{
     collections::BTreeMap,
+    io::Read,
+    os::unix::net::UnixStream,
     path::Path,
-    process::Command,
+    process::{Command, Output},
     sync::{Arc, Mutex},
     time::Duration,
 };
 use tempfile::TempDir;
+use tokio::{
+    io::{AsyncBufReadExt, BufReader},
+    net::UnixListener,
+    time::Instant,
+};
 #[path = "support/legacy.rs"]
 mod legacy;
 
@@ -568,50 +576,160 @@ async fn immediate_stop_and_adapter_drop_do_not_leave_running_children() {
 
 /// The descendant is gone or a zombie within a bound: a group `SIGKILL` sent
 /// without waiting can leave it reading `R` while it exits.
-fn assert_process_dead(pid: i32) {
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
-    let mut state = process_state(pid);
-    let mut alive = !state.is_empty() && !state.starts_with('Z');
-    while alive && std::time::Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(10));
-        state = process_state(pid);
-        alive = !state.is_empty() && !state.starts_with('Z');
-    }
-    // Clean a failed regression's known fixture child before asserting, so mutations
-    // cannot leave an unrelated long-lived process behind.
-    if alive {
-        let _ = rustix::process::kill_process(
-            rustix::process::Pid::from_raw(pid).unwrap(),
-            rustix::process::Signal::KILL,
+async fn assert_process_dead(pid: i32) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut last_state = None;
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "fixture descendant still running: {last_state:?}"
         );
+        match process_state(pid, deadline)
+            .await
+            .expect("observe fixture descendant")
+        {
+            Some(state) if !state.starts_with('Z') => last_state = Some(state),
+            _ => return,
+        }
+        tokio::time::sleep_until((Instant::now() + Duration::from_millis(10)).min(deadline)).await;
     }
-    assert!(!alive, "fixture descendant still running: {state}");
 }
 
-fn process_state(pid: i32) -> String {
-    let output = rrx_spawn_hygiene::output_std({
-        let mut command = Command::new("ps");
-        command.args(["-o", "stat=", "-p", &pid.to_string()]);
-        command
+async fn process_state(pid: i32, deadline: Instant) -> Result<Option<String>> {
+    ensure!(Instant::now() < deadline, "ps observation timed out");
+    let mut command = tokio::process::Command::new("/bin/ps");
+    command
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .env_clear()
+        .env("LC_ALL", "C")
+        .kill_on_drop(true);
+    let output = tokio::time::timeout_at(deadline, rrx_spawn_hygiene::output_tokio(command))
+        .await
+        .context("ps observation timed out")?;
+    ensure!(Instant::now() < deadline, "ps observation timed out");
+    parse_process_state(output.context("read ps output")?)
+}
+
+fn parse_process_state(output: Output) -> Result<Option<String>> {
+    let state = std::str::from_utf8(&output.stdout)
+        .context("unreadable ps output")?
+        .trim();
+    // BSD/macOS ps and Linux procps both exit 1 with no row or diagnostic
+    // when a single selected PID is absent and the header is suppressed.
+    if output.status.code() == Some(1) && state.is_empty() && output.stderr.is_empty() {
+        return Ok(None);
+    }
+    ensure!(
+        output.status.success() && output.stderr.is_empty(),
+        "ps observation failed ({}): {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    ensure!(
+        state.split_whitespace().count() == 1,
+        "unexpected ps state: {state:?}"
+    );
+    Ok(Some(state.to_owned()))
+}
+
+#[test]
+fn ps_observation_distinguishes_absence_from_failure() {
+    use std::{os::unix::process::ExitStatusExt, process::ExitStatus};
+
+    let output = |status, stdout: &[u8], stderr: &[u8]| Output {
+        status: ExitStatus::from_raw(status),
+        stdout: stdout.to_vec(),
+        stderr: stderr.to_vec(),
+    };
+    assert_eq!(parse_process_state(output(1 << 8, b"", b"")).unwrap(), None);
+    assert_eq!(
+        parse_process_state(output(0, b" S+\n", b""))
+            .unwrap()
+            .as_deref(),
+        Some("S+")
+    );
+    for failed in [
+        output(1 << 8, b"", b"ps: cannot inspect process"),
+        output(2 << 8, b"", b""),
+        output(9, b"", b""),
+        output(0, b"\xff", b""),
+        output(0, b"", b""),
+    ] {
+        let status = failed.status;
+        assert!(
+            parse_process_state(failed).is_err(),
+            "accepted failed ps observation ({status})"
+        );
+    }
+}
+
+async fn launch_redirected_descendant(
+    fixture: &Fixture,
+    leader_finish: &str,
+) -> (GenericCliAdapter, Session, i32, UnixStream) {
+    let socket = fixture._temp.path().join("d.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let mut request = fixture.request.clone();
+    request
+        .environment
+        .insert("FIXTURE_SOCKET".into(), socket.to_str().unwrap().into());
+    // The background process reports readiness, then stays alive until killed
+    // or the test drops its connection, even if the test fails.
+    let adapter = fixture.adapter(&format!(
+        r#"
+/bin/cat
+/usr/bin/perl -MIO::Socket::UNIX -e '
+    my $socket = IO::Socket::UNIX->new(Peer => $ENV{{FIXTURE_SOCKET}}) or die $!;
+    $socket->autoflush(1);
+    print {{$socket}} "$$\n" or die $!;
+    alarm 60;
+    sysread($socket, my $release, 1);
+' </dev/null >/dev/null 2>&1 &
+{leader_finish}
+"#
+    ));
+    let session = adapter.start(request).await.unwrap();
+    let (pid, connection) = tokio::time::timeout(Duration::from_secs(5), async {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut connection = BufReader::new(stream);
+        let mut pid = String::new();
+        connection.read_line(&mut pid).await.unwrap();
+        (
+            pid.trim().parse().unwrap(),
+            connection.into_inner().into_std().unwrap(),
+        )
     })
-    .unwrap();
-    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    .await
+    .expect("fixture descendant did not connect");
+    (adapter, session, pid, connection)
 }
 
 #[tokio::test]
 async fn natural_exit_cleans_redirected_background_descendants_before_terminal_persistence() {
     let fixture = Fixture::new();
-    let adapter = fixture
-        .adapter("/bin/cat; sleep 60 >/dev/null 2>&1 & printf 'descendant=%s\n' \"$!\"; exit 0");
-    let session = adapter.start(fixture.request.clone()).await.unwrap();
+    let (adapter, session, _, mut descendant) = launch_redirected_descendant(
+        &fixture,
+        "while [ ! -e leader-exit ]; do /bin/sleep 0.01; done; exit 0",
+    )
+    .await;
+    let store = fixture.store.clone();
+    let exit_gate = fixture.request.worktree.join("leader-exit");
+    let observed = tokio::task::spawn_blocking(move || -> std::io::Result<usize> {
+        descendant.set_nonblocking(false)?;
+        descendant.set_read_timeout(Some(Duration::from_secs(2)))?;
+        // Hold save_session's Store lock before letting the leader exit. EOF must
+        // arrive while terminal persistence is still blocked on this lock.
+        let _save_blocked = store.lock().unwrap();
+        std::fs::write(exit_gate, b"")?;
+        descendant.read(&mut [0])
+    })
+    .await
+    .unwrap();
     let status = finished(&adapter, &session).await;
-    let pid = String::from_utf8_lossy(&status.stdout)
-        .lines()
-        .find_map(|line| line.strip_prefix("descendant="))
-        .unwrap()
-        .parse()
-        .unwrap();
-    assert_process_dead(pid);
+    assert_eq!(
+        observed.expect("descendant socket stayed open while terminal persistence was blocked"),
+        0
+    );
     assert_eq!(status.session.state, SessionState::Exited);
     assert_eq!(
         fixture
@@ -774,32 +892,20 @@ async fn executable_symlink_keeps_configured_argv_zero_and_terminal_goal_cannot_
 #[test]
 fn runtime_shutdown_terminates_native_group_and_preserves_uncertain_reservation() {
     let fixture = Fixture::new();
-    let adapter = fixture
-        .adapter("/bin/cat; sleep 60 >/dev/null 2>&1 & printf 'descendant=%s\n' \"$!\"; wait");
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
-    let (session, descendant) = runtime.block_on(async {
-        let session = adapter.start(fixture.request.clone()).await.unwrap();
-        let mut events = adapter.subscribe((&session).into()).unwrap();
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while !String::from_utf8_lossy(&events.borrow().stdout).contains("descendant=") {
-                events.changed().await.unwrap();
-            }
-        })
-        .await
-        .unwrap();
-        let pid: i32 = String::from_utf8_lossy(&events.borrow().stdout)
-            .lines()
-            .find_map(|line| line.strip_prefix("descendant="))
-            .unwrap()
-            .parse()
-            .unwrap();
-        (session, pid)
-    });
+    let (_adapter, session, descendant, _descendant_connection) =
+        runtime.block_on(launch_redirected_descendant(&fixture, "wait"));
     drop(runtime);
-    assert_process_dead(descendant);
+    // Keep the connection open during observation. Its drop releases the fixture
+    // on failure, without signaling a PID that may have been recycled.
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(assert_process_dead(descendant));
     assert_eq!(
         fixture
             .store

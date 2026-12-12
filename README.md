@@ -354,9 +354,12 @@ cargo build --locked --release --workspace
 cargo install --locked --path crates/rrx
 ```
 
-The test command uses the macOS host settings from local CI. Tests run one at a
-time because tests that spawn many child processes and observe process groups
-within short windows interfere with each other when run concurrently. The host
+The test command uses the macOS host settings from local CI. `--test-threads=1`
+runs tests one at a time in the harnesses Cargo starts because tests that spawn
+many child processes and observe process groups within short windows interfere
+with each other when run concurrently. The `git_owner` audit child harness
+deliberately reruns the same test binary at its normal parallelism to exercise
+concurrent execution. Issue #139 tracks failures in that child harness. The host
 test step takes about an hour.
 
 Builds run from this checkout read `.cargo/config.toml`, which compiles the bundled

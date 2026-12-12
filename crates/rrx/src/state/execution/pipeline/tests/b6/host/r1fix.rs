@@ -27,6 +27,16 @@ async fn b6_f1_command_index_sql() {
 /// A checkout with a forged gitdir cannot be reused even with the same common repository.
 #[tokio::test]
 async fn b6_f1_forged_gitdir() {
+    reject_forged_gitdir(false, "git_control_changed").await;
+}
+
+/// A gitdir in the Project namespace must still match this attempt's registration.
+#[tokio::test]
+async fn b6_f1_forged_gitdir_inside_namespace() {
+    reject_forged_gitdir(true, "test gitfile changed").await;
+}
+
+async fn reject_forged_gitdir(inside_namespace: bool, expected: &str) {
     let (f, runtime, id) = planned_test("exit 0;", 10, 1024, 1024).await;
     let cursor = f.cursor(&id);
     let profile = f
@@ -45,21 +55,25 @@ async fn b6_f1_forged_gitdir() {
     let gitfile = prepared.checkout.join(".git");
     let original = std::fs::read_to_string(&gitfile).unwrap();
     let real = std::path::PathBuf::from(original.trim().strip_prefix("gitdir: ").unwrap());
-    let forged = prepared.checkout.join("forged");
+    let namespace = real.parent().unwrap();
+    let common = namespace.parent().unwrap();
+    let forged = if inside_namespace {
+        namespace.join("forged")
+    } else {
+        prepared.checkout.join("forged")
+    };
     std::fs::create_dir(&forged).unwrap();
     for name in ["HEAD", "index"] {
         std::fs::copy(real.join(name), forged.join(name)).unwrap();
     }
-    let common = real.parent().unwrap().parent().unwrap();
     std::fs::write(forged.join("commondir"), common.to_str().unwrap()).unwrap();
     std::fs::write(forged.join("gitdir"), gitfile.to_str().unwrap()).unwrap();
     std::fs::write(&gitfile, format!("gitdir: {}\n", forged.display())).unwrap();
-    let error = PipelineTestRunner::prepare(&f.owner, config, &run, &step, profile)
-        .await
-        .err()
-        .expect("forged checkout reused");
-    assert_eq!(error.to_string(), "git_control_changed", "{error:#}");
+    let reuse = PipelineTestRunner::prepare(&f.owner, config, &run, &step, profile).await;
     std::fs::write(gitfile, original).unwrap();
+    std::fs::remove_dir_all(forged).unwrap();
+    let error = reuse.err().expect("forged checkout reused");
+    assert_eq!(error.to_string(), expected, "{error:#}");
     let project = f.store().project(f.project).unwrap().unwrap();
     PipelineTestRunner::remove(&project.root, config, &step)
         .await
