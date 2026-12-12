@@ -281,6 +281,31 @@ fixture client was not attached and Ghostty was not running.
 The fixture's exit was `test result: ok`; its tmux socket and temporary
 directory were confirmed removed.
 
+Run 6 (commit `58c4d5a3`, which changes only this record; UTC
+2026-12-12T00:27:58Z; same harness, release rrx and tmux hashes as above).
+Ghostty was running with the fixture tmux client attached in it. Frames
+were captured the same way as in run 5. Session labels `06073c` (input
+eligible), `57a081` (second tab, input eligible) and `fefa5e` (view only).
+
+| Step or condition | Result |
+| --- | --- |
+| 1 | pass: admission with `y`, new generation |
+| 13 | **partial**: Discover showed "1 Ghostty terminals" and listed the fixture tmux client (cwd from `ghostty_discover`, candidate code shown); the card has only a Focus button and no input control. Focus reported "Focused." and the operator confirmed that the Ghostty window holding the fixture client came to the front. No consent prompt appeared because Automation had already been allowed for this terminal app, so the prompt, the deny message, the Ghostty-quit case and the working-directory reclassification are **not proven** |
+| 14 | pass: `bind <candidate> --project fixture-A` first returned `candidate_unavailable` because the candidate code had rotated with the next read; with the current code it succeeded. The worktree `a` card shows `operator_confirmed`, binding version 1. The page has no bind or admit control (buttons: End session, Read first, View, Discover, Focus, Allow input, Revoke and end view, Close view, Cancel) |
+| 5 | **partial**: grant A; a 4,000-byte paste was sent as deliveries 1 to 4 (1,024, 1,024, 1,024 and 928 bytes), all `accepted_by_tmux` before the Revoke click about 0.1 s later. "No delivery was in flight at revocation", so the in-flight `unknown` case is again **not proven**. The marker typed after the click sent no `input` frame (the input area was disabled); `revoked` arrived and the view cleared. `status`: a = 4,000 bytes (exactly the accepted deliveries), b = 0 |
+| 7 | **partial**: A granted in the first tab and B in the second; `revoke --all` (run from a script 4 s after start) exited 0 and both tabs received `revoked` with their input areas disabled. The keys sent to the two tabs did not reach the input areas, so no `input` frame was sent and the in-flight outcomes are **not proven** |
+| 12 | pass: after the second tab was closed, `open` without `--allow-input` gave session `fefa5e`, "view only", no grant, grant button and input area disabled. The operator confirmed that the Ghostty tmux client stayed attached and working throughout |
+| P-T12 | **partial**: `status` before and after closing the tab: pane PIDs 59856 and 59859 and recorder hashes unchanged. Before and after `restart-cockpit`: PIDs 61024 and 61034 and recorder hashes unchanged; `fixture-not-admitted` pass; the open tab showed "The session ended or was revoked (unauthorized)" and needs a new launch code. Killing the fixture Chrome process is **not proven** |
+| 10 | pass: after `restart-server` (with the cockpit still running) the same server name shows `not_admitted` · `expired` and no pane; the step 14 binding shows `stale` and `target_not_observed` |
+| P-C1 | **partial**: in both new tabs `location.hash` was empty after the exchange and `sessionStorage` held one key. The Origin of the same-origin POST and WebSocket in DevTools and the second-use refusal in this run are **not proven** (the refusal passed in run 2) |
+| P-T10 | **not proven** (`observe` was not run) |
+
+The `restart-server` step detached the Ghostty client as expected (pane
+size returned from 60x27 to 80x12). The fixture reached its 30-minute
+limit and exited with `test result: ok` (P-T10 and P-T11 recorded
+`not_proven` by the harness); its temporary directory was confirmed
+removed.
+
 Observations for follow-up (no acceptance result depends on them):
 `last_activity` shows the raw epoch value next to its source; the terminal
 cards show the Project ID rather than the Project name.
