@@ -555,16 +555,27 @@ async fn immediate_stop_and_adapter_drop_do_not_leave_running_children() {
     assert_eq!(events.borrow().session.state, SessionState::Stopped);
 }
 
-/// Reads one byte from the descendant's connection, retrying reads that a
-/// signal interrupts (EINTR) so only data, EOF or the read timeout decide.
+/// Reads one byte from the descendant's connection within one overall
+/// deadline, retrying a read that a signal interrupts (EINTR) only for the
+/// time that remains, so data, EOF or that deadline decide.
 fn read_descendant(descendant: &mut UnixStream) -> std::io::Result<usize> {
+    let deadline = std::time::Instant::now() + DESCENDANT_READ_TIMEOUT;
+    descendant.set_read_timeout(Some(DESCENDANT_READ_TIMEOUT))?;
     loop {
         match descendant.read(&mut [0]) {
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err(std::io::ErrorKind::TimedOut.into());
+                }
+                descendant.set_read_timeout(Some(remaining))?;
+            }
             result => return result,
         }
     }
 }
+
+const DESCENDANT_READ_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// The returned `TempDir` holds the socket path; dropping it removes the path,
 /// so callers keep it until the end of the test.
@@ -614,7 +625,7 @@ async fn launch_redirected_descendant(
     .expect("fixture descendant did not connect");
     connection.set_nonblocking(false).unwrap();
     connection
-        .set_read_timeout(Some(Duration::from_secs(2)))
+        .set_read_timeout(Some(DESCENDANT_READ_TIMEOUT))
         .unwrap();
     (adapter, session, connection, socket_dir)
 }
