@@ -1,9 +1,10 @@
 use super::{OperationId, UnitId};
 use crate::config::ExecutionMode;
+use crate::private_tmp::{self, PrepareError};
 use crate::state::pipeline::{PipelineModeInventory, PipelineQuiescenceVerdict};
 use crate::{adapter::SharedStore, state::Store};
 use anyhow::{Context, Result, ensure};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::{
     collections::BTreeMap,
     fs::{File, OpenOptions},
@@ -300,14 +301,16 @@ impl RuntimeOwner {
             ))
         })?;
         let (instance, epoch) = store.begin_execution_epoch()?;
-        // Restrict access at creation, then restore owner bits masked by umask.
-        let permissions = std::fs::Permissions::from_mode(0o700);
-        let ipc = tempfile::Builder::new()
-            .prefix("rrx-")
-            .permissions(permissions.clone())
-            .tempdir_in("/tmp")?;
-        std::fs::set_permissions(ipc.path(), permissions)?;
-        let socket = ipc.path().canonicalize()?.join("runtime.sock");
+        let ipc = private_tmp::prepare("rrx-")
+            .map_err(|error| match error {
+                PrepareError::Create(source) | PrepareError::Protect(source) => source,
+            })
+            .context("prepare runtime IPC directory")?;
+        let socket = ipc
+            .path()
+            .canonicalize()
+            .context("canonicalize runtime IPC directory")?
+            .join("runtime.sock");
         ensure!(
             socket.as_os_str().len() < 100,
             "Runtime IPC path exceeds Unix socket limit"
@@ -499,14 +502,13 @@ mod mode_inventory {
 mod tests {
     use super::*;
 
-    /// The runtime socket directory is owner-only before the socket is bound.
+    /// The runtime socket directory satisfies the private root contract used by publication.
     #[test]
-    fn runtime_ipc_directory_is_owner_only() {
+    fn runtime_ipc_directory_satisfies_publication_contract() {
         let dir = tempfile::tempdir().unwrap();
         let owner = RuntimeOwner::open(&dir.path().join("state.db")).unwrap();
         let socket_directory = owner.ipc_path().parent().unwrap();
-        let mode = socket_directory.metadata().unwrap().mode();
-        assert_eq!(mode & 0o7777, 0o700);
+        crate::execution::pipeline::ensure_private_directory(socket_directory).unwrap();
     }
 
     #[test]

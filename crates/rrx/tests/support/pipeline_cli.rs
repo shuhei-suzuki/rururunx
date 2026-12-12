@@ -117,7 +117,6 @@ pub fn config(
     let codex = FakeCli::new(root, true);
     let claude = FakeCli::new(root, false);
     let work_root = std::fs::canonicalize(owner.ipc_path().parent().unwrap()).unwrap();
-    std::fs::set_permissions(&work_root, std::fs::Permissions::from_mode(0o700)).unwrap();
     crate::config::PipelineConfig {
         test_cache_dirs: vec![],
         github_cli: None,

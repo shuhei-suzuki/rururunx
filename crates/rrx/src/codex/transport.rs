@@ -21,6 +21,7 @@ use super::{
     protocol::{NativeRpc, failure},
 };
 use crate::adapter::{AdapterResult, ErrorKind, ProcessGroup, cleanup_group};
+use crate::private_tmp::{self, PrepareError};
 
 const START_TIMEOUT: Duration = Duration::from_secs(15);
 const CLEANUP_TIMEOUT: Duration = Duration::from_millis(250);
@@ -77,27 +78,14 @@ impl Drop for Reader {
     }
 }
 
-fn create_ipc_directory() -> AdapterResult<tempfile::TempDir> {
-    // Keep the socket path short on macOS and restrict access at creation.
-    let permissions = std::fs::Permissions::from_mode(0o700);
-    let directory = tempfile::Builder::new()
-        .prefix("rrx-")
-        .permissions(permissions.clone())
-        .tempdir_in("/tmp")
-        .map_err(|_| {
-            failure(
-                ErrorKind::LaunchFailure,
-                "private native IPC directory unavailable",
-            )
-        })?;
-    // Restore any owner bits masked by umask before using the directory.
-    std::fs::set_permissions(directory.path(), permissions).map_err(|_| {
-        failure(
-            ErrorKind::LaunchFailure,
-            "cannot protect native IPC directory",
-        )
-    })?;
-    Ok(directory)
+fn create_ipc_directory(prefix: &str) -> AdapterResult<tempfile::TempDir> {
+    private_tmp::prepare(prefix).map_err(|error| {
+        let message = match error {
+            PrepareError::Create(_) => "private native IPC directory unavailable",
+            PrepareError::Protect(_) => "cannot protect native IPC directory",
+        };
+        failure(ErrorKind::LaunchFailure, message)
+    })
 }
 
 pub(super) struct NativeServer {
@@ -120,13 +108,7 @@ impl NativeServer {
         uncertain: Arc<AtomicBool>,
     ) -> AdapterResult<Self> {
         rpc.require_dispatch()?;
-        let directory = tempfile::Builder::new()
-            .prefix("rrx-test-")
-            .permissions(std::fs::Permissions::from_mode(0o700))
-            .tempdir_in("/tmp")
-            .map_err(|error| failure(ErrorKind::LaunchFailure, error.to_string()))?;
-        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))
-            .map_err(|error| failure(ErrorKind::LaunchFailure, error.to_string()))?;
+        let directory = create_ipc_directory("rrx-test-")?;
         let socket = directory.path().canonicalize().unwrap().join("s");
         let listener = std::os::unix::net::UnixListener::bind(&socket)
             .map_err(|error| failure(ErrorKind::LaunchFailure, error.to_string()))?;
@@ -179,7 +161,7 @@ impl NativeServer {
                 "native executable/CWD must be absolute; CWD must be UTF-8",
             ));
         }
-        let directory = create_ipc_directory()?;
+        let directory = create_ipc_directory("rrx-")?;
         let socket = directory
             .path()
             .canonicalize()
@@ -592,7 +574,7 @@ mod tests {
     /// The native socket directory is owner-only before the server starts.
     #[test]
     fn native_ipc_directory_is_owner_only() {
-        let directory = create_ipc_directory().unwrap();
+        let directory = create_ipc_directory("rrx-").unwrap();
         let mode = directory.path().metadata().unwrap().mode();
         assert_eq!(mode & 0o7777, 0o700);
     }
