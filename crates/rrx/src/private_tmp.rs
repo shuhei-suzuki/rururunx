@@ -17,13 +17,26 @@ pub(crate) fn prepare(prefix: &str) -> Result<tempfile::TempDir, PrepareError> {
     let directory = create(prefix)
         .context("create private directory in /tmp")
         .map_err(PrepareError::Create)?;
-    restore_permissions(directory.path())
-        .context("set private directory permissions")
-        .map_err(PrepareError::Protect)?;
-    verify(directory.path())
-        .context("verify private directory ownership and permissions")
-        .map_err(PrepareError::Protect)?;
+    if let Err(error) = protect(directory.path()) {
+        discard(directory);
+        return Err(PrepareError::Protect(error));
+    }
     Ok(directory)
+}
+
+fn protect(path: &Path) -> anyhow::Result<()> {
+    restore_permissions(path).context("set private directory permissions")?;
+    verify(path).context("verify private directory ownership and permissions")
+}
+
+/// Removes a fresh, still-empty directory without listing it, so a directory
+/// whose owner read bit was masked away does not stay behind in /tmp.
+fn discard(directory: tempfile::TempDir) {
+    if fs::remove_dir(directory.path()).is_ok() {
+        // The name is gone; do not let `Drop` touch it again.
+        let _ = directory.keep();
+    }
+    // Otherwise `Drop` keeps its best-effort recursive cleanup.
 }
 
 fn create(prefix: &str) -> io::Result<tempfile::TempDir> {
@@ -56,6 +69,37 @@ fn verify(path: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Creation grants no group or other access, before any permission repair.
+    #[test]
+    fn create_grants_no_group_or_other_access() {
+        let directory = create("rrx-test-").unwrap();
+        let mode = fs::symlink_metadata(directory.path()).unwrap().mode();
+        assert_eq!(mode & 0o077, 0, "mode {:o}", mode & 0o7777);
+    }
+
+    /// Repair sets exactly mode 0700 even when owner bits were masked away.
+    #[test]
+    fn restore_permissions_sets_exact_private_mode() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("directory");
+        fs::create_dir(&directory).unwrap();
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o500)).unwrap();
+        restore_permissions(&directory).unwrap();
+        let mode = fs::symlink_metadata(&directory).unwrap().mode();
+        assert_eq!(mode & 0o7777, PRIVATE_MODE);
+    }
+
+    /// Discarding removes an empty directory that its owner cannot list.
+    #[test]
+    fn discard_removes_an_unlistable_empty_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = tempfile::Builder::new().tempdir_in(root.path()).unwrap();
+        let path = directory.path().to_path_buf();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o300)).unwrap();
+        discard(directory);
+        assert!(fs::symlink_metadata(&path).is_err());
+    }
 
     /// Verification requires a real directory with exactly mode 0700.
     #[test]

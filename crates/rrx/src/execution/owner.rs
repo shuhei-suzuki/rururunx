@@ -300,7 +300,8 @@ impl RuntimeOwner {
                 found.coverage.inspected,
             ))
         })?;
-        let (instance, epoch) = store.begin_execution_epoch()?;
+        // The IPC directory and socket path do not depend on the epoch; prepare
+        // them first so a failure returns before the epoch change is committed.
         let ipc = private_tmp::prepare("rrx-")
             .map_err(|error| match error {
                 PrepareError::Create(source) | PrepareError::Protect(source) => source,
@@ -315,6 +316,7 @@ impl RuntimeOwner {
             socket.as_os_str().len() < 100,
             "Runtime IPC path exceeds Unix socket limit"
         );
+        let (instance, epoch) = store.begin_execution_epoch()?;
         let owner = Arc::new(Self {
             mode,
             _lock: lock,
