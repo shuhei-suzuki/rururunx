@@ -401,7 +401,7 @@ adapter verifies the profile file's type, mode, device and inode identity, and
 content digest. The temporary root selected by `TMPDIR` or the platform default
 must prevent other UIDs from replacing the profile directory entry or its
 ancestors, and must not pass on inherited ACL entries that grant other UIDs
-write access to new directories. A user-private root or a root-owned sticky
+access to the profile directory or the files created in it. A user-private root or a root-owned sticky
 shared `/tmp` without such inherited ACL entries provides this protection. The
 adapter relies on these properties of the temporary root without validating
 its parent directories or ACLs.

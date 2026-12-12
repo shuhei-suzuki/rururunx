@@ -8,7 +8,7 @@
 
 `Cargo.lock` の `tempfile` 3.27.0 は、Unix で `Builder::permissions` の指定があれば `DirBuilderExt::mode` に渡す。作成したディレクトリの権限は指定値から umask で制限されるため、`0700` を指定すれば作成時に group・other への権限は付かない。`agent.md` の `create_new(true)` は `O_CREAT | O_EXCL` で開き、最終パス要素がシンボリックリンクならリンク先の有無を問わず拒否する。`O_NOFOLLOW` は多重防御として併用する。
 
-`TMPDIR` とその祖先については要件 §5 の前提に従う。`TMPDIR` 以下のプロファイル用エントリを別 UID が任意に差し替えられず、別 UID に書き込みを許す ACL が新しいディレクトリへ継承されない環境（利用者専用の `TMPDIR` か、持ち主が root で sticky bit 付きの共有 `/tmp`）を前提とし、親ディレクトリの所有者・権限・ACL の実行時検査はこの Issue の範囲外とする。
+`TMPDIR` とその祖先については要件 §5 の前提に従う。`TMPDIR` 以下のプロファイル用エントリを別 UID が任意に差し替えられず、別 UID にアクセスを許す ACL がプロファイル用ディレクトリにもその配下のファイルにも継承されない環境（利用者専用の `TMPDIR` か、持ち主が root で sticky bit 付きの共有 `/tmp`）を前提とし、親ディレクトリの所有者・権限・ACL の実行時検査はこの Issue の範囲外とする。
 
 ## 2. 変更箇所
 
@@ -62,7 +62,7 @@ Rust ソースを `rg` で `.tempdir()`、`.tempdir_in()`、`tempfile::tempdir*(
 
 ### 3.3 マスター設計書への反映
 
-`doc/design/master/agent-adapter.md` の §15 で Grok の説明段落の直後に、ディレクトリ作成時の `0700` 指定と使用前の補正・確認、`agent.md` の排他的な新規作成と最終権限 `0400`、プロセス起動前と `session/prompt` 送信前の種類・権限・identity・ダイジェスト確認、別 UID がエントリを差し替えられず書き込みを許す ACL も継承されない `TMPDIR` の前提（利用者専用の領域か、持ち主が root で sticky bit 付きの共有 `/tmp`）を英語の現在形で記す。
+`doc/design/master/agent-adapter.md` の §15 で Grok の説明段落の直後に、ディレクトリ作成時の `0700` 指定と使用前の補正・確認、`agent.md` の排他的な新規作成と最終権限 `0400`、プロセス起動前と `session/prompt` 送信前の種類・権限・identity・ダイジェスト確認、別 UID がエントリを差し替えられずアクセスを許す ACL がプロファイル用ディレクトリにも配下のファイルにも継承されない `TMPDIR` の前提（利用者専用の領域か、持ち主が root で sticky bit 付きの共有 `/tmp`）を英語の現在形で記す。
 
 ## 4. テスト方針
 
@@ -70,7 +70,7 @@ Rust ソースを `rg` で `.tempdir()`、`.tempdir_in()`、`tempfile::tempdir*(
 |---|---|
 | AC-1（作成） | `create_profile_directory` の返却直後に `mode & 0o077 == 0` を確認する。同じ試験で `std::fs::create_dir` による対照に group または other のビットが付き、実行時の umask が `Builder::permissions` を外す変異を隠さないことを確認する。 |
 | AC-1（補正） | `0500` のディレクトリを `protect_profile_directory` に渡し、`0700` になることを確認する。chmod を除く変異では補正が成功しない。 |
-| 補正前の種類確認 | `0755` にしたディレクトリを指すシンボリックリンクを `protect_profile_directory` に渡し、`LaunchFailure` の `profile directory protection failed` で拒否することと、拒否後もリンク先が `0755` のままであることを確認する。種類の確認を省くか、`symlink_metadata` を `metadata` に変えるとリンクを受理して試験が落ちる。種類の確認を補正の後へ戻すと、リンク先が `0700` に変わって試験が落ちる。 |
+| 補正前の種類確認 | `0755` にしたディレクトリを指すシンボリックリンクを `protect_profile_directory` に渡し、`LaunchFailure` の `profile directory protection failed` で拒否することと、拒否後もリンク先が `0755` のままであることを確認する。種類の確認を省く、`symlink_metadata` を `metadata` に変える、又は種類の確認を補正の後へ戻す変異では、リンク先が `0700` に変わるか拒否されないため、拒否の結果かリンク先のモードの検査で試験が落ちる。 |
 | AC-2 | 既存の通常ファイル、既存ファイルを指すシンボリックリンク、リンク先のないシンボリックリンクをそれぞれ `agent.md` として置いた fixture のディレクトリを `write_profile` に渡す。エラー種別と文言、既存ファイル・リンク先のバイト列とモード、リンクの維持、存在しなかったリンク先の不在を確認する。上書きを許す変異は通常ファイルの試験で、`std::fs::write` に戻す変異はリンクの試験でも検出する。`O_NOFOLLOW` は多重防御であり、単独で外す変異は対象外とする。 |
 | AC-3（本文の互換性） | 両ロールについて、`Profile::new(decision)` の `hash` が main `e176d123` の本文の sha256 と一致することを確認する。再開時に照合する保存済みのダイジェストとの互換を守り、本文を変える変異（`permissionMode` の値など）で落ちる。 |
 | AC-3 | `Profile::new` で正常に生成し、`0400` の通常ファイルであることと `Profile::verify` の成功を確認する。既存の `native_execute_edits_only_owned_files_and_preserves_actual_exit`、`concurrent_native_reviewers_share_exact_lock_and_validate_structured_verdict`、`native_resume_requires_fresh_checkpoint_preserves_uuid_and_discards_replay` で起動、判断系ロール、再開を確認する。 |
