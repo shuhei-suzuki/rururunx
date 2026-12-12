@@ -558,9 +558,13 @@ async fn immediate_stop_and_adapter_drop_do_not_leave_running_children() {
 /// Reads one byte from the descendant's connection within one overall
 /// deadline, retrying a read that a signal interrupts (EINTR) only for the
 /// time that remains, so data, EOF or that deadline decide.
+///
+/// The launch helper already set the full timeout on the connection. macOS
+/// refuses `SO_RCVTIMEO` with EINVAL once the peer has shut the connection
+/// down; the next read then returns EOF at once, so that refusal is not
+/// treated as a failure.
 fn read_descendant(descendant: &mut UnixStream) -> std::io::Result<usize> {
     let deadline = std::time::Instant::now() + DESCENDANT_READ_TIMEOUT;
-    descendant.set_read_timeout(Some(DESCENDANT_READ_TIMEOUT))?;
     loop {
         match descendant.read(&mut [0]) {
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
@@ -568,7 +572,12 @@ fn read_descendant(descendant: &mut UnixStream) -> std::io::Result<usize> {
                 if remaining.is_zero() {
                     return Err(std::io::ErrorKind::TimedOut.into());
                 }
-                descendant.set_read_timeout(Some(remaining))?;
+                match descendant.set_read_timeout(Some(remaining)) {
+                    Err(error) if error.kind() != std::io::ErrorKind::InvalidInput => {
+                        return Err(error);
+                    }
+                    _ => {}
+                }
             }
             result => return result,
         }
