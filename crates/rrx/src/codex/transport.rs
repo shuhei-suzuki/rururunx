@@ -99,6 +99,7 @@ impl NativeServer {
         rpc.require_dispatch()?;
         let directory = tempfile::Builder::new()
             .prefix("rrx-test-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
             .tempdir_in("/tmp")
             .map_err(|error| failure(ErrorKind::LaunchFailure, error.to_string()))?;
         std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))
@@ -583,7 +584,10 @@ mod tests {
     use super::*;
     #[test]
     fn dangling_owned_alias_waits_only_until_target_exists_and_keeps_privacy_checks() {
-        let directory = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+        let directory = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in("/tmp")
+            .unwrap();
         std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let target = directory.path().canonicalize().unwrap().join("target");
         let alias = directory.path().join("alias");
@@ -663,9 +667,11 @@ mod tests {
     }
     #[test]
     fn ipc_rejects_symlinks_non_sockets_and_permissive_objects() {
-        // A short /tmp path keeps the socket under the sun_path limit.
+        // A short /tmp path keeps the socket under the sun_path limit; the
+        // directory is owner-only from creation in the shared /tmp.
         let directory = tempfile::Builder::new()
             .prefix("rrx-ipc-test-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
             .tempdir_in("/tmp")
             .unwrap();
         std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -781,6 +787,7 @@ mod tests {
     async fn private_alias_does_not_authorize_a_foreign_daemon_peer() {
         let directory = tempfile::Builder::new()
             .prefix("rrx-peer-test-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
             .tempdir_in("/tmp")
             .unwrap();
         std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -812,6 +819,7 @@ mod tests {
         for replace in [false, true] {
             let directory = tempfile::Builder::new()
                 .prefix("rrx-ipc-cleanup-")
+                .permissions(std::fs::Permissions::from_mode(0o700))
                 .tempdir_in("/tmp")
                 .unwrap();
             std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))
