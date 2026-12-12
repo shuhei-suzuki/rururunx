@@ -8,14 +8,14 @@
 
 `Cargo.lock` の `tempfile` 3.27.0 は、Unix で `Builder::permissions` の指定があれば `DirBuilderExt::mode` に渡す。作成したディレクトリの権限は指定値から umask で制限されるため、`0700` を指定すれば作成時に group・other への権限は付かない。`agent.md` の `create_new(true)` は `O_CREAT | O_EXCL` で開き、最終パス要素がシンボリックリンクならリンク先の有無を問わず拒否する。`O_NOFOLLOW` は多重防御として併用する。
 
-`TMPDIR` とその祖先については要件 §5 の前提に従う。`TMPDIR` 以下のプロファイル用エントリを別 UID が任意に差し替えられない環境を前提とし、親ディレクトリの所有者や権限の実行時検査はこの Issue の範囲外とする。
+`TMPDIR` とその祖先については要件 §5 の前提に従う。`TMPDIR` 以下のプロファイル用エントリを別 UID が任意に差し替えられず、別 UID に書き込みを許す ACL が新しいディレクトリへ継承されない環境（利用者専用の `TMPDIR` か、持ち主が root で sticky bit 付きの共有 `/tmp`）を前提とし、親ディレクトリの所有者・権限・ACL の実行時検査はこの Issue の範囲外とする。
 
 ## 2. 変更箇所
 
 本番コードの変更は `crates/rrx/src/adapter/grok/mod.rs` の `Profile::new`、次の 3 つの private 関数と必要な import に閉じる。`Profile::new` はディレクトリの作成、保護、ファイルの書き込みの順に 3 関数をすべて通り、失敗した時点でエラーを返す。
 
 1. `create_profile_directory() -> io::Result<TempDir>` は `tempfile::Builder` で `rrx-grok-` 接頭辞と `.permissions(Permissions::from_mode(0o700))` を指定し、`tempdir()` で作成する。
-2. `protect_profile_directory(path: &Path) -> AdapterResult<()>` は `0700` に補正してから `symlink_metadata` を取得し、実体がディレクトリであること、所有者の UID が実効 UID と一致すること、権限ビットが `0700` であることを確認する。
+2. `protect_profile_directory(path: &Path) -> AdapterResult<()>` は、まず `symlink_metadata` で実体がディレクトリ（シンボリックリンクではない）であることと、所有者の UID が実効 UID と一致することを確認する。次に `0700` に補正し、もう一度 `symlink_metadata` で権限ビット（`mode & 0o7777`）が `0700` であることを確認する。種類と所有者を補正の前に確かめるので、リンクを辿ってリンク先の権限を変えることはない。
 3. `write_profile(dir: &Path, text: &str) -> AdapterResult<(PathBuf, (u64, u64))>` は `agent.md` を `OpenOptions` の `.write(true).create_new(true).mode(0o600).custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)` で開く。開いた `File` で `write_all`、`set_permissions` による `0400` の設定、`metadata` による `(dev, ino)` の取得を順に行い、`File` を閉じる。`Profile` が保持するのは従来どおり `TempDir`、パス、本文ダイジェスト、identity。`Profile::verify` は引き続きパスを検証する。fchmod と fstat を同じファイル記述子で行うことは設計上の選択で、同一の記述子の使用自体は試験の対象外とする。
 
 失敗時は下表の `LaunchFailure` で戻る。部分的に生成したプロファイルは `TempDir` の既存の後片付けに委ねる。`supervise` には完成した `Profile` だけが渡る。
@@ -62,7 +62,7 @@ Rust ソースを `rg` で `.tempdir()`、`.tempdir_in()`、`tempfile::tempdir*(
 
 ### 3.3 マスター設計書への反映
 
-`doc/design/master/agent-adapter.md` の §15 で Grok の説明段落の直後に、ディレクトリ作成時の `0700` 指定と使用前の補正・確認、`agent.md` の排他的な新規作成と最終権限 `0400`、プロセス起動前と `session/prompt` 送信前の種類・権限・identity・ダイジェスト確認、別 UID がエントリを差し替えられない `TMPDIR` の前提を英語の現在形で記す。
+`doc/design/master/agent-adapter.md` の §15 で Grok の説明段落の直後に、ディレクトリ作成時の `0700` 指定と使用前の補正・確認、`agent.md` の排他的な新規作成と最終権限 `0400`、プロセス起動前と `session/prompt` 送信前の種類・権限・identity・ダイジェスト確認、別 UID がエントリを差し替えられず書き込みを許す ACL も継承されない `TMPDIR` の前提（利用者専用の領域か、持ち主が root で sticky bit 付きの共有 `/tmp`）を英語の現在形で記す。
 
 ## 4. テスト方針
 
@@ -70,8 +70,16 @@ Rust ソースを `rg` で `.tempdir()`、`.tempdir_in()`、`tempfile::tempdir*(
 |---|---|
 | AC-1（作成） | `create_profile_directory` の返却直後に `mode & 0o077 == 0` を確認する。同じ試験で `std::fs::create_dir` による対照に group または other のビットが付き、実行時の umask が `Builder::permissions` を外す変異を隠さないことを確認する。 |
 | AC-1（補正） | `0500` のディレクトリを `protect_profile_directory` に渡し、`0700` になることを確認する。chmod を除く変異では補正が成功しない。 |
-| 補正後の種類確認 | ディレクトリを指すシンボリックリンクを `protect_profile_directory` に渡し、`LaunchFailure` の `profile directory protection failed` で拒否することを確認する。補正後の確認を省くか、`symlink_metadata` を `metadata` に変えるとリンクを受理して試験が落ちる。 |
+| 補正前の種類確認 | `0755` にしたディレクトリを指すシンボリックリンクを `protect_profile_directory` に渡し、`LaunchFailure` の `profile directory protection failed` で拒否することと、拒否後もリンク先が `0755` のままであることを確認する。種類の確認を省くか、`symlink_metadata` を `metadata` に変えるとリンクを受理して試験が落ちる。種類の確認を補正の後へ戻すと、リンク先が `0700` に変わって試験が落ちる。 |
 | AC-2 | 既存の通常ファイル、既存ファイルを指すシンボリックリンク、リンク先のないシンボリックリンクをそれぞれ `agent.md` として置いた fixture のディレクトリを `write_profile` に渡す。エラー種別と文言、既存ファイル・リンク先のバイト列とモード、リンクの維持、存在しなかったリンク先の不在を確認する。上書きを許す変異は通常ファイルの試験で、`std::fs::write` に戻す変異はリンクの試験でも検出する。`O_NOFOLLOW` は多重防御であり、単独で外す変異は対象外とする。 |
+| AC-3（本文の互換性） | 両ロールについて、`Profile::new(decision)` の `hash` が main `e176d123` の本文の sha256 と一致することを確認する。再開時に照合する保存済みのダイジェストとの互換を守り、本文を変える変異（`permissionMode` の値など）で落ちる。 |
 | AC-3 | `Profile::new` で正常に生成し、`0400` の通常ファイルであることと `Profile::verify` の成功を確認する。既存の `native_execute_edits_only_owned_files_and_preserves_actual_exit`、`concurrent_native_reviewers_share_exact_lock_and_validate_structured_verdict`、`native_resume_requires_fresh_checkpoint_preserves_uuid_and_discards_replay` で起動、判断系ロール、再開を確認する。 |
 
-単体試験は同一プロセス内で作成の境界を直接観測し、umask は変更しない。実行タイミングの競争や別 UID の起動は試験に必要としない。実装段階では macOS と Linux で回帰試験を実行し、`CLAUDE.md` に従って対象 SHA と結果を記録する。
+単体試験は同一プロセス内で作成の境界を直接観測し、umask は変更しない。実行タイミングの競争や別 UID の起動は試験に必要としない。
+
+試験で守らない確認と既知の限界は次のとおり。
+
+- `protect_profile_directory` の uid の確認（所有者が実効 UID と一致すること）と、補正後の `0700` の再確認は、別 UID の持ち物や chmod が効かない状態を用意しないと観測できない。この 2 つは多重防御として残し、試験では守らない。
+- AC-1（作成）の試験は、group または other のビットを残す umask を前提にする。umask が `077` の環境では対照の `assert_ne!` が落ちる。黙って通らずに落ちることで前提の不成立を知らせるもので、意図した振る舞いとする。子プロセスで umask を固定する案は、設計レビューで in-process の試験にすると決めたため採らない。
+- `Profile::new` で補正（`protect_profile_directory`）をファイル作成の後に移す変異は、通常の umask では作成時から `0700` のため観測できず、検出しない。
+- `Profile::verify` が権限を `& 0o777` で見る点は main からある差で、`0400` を設定する fchmod で特殊なビットは消えるため実害がない。この Issue の範囲外として変えない。実装段階では macOS と Linux で回帰試験を実行し、`CLAUDE.md` に従って対象 SHA と結果を記録する。

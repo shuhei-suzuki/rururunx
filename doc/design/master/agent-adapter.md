@@ -392,16 +392,19 @@ Executor writes require one unfinished owned search_replace before any syscall; 
 host write with possible effects denies transport success even after native end_turn and
 matching inventory.
 
-Grok requests mode `0700` when creating each temporary profile directory and
-sets that mode before use to account for a restrictive umask. It checks the
-directory type, effective-user ownership, and mode before writing. It creates
-`agent.md` exclusively and sets its final mode to `0400`. Before spawning Grok
-and before sending `session/prompt`, the adapter verifies the profile file's
-type, mode, device and inode identity, and content digest. The temporary root
-selected by `TMPDIR` or the platform default must prevent other UIDs from
-replacing the profile directory entry or its ancestors. A user-private root
-or a sticky shared `/tmp` provides this protection. The adapter relies on this
-property of the temporary root without validating its parent directories.
+Grok requests mode `0700` when creating each temporary profile directory. Before
+use, it checks without following links that the entry is a directory owned by
+the effective user, sets mode `0700` to account for a restrictive umask, and
+checks the resulting mode. It creates `agent.md` exclusively and sets its final
+mode to `0400`. Before spawning Grok and before sending `session/prompt`, the
+adapter verifies the profile file's type, mode, device and inode identity, and
+content digest. The temporary root selected by `TMPDIR` or the platform default
+must prevent other UIDs from replacing the profile directory entry or its
+ancestors, and must not pass on inherited ACL entries that grant other UIDs
+write access to new directories. A user-private root or a root-owned sticky
+shared `/tmp` without such inherited ACL entries provides this protection. The
+adapter relies on these properties of the temporary root without validating
+its parent directories or ACLs.
 
 The additive object-safe `AgentAdapter::start_structured(request, schema)` accepts
 caller-owned per-turn constraints. Its default returns UnsupportedCapability;

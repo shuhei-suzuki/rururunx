@@ -1559,12 +1559,13 @@ fn protect_profile_directory(path: &Path) -> AdapterResult<()> {
             "profile directory protection failed",
         )
     };
+    let metadata = path.symlink_metadata().map_err(|_| protection_failed())?;
+    if !metadata.is_dir() || metadata.uid() != rustix::process::geteuid().as_raw() {
+        return Err(protection_failed());
+    }
     fs::set_permissions(path, Permissions::from_mode(0o700)).map_err(|_| protection_failed())?;
     let metadata = path.symlink_metadata().map_err(|_| protection_failed())?;
-    if !metadata.is_dir()
-        || metadata.uid() != rustix::process::geteuid().as_raw()
-        || metadata.mode() & 0o7777 != 0o700
-    {
+    if metadata.mode() & 0o7777 != 0o700 {
         return Err(protection_failed());
     }
     Ok(())
@@ -1651,7 +1652,9 @@ mod profile_tests {
     fn profile_directory_protection_rejects_symlink_to_directory() {
         let fixture = tempfile::tempdir().unwrap();
         let target_name = "directory";
-        fs::create_dir(fixture.path().join(target_name)).unwrap();
+        let target = fixture.path().join(target_name);
+        fs::create_dir(&target).unwrap();
+        fs::set_permissions(&target, Permissions::from_mode(0o755)).unwrap();
         let link = fixture.path().join("link");
         symlink(target_name, &link).unwrap();
 
@@ -1659,6 +1662,7 @@ mod profile_tests {
 
         assert_eq!(error.kind, ErrorKind::LaunchFailure);
         assert_eq!(error.message, "profile directory protection failed");
+        assert_eq!(target.symlink_metadata().unwrap().mode() & 0o7777, 0o755);
     }
 
     fn assert_profile_write_rejected(dir: &Path) {
@@ -1721,6 +1725,23 @@ mod profile_tests {
         assert!(metadata.is_file());
         assert_eq!(metadata.mode() & 0o7777, 0o400);
         profile.verify().unwrap();
+    }
+
+    /// The generated profile text stays compatible with the saved digests checked on resume.
+    #[test]
+    fn profile_text_matches_saved_resume_digests() {
+        for (decision, expected) in [
+            (
+                true,
+                "2f8d18ac034e476986d354bd5c68daf1d90a517d4b3e2f6b010aea150ba245fc",
+            ),
+            (
+                false,
+                "0fb9180f33a8154cc8af2c21d3af0857581707eace610bc9af4ff7a45e1ba8a6",
+            ),
+        ] {
+            assert_eq!(Profile::new(decision).unwrap().hash, expected);
+        }
     }
 }
 
