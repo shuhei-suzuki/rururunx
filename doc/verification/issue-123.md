@@ -306,6 +306,33 @@ limit and exited with `test result: ok` (P-T10 and P-T11 recorded
 `not_proven` by the harness); its temporary directory was confirmed
 removed.
 
+### Acceptance result across runs 2 to 6
+
+The operator decided to close the acceptance after run 6 without a
+seventh run. Each item below takes its best result from runs 2 to 6. Items
+marked **not proven** were not observed and are not counted as passed.
+
+| Step or condition | Result | Run |
+| --- | --- | --- |
+| 1 Admission | pass | 2, 5, 6 |
+| 2 Overview, 421 at `localhost` | pass | 2 |
+| 3 View only | pass | 2 |
+| 4 Grant and input | pass | 2 |
+| 5 Revoke while typing | pass for revoke, disabled input, no frame for the marker and appended bytes equal to the `accepted_by_tmux` deliveries; the in-flight `unknown` outcome is **not proven** (no delivery was in flight at revocation in any run) | 5, 6 |
+| 6 Regrant and old grant ID | pass | 5 |
+| 7 `revoke --all` across two tabs | pass for both tabs receiving `revoked` with input disabled; input frames during the revocation and their in-flight outcomes are **not proven** | 6 |
+| 8 Synchronized panes | pass, with synchronization set by the tmux CLI; setting it from the Ghostty client is **not proven** | 2 |
+| 9 `respawn-a` | pass | 5 |
+| 10 `restart-server` | pass | 6 |
+| 11 / P-C2 Second origin | pass | 3 |
+| 12 Reopen with a new launch code | pass | 6 |
+| 13 Ghostty | pass for the list, exact Focus, no input control (run 6) and Discover launching nothing while Ghostty is not running (run 5); the consent prompt, the deny message, Focus while Ghostty is quit and the working-directory reclassification are **not proven** | 5, 6 |
+| 14 `bind` | pass | 6 |
+| P-T10 | pass | 2 |
+| P-T11 | pass | 2 |
+| P-T12 | pass for unchanged pane PIDs and recorder hashes across closing the tab and `restart-cockpit`, and for the need for a new launch code and fresh admission; killing the fixture Chrome process is **not proven** | 5, 6 |
+| P-C1 | pass for the fragment removed from the address bar, one `sessionStorage` key and refusal of a reused launch code; the Origin of the same-origin POST and WebSocket in DevTools, the fragment's absence from HTTP requests and server logs, and `sessionStorage` isolation on another loopback port are **not proven** | 2, 5, 6 |
+
 Observations for follow-up (no acceptance result depends on them):
 `last_activity` shows the raw epoch value next to its source; the terminal
 cards show the Project ID rather than the Project name.
