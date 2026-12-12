@@ -663,7 +663,11 @@ mod tests {
     }
     #[test]
     fn ipc_rejects_symlinks_non_sockets_and_permissive_objects() {
-        let directory = tempfile::tempdir().unwrap();
+        // A short /tmp path keeps the socket under the sun_path limit.
+        let directory = tempfile::Builder::new()
+            .prefix("rrx-ipc-test-")
+            .tempdir_in("/tmp")
+            .unwrap();
         std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         verify_directory(directory.path()).unwrap();
         let socket = directory.path().join("socket");

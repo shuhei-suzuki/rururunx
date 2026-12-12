@@ -338,39 +338,23 @@ async fn explicit_unsupported_operations_and_registry_preserve_provider_independ
 #[tokio::test]
 async fn stop_reaps_child_and_descendants_and_is_idempotent() {
     let fixture = Fixture::new();
-    let adapter = fixture.adapter("/bin/cat; sleep 60 & printf 'descendant=%s\n' \"$!\"; wait");
-    let session = adapter.start(fixture.request.clone()).await.unwrap();
-    let mut events = adapter.subscribe((&session).into()).unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while !String::from_utf8_lossy(&events.borrow().stdout).contains("descendant=") {
-            events.changed().await.unwrap();
-        }
-    })
-    .await
-    .unwrap();
-    let descendant: i32 = String::from_utf8_lossy(&events.borrow().stdout)
-        .lines()
-        .find_map(|line| line.strip_prefix("descendant="))
-        .unwrap()
-        .parse()
-        .unwrap();
+    let (adapter, session, mut descendant, _socket_dir) =
+        launch_redirected_descendant(&fixture, "wait").await;
     let stopped = adapter.stop((&session).into()).await.unwrap();
     assert_eq!(stopped.session.state, SessionState::Stopped);
     assert_eq!(
         adapter.stop((&session).into()).await.unwrap().session.state,
         SessionState::Stopped
     );
-    // A killed descendant may briefly be a zombie pending the host's init reaper.
-    let output = rrx_spawn_hygiene::output_std({
-        let mut command = Command::new("ps");
-        command.args(["-o", "stat=", "-p", &descendant.to_string()]);
-        command
-    })
-    .unwrap();
-    let state = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        state.trim().is_empty() || state.trim().starts_with('Z'),
-        "descendant still alive: {state}"
+    // The descendant has no timer of its own and the test keeps its connection
+    // open, so EOF here comes only from group cleanup.
+    let observed = tokio::task::spawn_blocking(move || descendant.read(&mut [0]))
+        .await
+        .unwrap();
+    assert_eq!(
+        observed.expect("descendant socket stayed open after stop"),
+        0,
+        "expected EOF after stop"
     );
 }
 
@@ -571,15 +555,18 @@ async fn immediate_stop_and_adapter_drop_do_not_leave_running_children() {
     assert_eq!(events.borrow().session.state, SessionState::Stopped);
 }
 
-/// The returned `TempDir` holds the socket and must outlive the connection.
+/// The returned `TempDir` holds the socket path; dropping it removes the path,
+/// so callers keep it until the end of the test.
 async fn launch_redirected_descendant(
     fixture: &Fixture,
     leader_finish: &str,
 ) -> (GenericCliAdapter, Session, UnixStream, TempDir) {
     // A short /tmp path keeps the socket under the 104-byte macOS sun_path
-    // limit even when TMPDIR is long.
+    // limit even when TMPDIR is long; owner-only mode keeps other users from
+    // connecting in place of the descendant.
     let socket_dir = tempfile::Builder::new()
         .prefix("rrx-a-")
+        .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
         .tempdir_in("/tmp")
         .unwrap();
     let socket = socket_dir.path().join("d.sock");
