@@ -571,18 +571,27 @@ async fn immediate_stop_and_adapter_drop_do_not_leave_running_children() {
     assert_eq!(events.borrow().session.state, SessionState::Stopped);
 }
 
+/// The returned `TempDir` holds the socket and must outlive the connection.
 async fn launch_redirected_descendant(
     fixture: &Fixture,
     leader_finish: &str,
-) -> (GenericCliAdapter, Session, UnixStream) {
-    let socket = fixture._temp.path().join("d.sock");
+) -> (GenericCliAdapter, Session, UnixStream, TempDir) {
+    // A short /tmp path keeps the socket under the 104-byte macOS sun_path
+    // limit even when TMPDIR is long.
+    let socket_dir = tempfile::Builder::new()
+        .prefix("rrx-a-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let socket = socket_dir.path().join("d.sock");
     let listener = UnixListener::bind(&socket).unwrap();
     let mut request = fixture.request.clone();
     request
         .environment
         .insert("FIXTURE_SOCKET".into(), socket.to_str().unwrap().into());
-    // The background process reports readiness, then stays alive until killed
-    // or the test drops its connection, even if the test fails.
+    // The background process reports readiness, then exits only when killed or
+    // when the test closes its connection (EOF), so dropping the connection on
+    // a failed test still ends it. It has no timer of its own: a self-imposed
+    // deadline could close the socket and stand in for group cleanup.
     let adapter = fixture.adapter(&format!(
         r#"
 /bin/cat
@@ -590,7 +599,6 @@ async fn launch_redirected_descendant(
     my $socket = IO::Socket::UNIX->new(Peer => $ENV{{FIXTURE_SOCKET}}) or die $!;
     $socket->autoflush(1);
     print {{$socket}} "R" or die $!;
-    alarm 60;
     sysread($socket, my $release, 1);
 ' </dev/null >/dev/null 2>&1 &
 {leader_finish}
@@ -610,7 +618,7 @@ async fn launch_redirected_descendant(
     connection
         .set_read_timeout(Some(Duration::from_secs(2)))
         .unwrap();
-    (adapter, session, connection)
+    (adapter, session, connection, socket_dir)
 }
 
 /// The two-second read deadline covers leader exit after release, SIGCHLD observation, and group cleanup through descendant socket EOF.
@@ -634,7 +642,7 @@ async fn natural_exit_cleans_redirected_background_descendants_before_terminal_p
     let _gate_reader = open(&exit_gate, OFlags::RDONLY | flags, Mode::empty()).unwrap();
     let mut gate_writer =
         File::from(open(&exit_gate, OFlags::WRONLY | flags, Mode::empty()).unwrap());
-    let (adapter, session, mut descendant) =
+    let (adapter, session, mut descendant, _socket_dir) =
         launch_redirected_descendant(&fixture, "IFS= read -r release < leader-exit").await;
     let store = fixture.store.clone();
     let observed = tokio::task::spawn_blocking(move || -> std::io::Result<usize> {
@@ -818,7 +826,7 @@ fn runtime_shutdown_terminates_native_group_and_preserves_uncertain_reservation(
         .enable_all()
         .build()
         .unwrap();
-    let (_adapter, session, mut descendant) =
+    let (_adapter, session, mut descendant, _socket_dir) =
         runtime.block_on(launch_redirected_descendant(&fixture, "wait"));
     drop(runtime);
     assert_eq!(
