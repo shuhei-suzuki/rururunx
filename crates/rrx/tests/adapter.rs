@@ -348,7 +348,7 @@ async fn stop_reaps_child_and_descendants_and_is_idempotent() {
     );
     // The descendant has no timer of its own and the test keeps its connection
     // open, so EOF here comes only from group cleanup.
-    let observed = tokio::task::spawn_blocking(move || descendant.read(&mut [0]))
+    let observed = tokio::task::spawn_blocking(move || read_descendant(&mut descendant))
         .await
         .unwrap();
     assert_eq!(
@@ -555,6 +555,17 @@ async fn immediate_stop_and_adapter_drop_do_not_leave_running_children() {
     assert_eq!(events.borrow().session.state, SessionState::Stopped);
 }
 
+/// Reads one byte from the descendant's connection, retrying reads that a
+/// signal interrupts (EINTR) so only data, EOF or the read timeout decide.
+fn read_descendant(descendant: &mut UnixStream) -> std::io::Result<usize> {
+    loop {
+        match descendant.read(&mut [0]) {
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            result => return result,
+        }
+    }
+}
+
 /// The returned `TempDir` holds the socket path; dropping it removes the path,
 /// so callers keep it until the end of the test.
 async fn launch_redirected_descendant(
@@ -637,7 +648,7 @@ async fn natural_exit_cleans_redirected_background_descendants_before_terminal_p
         // arrive while terminal persistence is still blocked on this lock.
         let _save_blocked = store.lock().unwrap();
         gate_writer.write_all(b"\n")?;
-        descendant.read(&mut [0])
+        read_descendant(&mut descendant)
     })
     .await
     .unwrap();
@@ -817,8 +828,7 @@ fn runtime_shutdown_terminates_native_group_and_preserves_uncertain_reservation(
         runtime.block_on(launch_redirected_descendant(&fixture, "wait"));
     drop(runtime);
     assert_eq!(
-        descendant
-            .read(&mut [0])
+        read_descendant(&mut descendant)
             .expect("descendant socket stayed open after runtime shutdown"),
         0,
         "expected EOF after runtime shutdown"
