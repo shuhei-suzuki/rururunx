@@ -261,7 +261,8 @@ impl Drop for TestGitContext {
     fn drop(&mut self) {
         // The dedicated subprocess selects the checked private-control inventory;
         // the ordinary production-pool scalar contract is explicitly excluded.
-        // Unrelated default-parallel tests cannot change its fresh baseline.
+        // Unrelated tests in that child (serial on macOS, parallel on Linux)
+        // cannot change its fresh baseline.
         // A failing control already failed; avoid double-panic during unwind.
         if !thread::panicking() {
             assert_private_pool_isolation();

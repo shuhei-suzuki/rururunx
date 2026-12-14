@@ -44,13 +44,21 @@ async fn binary_output_and_settled_error_clear_live_uncertainty() {
         b"a\0 b\n"
     );
     assert!(!flag.load(Ordering::SeqCst));
-    assert_eq!(
-        shell(context.clone(), "exit 7", flag.clone())
-            .await
-            .unwrap_err()
-            .kind,
-        ErrorKind::OwnershipMismatch
-    );
+    let failure = shell(context.clone(), "exit 7", flag.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(failure.kind, ErrorKind::OwnershipMismatch);
+    // Only the audit child adds the observed and reaped statuses.
+    if std::env::var_os(PRIVATE_POOL_AUDIT_ENV).is_some() {
+        assert!(
+            failure.message.contains(", Some(7), ")
+                && failure.message.ends_with("; reap=exit status: 7"),
+            "{}",
+            failure.message
+        );
+    } else {
+        assert_eq!(failure.message, "Git ownership preflight failed");
+    }
     assert!(!flag.load(Ordering::SeqCst));
     released(&context).await;
 }
@@ -155,6 +163,11 @@ fn wait_audit_child(child: &mut StdChild, deadline: Instant) -> ExitStatus {
                 assert!(
                     status.success(),
                     "private-pool audit child failed: {status}"
+                );
+                // A child first seen after the shared deadline does not pass.
+                assert!(
+                    Instant::now() <= deadline,
+                    "private-pool audit child finished after the deadline"
                 );
                 return status;
             }

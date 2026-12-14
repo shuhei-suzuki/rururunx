@@ -2,9 +2,9 @@
 
 ## 原因分析
 
-先行する macOS の全件実行 5 回のうち 3 回で監査子が失敗した。5 秒の期限を設定した `printf` と `exit 0` の操作が、成功を期待した箇所で `OwnershipMismatch / Git ownership preflight failed` を返した。このメッセージに達するには、観測、清掃、回収、出力取得が成功し、回収の `ExitStatus::success()` が偽である必要がある。期限切れと観測失敗は、その分岐に達する前にそれぞれ `Timeout` と `SessionLost` になる。記録から終了コードとシグナル終了の区別はできない。 [git_owner/tests.rs:4](../../crates/rrx/src/adapter/git_owner/tests.rs#L4) [git_owner.rs:1099](../../crates/rrx/src/adapter/git_owner.rs#L1099) [git_owner.rs:1169](../../crates/rrx/src/adapter/git_owner.rs#L1169) [git_owner.rs:1214](../../crates/rrx/src/adapter/git_owner.rs#L1214) [macOS の記録](../verification/issue-141.md)
+先行する macOS のホスト全件実行の作業記録（非公開の 5 回）のうち 3 回で監査子が失敗した。リポジトリの記録で確かめられるのは、#141 の全件実行での 1 回と、#114 の監査の単独実行 5 回のうちの 2 回である。5 秒の期限を設定した `printf` と `exit 0` の操作が、成功を期待した箇所で `OwnershipMismatch / Git ownership preflight failed` を返した。このメッセージに達するには、観測、清掃、回収、出力取得が成功し、回収の `ExitStatus::success()` が偽である必要がある。期限切れと観測失敗は、その分岐に達する前にそれぞれ `Timeout` と `SessionLost` になる。記録から終了コードとシグナル終了の区別はできない。 [git_owner/tests.rs:4](../../crates/rrx/src/adapter/git_owner/tests.rs#L4) [git_owner.rs:1099](../../crates/rrx/src/adapter/git_owner.rs#L1099) [git_owner.rs:1169](../../crates/rrx/src/adapter/git_owner.rs#L1169) [git_owner.rs:1214](../../crates/rrx/src/adapter/git_owner.rs#L1214) [macOS の記録](../verification/issue-141.md)
 
-**別のテストが子をシグナルする仮説。** Git のワーカーは `.process_group(0)` で起動し、直ちに保管した所有 `Child` からそのグループ番号を得る。`first_cleanup` は同じレコードで一度だけ実行され、ワーカーによる `Child::wait` より先にグループに `KILL` を送る。実行中のテストコンテキストは個別のプールを使う。`selected_owned_signal_result_parity_preserves_os_specific_unknown` は実際にそのグループをシグナルし、それから解決器へ渡す結果値を差し替える。macOS の `ProcessInspectionPlan` もワーカーから渡された同じ番号を使う。別グループへ移る fixture は自身が起動した anchor の番号を使い、後処理でその `Child` を直接終了させる。監査親が期限切れ時に扱うのは監査子自身のグループである。選択された経路に、回収済みの Git leader の番号を後からシグナル先に使う箇所や、ほかのテストの番号を採る箇所は見つからなかった。 [git_owner.rs:271](../../crates/rrx/src/adapter/git_owner.rs#L271) [git_owner.rs:1340](../../crates/rrx/src/adapter/git_owner.rs#L1340) [git_owner.rs:1408](../../crates/rrx/src/adapter/git_owner.rs#L1408) [git_owner.rs:1461](../../crates/rrx/src/adapter/git_owner.rs#L1461) [git_owner/tests.rs:151](../../crates/rrx/src/adapter/git_owner/tests.rs#L151) [git_owner/tests.rs:181](../../crates/rrx/src/adapter/git_owner/tests.rs#L181) [git_owner/tests.rs:873](../../crates/rrx/src/adapter/git_owner/tests.rs#L873) [inspection.rs:1268](../../crates/rrx/src/adapter/inspection.rs#L1268)
+**別のテストが子をシグナルする仮説。** Git のワーカーは `.process_group(0)` で起動し、直ちに保管した所有 `Child` からそのグループ番号を得る。`first_cleanup` は同じレコードで一度だけ実行され、ワーカーによる `Child::wait` より先にグループに `KILL` を送る。実行中のテストコンテキストは個別のプールを使う。`selected_owned_signal_result_parity_preserves_os_specific_unknown` は実際にそのグループをシグナルし、それから解決器へ渡す結果値を差し替える。macOS の `ProcessInspectionPlan` もワーカーから渡された同じ番号を使う。別グループへ移る fixture は自身が起動した anchor の番号を使い、後処理でその `Child` を直接終了させる。監査親が期限切れ時に扱うのは監査子自身のグループである。選択された経路に、回収済みの Git leader の番号を後からシグナル先に使う箇所や、ほかのテストの番号を採る箇所は見つからなかった。 [git_owner.rs:1354](../../crates/rrx/src/adapter/git_owner.rs#L1354) [git_owner.rs:1466](../../crates/rrx/src/adapter/git_owner.rs#L1466) [git_owner.rs:1408](../../crates/rrx/src/adapter/git_owner.rs#L1408) [git_owner.rs:1461](../../crates/rrx/src/adapter/git_owner.rs#L1461) [git_owner/tests.rs:151](../../crates/rrx/src/adapter/git_owner/tests.rs#L151) [git_owner/tests.rs:181](../../crates/rrx/src/adapter/git_owner/tests.rs#L181) [git_owner/tests.rs:873](../../crates/rrx/src/adapter/git_owner/tests.rs#L873) [inspection.rs:1268](../../crates/rrx/src/adapter/inspection.rs#L1268)
 
 **観測の遅れで先に `KILL` する仮説。** `SIGCHLD` は再ポーリングのきっかけで、終了の証拠は対象 PID への `waitid(EXITED | NOWAIT | NOHANG)` の結果から得る。通常経路は `Some` を見てから清掃を依頼する。期限切れ、キャンセル、初期化失敗、所有の喪失では生きている子を清掃しうる。短いシェルがここで期限切れになった場合は、清掃と回収に成功しても観測エラーが優先される。記録された型から、観測の遅れによる通常の期限切れを除外できる。`waitid` が非終端状態を返した可能性や、観測したステータスと回収したステータスが一致しなかった可能性は、過去のログからは確認できない。 [git_owner.rs:534](../../crates/rrx/src/adapter/git_owner.rs#L534) [git_owner.rs:1097](../../crates/rrx/src/adapter/git_owner.rs#L1097) [git_owner.rs:1167](../../crates/rrx/src/adapter/git_owner.rs#L1167) [git_owner.rs:1268](../../crates/rrx/src/adapter/git_owner.rs#L1268) [git_owner.rs:1390](../../crates/rrx/src/adapter/git_owner.rs#L1390)
 
@@ -14,7 +14,11 @@
 
 macOS の監査子に `--test-threads=1` を明示し、監査のテストボディ同士の重なりを抑える。選択、除外、一覧件数、初期化と Drop 時の本番プール監査、各制御内の並行処理は維持する。Linux では既定の並列度で実行する。
 
-監査中のみ、`OwnershipMismatch` のメッセージに、既存の `waitid` が返したコード、終了コード、終了シグナルと、所有 `Child::wait` が返したステータスを付ける。成功や他の失敗の判定にこれらを使わない。観測と回収で同じ非成功が得られれば通常の清掃依頼より前に非成功が観測されている。観測が正常終了で回収がシグナル終了の場合は、観測から回収までの経路を調べる根拠になる。いずれの場合も、ステータス自体からシグナルの送信元は特定できない。
+監査中のみ、`OwnershipMismatch` のメッセージに、既存の `waitid` が返した `si_code`、終了コード、終了シグナルと、所有 `Child::wait` が返したステータスを付ける。成功や他の失敗の判定にこれらを使わない。観測と回収で同じ非成功が得られれば通常の清掃依頼より前に非成功が観測されている。観測が正常終了で回収がシグナル終了の場合は、観測から回収までの経路を調べる根拠になる。いずれの場合も、ステータス自体からシグナルの送信元は特定できない。
+
+既存の `exit 7` の検査は、監査子の中では観測側の終了コード 7 と回収側の `exit status: 7` が診断に出ることを、監査の外では文面が従来どおりであることを確かめる。診断の片側が消えると監査子が失敗する。
+
+監査親の待機は、成功した子を共有期限の後で初めて見た場合も失敗にする。回収済みの子にはシグナルを送らない。
 
 ## 影響範囲分析
 
@@ -53,8 +57,13 @@ macOS の監査子に `--test-threads=1` を明示し、監査のテストボデ
    | macOS の `command.arg("--test-threads=1")` を外し、診断の追加を残す | 同じホスト負荷で以前のスケジューリングと比較できる。間欠的なので未再現の回は原因の立証や変異検出に数えない。 |
    | `git_owner::run` の `Some(test)` で private pool を選ぶ式を `production_pool()` に置き換え、テストフックを維持する | fresh な子の実際の失敗した起動が本番プールに 4 枠を保持し、`private controls changed production retained occupancy` で監査が失敗する。 |
    | 監査の `--skip` に `adapter::git_owner::tests::binary_output_and_settled_error_clear_live_uncertainty` を加える | `audit inventory changed` で一覧検査が失敗する。 |
-   | `binary_output_and_settled_error_clear_live_uncertainty` の最初の成功シェルを `exit 7` に置き換える | 監査子が失敗し、`OwnershipMismatch` に観測時と回収時の終了コード 7 が出る。 |
+   | 診断の観測側を `None` に置き換える（`observed_status` を使わない） | 監査子の `binary_output_and_settled_error_clear_live_uncertainty` が `, Some(7), ` を見つけられず失敗する。 |
+   | 診断の回収側（`; reap={exit}`）を削る | 同じテストが `; reap=exit status: 7` で終わらないことで失敗する。 |
 
 ## 残る限界
 
 ホスト負荷のすべてを隔離する構成ではない。監査子内の個別テストは引き続き複数の子を同時に起動できる。監査には一覧と実行で共有する 60 秒の期限があり、期限切れ時は所有する監査子グループへの清掃と回収を試みて失敗を報告する。カーネルや `Child::wait` が応答するまでの時間自体に上限を与える機構ではない。監査の合格は監査子内の本番プールの保持枠に関する証拠で、過去の失敗原因や OS 全体のプロセスの状態までは確定しない。
+
+製品の経路で説明できる仮説が 1 つ残る。`observe` は `waitid(EXITED | NOWAIT | NOHANG)` の `Some` をそのまま終了として扱う（同じ形が `ProcessGroup::observe_exit` と、ほかの `waitid` の呼び出しにもある）。macOS が終了していない子に `Some` を返すことがあれば、所有者が生きている Git のグループに `KILL` を送り、回収はシグナル 9 になって同じ `OwnershipMismatch` になる。実行中の子に `None` が返ることは、パイプラインの B3 の試験が確かめている。負荷の下で例外が起きるかは確かめていない。直列化はこの仮説の再現も減らすので、既定の並列度で診断付きの比較を行う作業を #156 に分ける。診断は観測時の `si_code` と終了状態を出すので、監査で再発すれば仮説の当否が分かる。
+
+`supervisor_work` の `tokio::select!` は、観測とキャンセルが同時に準備できたときに分岐を無作為に選ぶ。キャンセルで `KILL` した子を観測側が先に拾うと、自前のキャンセルが `OwnershipMismatch`（回収はシグナル 9）として記録に残りうる。待っている呼び出し元にはキャンセルの結果が返る。この経路は変更前からあり、診断を読むときの注意として残す。
