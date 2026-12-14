@@ -500,9 +500,92 @@ mod mode_inventory {
     }
 }
 
+/// Reopen after dropping the old owner. A concurrent test's fork can keep
+/// the flock alive until exec closes the inherited CLOEXEC descriptor.
+#[cfg(test)]
+pub(crate) fn reopen_owner_for_test(
+    open: impl FnMut() -> Result<Arc<RuntimeOwner>>,
+) -> Result<Arc<RuntimeOwner>> {
+    retry_owner_open(open, std::time::Duration::from_secs(2))
+}
+
+#[cfg(test)]
+fn retry_owner_open<T>(
+    mut open: impl FnMut() -> Result<T>,
+    timeout: std::time::Duration,
+) -> Result<T> {
+    use rustix::io::Errno;
+    use std::time::{Duration, Instant};
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        let error = match open() {
+            Err(error) if error.downcast_ref::<Errno>() == Some(&Errno::WOULDBLOCK) => error,
+            result => return result,
+        };
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if !remaining.is_zero() {
+            std::thread::sleep(Duration::from_millis(10).min(remaining));
+        }
+        if Instant::now() >= deadline {
+            return Err(error);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rustix::io::Errno;
+    use std::time::Duration;
+
+    /// A temporary lock refusal can be followed by a successful open.
+    #[test]
+    fn owner_reopen_retries_wouldblock() {
+        let mut outcomes = [
+            Err(anyhow::Error::new(Errno::WOULDBLOCK).context("owner lock is busy")),
+            Ok(()),
+        ]
+        .into_iter();
+        retry_owner_open(
+            || outcomes.next().expect("unexpected open attempt"),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+    }
+
+    /// An unrelated errno is returned after a single attempt.
+    #[test]
+    fn owner_reopen_returns_other_errors() {
+        let mut outcome = Some(Err::<(), _>(
+            anyhow::Error::new(Errno::ACCES).context("opening the test state"),
+        ));
+        let error = retry_owner_open(
+            || outcome.take().expect("unexpected open attempt"),
+            Duration::from_secs(2),
+        )
+        .unwrap_err();
+        assert_eq!(error.downcast_ref::<Errno>(), Some(&Errno::ACCES));
+        assert_eq!(error.to_string(), "opening the test state");
+    }
+
+    /// An expired retry deadline preserves the lock error from the attempted open.
+    #[test]
+    fn owner_reopen_returns_lock_error_at_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state.db");
+        let owner = RuntimeOwner::open(&state).unwrap();
+        let mut attempt = Some(|| RuntimeOwner::open(&state));
+        let error = retry_owner_open(
+            || attempt.take().expect("unexpected open after the deadline")(),
+            Duration::ZERO,
+        )
+        .err()
+        .expect("the owner still holds the lock");
+        assert_eq!(error.downcast_ref::<Errno>(), Some(&Errno::WOULDBLOCK));
+        assert_eq!(error.to_string(), "another Runtime owns this state root");
+        drop(owner);
+    }
 
     /// The runtime socket directory satisfies the private root contract used by publication.
     #[test]
@@ -535,7 +618,7 @@ mod tests {
         assert_eq!(epoch, owner.epoch());
         std::fs::remove_file(&hardlink).unwrap();
         drop(owner);
-        let successor = RuntimeOwner::open(&state).unwrap();
+        let successor = reopen_owner_for_test(|| RuntimeOwner::open(&state)).unwrap();
         assert_eq!(successor.epoch(), epoch + 1);
     }
 }

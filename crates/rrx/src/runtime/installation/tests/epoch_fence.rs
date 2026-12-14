@@ -3,7 +3,10 @@
 //! issuer and the protocol fixture; nothing is SQL-seeded and no authority is
 //! constructed. Raw reads only observe.
 use super::*;
-use crate::domain::{Session, SessionState};
+use crate::{
+    domain::{Session, SessionState},
+    execution::{RuntimeOwner, owner::reopen_owner_for_test},
+};
 use std::collections::BTreeMap;
 
 const LINKS: &str = "SELECT kind FROM audit WHERE kind LIKE 'rrx.private.workflow.%' AND task_id=?1 ORDER BY sequence";
@@ -364,7 +367,7 @@ async fn ef1(provider: &str) {
     use crate::state::epoch_fence_fault::{Observation, observations};
     let _ = observations();
     let t0 = now_ms();
-    let owner = crate::execution::RuntimeOwner::open(&state).unwrap();
+    let owner = reopen_owner_for_test(|| RuntimeOwner::open(&state)).unwrap();
     let t1 = now_ms();
     let seen = observations();
     let conn = crate::state::current_test_writer(&state).unwrap();
@@ -562,7 +565,7 @@ async fn ef1(provider: &str) {
     drop(owner);
     // EF4: Lost is not a skip state; a second restart re-fences Lost -> Lost.
     let _ = observations();
-    let owner = crate::execution::RuntimeOwner::open(&state).unwrap();
+    let owner = reopen_owner_for_test(|| RuntimeOwner::open(&state)).unwrap();
     let seen = observations();
     let (again_record, again) = session(&conn, &sid);
     assert_eq!(
@@ -611,7 +614,7 @@ async fn ef3_wrong_or_missing_permit_rolls_back_the_whole_epoch() {
     for fault in [Fault::NoPermit, Fault::WrongOld] {
         let _ = observations();
         arm(fault);
-        let error = match crate::execution::RuntimeOwner::open(&state) {
+        let error = match reopen_owner_for_test(|| RuntimeOwner::open(&state)) {
             Ok(_) => panic!("EF3 {fault:?}: open must fail"),
             Err(error) => error,
         };
@@ -648,7 +651,7 @@ async fn ef3_wrong_or_missing_permit_rolls_back_the_whole_epoch() {
     );
     assert_eq!(dump(&conn), before, "EF3: refusal left no change");
     // The contrast: no fault, the same state opens and fences.
-    let owner = crate::execution::RuntimeOwner::open(&state).unwrap();
+    let owner = reopen_owner_for_test(|| RuntimeOwner::open(&state)).unwrap();
     assert_eq!(session(&conn, &sid).1.state, SessionState::Lost);
     assert!(
         matches!(
@@ -736,7 +739,7 @@ async fn ef4_terminal_managed_session_is_skipped() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     drop(owner);
-    let owner = crate::execution::RuntimeOwner::open(&state).unwrap();
+    let owner = reopen_owner_for_test(|| RuntimeOwner::open(&state)).unwrap();
     let (record, after) = session(&conn, &sid);
     assert_eq!(
         (record.version, after.state),

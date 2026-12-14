@@ -1,4 +1,5 @@
 use super::*;
+use crate::execution::owner::reopen_owner_for_test;
 
 fn fixture() -> (tempfile::TempDir, std::sync::Arc<RuntimeOwner>) {
     let dir = tempfile::tempdir().unwrap();
@@ -77,7 +78,7 @@ fn b3_portable_epoch_trigger() {
     let (dir, owner) = fixture();
     let old = owner.epoch();
     drop(owner);
-    let owner = RuntimeOwner::open(&dir.path().join("state.db")).unwrap();
+    let owner = reopen_owner_for_test(|| RuntimeOwner::open(&dir.path().join("state.db"))).unwrap();
     let store = owner.store.lock().unwrap();
     let error = store.connection.execute("INSERT INTO pipeline_qualifications(owner_epoch,subject,state,body) VALUES(?1,'platform','refused','{}')", [old]).unwrap_err();
     assert!(
