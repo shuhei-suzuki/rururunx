@@ -445,12 +445,14 @@ The script unsets the four GitHub token variables (`GITHUB_TOKEN`, `GH_TOKEN`,
 `GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN`) before it runs any host
 command, so no command the script starts, including Git, Cargo and Docker,
 inherits them. If any of the four is still set afterwards, for example a
-readonly variable, the script stops before any host command. Host `rustc` and
-`cargo` run through `command`, so a stray shell function of the same name does
-not stand in for them. The bash interpreter, anything it reads through
-`BASH_ENV` and functions it imports from the environment run before the script
-with the values; they are trusted, and they can also replace `exit` or
-`command`, so these checks catch accidents, not a hostile startup environment.
+readonly variable, the script calls `exit 1` before any host command. Host
+`rustc` and `cargo` run through `command`, so a stray shell function of the
+same name does not stand in for them. The startup environment is trusted: the
+bash interpreter and anything it reads through `BASH_ENV` run before the
+script with the values, and the startup environment can define functions,
+imported from the environment or from `BASH_ENV`, that replace `exit` or
+`command`. These checks therefore catch accidents, not a hostile startup
+environment.
 Unsetting the four in the calling shell keeps them from the bash and its
 children, but the calling shell and its ancestors still hold what they started
 with, readable to same-user processes. Host build scripts, proc macros and
