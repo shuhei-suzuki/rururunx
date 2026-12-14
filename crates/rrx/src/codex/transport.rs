@@ -21,6 +21,7 @@ use super::{
     protocol::{NativeRpc, failure},
 };
 use crate::adapter::{AdapterResult, ErrorKind, ProcessGroup, cleanup_group};
+use crate::private_tmp::{self, PrepareError};
 
 const START_TIMEOUT: Duration = Duration::from_secs(15);
 const CLEANUP_TIMEOUT: Duration = Duration::from_millis(250);
@@ -77,6 +78,16 @@ impl Drop for Reader {
     }
 }
 
+fn create_ipc_directory(prefix: &str) -> AdapterResult<tempfile::TempDir> {
+    private_tmp::prepare(prefix).map_err(|error| {
+        let message = match error {
+            PrepareError::Create(_) => "private native IPC directory unavailable",
+            PrepareError::Protect(_) => "cannot protect native IPC directory",
+        };
+        failure(ErrorKind::LaunchFailure, message)
+    })
+}
+
 pub(super) struct NativeServer {
     pub(super) rpc: NativeRpc,
     process: ProcessGroup,
@@ -97,12 +108,7 @@ impl NativeServer {
         uncertain: Arc<AtomicBool>,
     ) -> AdapterResult<Self> {
         rpc.require_dispatch()?;
-        let directory = tempfile::Builder::new()
-            .prefix("rrx-test-")
-            .tempdir_in("/tmp")
-            .map_err(|error| failure(ErrorKind::LaunchFailure, error.to_string()))?;
-        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))
-            .map_err(|error| failure(ErrorKind::LaunchFailure, error.to_string()))?;
+        let directory = create_ipc_directory("rrx-test-")?;
         let socket = directory.path().canonicalize().unwrap().join("s");
         let listener = std::os::unix::net::UnixListener::bind(&socket)
             .map_err(|error| failure(ErrorKind::LaunchFailure, error.to_string()))?;
@@ -155,24 +161,7 @@ impl NativeServer {
                 "native executable/CWD must be absolute; CWD must be UTF-8",
             ));
         }
-        // macOS's default TMPDIR can exceed Unix address limits; /tmp is the
-        // OS temporary namespace, and tempfile atomically creates an owned dir.
-        let directory = tempfile::Builder::new()
-            .prefix("rrx-")
-            .tempdir_in("/tmp")
-            .map_err(|_| {
-                failure(
-                    ErrorKind::LaunchFailure,
-                    "private native IPC directory unavailable",
-                )
-            })?;
-        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))
-            .map_err(|_| {
-                failure(
-                    ErrorKind::LaunchFailure,
-                    "cannot protect native IPC directory",
-                )
-            })?;
+        let directory = create_ipc_directory("rrx-")?;
         let socket = directory
             .path()
             .canonicalize()
@@ -581,9 +570,21 @@ async fn connect_socket(path: &Path, leader: u32) -> AdapterResult<(UnixStream, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The native socket directory is owner-only before the server starts.
+    #[test]
+    fn native_ipc_directory_is_owner_only() {
+        let directory = create_ipc_directory("rrx-").unwrap();
+        let mode = directory.path().metadata().unwrap().mode();
+        assert_eq!(mode & 0o7777, 0o700);
+    }
+
     #[test]
     fn dangling_owned_alias_waits_only_until_target_exists_and_keeps_privacy_checks() {
-        let directory = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+        let directory = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in("/tmp")
+            .unwrap();
         std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let target = directory.path().canonicalize().unwrap().join("target");
         let alias = directory.path().join("alias");
@@ -663,7 +664,13 @@ mod tests {
     }
     #[test]
     fn ipc_rejects_symlinks_non_sockets_and_permissive_objects() {
-        let directory = tempfile::tempdir().unwrap();
+        // A short /tmp path keeps the socket under the sun_path limit; the
+        // directory is owner-only from creation in the shared /tmp.
+        let directory = tempfile::Builder::new()
+            .prefix("rrx-ipc-test-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in("/tmp")
+            .unwrap();
         std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         verify_directory(directory.path()).unwrap();
         let socket = directory.path().join("socket");
@@ -777,6 +784,7 @@ mod tests {
     async fn private_alias_does_not_authorize_a_foreign_daemon_peer() {
         let directory = tempfile::Builder::new()
             .prefix("rrx-peer-test-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
             .tempdir_in("/tmp")
             .unwrap();
         std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -808,6 +816,7 @@ mod tests {
         for replace in [false, true] {
             let directory = tempfile::Builder::new()
                 .prefix("rrx-ipc-cleanup-")
+                .permissions(std::fs::Permissions::from_mode(0o700))
                 .tempdir_in("/tmp")
                 .unwrap();
             std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))

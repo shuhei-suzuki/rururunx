@@ -1,5 +1,6 @@
 use super::{OperationId, UnitId};
 use crate::config::ExecutionMode;
+use crate::private_tmp::{self, PrepareError};
 use crate::state::pipeline::{PipelineModeInventory, PipelineQuiescenceVerdict};
 use crate::{adapter::SharedStore, state::Store};
 use anyhow::{Context, Result, ensure};
@@ -299,13 +300,23 @@ impl RuntimeOwner {
                 found.coverage.inspected,
             ))
         })?;
-        let (instance, epoch) = store.begin_execution_epoch()?;
-        let ipc = tempfile::Builder::new().prefix("rrx-").tempdir_in("/tmp")?;
-        let socket = ipc.path().canonicalize()?.join("runtime.sock");
+        // The IPC directory and socket path do not depend on the epoch; prepare
+        // them first so a failure returns before the epoch change is committed.
+        let ipc = private_tmp::prepare("rrx-")
+            .map_err(|error| match error {
+                PrepareError::Create(source) | PrepareError::Protect(source) => source,
+            })
+            .context("prepare runtime IPC directory")?;
+        let socket = ipc
+            .path()
+            .canonicalize()
+            .context("canonicalize runtime IPC directory")?
+            .join("runtime.sock");
         ensure!(
             socket.as_os_str().len() < 100,
             "Runtime IPC path exceeds Unix socket limit"
         );
+        let (instance, epoch) = store.begin_execution_epoch()?;
         let owner = Arc::new(Self {
             mode,
             _lock: lock,
@@ -492,6 +503,22 @@ mod mode_inventory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The runtime socket directory satisfies the private root contract used by publication.
+    #[test]
+    fn runtime_ipc_directory_satisfies_publication_contract() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = RuntimeOwner::open(&dir.path().join("state.db")).unwrap();
+        let socket_directory = owner.ipc_path().parent().unwrap();
+        // The owner must still hold the directory; the contract check would recreate a missing one.
+        assert!(
+            std::fs::symlink_metadata(socket_directory)
+                .unwrap()
+                .is_dir()
+        );
+        crate::execution::pipeline::ensure_private_directory(socket_directory).unwrap();
+    }
+
     #[test]
     fn database_aliases_cannot_create_a_second_owner_or_advance_epoch() {
         let dir = tempfile::tempdir().unwrap();
