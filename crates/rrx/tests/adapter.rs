@@ -601,18 +601,23 @@ fn descendant_eof_after_a_passed_deadline_times_out() {
     assert_eq!(error.kind(), io::ErrorKind::TimedOut);
 }
 
-/// EOF that arrives during the read but after the deadline is a timeout.
+/// EOF that arrives only after the deadline is a timeout, even when the read
+/// starts before it.
 #[test]
 fn descendant_eof_arriving_after_the_deadline_times_out() {
     let (mut descendant, peer) = UnixStream::pair().unwrap();
     descendant
         .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
+    let deadline = Instant::now() + Duration::from_millis(200);
+    // The peer closes only once the deadline has passed, however the threads
+    // are scheduled, so any EOF is observed at or after the deadline.
     let closer = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(300));
+        while Instant::now() < deadline {
+            std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+        }
         drop(peer);
     });
-    let deadline = Instant::now() + Duration::from_millis(50);
 
     let result = read_descendant_until(&mut descendant, deadline);
     closer.join().unwrap();
