@@ -4,6 +4,8 @@
 # Use only reviewed commits; host code runs with the user's privileges.
 set -u
 set -o pipefail
+# Remove the GitHub tokens before any host command, without a PATH-resolved env.
+unset GITHUB_TOKEN GH_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN
 
 host_only=false
 allow_partial=false
@@ -74,8 +76,8 @@ metadata() {
     printf 'HEAD %s\n' "$head"
     date -u '+Date %Y-%m-%dT%H:%M:%SZ' || rc=1
     uname -sm || rc=1
-    env -u GITHUB_TOKEN -u GH_TOKEN -u GH_ENTERPRISE_TOKEN -u GITHUB_ENTERPRISE_TOKEN rustc --version || rc=1
-    env -u GITHUB_TOKEN -u GH_TOKEN -u GH_ENTERPRISE_TOKEN -u GITHUB_ENTERPRISE_TOKEN cargo --version || rc=1
+    rustc --version || rc=1
+    cargo --version || rc=1
     docker --version || printf '%s\n' 'Docker version unavailable; Linux requires Docker.'
     return "$rc"
 }
@@ -96,7 +98,7 @@ fi
 # Invoked indirectly by run_step.
 # shellcheck disable=SC2329
 host_cargo() {
-    env -u GITHUB_TOKEN -u GH_TOKEN -u GH_ENTERPRISE_TOKEN -u GITHUB_ENTERPRISE_TOKEN cargo "$@"
+    cargo "$@"
 }
 
 if [[ $(uname -s) == Darwin ]]; then

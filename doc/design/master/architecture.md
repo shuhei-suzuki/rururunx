@@ -441,9 +441,9 @@ isolation in a fresh process, and any failure fails the parent `host-test` step.
 The host test step takes about an hour. Both host and Linux workspace tests use
 `--no-fail-fast`, so every test target runs and the record shows all failures.
 This does not change PASS/FAIL or the exit status.
-Host Cargo calls remove the four
-GitHub token variables (`GITHUB_TOKEN`, `GH_TOKEN`, `GH_ENTERPRISE_TOKEN`,
-`GITHUB_ENTERPRISE_TOKEN`). Host build scripts, proc macros and tests still run
+The script unsets the four GitHub token variables (`GITHUB_TOKEN`, `GH_TOKEN`,
+`GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN`) before it runs any host
+command, so no host step, including Git, Cargo and Docker, inherits them. Host build scripts, proc macros and tests still run
 with the user's privileges, credentials and network; removing four tokens is not
 isolation. Only commits produced by this workflow or with reviewed diffs may run;
 external PR code requires review or an isolated environment before local execution.
