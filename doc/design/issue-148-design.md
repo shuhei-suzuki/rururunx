@@ -42,5 +42,7 @@
 - 共通部品を通ることは、単体試験ビルドのラッパーが準備に成功したパスを記録するスレッドローカルの観測で確認する。`RuntimeOwner::open` を済ませてから、`await` を挟まず同期的な `bind` の間だけ RAII ガードで観測を有効にし、panic を含め `Drop` で解除する。記録がちょうど 1 件で、ディレクトリ名が `rrx-control-` で始まり、正規化したパスが descriptor のソケット親と一致することを確かめる。
 - 子プロセスだけで umask を変える案は、既存の `control` ディレクトリを事前に作る段取りが増え、共通部品への配線はスレッドローカルの観測で直接確認できるため採用しない。
 - `prepare_with` に、作成したパスのモードを `0o300` にしてから失敗する保護処理を渡し、`PrepareError::Protect` が返り、パスのメタデータ取得が `NotFound` になることを確認する。モード補正と非ディレクトリの拒否は既存の `protect_repairs_masked_mode_and_rejects_a_link` で確認する。
-- 回帰試験の成功を確認してから、準備失敗時の `discard` 呼び出しの削除、`bind` の直接作成への差し戻し、観測での二重記録をそれぞれ試し、対応する試験が失敗することを確かめる。各変異を元に戻し、最終状態で回帰試験を通す。
+- 削除の試験は、所有者が `0o300` のディレクトリを一覧できないこと（`read_dir` が `PermissionDenied`）を前提として試験の中で確かめる。一覧できる環境（root など）では再帰削除でも消えて変異と区別できないため、前提が崩れたら黙って通さずに失敗させる。
+- `bind` の試験は、公開した descriptor を読み戻し、それが指すパスが socket であることも確かめる。
+- 回帰試験の成功を確認してから、準備失敗時の `discard` 呼び出しの削除、作成時の権限指定の削除、`bind` の直接作成への差し戻し、観測での二重記録をそれぞれ試し、対応する試験が失敗することを確かめる。作成時の権限指定の削除は umask が group / other のビットを落とすと区別できないので、変異を流したときの umask と UID を記録する。各変異を元に戻し、最終状態で回帰試験を通す。
 - 制御の回帰は `cli::endpoint::tests`、`cli::daemon::tests`、統合テスト `daemon`・`runtime_cli`・`project_api` で、接続・descriptor 置換・拒否・起動停止・ルーティングを確認する。共通部品の既存利用は `runtime_ipc_directory_satisfies_publication_contract` と `native_ipc_directory_is_owner_only` で確認する。

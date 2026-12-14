@@ -395,7 +395,19 @@ mod tests {
                 .starts_with(b"rrx-control-"),
             "bind must prepare a control socket directory"
         );
-        let parent = endpoint.descriptor.socket.parent().unwrap();
+        let published =
+            read_descriptor(&endpoint.descriptor_path, endpoint.owner.state_path()).unwrap();
+        assert_eq!(published, endpoint.descriptor);
+        assert!(
+            published
+                .socket
+                .symlink_metadata()
+                .unwrap()
+                .file_type()
+                .is_socket(),
+            "the published path must be the bound socket"
+        );
+        let parent = published.socket.parent().unwrap();
         assert_eq!(prepared.canonicalize().unwrap(), parent);
         let metadata = parent.symlink_metadata().unwrap();
         assert_eq!(metadata.mode() & 0o7777, 0o700);

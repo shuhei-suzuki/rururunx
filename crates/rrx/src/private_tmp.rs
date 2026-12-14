@@ -154,6 +154,13 @@ mod tests {
         let result = prepare_with("rrx-test-", |path| {
             fs::set_permissions(path, fs::Permissions::from_mode(0o300)).unwrap();
             created = Some(path.to_path_buf());
+            // Recursive cleanup would also remove the directory if its owner could
+            // list it (root, for example), so the test needs an owner that cannot.
+            assert_eq!(
+                fs::read_dir(path).unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied,
+                "the owner must be unable to list a mode 0300 directory"
+            );
             Err(anyhow::anyhow!("injected protection failure"))
         });
         let path = created.expect("protection was called with the created directory");
