@@ -4,12 +4,12 @@ use serde_json::json;
 use std::{
     collections::BTreeMap,
     fs::File,
-    io::{Read, Write},
+    io::{self, Read, Write},
     os::unix::net::UnixStream,
     path::Path,
     process::Command,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tempfile::TempDir;
 use tokio::{io::AsyncReadExt, net::UnixListener};
@@ -352,7 +352,7 @@ async fn stop_reaps_child_and_descendants_and_is_idempotent() {
         .await
         .unwrap();
     assert_eq!(
-        observed.expect("descendant socket stayed open after stop"),
+        observed.expect("descendant socket read failed after stop"),
         0,
         "expected EOF after stop"
     );
@@ -555,25 +555,28 @@ async fn immediate_stop_and_adapter_drop_do_not_leave_running_children() {
     assert_eq!(events.borrow().session.state, SessionState::Stopped);
 }
 
-/// Reads one byte from the descendant's connection within one overall
-/// deadline, retrying a read that a signal interrupts (EINTR) only for the
-/// time that remains, so data, EOF or that deadline decide.
+/// Reads one byte or EOF from the descendant's connection, rejecting success
+/// observed at or after the deadline. An interrupted read retries only for the
+/// time that remains.
 ///
 /// The launch helper already set the full timeout on the connection. macOS
 /// refuses `SO_RCVTIMEO` with EINVAL once the peer has shut the connection
-/// down; the next read then returns EOF at once, so that refusal is not
-/// treated as a failure.
-fn read_descendant(descendant: &mut UnixStream) -> std::io::Result<usize> {
-    let deadline = std::time::Instant::now() + DESCENDANT_READ_TIMEOUT;
+/// down, so the retry can read EOF using the existing socket timeout.
+fn read_descendant(descendant: &mut UnixStream) -> io::Result<usize> {
+    read_descendant_until(descendant, Instant::now() + DESCENDANT_READ_TIMEOUT)
+}
+
+fn read_descendant_until(descendant: &mut UnixStream, deadline: Instant) -> io::Result<usize> {
     loop {
         match descendant.read(&mut [0]) {
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
-                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            Ok(_) if Instant::now() >= deadline => return Err(io::ErrorKind::TimedOut.into()),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
-                    return Err(std::io::ErrorKind::TimedOut.into());
+                    return Err(io::ErrorKind::TimedOut.into());
                 }
                 match descendant.set_read_timeout(Some(remaining)) {
-                    Err(error) if error.kind() != std::io::ErrorKind::InvalidInput => {
+                    Err(error) if error.kind() != io::ErrorKind::InvalidInput => {
                         return Err(error);
                     }
                     _ => {}
@@ -582,6 +585,17 @@ fn read_descendant(descendant: &mut UnixStream) -> std::io::Result<usize> {
             result => return result,
         }
     }
+}
+
+/// EOF observed at or after the deadline is a timeout.
+#[test]
+fn descendant_eof_at_or_after_deadline_times_out() {
+    let (mut descendant, peer) = UnixStream::pair().unwrap();
+    let deadline = Instant::now();
+    drop(peer);
+
+    let error = read_descendant_until(&mut descendant, deadline).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
 }
 
 const DESCENDANT_READ_TIMEOUT: Duration = Duration::from_secs(2);
@@ -639,7 +653,7 @@ async fn launch_redirected_descendant(
     (adapter, session, connection, socket_dir)
 }
 
-/// The two-second read deadline covers leader exit after release, SIGCHLD observation, and group cleanup through descendant socket EOF.
+/// The two-second EOF observation starts after releasing the leader with persistence blocked.
 /// Saving follows reaping because the terminal state depends on the reaped exit status.
 #[tokio::test]
 async fn natural_exit_cleans_redirected_background_descendants_before_terminal_persistence() {
@@ -673,7 +687,7 @@ async fn natural_exit_cleans_redirected_background_descendants_before_terminal_p
     .await
     .unwrap();
     assert_eq!(
-        observed.expect("descendant socket stayed open while terminal persistence was blocked"),
+        observed.expect("descendant socket read failed while terminal persistence was blocked"),
         0,
         "expected EOF before terminal persistence"
     );
@@ -849,7 +863,7 @@ fn runtime_shutdown_terminates_native_group_and_preserves_uncertain_reservation(
     drop(runtime);
     assert_eq!(
         read_descendant(&mut descendant)
-            .expect("descendant socket stayed open after runtime shutdown"),
+            .expect("descendant socket read failed after runtime shutdown"),
         0,
         "expected EOF after runtime shutdown"
     );
