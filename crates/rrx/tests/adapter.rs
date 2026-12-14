@@ -556,8 +556,8 @@ async fn immediate_stop_and_adapter_drop_do_not_leave_running_children() {
 }
 
 /// Reads one byte or EOF from the descendant's connection, rejecting success
-/// observed at or after the deadline. An interrupted read retries only for the
-/// time that remains.
+/// observed at or after the deadline. An interrupted read retries only while
+/// time remains, checked again just before the retry.
 ///
 /// The launch helper already set the full timeout on the connection. macOS
 /// refuses `SO_RCVTIMEO` with EINVAL once the peer has shut the connection
@@ -581,21 +581,42 @@ fn read_descendant_until(descendant: &mut UnixStream, deadline: Instant) -> io::
                     }
                     _ => {}
                 }
+                if Instant::now() >= deadline {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
             }
             result => return result,
         }
     }
 }
 
-/// EOF observed at or after the deadline is a timeout.
+/// EOF observed after a deadline that had already passed is a timeout.
 #[test]
-fn descendant_eof_at_or_after_deadline_times_out() {
+fn descendant_eof_after_a_passed_deadline_times_out() {
     let (mut descendant, peer) = UnixStream::pair().unwrap();
     let deadline = Instant::now();
     drop(peer);
 
     let error = read_descendant_until(&mut descendant, deadline).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+}
+
+/// EOF that arrives during the read but after the deadline is a timeout.
+#[test]
+fn descendant_eof_arriving_after_the_deadline_times_out() {
+    let (mut descendant, peer) = UnixStream::pair().unwrap();
+    descendant
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let closer = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        drop(peer);
+    });
+    let deadline = Instant::now() + Duration::from_millis(50);
+
+    let result = read_descendant_until(&mut descendant, deadline);
+    closer.join().unwrap();
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
 }
 
 const DESCENDANT_READ_TIMEOUT: Duration = Duration::from_secs(2);
@@ -681,7 +702,9 @@ async fn natural_exit_cleans_redirected_background_descendants_before_terminal_p
         // Hold save_session's Store lock before letting the leader exit. EOF must
         // arrive while terminal persistence is still blocked on this lock.
         let _save_blocked = store.lock().unwrap();
-        gate_writer.write_all(b"\n")?;
+        gate_writer
+            .write_all(b"\n")
+            .expect("failed to release the leader");
         read_descendant(&mut descendant)
     })
     .await

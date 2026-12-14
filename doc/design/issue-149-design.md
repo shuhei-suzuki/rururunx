@@ -7,20 +7,25 @@
 - `read_descendant` の入口で単調時計 `Instant` の現在時刻に `DESCENDANT_READ_TIMEOUT`（2 秒）を足し、`read_descendant_until` に渡す。読み取りが `Ok` を返した直後に `Instant::now() >= deadline` を検査し、成立すれば `TimedOut` を返す。期限前ならバイト数をそのまま返し、3 つの呼び出し元は引き続き `0` を EOF として要求する。期限ちょうどを失効とするのは、残り時間が 0 の場合に `EINTR` の再試行を打ち切る既存の判定と揃えるため。
 - 接続時に設定した `SO_RCVTIMEO` の 2 秒は、カーネルでの個々の受信待ちに適用される。観測期限は補助関数の入口から数えるため、初回読み取りが始まるまでの差や、再設定が `EINVAL` になって元の待ち時間が使われる場合に、両者の満了時刻はずれうる。読み取り後の判定で遅い成功を拒否する。補助関数自体が期限までに必ず戻ることや、相手が接続を閉じた時刻までは保証しない。
 - 初回読み取りの前に受信タイムアウトを再設定すると、すでに相手が閉じた接続を macOS で読む経路に `EINVAL` が再び入りうる。設定は接続時と `EINTR` 後のままにする。`EINTR` 後は残り時間があれば再設定し、`InvalidInput`（`EINVAL`）の場合は既存どおり読み進める。その他の設定エラーと、`WouldBlock`・`TimedOut` を含む `EINTR` 以外の読み取りエラーは、そのまま呼び出し元へ返す。
+- `EINTR` の後は、受信タイムアウトの再設定を済ませた直後にもう一度期限を確かめ、過ぎていれば読み取りに入らずに `TimedOut` を返す。期限が切れた後に読み取りを始めて、補助関数が期限より長く待つことを避ける。
 - 既存の観測開始点と 2 秒の余裕を維持し、成功経路の追加処理は読み取り直後の時刻取得と比較だけにする。停止とランタイム終了の試験はそれぞれの処理が戻ってから読み、自然終了の試験はリーダーの解放直後に読み始める。読み取りを実行するスレッドの再開が期限以降にずれ込めば、先に届いていた EOF でも失敗しうる。これは観測期限の一部とし、猶予を足さない。実機での揺らぎは既存の 3 試験で確認する。
 
 ## テスト方針
 
-- `descendant_eof_at_or_after_deadline_times_out` は `UnixStream::pair()` を作り、現在時刻を期限として取得した後、同じスレッドで相手を閉じて `read_descendant_until` を呼ぶ。空のソケットで EOF をすぐ読める状態を作り、`TimedOut` を検査する。相手を閉じる順序と単調時計で期限に達したことを保証するため、睡眠・別スレッド・シグナルの注入は不要。
-- 通常の 2 秒の経路は既存の 3 試験で確認する。macOS と Linux で `cargo test --locked -p rrx --test adapter -- --test-threads=1` を実行する。特に macOS では停止済みの相手から EOF を読む経路を確認する。今回の執筆作業ではコンパイルとテストは未実施。
+- `descendant_eof_after_a_passed_deadline_times_out` は `UnixStream::pair()` を作り、現在時刻を期限として取得した後、同じスレッドで相手を閉じて `read_descendant_until` を呼ぶ。空のソケットで EOF をすぐ読める状態を作り、`TimedOut` を検査する。相手を閉じる順序と単調時計で期限に達したことを保証するため、睡眠・別スレッド・シグナルの注入は不要。
+- `descendant_eof_arriving_after_the_deadline_times_out` は、読み取りを始める時点では期限の前（50 ms 先）で、EOF が期限の後（別スレッドが 300 ms 後に相手を閉じる）に届く場合を確かめる。受信タイムアウトは 10 秒にして、EOF が先に届くようにする。期限の判定を読み取りの前だけに移す変異は、この試験で落ちる。相手を閉じるのは期限より必ず後なので、負荷で遅れても結果は変わらない。
+- 期限ちょうどの境界（`>=` と `>` の違い）は試験で固定しない。期限を取得してから比較するまでに単調時計は必ず進むため、境界だけを狙う観察点が無い。`>=` は `EINTR` の再試行を打ち切る既存の `is_zero()` の判定と揃えた実装上の判断とする。
+- 通常の 2 秒の経路は既存の 3 試験で確認する。macOS と Linux で `cargo test --locked -p rrx --test adapter -- --test-threads=1` を実行する。特に macOS では停止済みの相手から EOF を読む経路を確認する。実行の結果は [検証の記録](../verification/issue-149.md) に書く。
 
 ## 変異の計画
 
 | ID | 変異 | 試験と期待結果 |
 |---|---|---|
-| 149-D1 | `read_descendant_until` から `Ok` に対する期限判定の match アームだけを削る | `descendant_eof_at_or_after_deadline_times_out` が `Ok(0)` を受けて失敗する。通常版の成功と変異版の失敗を確認し、判定を復元して再実行する |
+| 149-D1 | `read_descendant_until` から `Ok` に対する期限判定の match アームだけを削る | 2 つの回帰テストが `Ok(0)` を受けて失敗する（`unwrap_err()` の panic `called Result::unwrap_err() on an Ok value`） |
+| 149-D2 | 期限の判定を読み取りの後から読み取りの前へ移す | `descendant_eof_arriving_after_the_deadline_times_out` が `Ok(0)` を受けて同じ panic で失敗する |
+| 149-D3 | `EINTR` の後の再確認を外す | 試験では検出しない。`EINTR` を決まった時点で起こす手段が無く、外しても読み取り後の判定が遅い成功を拒否するため、受け入れる結果は変わらない（待つ時間が延びうるだけ）。コードを読んで確かめる |
 
-単独実行は `cargo test --locked -p rrx --test adapter descendant_eof_at_or_after_deadline_times_out -- --exact` を使う。変異版はアサーションの失敗を確認する。
+各変異は単独で入れ、対象の試験を `cargo test --locked -p rrx --test adapter <試験名> -- --exact` で流し、狙った panic の文面で落ちたことを記録してから元に戻す。
 
 ## 影響範囲分析
 
@@ -28,7 +33,7 @@
 
 | 対象 | 参照と影響 |
 |---|---|
-| `read_descendant` | `crates/rrx/tests/adapter.rs` の停止（351 行）、自然終了（671 行）、ランタイム終了（851 行）の 3 試験。いずれも読み取りの成功を EOF の判定に使う。新しい `read_descendant_until` はこの補助関数と回帰テストだけから呼ぶ |
+| `read_descendant` | `crates/rrx/tests/adapter.rs` の停止（351 行）、自然終了（671 行）、ランタイム終了（851 行）の 3 試験。いずれも読み取りの成功を EOF の判定に使う。新しい `read_descendant_until` はこの補助関数と 2 つの回帰テストだけから呼ぶ。自然終了の試験では、リーダーを解放する FIFO への書き込みの失敗を、socket の読み取りの失敗と分けて報告する |
 | `DESCENDANT_READ_TIMEOUT` | 同ファイルの `read_descendant`（567 行）と `launch_redirected_descendant`（637 行）。同じ 2 秒を観測期限と最初のソケット設定に使う。起動補助の呼び出し元も上記 3 試験だけ |
 | `crates/rrx-spawn-hygiene/src/tests/eof_observation.rs` の `poll_read`（154 行） | 類似箇所。継承されたパイプの EOF を非ブロッキングで観測する。ポーリング後、読み取り直前に期限を確認するため、観測時刻を厳密に判定するなら読み取り後の確認も検討できる。別クレートの期限・キャンセル・観測結果の契約と併せて扱う別 Issue 候補 |
 | `crates/rrx/tests/project_api.rs` の `c_s3d4_list_own_timeout_is_unavailable_and_reaped_before_response`（535 行） | 子孫が出力パイプを開いた状態で、応答までに Git の子プロセスが回収されることを確認する。判定に使うのは子プロセスの生存状態と応答で、EOF の観測期限は設けていない |
