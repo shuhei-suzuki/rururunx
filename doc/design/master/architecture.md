@@ -540,6 +540,11 @@ Project routing precedes scoped Goal reads. These clients never create state,
 start an owner, advance an epoch, acknowledge controls or remove stale discovery.
 Absent/refused discovery directs the user to explicit `rrx serve`.
 
+The control endpoint, Runtime IPC and Codex native IPC place their Unix sockets
+in dedicated directories that a shared helper creates under `/tmp`, verifies as
+owned by the effective UID with mode `0700`, and removes while empty if
+preparation fails.
+
 Status is explicitly incomplete Runtime metadata; each bounded Goal Task page
 is an independent observation, not an aggregated complete snapshot. Native
 dispatch remains unavailable and no output establishes effective execution

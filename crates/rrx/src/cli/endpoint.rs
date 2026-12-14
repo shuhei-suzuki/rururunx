@@ -1,6 +1,9 @@
 //! Dedicated local service discovery. Reading never opens a Store or owner epoch.
 use super::transport::{self, Hello, ServiceIdentity};
-use crate::{execution::RuntimeOwner, execution::strict_json};
+use crate::{
+    execution::{RuntimeOwner, strict_json},
+    private_tmp::{self, PrepareError},
+};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -217,12 +220,17 @@ impl ControlEndpoint {
             // known protocol of the same shape is replaceable, never served.
             read_replaceable_descriptor(&descriptor_path, owner.state_path())?;
         }
-        let socket_directory = tempfile::Builder::new()
-            .prefix("rrx-control-")
-            .permissions(std::fs::Permissions::from_mode(0o700))
-            .tempdir_in("/tmp")?;
-        let socket = socket_directory.path().canonicalize()?.join("control.sock");
-        owned_directory(socket.parent().context("socket parent missing")?, true)?;
+        let socket_directory = private_tmp::prepare("rrx-control-")
+            .map_err(|error| match error {
+                PrepareError::Create(source) | PrepareError::Protect(source) => source,
+            })
+            .context("prepare control socket directory")?;
+        let socket_parent = socket_directory
+            .path()
+            .canonicalize()
+            .context("canonicalize control socket directory")?;
+        owned_directory(&socket_parent, true)?;
+        let socket = socket_parent.join("control.sock");
         let descriptor = Descriptor {
             protocol: transport::PROTOCOL_VERSION,
             identity: ServiceIdentity {
@@ -368,6 +376,30 @@ async fn connect_inner(state: &Path) -> Result<(ServiceIdentity, BufReader<UnixS
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The endpoint publishes a socket in the private directory prepared for this bind.
+    #[tokio::test]
+    async fn bind_uses_the_prepared_private_socket_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = RuntimeOwner::open(&dir.path().join("state.db")).unwrap();
+        let (endpoint, prepared) =
+            private_tmp::observation::observe(|| ControlEndpoint::bind(owner));
+        let endpoint = endpoint.unwrap();
+        assert_eq!(prepared.len(), 1, "bind must prepare exactly one directory");
+        let prepared = &prepared[0];
+        assert!(
+            prepared
+                .file_name()
+                .unwrap()
+                .as_encoded_bytes()
+                .starts_with(b"rrx-control-"),
+            "bind must prepare a control socket directory"
+        );
+        let parent = endpoint.descriptor.socket.parent().unwrap();
+        assert_eq!(prepared.canonicalize().unwrap(), parent);
+        let metadata = parent.symlink_metadata().unwrap();
+        assert_eq!(metadata.mode() & 0o7777, 0o700);
+    }
 
     #[tokio::test]
     async fn actual_endpoint_connects_without_epoch_effect_and_refuses_second_publisher() {

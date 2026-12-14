@@ -5,6 +5,11 @@ use std::{
     path::Path,
 };
 
+#[cfg(test)]
+pub(crate) use observation::prepare;
+#[cfg(not(test))]
+pub(crate) use prepare_directory as prepare;
+
 const PRIVATE_MODE: u32 = 0o700;
 
 #[derive(Debug)]
@@ -13,7 +18,14 @@ pub(crate) enum PrepareError {
     Protect(anyhow::Error),
 }
 
-pub(crate) fn prepare(prefix: &str) -> Result<tempfile::TempDir, PrepareError> {
+pub(crate) fn prepare_directory(prefix: &str) -> Result<tempfile::TempDir, PrepareError> {
+    prepare_with(prefix, protect)
+}
+
+fn prepare_with(
+    prefix: &str,
+    protect: impl FnOnce(&Path) -> anyhow::Result<()>,
+) -> Result<tempfile::TempDir, PrepareError> {
     let directory = create(prefix)
         .context("create private directory in /tmp")
         .map_err(PrepareError::Create)?;
@@ -67,6 +79,47 @@ fn verify(path: &Path) -> io::Result<()> {
 }
 
 #[cfg(test)]
+pub(crate) mod observation {
+    use super::{PrepareError, prepare_directory};
+    use std::{cell::RefCell, path::PathBuf};
+
+    thread_local! {
+        static PREPARED_PATHS: RefCell<Option<Vec<PathBuf>>> = const { RefCell::new(None) };
+    }
+
+    pub(crate) fn prepare(prefix: &str) -> Result<tempfile::TempDir, PrepareError> {
+        let directory = prepare_directory(prefix)?;
+        PREPARED_PATHS.with_borrow_mut(|paths| {
+            if let Some(paths) = paths {
+                paths.push(directory.path().to_path_buf());
+            }
+        });
+        Ok(directory)
+    }
+
+    struct Observation;
+
+    impl Drop for Observation {
+        fn drop(&mut self) {
+            PREPARED_PATHS.with_borrow_mut(|paths| *paths = None);
+        }
+    }
+
+    pub(crate) fn observe<T>(operation: impl FnOnce() -> T) -> (T, Vec<PathBuf>) {
+        PREPARED_PATHS.with_borrow_mut(|paths| {
+            assert!(paths.is_none(), "an observation is already active");
+            *paths = Some(Vec::new());
+        });
+        let _observation = Observation;
+        let result = operation();
+        let paths = PREPARED_PATHS.with_borrow_mut(|paths| {
+            std::mem::take(paths.as_mut().expect("observation is active"))
+        });
+        (result, paths)
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -94,17 +147,27 @@ mod tests {
         assert!(protect(&link).is_err());
     }
 
-    /// Discarding removes an empty directory that its owner cannot list.
+    /// Failed protection removes the empty directory even without owner read access.
     #[test]
-    fn discard_removes_an_unlistable_empty_directory() {
-        let root = tempfile::tempdir().unwrap();
-        let directory = tempfile::Builder::new().tempdir_in(root.path()).unwrap();
-        let path = directory.path().to_path_buf();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o300)).unwrap();
-        discard(directory);
+    fn prepare_discards_unlistable_directory_after_protection_failure() {
+        let mut created = None;
+        let result = prepare_with("rrx-test-", |path| {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o300)).unwrap();
+            created = Some(path.to_path_buf());
+            Err(anyhow::anyhow!("injected protection failure"))
+        });
+        let path = created.expect("protection was called with the created directory");
+        let metadata = fs::symlink_metadata(&path);
+        if metadata.is_ok() {
+            // Clean up the test directory even when the failure path leaves it behind.
+            fs::remove_dir(&path).unwrap();
+        }
+        assert!(matches!(result, Err(PrepareError::Protect(_))));
+        let error = metadata.expect_err("failed protection left the private directory behind");
         assert_eq!(
-            fs::symlink_metadata(&path).unwrap_err().kind(),
-            io::ErrorKind::NotFound
+            error.kind(),
+            io::ErrorKind::NotFound,
+            "failed protection must remove the private directory"
         );
     }
 
