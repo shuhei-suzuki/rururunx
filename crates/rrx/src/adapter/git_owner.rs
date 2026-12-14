@@ -19,6 +19,8 @@ const JOBS: usize = 4;
 const CAPACITY: usize = 64;
 const WINDOW: Duration = Duration::from_millis(250);
 #[cfg(test)]
+const PRIVATE_POOL_AUDIT_ENV: &str = "RRX_PRIVATE_GIT_POOL_AUDIT";
+#[cfg(test)]
 static TEST_POOLS: OnceLock<Mutex<Vec<Arc<GitPool>>>> = OnceLock::new();
 
 #[cfg(test)]
@@ -237,7 +239,7 @@ pub(crate) struct TestGitContext {
 }
 #[cfg(test)]
 fn assert_private_pool_isolation() {
-    if std::env::var_os("RRX_PRIVATE_GIT_POOL_AUDIT").is_none() {
+    if std::env::var_os(PRIVATE_POOL_AUDIT_ENV).is_none() {
         return;
     }
     let retained = production_pool()
@@ -1094,18 +1096,26 @@ async fn supervisor_work(
     if record._context.hooks.supervisor_panic {
         panic!("synthetic Git supervisor inner panic");
     }
-    let observed = if initialized.is_ok() {
-        tokio::select! {
+    let observed = match initialized {
+        Ok(()) => tokio::select! {
             result = tokio::time::timeout_at(deadline, observe(pid, signals)) => match result {
-                Ok(Ok(())) => Ok(()),
+                Ok(Ok(status)) => Ok(status),
                 Ok(Err(e)) => Err(error(ErrorKind::SessionLost, format!("Git child observation failed: {e}"))),
                 Err(_) => Err(error(ErrorKind::Timeout, "Git ownership preflight timed out")),
             },
             _ = cancelled(&record.ticket) => Err(error(ErrorKind::Timeout, "Git ownership preflight timed out")),
-        }
-    } else {
-        initialized
+        },
+        Err(e) => Err(e),
     };
+    #[cfg(test)]
+    let observed_status = observed.as_ref().ok().map(|status| {
+        (
+            status.raw_code(),
+            status.exit_status(),
+            status.terminating_signal(),
+        )
+    });
+    let observed = observed.map(|_| ());
     // Observe future is destroyed before authorizing actual owning Child::wait.
     record.ticket.command(NativeCommand::CleanupAndReap);
     let cleanup = match cleanup.await {
@@ -1206,10 +1216,18 @@ async fn supervisor_work(
         Ok(exit) => match output {
             Err(e) => Err(e),
             Ok(output) if exit.success() => Ok(output),
-            Ok(_) => Err(error(
-                ErrorKind::OwnershipMismatch,
-                "Git ownership preflight failed",
-            )),
+            Ok(_) => {
+                let message = "Git ownership preflight failed";
+                #[cfg(test)]
+                let message = if std::env::var_os(PRIVATE_POOL_AUDIT_ENV).is_some() {
+                    format!(
+                        "{message}; waitid (code, exit, signal)={observed_status:?}; reap={exit}"
+                    )
+                } else {
+                    message.to_owned()
+                };
+                Err(error(ErrorKind::OwnershipMismatch, message))
+            }
         },
     };
     if let Err(e) = &primary {
@@ -1251,13 +1269,16 @@ async fn cancelled(ticket: &Ticket) {
         wake.await;
     }
 }
-async fn observe(pid: Pid, signals: &mut tokio::signal::unix::Signal) -> io::Result<()> {
+async fn observe(
+    pid: Pid,
+    signals: &mut tokio::signal::unix::Signal,
+) -> io::Result<rustix::process::WaitIdStatus> {
     loop {
         match waitid(
             WaitId::Pid(pid),
             WaitIdOptions::EXITED | WaitIdOptions::NOWAIT | WaitIdOptions::NOHANG,
         ) {
-            Ok(Some(_)) => return Ok(()),
+            Ok(Some(status)) => return Ok(status),
             Ok(None) => {}
             Err(rustix::io::Errno::INTR) => continue,
             Err(e) => return Err(e.into()),

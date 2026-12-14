@@ -57,8 +57,8 @@ async fn binary_output_and_settled_error_clear_live_uncertainty() {
 
 #[test]
 fn destructive_private_controls_leave_fresh_production_pool_unchanged() {
-    if std::env::var_os("RRX_PRIVATE_GIT_POOL_AUDIT").is_some() {
-        // The child uses normal libtest filtering/concurrency and must not recurse.
+    if std::env::var_os(PRIVATE_POOL_AUDIT_ENV).is_some() {
+        // The child runs the selected inventory and must not recurse.
         assert_private_pool_isolation();
         let context = TestGitContext::missing_executable();
         let flag = Arc::new(AtomicBool::new(false));
@@ -99,12 +99,17 @@ fn destructive_private_controls_leave_fresh_production_pool_unchanged() {
             .args(&filters)
             .args(["--skip", scalar])
             .env_clear()
-            .env("RRX_PRIVATE_GIT_POOL_AUDIT", "1")
+            .env(PRIVATE_POOL_AUDIT_ENV, "1")
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .stdin(Stdio::null())
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit())
             .process_group(0);
+        // Keep macOS audit test bodies from competing for the host at once.
+        // Controls that exercise concurrent Git operations still do so.
+        if cfg!(target_os = "macos") {
+            command.arg("--test-threads=1");
+        }
         command
     };
     // A trusted --list child executes no test body. Its regular output file adds
@@ -694,7 +699,7 @@ async fn active_ticket_poison_returns_unknown_without_releasing_its_record() {
         .unwrap()
         .unwrap()
         .unwrap_err();
-    assert_eq!(error.kind, ErrorKind::SessionLost);
+    assert_eq!(error.kind, ErrorKind::SessionLost, "{error:?}");
     assert!(flag.load(Ordering::SeqCst));
     assert_eq!(
         context
