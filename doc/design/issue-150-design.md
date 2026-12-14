@@ -39,7 +39,7 @@
 
 | 合格条件 | 試験と変異 |
 | --- | --- |
-| 試験が使う入口が、実際のロックの拒否の後に再試行し、成功を返す | `owner_reopen_retries_a_held_lock` は owner を持ったまま `reopen_owner_for_test` を呼び、最初の試行の後で owner を落とす。2 回以上試行し、epoch が 1 増えた owner が返ることを確かめる。内部の再試行を外す変異（150-O1）と、入口の待機枠をゼロにする変異（150-O4）は、`unwrap` の失敗で落ちる。 |
+| 試験が使う入口が、ロックの拒否の後に再試行し、成功を返す | `owner_reopen_retries_wouldblock` は入口 `reopen_owner_for_test` に、文脈付き `WOULDBLOCK` と、事前に開いた owner を順に返すクロージャを渡し、その owner が返ることを確かめる。本物のロックを使わないので、並行試験の子が残すロックの競合に左右されない。実際のロックの拒否の形は `owner_reopen_returns_lock_error_at_deadline` が、開き直しの epoch の増分は置き換えた各試験が確かめる。内部の再試行を外す変異（150-O1）と、入口の待機枠をゼロにする変異（150-O4）は、`unwrap` の失敗で落ちる。 |
 | 他のエラーを返して停止する | `owner_reopen_returns_other_errors` で文脈付き `ACCES` を一度だけ返す。errno の限定を外す変異（150-O2）は、2 回目の呼び出しで失敗する。 |
 | 期限到達時にロック競合をそのまま返す | `owner_reopen_returns_lock_error_at_deadline` で実際の owner を保持し、待機枠をゼロにしてエラーの文脈と errno を検査する。期限判定を外す変異（150-O3）は、2 回目の呼び出しで失敗する。 |
 | 期限到達時は直近の拒否を返し、それ以上 `open` しない | `owner_reopen_returns_the_latest_refusal_at_deadline` は、2 回目の試行の中で期限を越えるまで待ち、2 回目の拒否が返ることを確かめる。3 回目の試行は試験を落とす。スレッドが止まって 1 回目の後に期限を越えても、返るのは直近の拒否なので、正しい実装はどちらでも通る。 |
@@ -47,6 +47,7 @@
 既知の限界：
 
 - 待機を残り時間で打ち切る処理（`.min(remaining)`）を外しても、期限を最大 10 ms 越えて待つだけなので、どの試験も落ちない。
+- `owner_reopen_returns_the_latest_refusal_at_deadline` は、1 回目の試行の後でスレッドが 200 ms 以上止まると、1 回の試行で終わる。その回は、最初の拒否を返す誤りを検出しない。検出が揺らぐだけで、正しい実装の合否は時刻に依らない。時計を差し替える仕組みは、この補助のためには足さない。
 - 補助は、旧 owner がプロセス内で解放済みであることを確かめない。別スレッドが持つ `Arc` が 2 秒以内に外れる回帰は、補助を使う箇所では見えにくい。custody を確かめてから呼んでいない箇所があるため、#155 で扱う。
 
 Linux の並列ライブラリ試験で、補助試験、owner（`owner/b3_tests.rs` を含む）、cleanup、epoch fence、Runtime の restart、retained result（routing の子を含む）、portable の epoch 検査を確認する。macOS の `--test-threads=1` では、これらに加えて macOS 固有の pipeline の資格確認と引継ぎを確認する。変異はそれぞれ単独で入れ、対応する試験が意図したアサーションで落ちることを確認したら元の実装へ戻す。全件確認はリポジトリ既定の `scripts/local-ci.sh` を使い、結果を検証工程で記録する。

@@ -515,6 +515,7 @@ fn retry_owner_open<T>(
     timeout: std::time::Duration,
 ) -> Result<T> {
     use rustix::io::Errno;
+    use std::io::Write;
     use std::time::{Duration, Instant};
 
     let started = Instant::now();
@@ -531,8 +532,10 @@ fn retry_owner_open<T>(
             std::thread::sleep(Duration::from_millis(10).min(remaining));
         }
         if Instant::now() >= deadline {
-            // Tells a refusal after retrying apart from an immediate one.
-            eprintln!(
+            // Tells a refusal after retrying apart from an immediate one; a
+            // failed write must not hide the refusal.
+            let _ = writeln!(
+                std::io::stderr(),
                 "owner reopen: still refused after {attempts} attempts in {:?}",
                 started.elapsed()
             );
@@ -547,24 +550,20 @@ mod tests {
     use rustix::io::Errno;
     use std::time::Duration;
 
-    /// The entry the tests use retries a real lock refusal until the lock is released.
+    /// The entry the tests use retries a lock refusal and returns the next owner.
     #[test]
-    fn owner_reopen_retries_a_held_lock() {
+    fn owner_reopen_retries_wouldblock() {
         let dir = tempfile::tempdir().unwrap();
-        let state = dir.path().join("state.db");
-        let mut held = Some(RuntimeOwner::open(&state).unwrap());
-        let epoch = held.as_ref().unwrap().epoch();
-        let mut attempts = 0;
-        let successor = reopen_owner_for_test(|| {
-            attempts += 1;
-            let result = RuntimeOwner::open(&state);
-            // The first attempt meets the held lock; release it only afterwards.
-            held.take();
-            result
-        })
-        .unwrap();
-        assert!(attempts >= 2, "the first attempt must meet the held lock");
-        assert_eq!(successor.epoch(), epoch + 1);
+        let owner = RuntimeOwner::open(&dir.path().join("state.db")).unwrap();
+        let mut outcomes = [
+            Err(anyhow::Error::new(Errno::WOULDBLOCK)
+                .context("another Runtime owns this state root")),
+            Ok(owner.clone()),
+        ]
+        .into_iter();
+        let reopened =
+            reopen_owner_for_test(|| outcomes.next().expect("unexpected open attempt")).unwrap();
+        assert!(Arc::ptr_eq(&reopened, &owner));
     }
 
     /// At the deadline the latest refusal is returned and no further open runs.
