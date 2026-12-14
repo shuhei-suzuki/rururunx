@@ -4,9 +4,11 @@
 
 ## 1. 方針
 
-`execution/owner.rs` の `lock_state_root` は `owner.lock` に排他的な非待機の `flock` をかけ、記述子の `CLOEXEC` を確認する。ロックは開いたファイル記述に結び付く。並行試験の fork などで子が記述子を引き継ぐと、親が最後の `Arc<RuntimeOwner>` を手放しても子の exec までロックが残りうる。Linux で観測された一度の失敗は、この競合で説明できる。
+`execution/owner.rs` の `lock_state_root` は `owner.lock` に排他的な非待機の `flock` をかけ、記述子の `CLOEXEC` を確認する。ロックは開いたファイル記述に結び付く。並行試験の fork などで子が記述子を引き継ぐと、親が最後の `Arc<RuntimeOwner>` を手放しても子の exec までロックが残りうる。Linux で観測された一度の失敗は、この競合で説明できる。落ちた `ef4_terminal_managed_session_is_skipped` は、owner を落とす前に `Runtime` の弱参照が切れ、`Arc::strong_count(&owner)` が 1 であることを確かめている。そのため、プロセス内の参照がロックを持っていた可能性は除ける。Linux では spawn-hygiene が `pre_exec` を足さないので、子はプロセスの複製から exec までの短い間だけ記述子を持つ。負荷が高いと、この間が延びうる。
 
-`execution/owner.rs` に `#[cfg(test)] pub(crate) fn reopen_owner_for_test` を置く。呼び出し元が渡す同期クロージャで `open` または `open_mode` を実行し、試験のモードと呼び出しスレッドを保つ。再試行の上限は cleanup 試験の既存値である 2 秒、間隔は 10 ms とする。内部の `retry_owner_open` が `anyhow::Error::downcast_ref` で `rustix::io::Errno::WOULDBLOCK` を判定する。成功とそれ以外のエラーを直ちに返す。単調時計で期限を測り、残り時間を上限に待機する。期限に達した場合は、その時点で保持しているエラーを返す。期限は再試行を抑えるためのもので、進行中の `open` を中断するものではない。
+`execution/owner.rs` に `#[cfg(test)] pub(crate) fn reopen_owner_for_test` を置く。呼び出し元が渡す同期クロージャで `open` または `open_mode` を実行し、試験のモードと呼び出しスレッドを保つ。再試行の上限は cleanup 試験の既存値である 2 秒、間隔は 10 ms とする。内部の `retry_owner_open` が `anyhow::Error::downcast_ref` で `rustix::io::Errno::WOULDBLOCK` を判定する。成功とそれ以外のエラーを直ちに返す。単調時計で期限を測り、残り時間を上限に待機する。期限に達した場合は、その時点で保持しているエラー（直近の拒否）を返す。そのとき、即時の拒否と区別できるように、試行の回数と経過時間を標準エラーに 1 行出す。エラーそのものは変えない。期限は再試行を抑えるためのもので、進行中の `open` を中断するものではない。
+
+`state/execution/pipeline/tests/b6/host/r5fix.rs` の `b6_f5_daemon_minimal_environment` は、owner を落とした後に `cli::daemon::probe_lock` でロックが空いたことを 1 回だけ確かめていた。同じ競合で `Busy` になりうるので、`Busy` の間だけ 10 ms ごとに最大 2 秒やり直し、`Free` を要求する。`Error` はやり直さない。`probe_lock` を呼ぶほかの試験（`cli/daemon/tests.rs` と同じファイルの後半）は、すでに `Free` になるまで待っている。
 
 旧 Runtime と owner の解放を確認する既存の手順を保ったうえで補助を呼ぶ。二重取得を拒否する検査は、owner を保持して直接 `open` を呼ぶ。epoch fence の故障注入やモード非静止の判定はロックの取得後に実行されるため、旧 owner を解放済みの試験では、その判定まで到達するために補助を使う。
 
@@ -25,7 +27,7 @@
 | `execution/pipeline/qualification/tests.rs:472` | 同じパイプライン状態の新しい epoch で旧 Q の観測を使えないことを検査する。 |
 | `runtime/installation/tests/b3.rs:48` | 旧 owner を解放し、ネイティブの driver または phase によるモード切替の拒否を検査する。 |
 | `state/execution/pipeline/tests.rs:1647`、`state/execution/pipeline/tests/b9.rs:1435,2019`、`state/execution/pipeline/tests/b6/host/r1fix2.rs:300` | 同じパイプライン状態を引き継ぎ、古い書き込みの拒否、起動時の照合、または回復を検査する。 |
-| `state/execution/pipeline/tests/b3.rs:8,232,418,485,512,548,581` | `legacy_store` が owner を落とした状態、または試験内で owner を解放した状態を再取得する。モード切替の拒否、native での回復、新しい epoch での Q を検査する。cookie の検査は `ExecutionModeNotQuiescent` を確認する。 |
+| `state/execution/pipeline/tests/b3.rs:8,232,418,485,512,548,581` | `legacy_store` が owner を落とした状態、または試験内で owner を解放した状態を再取得する。モード切替の拒否、native での回復、新しい epoch での Q を検査する。cookie の検査は `ExecutionModeNotQuiescent` の reason が `cookie_discovery_not_quiescent` であることを確認する。 |
 | `state/execution/pipeline/tests/portable.rs:80` | owner 解放後の新しい epoch が、古い epoch の観測の追加を拒否することを検査する。 |
 
 - `runtime/tests.rs:357` は新しい一時 DB の初回取得。846 は `migrate_legacy` が旧実行ルートを削除し、別の DB を配置した後の初回取得。旧ロックと同じ inode を再取得しない。他の新規 fixture と、`execution/pipeline/qualification/tests.rs:1040` の別 DB での取得も直接 `open` / `open_mode` を使う。
@@ -37,8 +39,14 @@
 
 | 合格条件 | 試験と変異 |
 | --- | --- |
-| `WOULDBLOCK` 後に再試行し、成功を返す | `owner_reopen_retries_wouldblock` で文脈付き `WOULDBLOCK` と成功を順に返す。再試行を取り除くか判定を常に偽にすると失敗する。 |
-| 他のエラーを返して停止する | `owner_reopen_returns_other_errors` で文脈付き `ACCES` を一度だけ返す。errno の限定を外すと、2 回目の呼び出しで失敗する。 |
-| 期限到達時にロック競合をそのまま返す | `owner_reopen_returns_lock_error_at_deadline` で実際の owner を保持し、待機枠をゼロにしてエラーの文脈と errno を検査する。期限判定を外すと、2 回目の呼び出しで失敗する。 |
+| 試験が使う入口が、実際のロックの拒否の後に再試行し、成功を返す | `owner_reopen_retries_a_held_lock` は owner を持ったまま `reopen_owner_for_test` を呼び、最初の試行の後で owner を落とす。2 回以上試行し、epoch が 1 増えた owner が返ることを確かめる。内部の再試行を外す変異（150-O1）と、入口の待機枠をゼロにする変異（150-O4）は、`unwrap` の失敗で落ちる。 |
+| 他のエラーを返して停止する | `owner_reopen_returns_other_errors` で文脈付き `ACCES` を一度だけ返す。errno の限定を外す変異（150-O2）は、2 回目の呼び出しで失敗する。 |
+| 期限到達時にロック競合をそのまま返す | `owner_reopen_returns_lock_error_at_deadline` で実際の owner を保持し、待機枠をゼロにしてエラーの文脈と errno を検査する。期限判定を外す変異（150-O3）は、2 回目の呼び出しで失敗する。 |
+| 期限到達時は直近の拒否を返し、それ以上 `open` しない | `owner_reopen_returns_the_latest_refusal_at_deadline` は、2 回目の試行の中で期限を越えるまで待ち、2 回目の拒否が返ることを確かめる。3 回目の試行は試験を落とす。スレッドが止まって 1 回目の後に期限を越えても、返るのは直近の拒否なので、正しい実装はどちらでも通る。 |
 
-Linux の並列ライブラリ試験で、補助試験、owner、cleanup、epoch fence、Runtime の restart、retained result、portable の epoch 検査を確認する。macOS の `--test-threads=1` では、これらに加えて macOS 固有の pipeline の資格確認と引継ぎを確認する。変異はそれぞれ単独で入れ、対応する試験が意図したアサーションで落ちることを確認したら元の実装へ戻す。全件確認はリポジトリ既定の `scripts/local-ci.sh` を使い、結果を検証工程で記録する。
+既知の限界：
+
+- 待機を残り時間で打ち切る処理（`.min(remaining)`）を外しても、期限を最大 10 ms 越えて待つだけなので、どの試験も落ちない。
+- 補助は、旧 owner がプロセス内で解放済みであることを確かめない。別スレッドが持つ `Arc` が 2 秒以内に外れる回帰は、補助を使う箇所では見えにくい。custody を確かめてから呼んでいない箇所があるため、#155 で扱う。
+
+Linux の並列ライブラリ試験で、補助試験、owner（`owner/b3_tests.rs` を含む）、cleanup、epoch fence、Runtime の restart、retained result（routing の子を含む）、portable の epoch 検査を確認する。macOS の `--test-threads=1` では、これらに加えて macOS 固有の pipeline の資格確認と引継ぎを確認する。変異はそれぞれ単独で入れ、対応する試験が意図したアサーションで落ちることを確認したら元の実装へ戻す。全件確認はリポジトリ既定の `scripts/local-ci.sh` を使い、結果を検証工程で記録する。

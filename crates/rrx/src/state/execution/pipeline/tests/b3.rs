@@ -495,10 +495,11 @@ async fn b3_owner_native_cookie_process() {
         found.coverage
     );
     let error = reopened.err().expect("the live cookie blocks startup");
-    assert!(
+    assert_eq!(
         error
             .downcast_ref::<crate::execution::owner::ExecutionModeNotQuiescent>()
-            .is_some(),
+            .map(|refusal| refusal.reason.as_str()),
+        Some("cookie_discovery_not_quiescent"),
         "{error:#}"
     );
     assert_eq!(store.connection_epoch_for_test(), epoch);

@@ -517,8 +517,11 @@ fn retry_owner_open<T>(
     use rustix::io::Errno;
     use std::time::{Duration, Instant};
 
-    let deadline = Instant::now() + timeout;
+    let started = Instant::now();
+    let deadline = started + timeout;
+    let mut attempts = 0_u32;
     loop {
+        attempts += 1;
         let error = match open() {
             Err(error) if error.downcast_ref::<Errno>() == Some(&Errno::WOULDBLOCK) => error,
             result => return result,
@@ -528,6 +531,11 @@ fn retry_owner_open<T>(
             std::thread::sleep(Duration::from_millis(10).min(remaining));
         }
         if Instant::now() >= deadline {
+            // Tells a refusal after retrying apart from an immediate one.
+            eprintln!(
+                "owner reopen: still refused after {attempts} attempts in {:?}",
+                started.elapsed()
+            );
             return Err(error);
         }
     }
@@ -539,19 +547,46 @@ mod tests {
     use rustix::io::Errno;
     use std::time::Duration;
 
-    /// A temporary lock refusal can be followed by a successful open.
+    /// The entry the tests use retries a real lock refusal until the lock is released.
     #[test]
-    fn owner_reopen_retries_wouldblock() {
-        let mut outcomes = [
-            Err(anyhow::Error::new(Errno::WOULDBLOCK).context("owner lock is busy")),
-            Ok(()),
-        ]
-        .into_iter();
-        retry_owner_open(
-            || outcomes.next().expect("unexpected open attempt"),
-            Duration::from_secs(2),
-        )
+    fn owner_reopen_retries_a_held_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state.db");
+        let mut held = Some(RuntimeOwner::open(&state).unwrap());
+        let epoch = held.as_ref().unwrap().epoch();
+        let mut attempts = 0;
+        let successor = reopen_owner_for_test(|| {
+            attempts += 1;
+            let result = RuntimeOwner::open(&state);
+            // The first attempt meets the held lock; release it only afterwards.
+            held.take();
+            result
+        })
         .unwrap();
+        assert!(attempts >= 2, "the first attempt must meet the held lock");
+        assert_eq!(successor.epoch(), epoch + 1);
+    }
+
+    /// At the deadline the latest refusal is returned and no further open runs.
+    #[test]
+    fn owner_reopen_returns_the_latest_refusal_at_deadline() {
+        let timeout = Duration::from_millis(200);
+        let mut attempts = 0;
+        let error = retry_owner_open(
+            || -> Result<()> {
+                attempts += 1;
+                assert!(attempts <= 2, "unexpected open after the deadline");
+                if attempts == 2 {
+                    // Outlast the deadline, which is fixed before the first attempt.
+                    std::thread::sleep(timeout);
+                }
+                Err(anyhow::Error::new(Errno::WOULDBLOCK).context(format!("attempt {attempts}")))
+            },
+            timeout,
+        )
+        .unwrap_err();
+        // A stalled thread may stop after one attempt; the latest is returned either way.
+        assert_eq!(error.to_string(), format!("attempt {attempts}"));
     }
 
     /// An unrelated errno is returned after a single attempt.

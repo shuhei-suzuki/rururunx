@@ -475,11 +475,14 @@ async fn b6_f5_daemon_minimal_environment() {
         );
         tokio::task::yield_now().await;
     }
-    assert_eq!(
-        probe_lock(&state),
-        OwnerLock::Free,
-        "fixture owner lock retained"
-    );
+    // A concurrent test's fork can keep the released lock until its exec.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let mut lock = probe_lock(&state);
+    while lock == OwnerLock::Busy && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        lock = probe_lock(&state);
+    }
+    assert_eq!(lock, OwnerLock::Free, "fixture owner lock retained");
     struct Stop {
         binary: std::path::PathBuf,
         state: std::path::PathBuf,
