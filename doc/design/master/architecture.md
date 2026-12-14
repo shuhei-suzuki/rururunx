@@ -443,9 +443,16 @@ The host test step takes about an hour. Both host and Linux workspace tests use
 This does not change PASS/FAIL or the exit status.
 The script unsets the four GitHub token variables (`GITHUB_TOKEN`, `GH_TOKEN`,
 `GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN`) before it runs any host
-command, so no host step, including Git, Cargo and Docker, inherits them. Host build scripts, proc macros and tests still run
-with the user's privileges, credentials and network; removing four tokens is not
-isolation. Only commits produced by this workflow or with reviewed diffs may run;
+command, so no command the script starts, including Git, Cargo and Docker,
+inherits them. If any of the four is still set afterwards (a readonly variable,
+or `unset` replaced by a function), the script stops before any host command.
+Host `rustc` and `cargo` run through `command`, so a shell function cannot
+stand in for them. The bash interpreter and anything it reads through
+`BASH_ENV` start before the script and still receive the values, and the
+calling shell's environment stays readable to same-user processes; unset the
+four in the calling shell to keep them out entirely. Host build scripts, proc
+macros and tests still run with the user's privileges, credentials and network;
+removing four tokens is not isolation. Only commits produced by this workflow or with reviewed diffs may run;
 external PR code requires review or an isolated environment before local execution.
 
 The host archives only tracked content from the captured HEAD SHA with

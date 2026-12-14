@@ -5,7 +5,12 @@
 set -u
 set -o pipefail
 # Remove the GitHub tokens before any host command, without a PATH-resolved env.
+# Stop if any survives (a readonly variable, or an unset shadowed by a function).
 unset GITHUB_TOKEN GH_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN
+if [[ -n ${GITHUB_TOKEN+x}${GH_TOKEN+x}${GH_ENTERPRISE_TOKEN+x}${GITHUB_ENTERPRISE_TOKEN+x} ]]; then
+    printf '%s\n' 'Could not remove the GitHub token variables; refusing to run.' >&2
+    exit 1
+fi
 
 host_only=false
 allow_partial=false
@@ -76,8 +81,8 @@ metadata() {
     printf 'HEAD %s\n' "$head"
     date -u '+Date %Y-%m-%dT%H:%M:%SZ' || rc=1
     uname -sm || rc=1
-    rustc --version || rc=1
-    cargo --version || rc=1
+    command rustc --version || rc=1
+    command cargo --version || rc=1
     docker --version || printf '%s\n' 'Docker version unavailable; Linux requires Docker.'
     return "$rc"
 }
@@ -98,7 +103,8 @@ fi
 # Invoked indirectly by run_step.
 # shellcheck disable=SC2329
 host_cargo() {
-    cargo "$@"
+    # Run the PATH executable, as the former env wrapper did, never a shell function.
+    command cargo "$@"
 }
 
 if [[ $(uname -s) == Darwin ]]; then

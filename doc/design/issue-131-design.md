@@ -2,24 +2,41 @@
 
 ## 決定
 
-`scripts/local-ci.sh` は、`set -o pipefail` の直後で 4 つの GitHub トークンの変数（`GITHUB_TOKEN`・`GH_TOKEN`・`GH_ENTERPRISE_TOKEN`・`GITHUB_ENTERPRISE_TOKEN`）を `unset` する。`unset` は bash の組み込みなので、PATH から探す `env` を使わない。これより後に起動するホストのコマンドは、どれもこの 4 つを受け継がない。
+`scripts/local-ci.sh` は、`set -o pipefail` の直後で 4 つの GitHub トークンの変数（`GITHUB_TOKEN`・`GH_TOKEN`・`GH_ENTERPRISE_TOKEN`・`GITHUB_ENTERPRISE_TOKEN`）を `unset` する。`unset` は bash の組み込みなので、PATH から探す `env` を使わない。これより後にスクリプトが起動するホストのコマンドは、どれもこの 4 つを受け継がない。
 
-外す前は、Cargo の呼び出し（`metadata` の `rustc`・`cargo` と `host_cargo`）だけを `env -u` で包んでいた。最初の `git rev-parse` と `git status`、`git archive`、`docker` は、トークンを受け継いでいた。`env` は PATH から探していたので、PATH の先頭に置かれた別の `env` が代わりに動きうる。冒頭の `unset` で全てのコマンドが外れるので、`env -u` の包みは消した。
+`unset` の直後に、4 つが本当に外れたかを `[[ -n ${NAME+x} ]]` で確かめ、どれかが残っていれば、ホストのコマンドを起動する前に終了コード 1 で止まる。変数が readonly のとき（`BASH_ENV` で読まれたファイルが付けうる）と、`unset` が環境から入った関数に置き換えられたときに、外れないまま先へ進むことを防ぐ。`[[ ]]` はシェルの予約語なので、関数で置き換えられない。
+
+外す前は、Cargo の呼び出し（`metadata` の `rustc`・`cargo` と `host_cargo`）だけを `env -u` で包んでいた。ほかのホストのコマンド（`git`・`docker`・`mkdir`・`mktemp`・`tee`・`cat`・`date`・`uname`・`id`・`wc` など）は、トークンを受け継いでいた。`env` は PATH から探していたので、PATH の先頭に置かれた別の `env` が代わりに動きうる。冒頭の `unset` で全てのコマンドから外れるので、`env -u` の包みは消した。
+
+`env -u` の包みには、PATH の実行ファイルを起動し、同じ名前のシェル関数を使わないという性質もあった。この性質を保つため、`rustc` と `cargo` は `command` を付けて起動する。そうしないと、環境から入った `cargo` という関数が実際の検査の代わりに成功を返し、`run_step` が PASS を記録しうる。
+
+## 限界
+
+- スクリプトを動かす bash 自体と、bash が起動の前に `BASH_ENV` で読むものは、`unset` より前に動き、4 つの値を受け取る。スクリプトの中からは防げない。
+- `unset` はスクリプトのシェルの変数を外すだけで、呼び出し元のシェルや bash のプロセスが起動時に受け取った環境は消さない。同じ利用者のプロセスは、祖先のプロセスの環境を読みうる。
+- 完全に外すには、local-ci を起動する前に、呼び出し元のシェルで 4 つを `unset` する。マスター設計書にもこの運用を書いた。
+- `git`・`docker` などほかのコマンドを同じ名前の関数で置き換えられることは、この変更の前と同じで、変えていない。
 
 ## 却下した案
 
-- 呼び出しごとに `/usr/bin/env -u` で包む：Git と Docker の呼び出しも包む必要があり、包み忘れがそのまま漏れになる。冒頭の 1 か所で外す方が、漏れる経路が無い。
+- 呼び出しごとに `/usr/bin/env -u` で包む：Git と Docker の呼び出しも包む必要があり、包み忘れがそのまま漏れになる。冒頭の 1 か所で外す方が、漏れる経路が少ない。
+- `#!/bin/bash` への固定や `/bin/bash` での起動の強制：起動方法の規則（`CLAUDE.md`）と既存の手順を変える。`BASH_ENV` は固定しても読まれるので、限界は残る。限界として書くことにした。
 
 ## 影響範囲分析
 
-- **変更対象**：`scripts/local-ci.sh` の冒頭（`unset` の追加）、`metadata` の `rustc --version`・`cargo --version`、`host_cargo`。
-- **影響を受ける箇所**：ホストで動く全てのコマンド（`git`・`date`・`uname`・`rustc`・`cargo`・`docker`・`mktemp`・`tee`）が、4 つの変数を受け継がなくなる。Linux のコンテナは `--env` で渡すものだけを受け取るので、変わらない。
-- **影響種別**：セキュリティ（トークンの露出の範囲が狭まる）。互換性：local-ci の出力・判定・終了コードは変わらない。
+- **変更対象**：`scripts/local-ci.sh` の冒頭（`unset` と残っていないかの確認の追加）、`metadata` の `rustc --version`・`cargo --version`、`host_cargo`。
+- **影響を受ける箇所**：スクリプトが起動するホストの全てのコマンドが、4 つの変数を受け継がなくなる。Linux のコンテナは `--env` で渡すものだけを受け取るので、変わらない。4 つが外れない環境では、local-ci は最初のホストのコマンドより前に終了コード 1 で止まる。
+- **影響種別**：セキュリティ（トークンの露出の範囲が狭まる）。互換性：通常の環境では、local-ci の出力・判定・終了コードは変わらない。
 - **未影響の根拠**：local-ci.sh を読み込む試験・スクリプトは無い（`grep -rl local-ci` は文書だけ）。CI の `.github/workflows/ci.yml` は local-ci.sh を呼ばない。
-- **マスター設計書**：`doc/design/master/architecture.md` の local-ci の段落を、冒頭で外す記述に直した。
+- **マスター設計書**：`doc/design/master/architecture.md` の local-ci の段落に、冒頭で外すこと、外れなければ止まること、`command` で起動すること、限界と運用を書いた。
 
 ## 試験
 
-- 偽の `git` を PATH の先頭に置き、受け継いだ 4 つの変数を記録させる。直した版では 4 つとも未設定、対照の変数（4 つ以外）は残る。直す前の版では 4 つとも値が見える（負の対照）。
+`.rrx/i131/check.sh` が、それぞれの場合の期待値と結果を比べ、1 つでも外れれば終了コード 1 を返す。
+
+- 偽の `git` と偽の `env` を PATH の先頭に置く。偽の `git` は受け継いだ変数を記録し、偽の `env` は起動されたことを記録する。直した版では、4 つとも未設定で、対照の変数（4 つ以外）は残り、`env` は起動されない。直す前の版では、4 つとも値が見え、`env` は起動される（負の対照）。
+- `BASH_ENV` のファイルで `GH_TOKEN` を readonly にする。直した版では、`git` を起動する前に終了コード 1 で止まる。
+- `BASH_ENV` のファイルで `unset` を何もしない関数に置き換える。直した版では、同じく `git` の前に止まる。
+- `BASH_ENV` のファイルで `cargo` を成功だけを返す関数にする。直した版の `host_cargo` は、PATH の偽の `cargo` を起動する。
 - `shellcheck` が警告を出さない。
 - 全体は `scripts/local-ci.sh` の全件で確かめる（記録は `doc/verification/issue-131.md`）。
