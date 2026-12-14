@@ -592,14 +592,14 @@ mod tests {
     #[test]
     fn owner_reopen_returns_other_errors() {
         let mut outcome = Some(Err::<(), _>(
-            anyhow::Error::new(Errno::ACCES).context("opening the test state"),
+            anyhow::Error::new(Errno::ACCESS).context("opening the test state"),
         ));
         let error = retry_owner_open(
             || outcome.take().expect("unexpected open attempt"),
             Duration::from_secs(2),
         )
         .unwrap_err();
-        assert_eq!(error.downcast_ref::<Errno>(), Some(&Errno::ACCES));
+        assert_eq!(error.downcast_ref::<Errno>(), Some(&Errno::ACCESS));
         assert_eq!(error.to_string(), "opening the test state");
     }
 

@@ -40,7 +40,7 @@
 | 合格条件 | 試験と変異 |
 | --- | --- |
 | 試験が使う入口が、ロックの拒否の後に再試行し、成功を返す | `owner_reopen_retries_wouldblock` は入口 `reopen_owner_for_test` に、文脈付き `WOULDBLOCK` と、事前に開いた owner を順に返すクロージャを渡し、その owner が返ることを確かめる。本物のロックを使わないので、並行試験の子が残すロックの競合に左右されない。実際のロックの拒否の形は `owner_reopen_returns_lock_error_at_deadline` が、開き直しの epoch の増分は置き換えた各試験が確かめる。内部の再試行を外す変異（150-O1）と、入口の待機枠をゼロにする変異（150-O4）は、`unwrap` の失敗で落ちる。 |
-| 他のエラーを返して停止する | `owner_reopen_returns_other_errors` で文脈付き `ACCES` を一度だけ返す。errno の限定を外す変異（150-O2）は、2 回目の呼び出しで失敗する。 |
+| 他のエラーを返して停止する | `owner_reopen_returns_other_errors` で文脈付き `ACCESS` を一度だけ返す。errno の限定を外す変異（150-O2）は、2 回目の呼び出しで失敗する。 |
 | 期限到達時にロック競合をそのまま返す | `owner_reopen_returns_lock_error_at_deadline` で実際の owner を保持し、待機枠をゼロにしてエラーの文脈と errno を検査する。期限判定を外す変異（150-O3）は、2 回目の呼び出しで失敗する。 |
 | 期限到達時は直近の拒否を返し、それ以上 `open` しない | `owner_reopen_returns_the_latest_refusal_at_deadline` は、2 回目の試行の中で期限を越えるまで待ち、2 回目の拒否が返ることを確かめる。3 回目の試行は試験を落とす。スレッドが止まって 1 回目の後に期限を越えても、返るのは直近の拒否なので、正しい実装はどちらでも通る。 |
 
