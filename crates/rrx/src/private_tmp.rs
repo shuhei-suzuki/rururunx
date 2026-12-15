@@ -12,6 +12,8 @@ pub(crate) use prepare_directory as prepare;
 
 const PRIVATE_MODE: u32 = 0o700;
 const STICKY_BIT: u32 = 0o1000;
+const PARENT_REFUSAL: &str = "expected the shared temporary directory to be root-owned and sticky";
+const ANCESTOR_REFUSAL: &str = "expected the directories above the shared temporary directory to be root-owned and not writable by others";
 
 #[derive(Debug)]
 pub(crate) enum PrepareError {
@@ -66,17 +68,36 @@ fn create_in(parent: &Path, prefix: &str) -> io::Result<tempfile::TempDir> {
         .tempdir_in(parent)
 }
 
-/// Requires a root-owned sticky directory, in which only we or root can rename,
-/// remove or replace the entry we create, so later path lookups reach our entry.
+/// Requires the parent to resolve to a root-owned sticky directory, in which only
+/// we or root can rename, remove or replace the entry we create. Every directory
+/// above the given path and above its resolved target must be root-owned and not
+/// writable by others unless sticky, so no other user can redirect the path that
+/// later lookups resolve again.
 fn verify_shared_parent(parent: &Path) -> io::Result<()> {
-    let metadata = fs::metadata(parent)?;
+    let target = fs::canonicalize(parent)?;
+    let metadata = fs::metadata(&target)?;
     if !metadata.is_dir() || metadata.uid() != 0 || metadata.mode() & STICKY_BIT == 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "expected the shared temporary directory to be root-owned and sticky",
-        ));
+        return Err(refused(PARENT_REFUSAL));
+    }
+    for ancestor in parent.ancestors().skip(1).chain(target.ancestors().skip(1)) {
+        if !ancestor.as_os_str().is_empty() {
+            verify_ancestor(ancestor)?;
+        }
     }
     Ok(())
+}
+
+fn verify_ancestor(path: &Path) -> io::Result<()> {
+    let metadata = fs::metadata(path)?;
+    let writable_by_others = metadata.mode() & 0o022 != 0 && metadata.mode() & STICKY_BIT == 0;
+    if metadata.uid() != 0 || writable_by_others {
+        return Err(refused(ANCESTOR_REFUSAL));
+    }
+    Ok(())
+}
+
+fn refused(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, message)
 }
 
 fn restore_permissions(path: &Path) -> io::Result<()> {
@@ -213,31 +234,47 @@ mod tests {
         );
     }
 
-    /// Creation refuses a parent that is not root-owned and sticky, before creating anything.
+    /// Creation refuses a parent that is not root-owned and sticky by its own check,
+    /// before trying to create anything.
     #[test]
     fn create_in_refuses_a_parent_that_is_not_root_owned_and_sticky() {
         let parent = tempfile::tempdir().unwrap();
         let owned_by_root = fs::metadata(parent.path()).unwrap().uid() == 0;
 
-        // Not sticky: refused whoever owns it.
-        fs::set_permissions(parent.path(), fs::Permissions::from_mode(0o777)).unwrap();
-        assert_eq!(
-            create_in(parent.path(), "rrx-test-").unwrap_err().kind(),
-            io::ErrorKind::PermissionDenied
-        );
+        // The parent is not writable, so trying to create first would fail with
+        // a different error than the parent check. Root ignores the write bit, so
+        // as root only the refusal itself is observable.
+        fs::set_permissions(parent.path(), fs::Permissions::from_mode(0o500)).unwrap();
+        let not_sticky = create_in(parent.path(), "rrx-test-").unwrap_err();
         // Sticky but owned by this user: refused unless the tests run as root.
-        fs::set_permissions(parent.path(), fs::Permissions::from_mode(0o1777)).unwrap();
-        if !owned_by_root {
-            assert_eq!(
-                create_in(parent.path(), "rrx-test-").unwrap_err().kind(),
-                io::ErrorKind::PermissionDenied
-            );
-        }
+        fs::set_permissions(parent.path(), fs::Permissions::from_mode(0o1500)).unwrap();
+        let not_root_owned = (!owned_by_root).then(|| create_in(parent.path(), "rrx-test-"));
         fs::set_permissions(parent.path(), fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert_eq!(not_sticky.to_string(), PARENT_REFUSAL);
+        if let Some(result) = not_root_owned {
+            assert_eq!(result.unwrap_err().to_string(), PARENT_REFUSAL);
+        }
         assert_eq!(
             fs::read_dir(parent.path()).unwrap().count(),
             0,
             "a refused parent must stay empty"
+        );
+    }
+
+    /// A path that reaches /tmp through a link in a directory another user owns is refused.
+    #[test]
+    fn shared_parent_refuses_a_link_in_a_directory_not_owned_by_root() {
+        let directory = tempfile::tempdir().unwrap();
+        if fs::metadata(directory.path()).unwrap().uid() == 0 {
+            // As root the test directory is root-owned, so there is nothing to refuse.
+            return;
+        }
+        let link = directory.path().join("tmp");
+        std::os::unix::fs::symlink("/tmp", &link).unwrap();
+        assert_eq!(
+            verify_shared_parent(&link).unwrap_err().to_string(),
+            ANCESTOR_REFUSAL
         );
     }
 
