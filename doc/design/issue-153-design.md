@@ -13,7 +13,7 @@ helper は、作ったディレクトリの権限をパスで直し（`set_permi
 
 ## 前提と残るリスク
 
-- **ACL**：確かめるのは持ち主と mode のビットだけで、ACL は見ない。macOS で `/tmp` に、削除を許す ACE を継承させる設定があると、上の性質は成り立たないおそれがある（実機では確かめていない）。ACL の無い `/tmp` を前提とする。この機械の `/private/tmp` には ACL が無いことを確かめた。
+- **ACL**：確かめるのは持ち主と mode のビットだけで、ACL は見ない。macOS で `/tmp` に、削除を許す ACE を継承させる設定があると、上の性質は成り立たないおそれがある（実機では確かめていない）。ACL の無い `/tmp` を前提とする。この機械の `/private/tmp` には ACL が無いことを確かめた。実機での確認は #158 で行う。
 - **root の操作**：確かめるときと作るときで、`/tmp` を別々に解決する。その間に root が mount で `/tmp` を差し替えると、確かめていない場所に作る。root の操作なので受け入れる。
 - **試験を root で流す場合**：root は書き込みのビットを無視し、試験用のディレクトリも root の持ち物になる。そのため、持ち主の確認を外す変異と、確認を作成の後へ移す変異は、root では捕まらない。local-ci のホストと Linux のコンテナは root ではない利用者で流す。
 
@@ -27,7 +27,7 @@ helper は、作ったディレクトリの権限をパスで直し（`set_permi
 - **影響を受ける箇所**：helper の呼び出し元は 3 つ（`cli/endpoint.rs:223` の制御の窓口、`execution/owner.rs:305` の Runtime の IPC、`codex/transport.rs:82` の Codex の IPC）。どれも `PrepareError::Create` を既に扱っているので、呼び出し元は変えない。作る場所は今までどおり `/tmp` で、socket のパスの長さは変わらない。
 - **影響種別**：セキュリティ（ほかの利用者による置き換えの経路を閉じる）。互換性：通常の macOS（`/`・`/private` は root の持ち物で 755、`/private/tmp` は 1777）と Linux（local-ci の Linux のコンテナの `/tmp` は mode 1777 の tmpfs）では、条件を満たすので、挙動は変わらない。条件を満たさない環境では、helper は作る前に失敗する。
 - **マスター設計書**：`doc/design/master/architecture.md` の private /tmp の helper の段落に、親と祖先の条件と前提を書いた。
-- **別 Issue**：Codex の IPC は `PrepareError::Create` の原因を捨てて固定の文言を返すので、`/tmp` の条件で拒否したことが利用者に伝わらない。
+- **別 Issue（#157）**：Codex の IPC は `PrepareError::Create` の原因を捨てて固定の文言を返すので、`/tmp` の条件で拒否したことが利用者に伝わらない。
 
 ## 試験
 
