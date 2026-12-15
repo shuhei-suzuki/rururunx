@@ -78,23 +78,31 @@ impl Drop for Reader {
     }
 }
 
+/// On failure, keeps the fixed message first and appends the whole cause chain.
 fn create_ipc_directory(prefix: &str) -> AdapterResult<tempfile::TempDir> {
-    create_ipc_directory_with(prefix, private_tmp::prepare)
-}
-
-/// Prepares the directory with `prepare` and, on failure, keeps the fixed
-/// message first and appends the whole cause chain.
-fn create_ipc_directory_with(
-    prefix: &str,
-    prepare: impl FnOnce(&str) -> Result<tempfile::TempDir, PrepareError>,
-) -> AdapterResult<tempfile::TempDir> {
-    prepare(prefix).map_err(|error| {
+    prepare_private_directory(prefix).map_err(|error| {
         let (message, cause) = match error {
             PrepareError::Create(cause) => ("private native IPC directory unavailable", cause),
             PrepareError::Protect(cause) => ("cannot protect native IPC directory", cause),
         };
         failure(ErrorKind::LaunchFailure, format!("{message}: {cause:#}"))
     })
+}
+
+#[cfg(not(test))]
+use private_tmp::prepare as prepare_private_directory;
+
+/// Test builds can make the next preparation on this thread fail, so tests
+/// reach the failure path of `create_ipc_directory` without touching /tmp.
+#[cfg(test)]
+fn prepare_private_directory(prefix: &str) -> Result<tempfile::TempDir, PrepareError> {
+    match tests::PREPARE_FAILURE.take() {
+        Some(failure) => {
+            tests::PREPARED_PREFIX.set(Some(prefix.to_owned()));
+            Err(failure)
+        }
+        None => private_tmp::prepare(prefix),
+    }
 }
 
 pub(super) struct NativeServer {
@@ -588,27 +596,32 @@ mod tests {
         assert_eq!(mode & 0o7777, 0o700);
     }
 
+    thread_local! {
+        pub(super) static PREPARE_FAILURE: std::cell::Cell<Option<PrepareError>> =
+            const { std::cell::Cell::new(None) };
+        pub(super) static PREPARED_PREFIX: std::cell::Cell<Option<String>> =
+            const { std::cell::Cell::new(None) };
+    }
+
     /// A failure to prepare the IPC directory keeps its fixed message and the whole cause.
-    /// `create_ipc_directory` is `create_ipc_directory_with` over the real `prepare`;
-    /// the owner-only test above covers that wiring on success.
     #[test]
     fn ipc_directory_failure_keeps_the_cause() {
         let cause = || anyhow::anyhow!("root cause").context("cause context");
-        for (error, message) in [
+        for (error, prefix, message) in [
             (
                 PrepareError::Create(cause()),
+                "rrx-",
                 "private native IPC directory unavailable",
             ),
             (
                 PrepareError::Protect(cause()),
+                "rrx-test-",
                 "cannot protect native IPC directory",
             ),
         ] {
-            let failed = create_ipc_directory_with("rrx-", |prefix| {
-                assert_eq!(prefix, "rrx-");
-                Err(error)
-            })
-            .unwrap_err();
+            PREPARE_FAILURE.set(Some(error));
+            let failed = create_ipc_directory(prefix).unwrap_err();
+            assert_eq!(PREPARED_PREFIX.take().as_deref(), Some(prefix));
             assert_eq!(failed.kind, ErrorKind::LaunchFailure);
             assert_eq!(
                 failed.message,
