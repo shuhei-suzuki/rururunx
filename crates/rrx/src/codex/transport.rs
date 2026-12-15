@@ -79,13 +79,16 @@ impl Drop for Reader {
 }
 
 fn create_ipc_directory(prefix: &str) -> AdapterResult<tempfile::TempDir> {
-    private_tmp::prepare(prefix).map_err(|error| {
-        let message = match error {
-            PrepareError::Create(_) => "private native IPC directory unavailable",
-            PrepareError::Protect(_) => "cannot protect native IPC directory",
-        };
-        failure(ErrorKind::LaunchFailure, message)
-    })
+    private_tmp::prepare(prefix).map_err(ipc_directory_failure)
+}
+
+/// Keeps the fixed message first and appends the whole cause chain.
+fn ipc_directory_failure(error: PrepareError) -> crate::adapter::AdapterError {
+    let (message, cause) = match error {
+        PrepareError::Create(cause) => ("private native IPC directory unavailable", cause),
+        PrepareError::Protect(cause) => ("cannot protect native IPC directory", cause),
+    };
+    failure(ErrorKind::LaunchFailure, format!("{message}: {cause:#}"))
 }
 
 pub(super) struct NativeServer {
@@ -577,6 +580,29 @@ mod tests {
         let directory = create_ipc_directory("rrx-").unwrap();
         let mode = directory.path().metadata().unwrap().mode();
         assert_eq!(mode & 0o7777, 0o700);
+    }
+
+    /// A failure to prepare the IPC directory keeps its fixed message and the whole cause.
+    #[test]
+    fn ipc_directory_failure_keeps_the_cause() {
+        let cause = || anyhow::anyhow!("root cause").context("cause context");
+        for (error, message) in [
+            (
+                PrepareError::Create(cause()),
+                "private native IPC directory unavailable",
+            ),
+            (
+                PrepareError::Protect(cause()),
+                "cannot protect native IPC directory",
+            ),
+        ] {
+            let failed = ipc_directory_failure(error);
+            assert_eq!(failed.kind, ErrorKind::LaunchFailure);
+            assert_eq!(
+                failed.message,
+                format!("{message}: cause context: root cause")
+            );
+        }
     }
 
     #[test]
