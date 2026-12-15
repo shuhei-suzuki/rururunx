@@ -39,6 +39,6 @@ helper は、作ったディレクトリの権限をパスで直し（`set_permi
 - `create_in_refuses_by_its_own_check`：自分の持ち物の、書き込めない一時ディレクトリ（mode 0500）を親にすると、helper の拒否の文言で拒否する。作成を先に試して作成のエラーを返す実装は、別の文言になるので捕まる。拒否した親は空のままである。
 - `shared_parent_refuses_a_link_in_a_directory_not_owned_by_root`：自分の持ち物のディレクトリに置いた `/tmp` へのリンクを拒否する。
 - `shared_parent_refuses_a_path_through_tmp_a_relative_path_and_dot_dot`：sticky で誰でも書ける `/tmp` の中の項目を経由するパス（`/tmp` をほかの利用者が書けるときだけ）と、相対のパスと、`..` を含むパスを拒否する。
-- `lookup_directory_requires_root_owner_and_no_write_by_others`：名前を探すディレクトリの条件の単体の試験（`/` は受け入れ、`/tmp` の実体と自分のディレクトリは拒否する）。
+- `lookup_directory_requires_root_owner_and_no_write_by_others`：名前を探すディレクトリの条件の単体の試験（`/` は受け入れ、自分のディレクトリは拒否する。`/tmp` の実体は、ほかの利用者が書けるときだけ拒否することを確かめる）。
 - `reached_directory_requires_root_owner_and_sticky`：たどり着いたディレクトリの条件の単体の試験（`/tmp` の実体は受け入れ、`/` と、自分の持ち物の sticky のディレクトリは拒否する）。
 - 変異：確認を外す、たどり着いた先の持ち主・sticky の条件を外す、名前を探すディレクトリの確認を外す、その持ち主・書き込みの条件を外す、`..` を受け入れる、確認を作成の後へ移す。それぞれ試験が落ちることを確かめる。

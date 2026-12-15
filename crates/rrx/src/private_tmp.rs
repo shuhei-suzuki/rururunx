@@ -365,8 +365,8 @@ mod tests {
             );
         }
         assert_eq!(
-            // Skipping `..` would accept this path, and following it would refuse
-            // `/` as not sticky; only the `..` refusal gives this message.
+            // Skipping `..` would accept this path, and following it would reach
+            // the directory above /tmp's target, which is not sticky.
             verify_shared_parent(Path::new("/tmp/.."))
                 .unwrap_err()
                 .to_string(),
