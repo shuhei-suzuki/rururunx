@@ -628,7 +628,8 @@ mod tests {
         ));
     }
 
-    /// A failure after publishing removes this endpoint's own descriptor and frees the lock.
+    /// A failure after publishing removes this endpoint's own descriptor and socket
+    /// directory, and frees the publication lock.
     #[tokio::test]
     async fn failure_after_publishing_removes_the_own_descriptor() {
         let dir = tempfile::tempdir().unwrap();
@@ -640,36 +641,49 @@ mod tests {
             Err(anyhow::anyhow!("injected failure after publishing"))
         });
         assert!(result.is_err());
-        assert!(published.is_some(), "SETUP: the descriptor was published");
+        let published = published.expect("SETUP: the descriptor was published");
         assert!(matches!(
             discover(owner.state_path()).await,
             Discovery::Absent
         ));
+        let socket_directory = published.socket.parent().unwrap();
+        assert!(
+            socket_directory.symlink_metadata().is_err(),
+            "the failed bind must remove its socket directory"
+        );
         let _replacement = ControlEndpoint::bind(owner).unwrap();
     }
 
-    /// A failure after publishing keeps a descriptor that another publisher wrote meanwhile.
+    /// A failure after publishing keeps a descriptor that no longer matches this
+    /// endpoint's own, whichever field differs.
     #[tokio::test]
-    async fn failure_after_publishing_keeps_a_replaced_descriptor() {
+    async fn failure_after_publishing_keeps_a_descriptor_that_is_not_its_own() {
         let dir = tempfile::tempdir().unwrap();
         let owner = RuntimeOwner::open(&dir.path().join("state.db")).unwrap();
-        let mut replaced = None;
-        let result = ControlEndpoint::bind_with(owner.clone(), |directory| {
-            let path = directory.join("endpoint.json");
-            let mut other = read_descriptor(&path, owner.state_path()).unwrap();
-            other.identity.epoch += 1;
-            let bytes = serde_json::to_vec(&other).unwrap();
-            write_private(&path, &bytes);
-            replaced = Some((path, bytes));
-            Err(anyhow::anyhow!("injected failure after publishing"))
-        });
-        assert!(result.is_err());
-        let (path, bytes) = replaced.expect("SETUP: the descriptor was replaced");
-        assert_eq!(
-            std::fs::read(&path).unwrap(),
-            bytes,
-            "a replaced descriptor must survive the failed bind"
-        );
+        let other_socket = dir.path().join("other.sock");
+        let changes: [&dyn Fn(&mut Descriptor); 2] = [
+            &|descriptor| descriptor.identity.epoch += 1,
+            &|descriptor| descriptor.socket = other_socket.clone(),
+        ];
+        for change in changes {
+            let mut replaced = None;
+            let result = ControlEndpoint::bind_with(owner.clone(), |directory| {
+                let path = directory.join("endpoint.json");
+                let mut other = read_descriptor(&path, owner.state_path()).unwrap();
+                change(&mut other);
+                let bytes = serde_json::to_vec(&other).unwrap();
+                write_private(&path, &bytes);
+                replaced = Some((path, bytes));
+                Err(anyhow::anyhow!("injected failure after publishing"))
+            });
+            assert!(result.is_err());
+            let (path, bytes) = replaced.expect("SETUP: the descriptor was replaced");
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                bytes,
+                "a descriptor that is not its own must survive the failed bind"
+            );
+        }
     }
 
     #[tokio::test]
