@@ -79,16 +79,22 @@ impl Drop for Reader {
 }
 
 fn create_ipc_directory(prefix: &str) -> AdapterResult<tempfile::TempDir> {
-    private_tmp::prepare(prefix).map_err(ipc_directory_failure)
+    create_ipc_directory_with(prefix, private_tmp::prepare)
 }
 
-/// Keeps the fixed message first and appends the whole cause chain.
-fn ipc_directory_failure(error: PrepareError) -> crate::adapter::AdapterError {
-    let (message, cause) = match error {
-        PrepareError::Create(cause) => ("private native IPC directory unavailable", cause),
-        PrepareError::Protect(cause) => ("cannot protect native IPC directory", cause),
-    };
-    failure(ErrorKind::LaunchFailure, format!("{message}: {cause:#}"))
+/// Prepares the directory with `prepare` and, on failure, keeps the fixed
+/// message first and appends the whole cause chain.
+fn create_ipc_directory_with(
+    prefix: &str,
+    prepare: impl FnOnce(&str) -> Result<tempfile::TempDir, PrepareError>,
+) -> AdapterResult<tempfile::TempDir> {
+    prepare(prefix).map_err(|error| {
+        let (message, cause) = match error {
+            PrepareError::Create(cause) => ("private native IPC directory unavailable", cause),
+            PrepareError::Protect(cause) => ("cannot protect native IPC directory", cause),
+        };
+        failure(ErrorKind::LaunchFailure, format!("{message}: {cause:#}"))
+    })
 }
 
 pub(super) struct NativeServer {
@@ -583,6 +589,8 @@ mod tests {
     }
 
     /// A failure to prepare the IPC directory keeps its fixed message and the whole cause.
+    /// `create_ipc_directory` is `create_ipc_directory_with` over the real `prepare`;
+    /// the owner-only test above covers that wiring on success.
     #[test]
     fn ipc_directory_failure_keeps_the_cause() {
         let cause = || anyhow::anyhow!("root cause").context("cause context");
@@ -596,7 +604,11 @@ mod tests {
                 "cannot protect native IPC directory",
             ),
         ] {
-            let failed = ipc_directory_failure(error);
+            let failed = create_ipc_directory_with("rrx-", |prefix| {
+                assert_eq!(prefix, "rrx-");
+                Err(error)
+            })
+            .unwrap_err();
             assert_eq!(failed.kind, ErrorKind::LaunchFailure);
             assert_eq!(
                 failed.message,
