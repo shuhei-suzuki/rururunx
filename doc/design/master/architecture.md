@@ -539,6 +539,9 @@ instance/epoch Hello and retains bounded connection tasks through shutdown.
 Project routing precedes scoped Goal reads. These clients never create state,
 start an owner, advance an epoch, acknowledge controls or remove stale discovery.
 Absent/refused discovery directs the user to explicit `rrx serve`.
+The service removes its published discovery descriptor when it stops, and when
+binding fails after publishing, but only while the descriptor still matches its
+own; it leaves a descriptor that another publisher wrote.
 
 The control endpoint, Runtime IPC and Codex native IPC put the path they listen
 on (or, for Codex, pass as `--listen`) in a dedicated directory that a shared
