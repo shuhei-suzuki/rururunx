@@ -547,7 +547,7 @@ helper creates under `/tmp`, verifies as owned by the effective UID with mode
 helper resolves `/tmp` one name at a time, following links itself. It requires
 every directory in which it looks a name up, including those reached through a
 link, to be root-owned and not writable by group or other, and the directory it
-reaches to be root-owned and sticky. Then only the effective user or root can
+reaches to be root-owned and sticky; it refuses a relative path and `..`. Then only the effective user or root can
 rename, remove or replace the entry it creates or redirect `/tmp`, so the later
 path-based repair, checks, `bind` and client lookups reach that entry. The check
 reads ownership and mode bits only and assumes that neither `/tmp` nor the

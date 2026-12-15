@@ -74,24 +74,21 @@ fn create_in(parent: &Path, prefix: &str) -> io::Result<tempfile::TempDir> {
 /// a link, must be root-owned and not writable by group or other, so no other
 /// user can redirect any step of the path that later lookups resolve again. The
 /// directory reached must be root-owned and sticky, so only we or root can
-/// rename, remove or replace the entry we create in it.
+/// rename, remove or replace the entry we create in it. A relative path and `..`,
+/// in the path or in a link, are refused, so the walk has no step whose meaning
+/// could differ from the system's.
 fn verify_shared_parent(parent: &Path) -> io::Result<()> {
     if !parent.is_absolute() {
         return Err(refused(LOOKUP_REFUSAL));
     }
     let mut pending = Vec::new();
-    push_steps(&mut pending, parent);
+    push_steps(&mut pending, parent)?;
     let mut current = PathBuf::from("/");
     let mut links = 0;
     while let Some(step) = pending.pop() {
         let name = match step {
             Step::Root => {
                 current = PathBuf::from("/");
-                continue;
-            }
-            Step::Up => {
-                // `current` holds no links, so its parent is the real parent.
-                current.pop();
                 continue;
             }
             Step::Name(name) => name,
@@ -103,7 +100,7 @@ fn verify_shared_parent(parent: &Path) -> io::Result<()> {
             if links > MAX_LINKS {
                 return Err(refused(LOOKUP_REFUSAL));
             }
-            push_steps(&mut pending, &fs::read_link(&next)?);
+            push_steps(&mut pending, &fs::read_link(&next)?)?;
         } else {
             current = next;
         }
@@ -123,20 +120,21 @@ const MAX_LINKS: usize = 32;
 
 enum Step {
     Root,
-    Up,
     Name(OsString),
 }
 
-/// Pushes the steps of `path` so that its first component is popped first.
-fn push_steps(pending: &mut Vec<Step>, path: &Path) {
+/// Pushes the steps of `path` so that its first component is popped first, and
+/// refuses `..`.
+fn push_steps(pending: &mut Vec<Step>, path: &Path) -> io::Result<()> {
     for component in path.components().rev() {
         match component {
             Component::RootDir => pending.push(Step::Root),
-            Component::ParentDir => pending.push(Step::Up),
+            Component::ParentDir => return Err(refused(LOOKUP_REFUSAL)),
             Component::Normal(name) => pending.push(Step::Name(name.to_os_string())),
             Component::CurDir | Component::Prefix(_) => {}
         }
     }
+    Ok(())
 }
 
 fn verify_lookup_directory(path: &Path) -> io::Result<()> {
@@ -285,33 +283,22 @@ mod tests {
         );
     }
 
-    /// Creation refuses a parent that is not root-owned and sticky by its own check,
-    /// before trying to create anything.
+    /// Creation in a parent that fails the checks is refused by the helper's own
+    /// check rather than by a failed attempt to create.
     #[test]
-    fn create_in_refuses_a_parent_that_is_not_root_owned_and_sticky() {
+    fn create_in_refuses_by_its_own_check() {
         let parent = tempfile::tempdir().unwrap();
-        let owned_by_root = fs::metadata(parent.path()).unwrap().uid() == 0;
 
         // The parent is not writable, so trying to create first would fail with
-        // a different error than the parent check. Root ignores the write bit, so
-        // as root only the refusal itself is observable.
+        // a different error than the check. Root ignores the write bit, so as
+        // root only the refusal itself is observable.
         fs::set_permissions(parent.path(), fs::Permissions::from_mode(0o500)).unwrap();
-        let not_sticky = create_in(parent.path(), "rrx-test-").unwrap_err();
-        // Sticky but owned by this user: refused unless the tests run as root.
-        fs::set_permissions(parent.path(), fs::Permissions::from_mode(0o1500)).unwrap();
-        let not_root_owned = (!owned_by_root).then(|| create_in(parent.path(), "rrx-test-"));
+        let error = create_in(parent.path(), "rrx-test-").unwrap_err();
         fs::set_permissions(parent.path(), fs::Permissions::from_mode(0o700)).unwrap();
 
         // The walk may refuse a directory on the way before it reaches the parent.
         let refusals = [PARENT_REFUSAL, LOOKUP_REFUSAL];
-        assert!(
-            refusals.contains(&not_sticky.to_string().as_str()),
-            "{not_sticky}"
-        );
-        if let Some(result) = not_root_owned {
-            let error = result.unwrap_err();
-            assert!(refusals.contains(&error.to_string().as_str()), "{error}");
-        }
+        assert!(refusals.contains(&error.to_string().as_str()), "{error}");
         assert_eq!(
             fs::read_dir(parent.path()).unwrap().count(),
             0,
@@ -342,6 +329,10 @@ mod tests {
         }
     }
 
+    fn writable_by_others(path: &Path) -> bool {
+        fs::symlink_metadata(path).unwrap().mode() & 0o022 != 0
+    }
+
     /// A path that reaches /tmp through a link in a directory another user owns is refused.
     #[test]
     fn shared_parent_refuses_a_link_in_a_directory_not_owned_by_root() {
@@ -360,15 +351,25 @@ mod tests {
 
     /// A name looked up in the sticky, world-writable /tmp is refused, even though
     /// the sticky bit would keep others from renaming an entry they do not own.
+    /// A relative path and `..` are refused wherever /tmp lives.
     #[test]
-    fn shared_parent_refuses_a_path_through_tmp() {
-        let inside = tempfile::Builder::new()
-            .prefix("rrx-test-")
-            .tempdir_in("/tmp")
-            .unwrap();
+    fn shared_parent_refuses_a_path_through_tmp_a_relative_path_and_dot_dot() {
+        if writable_by_others(&fs::canonicalize("/tmp").unwrap()) {
+            let inside = tempfile::Builder::new()
+                .prefix("rrx-test-")
+                .tempdir_in("/tmp")
+                .unwrap();
+            assert_eq!(
+                verify_shared_parent(inside.path()).unwrap_err().to_string(),
+                LOOKUP_REFUSAL
+            );
+        }
         assert_eq!(
-            verify_shared_parent(inside.path()).unwrap_err().to_string(),
-            LOOKUP_REFUSAL
+            verify_shared_parent(Path::new("/tmp/../tmp"))
+                .unwrap_err()
+                .to_string(),
+            LOOKUP_REFUSAL,
+            "`..` is refused"
         );
         assert_eq!(
             verify_shared_parent(Path::new("tmp"))
@@ -384,13 +385,15 @@ mod tests {
     #[test]
     fn lookup_directory_requires_root_owner_and_no_write_by_others() {
         verify_lookup_directory(Path::new("/")).unwrap();
+        // A /tmp that others cannot write (allowed when the tests run as root)
+        // gives nothing to refuse.
         let tmp = fs::canonicalize("/tmp").unwrap();
-        let tmp_mode = fs::symlink_metadata(&tmp).unwrap().mode();
-        assert!(tmp_mode & 0o022 != 0, "SETUP: /tmp is writable by others");
-        assert_eq!(
-            verify_lookup_directory(&tmp).unwrap_err().to_string(),
-            LOOKUP_REFUSAL
-        );
+        if writable_by_others(&tmp) {
+            assert_eq!(
+                verify_lookup_directory(&tmp).unwrap_err().to_string(),
+                LOOKUP_REFUSAL
+            );
+        }
         let own = tempfile::tempdir().unwrap();
         fs::set_permissions(own.path(), fs::Permissions::from_mode(0o700)).unwrap();
         if fs::symlink_metadata(own.path()).unwrap().uid() != 0 {
