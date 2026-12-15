@@ -1,8 +1,9 @@
 use anyhow::Context;
 use std::{
+    ffi::OsString,
     fs, io,
     os::unix::fs::{MetadataExt, PermissionsExt},
-    path::Path,
+    path::{Component, Path, PathBuf},
 };
 
 #[cfg(test)]
@@ -13,7 +14,7 @@ pub(crate) use prepare_directory as prepare;
 const PRIVATE_MODE: u32 = 0o700;
 const STICKY_BIT: u32 = 0o1000;
 const PARENT_REFUSAL: &str = "expected the shared temporary directory to be root-owned and sticky";
-const ANCESTOR_REFUSAL: &str = "expected the directories above the shared temporary directory to be root-owned and not writable by others";
+const LOOKUP_REFUSAL: &str = "expected every directory on the way to the shared temporary directory to be root-owned and not writable by others";
 
 #[derive(Debug)]
 pub(crate) enum PrepareError {
@@ -68,30 +69,80 @@ fn create_in(parent: &Path, prefix: &str) -> io::Result<tempfile::TempDir> {
         .tempdir_in(parent)
 }
 
-/// Requires the parent to resolve to a root-owned sticky directory, in which only
-/// we or root can rename, remove or replace the entry we create. Every directory
-/// above the given path and above its resolved target must be root-owned and not
-/// writable by others unless sticky, so no other user can redirect the path that
-/// later lookups resolve again.
+/// Resolves the parent one name at a time, following links as the system would.
+/// Every directory in which a name is looked up, including those reached through
+/// a link, must be root-owned and not writable by group or other, so no other
+/// user can redirect any step of the path that later lookups resolve again. The
+/// directory reached must be root-owned and sticky, so only we or root can
+/// rename, remove or replace the entry we create in it.
 fn verify_shared_parent(parent: &Path) -> io::Result<()> {
-    let target = fs::canonicalize(parent)?;
-    let metadata = fs::metadata(&target)?;
+    if !parent.is_absolute() {
+        return Err(refused(LOOKUP_REFUSAL));
+    }
+    let mut pending = Vec::new();
+    push_steps(&mut pending, parent);
+    let mut current = PathBuf::from("/");
+    let mut links = 0;
+    while let Some(step) = pending.pop() {
+        let name = match step {
+            Step::Root => {
+                current = PathBuf::from("/");
+                continue;
+            }
+            Step::Up => {
+                // `current` holds no links, so its parent is the real parent.
+                current.pop();
+                continue;
+            }
+            Step::Name(name) => name,
+        };
+        verify_lookup_directory(&current)?;
+        let next = current.join(name);
+        if fs::symlink_metadata(&next)?.file_type().is_symlink() {
+            links += 1;
+            if links > MAX_LINKS {
+                return Err(refused(LOOKUP_REFUSAL));
+            }
+            push_steps(&mut pending, &fs::read_link(&next)?);
+        } else {
+            current = next;
+        }
+    }
+    verify_reached_directory(&current)
+}
+
+fn verify_reached_directory(path: &Path) -> io::Result<()> {
+    let metadata = fs::symlink_metadata(path)?;
     if !metadata.is_dir() || metadata.uid() != 0 || metadata.mode() & STICKY_BIT == 0 {
         return Err(refused(PARENT_REFUSAL));
-    }
-    for ancestor in parent.ancestors().skip(1).chain(target.ancestors().skip(1)) {
-        if !ancestor.as_os_str().is_empty() {
-            verify_ancestor(ancestor)?;
-        }
     }
     Ok(())
 }
 
-fn verify_ancestor(path: &Path) -> io::Result<()> {
-    let metadata = fs::metadata(path)?;
-    let writable_by_others = metadata.mode() & 0o022 != 0 && metadata.mode() & STICKY_BIT == 0;
-    if metadata.uid() != 0 || writable_by_others {
-        return Err(refused(ANCESTOR_REFUSAL));
+const MAX_LINKS: usize = 32;
+
+enum Step {
+    Root,
+    Up,
+    Name(OsString),
+}
+
+/// Pushes the steps of `path` so that its first component is popped first.
+fn push_steps(pending: &mut Vec<Step>, path: &Path) {
+    for component in path.components().rev() {
+        match component {
+            Component::RootDir => pending.push(Step::Root),
+            Component::ParentDir => pending.push(Step::Up),
+            Component::Normal(name) => pending.push(Step::Name(name.to_os_string())),
+            Component::CurDir | Component::Prefix(_) => {}
+        }
+    }
+}
+
+fn verify_lookup_directory(path: &Path) -> io::Result<()> {
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_dir() || metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
+        return Err(refused(LOOKUP_REFUSAL));
     }
     Ok(())
 }
@@ -251,15 +302,44 @@ mod tests {
         let not_root_owned = (!owned_by_root).then(|| create_in(parent.path(), "rrx-test-"));
         fs::set_permissions(parent.path(), fs::Permissions::from_mode(0o700)).unwrap();
 
-        assert_eq!(not_sticky.to_string(), PARENT_REFUSAL);
+        // The walk may refuse a directory on the way before it reaches the parent.
+        let refusals = [PARENT_REFUSAL, LOOKUP_REFUSAL];
+        assert!(
+            refusals.contains(&not_sticky.to_string().as_str()),
+            "{not_sticky}"
+        );
         if let Some(result) = not_root_owned {
-            assert_eq!(result.unwrap_err().to_string(), PARENT_REFUSAL);
+            let error = result.unwrap_err();
+            assert!(refusals.contains(&error.to_string().as_str()), "{error}");
         }
         assert_eq!(
             fs::read_dir(parent.path()).unwrap().count(),
             0,
             "a refused parent must stay empty"
         );
+    }
+
+    /// The directory reached must be root-owned and sticky: the real /tmp is, while
+    /// `/` (not sticky) and a sticky directory of this user's (not root-owned) are not.
+    #[test]
+    fn reached_directory_requires_root_owner_and_sticky() {
+        verify_reached_directory(&fs::canonicalize("/tmp").unwrap()).unwrap();
+        assert_eq!(
+            verify_reached_directory(Path::new("/"))
+                .unwrap_err()
+                .to_string(),
+            PARENT_REFUSAL
+        );
+        let own = tempfile::tempdir().unwrap();
+        if fs::symlink_metadata(own.path()).unwrap().uid() != 0 {
+            fs::set_permissions(own.path(), fs::Permissions::from_mode(0o1700)).unwrap();
+            assert_eq!(
+                verify_reached_directory(own.path())
+                    .unwrap_err()
+                    .to_string(),
+                PARENT_REFUSAL
+            );
+        }
     }
 
     /// A path that reaches /tmp through a link in a directory another user owns is refused.
@@ -274,8 +354,51 @@ mod tests {
         std::os::unix::fs::symlink("/tmp", &link).unwrap();
         assert_eq!(
             verify_shared_parent(&link).unwrap_err().to_string(),
-            ANCESTOR_REFUSAL
+            LOOKUP_REFUSAL
         );
+    }
+
+    /// A name looked up in the sticky, world-writable /tmp is refused, even though
+    /// the sticky bit would keep others from renaming an entry they do not own.
+    #[test]
+    fn shared_parent_refuses_a_path_through_tmp() {
+        let inside = tempfile::Builder::new()
+            .prefix("rrx-test-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        assert_eq!(
+            verify_shared_parent(inside.path()).unwrap_err().to_string(),
+            LOOKUP_REFUSAL
+        );
+        assert_eq!(
+            verify_shared_parent(Path::new("tmp"))
+                .unwrap_err()
+                .to_string(),
+            LOOKUP_REFUSAL,
+            "a relative path is refused"
+        );
+    }
+
+    /// A directory to look a name up in must be root-owned and not writable by
+    /// group or other; `/` qualifies, the sticky /tmp and a user's own do not.
+    #[test]
+    fn lookup_directory_requires_root_owner_and_no_write_by_others() {
+        verify_lookup_directory(Path::new("/")).unwrap();
+        let tmp = fs::canonicalize("/tmp").unwrap();
+        let tmp_mode = fs::symlink_metadata(&tmp).unwrap().mode();
+        assert!(tmp_mode & 0o022 != 0, "SETUP: /tmp is writable by others");
+        assert_eq!(
+            verify_lookup_directory(&tmp).unwrap_err().to_string(),
+            LOOKUP_REFUSAL
+        );
+        let own = tempfile::tempdir().unwrap();
+        fs::set_permissions(own.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        if fs::symlink_metadata(own.path()).unwrap().uid() != 0 {
+            assert_eq!(
+                verify_lookup_directory(own.path()).unwrap_err().to_string(),
+                LOOKUP_REFUSAL
+            );
+        }
     }
 
     /// Verification requires a real directory with exactly mode 0700.
