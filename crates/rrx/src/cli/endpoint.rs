@@ -647,8 +647,9 @@ mod tests {
             Discovery::Absent
         ));
         let socket_directory = published.socket.parent().unwrap();
-        assert!(
-            socket_directory.symlink_metadata().is_err(),
+        assert_eq!(
+            socket_directory.symlink_metadata().unwrap_err().kind(),
+            std::io::ErrorKind::NotFound,
             "the failed bind must remove its socket directory"
         );
         let _replacement = ControlEndpoint::bind(owner).unwrap();
@@ -660,10 +661,11 @@ mod tests {
     async fn failure_after_publishing_keeps_a_descriptor_that_is_not_its_own() {
         let dir = tempfile::tempdir().unwrap();
         let owner = RuntimeOwner::open(&dir.path().join("state.db")).unwrap();
-        let other_socket = dir.path().join("other.sock");
+        // A short sibling of the published socket, so the descriptor keeps a valid
+        // shape and `Drop` reaches the comparison.
         let changes: [&dyn Fn(&mut Descriptor); 2] = [
             &|descriptor| descriptor.identity.epoch += 1,
-            &|descriptor| descriptor.socket = other_socket.clone(),
+            &|descriptor| descriptor.socket = descriptor.socket.with_file_name("other.sock"),
         ];
         for change in changes {
             let mut replaced = None;
@@ -673,6 +675,11 @@ mod tests {
                 change(&mut other);
                 let bytes = serde_json::to_vec(&other).unwrap();
                 write_private(&path, &bytes);
+                assert_eq!(
+                    read_descriptor(&path, owner.state_path()).unwrap(),
+                    other,
+                    "SETUP: the replaced descriptor is well formed"
+                );
                 replaced = Some((path, bytes));
                 Err(anyhow::anyhow!("injected failure after publishing"))
             });
