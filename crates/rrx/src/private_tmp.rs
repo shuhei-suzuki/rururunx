@@ -11,6 +11,7 @@ pub(crate) use observation::prepare;
 pub(crate) use prepare_directory as prepare;
 
 const PRIVATE_MODE: u32 = 0o700;
+const STICKY_BIT: u32 = 0o1000;
 
 #[derive(Debug)]
 pub(crate) enum PrepareError {
@@ -52,15 +53,34 @@ fn discard(directory: tempfile::TempDir) {
 }
 
 fn create(prefix: &str) -> io::Result<tempfile::TempDir> {
+    create_in(Path::new("/tmp"), prefix)
+}
+
+fn create_in(parent: &Path, prefix: &str) -> io::Result<tempfile::TempDir> {
+    // The later path-based repair and checks are safe only in such a parent.
+    verify_shared_parent(parent)?;
     // Keep Unix socket paths short and restrict access from the moment of creation.
     tempfile::Builder::new()
         .prefix(prefix)
         .permissions(fs::Permissions::from_mode(PRIVATE_MODE))
-        .tempdir_in("/tmp")
+        .tempdir_in(parent)
+}
+
+/// Requires a root-owned sticky directory, in which only we or root can rename,
+/// remove or replace the entry we create, so later path lookups reach our entry.
+fn verify_shared_parent(parent: &Path) -> io::Result<()> {
+    let metadata = fs::metadata(parent)?;
+    if !metadata.is_dir() || metadata.uid() != 0 || metadata.mode() & STICKY_BIT == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "expected the shared temporary directory to be root-owned and sticky",
+        ));
+    }
+    Ok(())
 }
 
 fn restore_permissions(path: &Path) -> io::Result<()> {
-    // The sticky /tmp directory protects the new entry while we restore bits masked by umask.
+    // The root-owned sticky parent protects the new entry while we restore bits masked by umask.
     fs::set_permissions(path, fs::Permissions::from_mode(PRIVATE_MODE))
 }
 
@@ -175,6 +195,40 @@ mod tests {
             error.kind(),
             io::ErrorKind::NotFound,
             "failed protection must remove the private directory"
+        );
+    }
+
+    /// The real /tmp is accepted as the shared parent.
+    #[test]
+    fn shared_parent_accepts_tmp() {
+        verify_shared_parent(Path::new("/tmp")).unwrap();
+    }
+
+    /// Creation refuses a parent that is not root-owned and sticky, before creating anything.
+    #[test]
+    fn create_in_refuses_a_parent_that_is_not_root_owned_and_sticky() {
+        let parent = tempfile::tempdir().unwrap();
+        let owned_by_root = fs::metadata(parent.path()).unwrap().uid() == 0;
+
+        // Not sticky: refused whoever owns it.
+        fs::set_permissions(parent.path(), fs::Permissions::from_mode(0o777)).unwrap();
+        assert_eq!(
+            create_in(parent.path(), "rrx-test-").unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        // Sticky but owned by this user: refused unless the tests run as root.
+        fs::set_permissions(parent.path(), fs::Permissions::from_mode(0o1777)).unwrap();
+        if !owned_by_root {
+            assert_eq!(
+                create_in(parent.path(), "rrx-test-").unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+        }
+        fs::set_permissions(parent.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(
+            fs::read_dir(parent.path()).unwrap().count(),
+            0,
+            "a refused parent must stay empty"
         );
     }
 

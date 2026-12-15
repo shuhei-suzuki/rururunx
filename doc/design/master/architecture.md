@@ -543,7 +543,10 @@ Absent/refused discovery directs the user to explicit `rrx serve`.
 The control endpoint, Runtime IPC and Codex native IPC put the path they listen
 on (or, for Codex, pass as `--listen`) in a dedicated directory that a shared
 helper creates under `/tmp`, verifies as owned by the effective UID with mode
-`0700`, and removes while empty if preparation fails. Codex may leave an alias
+`0700`, and removes while empty if preparation fails. The helper first requires
+`/tmp` to be a root-owned sticky directory, so only the effective user or root
+can rename, remove or replace the entry it creates; its path-based permission
+repair and checks then reach that entry. Codex may leave an alias
 at that path that points to a socket it creates elsewhere.
 
 Status is explicitly incomplete Runtime metadata; each bounded Goal Task page
