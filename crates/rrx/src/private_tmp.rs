@@ -365,7 +365,9 @@ mod tests {
             );
         }
         assert_eq!(
-            verify_shared_parent(Path::new("/tmp/../tmp"))
+            // Skipping `..` would accept this path, and following it would refuse
+            // `/` as not sticky; only the `..` refusal gives this message.
+            verify_shared_parent(Path::new("/tmp/.."))
                 .unwrap_err()
                 .to_string(),
             LOOKUP_REFUSAL,
