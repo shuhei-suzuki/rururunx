@@ -35,7 +35,7 @@
 
 - **変更対象**：`create_ipc_directory` と、新しい `prepare_private_directory`（本番は `private_tmp::prepare` の別名、試験のビルドは失敗を差し込める関数）、試験のモジュールのスレッドごとの 2 つの値。
 - **呼び出し元**：`transport.rs` の `supervisor_fixture`（試験用）、`NativeServer` の起動、既存の試験 `native_ipc_directory_is_owner_only`。どれも失敗をそのまま `?` で返すか、成功だけを見るので、文言が長くなっても挙動は変わらない。
-- **文言の届く先**：失敗は `Cause::Failed(kind, message)` に入って起動元へ返り、初回の起動の失敗ではメモリ上の `SessionStatus.failure` にも入る。失敗の状態の保存・公開も失敗した場合は、そちらのエラーが優先して起動元へ返る（今と同じ）。長さの上限は無い。`preparation.rs` が 1024 文字で切るのは、`SessionLost` で `owned cleanup unverified:` から始まる後片付けの詳細だけで、この失敗には当たらない。原因の連鎖は、決まった文脈・OS のエラー・`/tmp` の下の名前でできているので、数百文字に収まる。準備の終わりの監査（`codex.preparation.finished`）に入るのは、Session の ID・区分・種類の名前・真偽値・不確かさの理由（決まった文言）で、この失敗の文言は入らない。Store に保存するのは `Session` で、この文言は保存しない。
+- **文言の届く先**：失敗は `Cause::Failed(kind, message)` に入って起動元へ返り、初回の起動の失敗ではメモリ上の `SessionStatus.failure` にも入る。失敗の状態の保存・公開も失敗した場合は、そちらのエラーが優先して起動元へ返る（今と同じ）。準備の失敗より先にキャンセルが確定していた場合は、キャンセルが起動元へ返り、この失敗は後から起きた失敗として種類だけが残る（今と同じ）。長さの上限は無い。`preparation.rs` が 1024 文字で切るのは、`SessionLost` で `owned cleanup unverified:` から始まる後片付けの詳細だけで、この失敗には当たらない。原因の連鎖は、決まった文脈・OS のエラー・`/tmp` の下の名前でできているので、数百文字に収まる。準備の終わりの監査（`codex.preparation.finished`）に入るのは、Session の ID・区分・種類の名前・真偽値・不確かさの理由（決まった文言）で、この失敗の文言は入らない。Store に保存するのは `Session` で、この文言は保存しない。
 - **文言の読み手**：`grep` で `private native IPC directory unavailable`・`cannot protect native IPC directory` を `crates/` と `doc/` から探すと、作る側と新しい試験だけで、文言で分岐する読み手も、文言を固定するほかの試験も無い。
 - **種類**：`LaunchFailure` のままなので、種類で分岐する処理（再試行・監査）は変わらない。
 - **同じ形の箇所**：`transport.rs` には、原因を捨てて決まった文言を返す `map_err(|_| …)` が 14 か所ある。IPC ディレクトリに関わるのは、準備の直後の `canonicalize` の失敗（`invalid native IPC directory`）である。これは `prepare` の `Create`・`Protect` ではなく、受け入れ条件の外なので、今回は変えない。ほかは socket・子のプロセス・ピアの確認の失敗で、決まった文言で区分する作りである。
