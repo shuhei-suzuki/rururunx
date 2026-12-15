@@ -21,6 +21,6 @@ helper は、作ったディレクトリの権限をパスで直し（`set_permi
 
 ## 試験
 
-- `shared_parent_accepts_tmp`：実際の `/tmp` を受け入れる。
+- `shared_parent_accepts_tmp_and_refuses_a_root_owned_non_sticky_directory`：実際の `/tmp` を受け入れ、root の持ち物で sticky でない `/` を拒否する（sticky の確認だけを外す変異を、持ち主の確認に隠れずに捕まえる）。
 - `create_in_refuses_a_parent_that_is_not_root_owned_and_sticky`：自分の持ち物の一時ディレクトリを親にして、sticky でない（mode 0777）と拒否し、sticky でも root の持ち物でない（mode 1777）と拒否する（root で試験するときは、後者の確認を省く）。拒否した親は空のままである。
 - 変異：`create_in` から確認を外す、持ち主の条件を外す、sticky の条件を外す。それぞれ試験が落ちることを確かめる。

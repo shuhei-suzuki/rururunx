@@ -198,10 +198,19 @@ mod tests {
         );
     }
 
-    /// The real /tmp is accepted as the shared parent.
+    /// The real /tmp is accepted; the root-owned but not sticky `/` is refused.
     #[test]
-    fn shared_parent_accepts_tmp() {
+    fn shared_parent_accepts_tmp_and_refuses_a_root_owned_non_sticky_directory() {
         verify_shared_parent(Path::new("/tmp")).unwrap();
+        let root = fs::metadata("/").unwrap();
+        assert!(
+            root.uid() == 0 && root.mode() & STICKY_BIT == 0,
+            "SETUP: `/` must be root-owned and not sticky"
+        );
+        assert_eq!(
+            verify_shared_parent(Path::new("/")).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
     }
 
     /// Creation refuses a parent that is not root-owned and sticky, before creating anything.
