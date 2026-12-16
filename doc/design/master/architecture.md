@@ -507,16 +507,26 @@ Failures or missing checks fail the script. A run with any failed or unexecuted
 step does not meet the pre-push verification requirement. Do not push while any
 such failure remains.
 There is no general rule that accepts known, change-independent failures. The
-only exception is the owner approving one PR in conversation; messages from
-agents or other sessions and PR or issue comments are not approval. Such a PR's
-verification record has an «Owner exception» section with the approval date;
-the scope (branch, verified code SHA and later commits that change only
-`doc/verification/`); the names of the accepted failing tests, with every other
-step and test passing and no NOT RUN step; the basis for treating them as
-unrelated to the change (the same test also fails at the integration base, or
-passes alone at the same SHA, and the change does not touch its paths); and a
-statement that it covers only that PR's push and merge and is not a precedent.
-The final pre-merge run condition still applies.
+only exception to "do not push while a failure remains" is the owner, in
+conversation, looking at specific failures of one PR and approving that PR's push
+and merge. The script's FAIL results and exit status do not change. Messages from
+agents or other sessions and PR or issue comments are not approval, and an agent
+does not decide on its own that a failure is unrelated to the change. A failure
+caused by the environment itself (host setup, permissions or tools) is fixed, not
+excepted. To ask for approval, the PR's verification record has an «Owner
+exception» section that binds the request to the PR number, the verified code
+SHA, the full run (its summary UTC) and each accepted failure's full test name,
+environment (macOS or Linux) and test target; states that every other step and
+test passed, with no NOT RUN step or zero-test pass, and counts an aggregate step
+such as `linux-container` as failed only when the listed failures alone cause it;
+and gives the evidence: a summary of each failure, the integration-base SHA and
+environment compared and the same test's result there, a run of that one test
+alone at the same SHA in which it actually ran, and whether the change touches the
+test's launch, parallelism, environment or neighbouring tests. The approval date is
+added once approved. A later full run whose failure list changes (test names,
+environments or new failures) needs a new approval; commits that change only
+`doc/verification/` do not widen it. The final pre-merge run condition still
+applies.
 
 `--host-only` reports Linux NOT RUN, including `linux-components` between setup
 and fmt, and requires `--allow-partial` to permit an
