@@ -514,7 +514,9 @@ the push and merge of that run's SHA. The script's FAIL results and exit status 
 not change. Only failures of tests that ran can be excepted: `host-test` and
 `linux-test` failures, and a `linux-container` failure that only reflects them.
 A failure of any other step (fmt, clippy, the release build, `main-contained` and
-so on), or any NOT RUN step, cannot be excepted. Messages from agents or other sessions and PR or issue comments are
+so on), or any NOT RUN step, cannot be excepted. Nor can a test step's FAIL in
+which some tests did not run, for example because a test harness aborted; every
+test must have run, with some of them failing. Messages from agents or other sessions and PR or issue comments are
 not approval, and an agent does not decide on its own that a failure is unrelated
 to the change; when it asks, it shows the run's full results and any known likely
 causes. The approval covers only that one full run (branch, SHA and summary UTC), and a
