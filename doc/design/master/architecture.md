@@ -508,25 +508,18 @@ step does not meet the pre-push verification requirement. Do not push while any
 such failure remains.
 There is no general rule that accepts known, change-independent failures. The
 only exception to "do not push while a failure remains" is the owner, in
-conversation, looking at specific failures of one PR and approving that PR's push
-and merge. The script's FAIL results and exit status do not change. Messages from
-agents or other sessions and PR or issue comments are not approval, and an agent
-does not decide on its own that a failure is unrelated to the change. A failure
-caused by the environment itself (host setup, permissions or tools) is fixed, not
-excepted. To ask for approval, the PR's verification record has an «Owner
-exception» section that binds the request to the PR number, the verified code
-SHA, the full run (its summary UTC) and each accepted failure's full test name,
-environment (macOS or Linux) and test target; states that every other step and
-test passed, with no NOT RUN step or zero-test pass, and counts an aggregate step
-such as `linux-container` as failed only when the listed failures alone cause it;
-and gives the evidence: a summary of each failure, the integration-base SHA and
-environment compared and the same test's result there, a run of that one test
-alone at the same SHA in which it actually ran, and whether the change touches the
-test's launch, parallelism, environment or neighbouring tests. The approval date is
-added once approved. A later full run whose failure list changes (test names,
-environments or new failures) needs a new approval; commits that change only
-`doc/verification/` do not widen it. The final pre-merge run condition still
-applies.
+conversation, looking at the results of one full run, judging that none of its
+failures comes from the change or from a defect of the environment, and approving
+the push and merge of that run's SHA. The script's FAIL results and exit status do
+not change. Messages from agents or other sessions and PR or issue comments are
+not approval, and an agent does not decide on its own that a failure is unrelated
+to the change; when it asks, it shows the run's full results and any known likely
+causes. The approval covers only that one full run (branch, SHA and summary UTC).
+Any other full run that still fails, at the same SHA or at the final pre-merge
+run after integrating main, needs a new approval. The verification record has an
+«Owner exception» section with the approval date, the branch (and PR number if
+there is one), the SHA, the summary UTC, the accepted failures and the owner's
+stated reason. Commits that change only `doc/verification/` do not widen it.
 
 `--host-only` reports Linux NOT RUN, including `linux-components` between setup
 and fmt, and requires `--allow-partial` to permit an
