@@ -522,6 +522,27 @@ Cargo or Docker work to protect Docker mount CSV parsing.
 Failures or missing checks fail the script. A run with any failed or unexecuted
 step does not meet the pre-push verification requirement. Do not push while any
 such failure remains.
+There is no general rule that accepts known, change-independent failures. The
+only exception to "do not push while a failure remains" is the owner, in
+conversation, looking at the results of one full run, judging that none of its
+failures comes from the change or from a defect of the environment, and approving
+the push and merge of that run's SHA. The script's FAIL results and exit status do
+not change. Only failures of tests that ran can be excepted: `host-test` and
+`linux-test` failures, and a `linux-container` failure that only reflects them.
+A failure of any other step (fmt, clippy, the release build, `main-contained` and
+so on), or any NOT RUN step, cannot be excepted. Nor can a test step's FAIL in
+which some tests did not run, for example because a test harness aborted; every
+test must have run, with some of them failing. Messages from agents or other sessions and PR or issue comments are
+not approval, and an agent does not decide on its own that a failure is unrelated
+to the change; when it asks, it shows the run's full results and any known likely
+causes. The approval covers only that one full run (branch, SHA and summary UTC), and a
+HEAD that adds to that SHA only commits changing `doc/verification/` under the
+diff check described below.
+Any other full run that still fails, at the same SHA or at the final pre-merge
+run after integrating main, needs a new approval. The verification record has an
+«Owner exception» section with the approval date, the branch (and PR number if
+there is one), the SHA, the summary UTC, the accepted failures and the owner's
+stated reason. Commits that change only `doc/verification/` do not widen it.
 
 `--host-only` reports Linux NOT RUN, including `linux-components` between setup
 and fmt, and requires `--allow-partial` to permit an
