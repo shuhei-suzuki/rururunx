@@ -1,4 +1,5 @@
 use super::*;
+use crate::execution::owner::reopen_owner_for_test;
 
 async fn refuse_pipeline(f: ControlFixture, subject: &str) {
     let path = f.state_path();
@@ -45,9 +46,11 @@ async fn refuse_pipeline(f: ControlFixture, subject: &str) {
         })
     };
     let state = rows();
-    let error = RuntimeOwner::open_mode(&path, crate::config::ExecutionMode::CliPipeline)
-        .err()
-        .unwrap();
+    let error = reopen_owner_for_test(|| {
+        RuntimeOwner::open_mode(&path, crate::config::ExecutionMode::CliPipeline)
+    })
+    .err()
+    .unwrap();
     assert!(
         error
             .downcast_ref::<crate::execution::owner::ExecutionModeNotQuiescent>()

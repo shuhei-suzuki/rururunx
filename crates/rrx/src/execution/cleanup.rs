@@ -269,7 +269,7 @@ mod tests {
     use super::*;
     use crate::{
         domain::Task,
-        execution::{attempts::AttemptManager, results},
+        execution::{attempts::AttemptManager, owner::reopen_owner_for_test, results},
     };
     use std::process::{Child, Command, Stdio};
 
@@ -445,21 +445,7 @@ mod tests {
         let worker = CleanupWorker::start(&owner).unwrap();
         drop(owner);
         assert!(weak.upgrade().is_none());
-        // A concurrent test's fork shares the flock until its exec closes the
-        // CLOEXEC descriptor: retry only that refusal, briefly.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        let successor = loop {
-            match RuntimeOwner::open(&state) {
-                Err(error)
-                    if error.downcast_ref::<rustix::io::Errno>()
-                        == Some(&rustix::io::Errno::WOULDBLOCK)
-                        && std::time::Instant::now() < deadline =>
-                {
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
-                other => break other.unwrap(),
-            }
-        };
+        let successor = reopen_owner_for_test(|| RuntimeOwner::open(&state)).unwrap();
         assert!(successor.epoch() > epoch);
         worker.shutdown().await;
     }

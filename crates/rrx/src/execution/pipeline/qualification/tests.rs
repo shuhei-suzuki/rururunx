@@ -1,5 +1,6 @@
 use super::*;
 use crate::config::PipelineClis;
+use crate::execution::owner::reopen_owner_for_test;
 use crate::execution::pipeline::test_support::FakeCli;
 use crate::execution::process::capture_probe;
 
@@ -469,7 +470,10 @@ async fn b3_q_requires_current_epoch() {
         );
     }
     drop(owner);
-    let owner = RuntimeOwner::open_mode(&path, crate::config::ExecutionMode::CliPipeline).unwrap();
+    let owner = reopen_owner_for_test(|| {
+        RuntimeOwner::open_mode(&path, crate::config::ExecutionMode::CliPipeline)
+    })
+    .unwrap();
     assert_eq!(
         owner
             .store

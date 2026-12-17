@@ -55,7 +55,7 @@ async fn retained_inspection_routing_worker() {
         std::env::var_os("RRX_RETAINED_TEST_ARTIFACT").expect("owned fixture artifact required");
     let artifact: ResultArtifact =
         serde_json::from_slice(&std::fs::read(metadata).unwrap()).unwrap();
-    let owner = RuntimeOwner::open(Path::new(&state)).unwrap();
+    let owner = reopen_owner_for_test(|| RuntimeOwner::open(Path::new(&state))).unwrap();
     assert!(
         ResultStore::new(owner).verify(&artifact).await.is_err(),
         "public retained verification accepted missing original graph"
