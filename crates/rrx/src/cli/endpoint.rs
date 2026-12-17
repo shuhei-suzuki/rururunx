@@ -203,6 +203,14 @@ impl tokio::io::AsyncWrite for AcceptedControlConnection {
 }
 impl ControlEndpoint {
     pub fn bind(owner: Arc<RuntimeOwner>) -> Result<Self> {
+        Self::bind_with(owner, |directory| Ok(File::open(directory)?.sync_all()?))
+    }
+
+    /// `sync_directory` runs after the descriptor is published; tests inject its failure.
+    fn bind_with(
+        owner: Arc<RuntimeOwner>,
+        sync_directory: impl FnOnce(&Path) -> Result<()>,
+    ) -> Result<Self> {
         let directory = control_directory(owner.state_path())?;
         match std::fs::DirBuilder::new().mode(0o700).create(&directory) {
             Ok(()) => {}
@@ -249,15 +257,18 @@ impl ControlEndpoint {
         temporary.write_all(&bytes)?;
         temporary.as_file().sync_all()?;
         temporary.persist(&descriptor_path)?;
-        File::open(&directory)?.sync_all()?;
-        Ok(Self {
+        // From here a failure drops the endpoint, whose `Drop` removes the
+        // published descriptor only while it is still this endpoint's own.
+        let endpoint = Self {
             owner,
             listener,
             descriptor,
             descriptor_path,
             _lock: lock,
             _socket_directory: socket_directory,
-        })
+        };
+        sync_directory(&directory)?;
+        Ok(endpoint)
     }
 
     pub async fn accept(&self) -> Result<AcceptedControlConnection> {
@@ -615,6 +626,71 @@ mod tests {
             discover(owner.state_path()).await,
             Discovery::Absent
         ));
+    }
+
+    /// A failure after publishing removes this endpoint's own descriptor and socket
+    /// directory, and frees the publication lock.
+    #[tokio::test]
+    async fn failure_after_publishing_removes_the_own_descriptor() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = RuntimeOwner::open(&dir.path().join("state.db")).unwrap();
+        let mut published = None;
+        let result = ControlEndpoint::bind_with(owner.clone(), |directory| {
+            let path = directory.join("endpoint.json");
+            published = Some(read_descriptor(&path, owner.state_path()).unwrap());
+            Err(anyhow::anyhow!("injected failure after publishing"))
+        });
+        assert!(result.is_err());
+        let published = published.expect("SETUP: the descriptor was published");
+        assert!(matches!(
+            discover(owner.state_path()).await,
+            Discovery::Absent
+        ));
+        let socket_directory = published.socket.parent().unwrap();
+        assert_eq!(
+            socket_directory.symlink_metadata().unwrap_err().kind(),
+            std::io::ErrorKind::NotFound,
+            "the failed bind must remove its socket directory"
+        );
+        let _replacement = ControlEndpoint::bind(owner).unwrap();
+    }
+
+    /// A failure after publishing keeps a descriptor that no longer matches this
+    /// endpoint's own, whichever field differs.
+    #[tokio::test]
+    async fn failure_after_publishing_keeps_a_descriptor_that_is_not_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = RuntimeOwner::open(&dir.path().join("state.db")).unwrap();
+        // A short sibling of the published socket, so the descriptor keeps a valid
+        // shape and `Drop` reaches the comparison.
+        let changes: [&dyn Fn(&mut Descriptor); 2] = [
+            &|descriptor| descriptor.identity.epoch += 1,
+            &|descriptor| descriptor.socket = descriptor.socket.with_file_name("other.sock"),
+        ];
+        for change in changes {
+            let mut replaced = None;
+            let result = ControlEndpoint::bind_with(owner.clone(), |directory| {
+                let path = directory.join("endpoint.json");
+                let mut other = read_descriptor(&path, owner.state_path()).unwrap();
+                change(&mut other);
+                let bytes = serde_json::to_vec(&other).unwrap();
+                write_private(&path, &bytes);
+                assert_eq!(
+                    read_descriptor(&path, owner.state_path()).unwrap(),
+                    other,
+                    "SETUP: the replaced descriptor is well formed"
+                );
+                replaced = Some((path, bytes));
+                Err(anyhow::anyhow!("injected failure after publishing"))
+            });
+            assert!(result.is_err());
+            let (path, bytes) = replaced.expect("SETUP: the descriptor was replaced");
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                bytes,
+                "a descriptor that is not its own must survive the failed bind"
+            );
+        }
     }
 
     #[tokio::test]
