@@ -1115,8 +1115,11 @@ locked release workspace build. `--test-threads=1` serializes the host harnesses
 that Cargo starts because tests that spawn many child processes and observe
 process groups within short windows can interfere with each other. The
 `git_owner` audit child reruns the same test binary with a cleared environment
-and explicit arguments at libtest's default parallelism to audit private-pool
-isolation in a fresh process, and any failure fails the parent `host-test` step.
+and explicit selectors to audit private-pool isolation in a fresh process. On
+macOS it runs one test body at a time. Controls exercise concurrency within
+their own test bodies. On Linux the child uses libtest's default parallelism.
+The inventory and audit children share a 60-second deadline. Any child failure
+fails the parent test.
 The host test step takes about an hour. Both host and Linux workspace tests use
 `--no-fail-fast`, so every test target runs and the record shows all failures.
 This does not change PASS/FAIL or the exit status.
