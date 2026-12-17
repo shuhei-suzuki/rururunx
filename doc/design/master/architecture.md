@@ -582,7 +582,10 @@ still names the published device and inode and the bytes are unchanged. It
 checks the bytes through the file kept open since publication, so cleanup can
 work without owner read permission. A missing path or a different inode needs
 no cleanup. If verification or removal fails, the service attempts to write
-one diagnostic line to standard error and preserves its exit result.
+one diagnostic line to standard error and preserves its exit result. The lock
+excludes only rrx writers: the check and the removal are separate path
+operations, so another writer that changes the descriptor between them can
+lose its file. A service that is killed leaves its descriptor behind.
 
 The control endpoint, Runtime IPC and Codex native IPC put the path they listen
 on (or, for Codex, pass as `--listen`) in a dedicated directory that a shared

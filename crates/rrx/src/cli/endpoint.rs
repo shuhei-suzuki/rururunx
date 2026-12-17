@@ -328,7 +328,9 @@ impl ControlEndpoint {
 impl Drop for ControlEndpoint {
     fn drop(&mut self) {
         if let Err(error) = self.withdraw() {
-            let _ = writeln!(io::stderr(), "rrx: control descriptor not removed: {error}");
+            // One write, so that lines from other processes sharing the log do not split it.
+            let line = format!("rrx: control descriptor not removed: {error}\n");
+            let _ = io::stderr().write_all(line.as_bytes());
         }
     }
 }
