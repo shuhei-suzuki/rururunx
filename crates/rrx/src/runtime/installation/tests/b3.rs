@@ -46,7 +46,7 @@ async fn refuse_pipeline(f: ControlFixture, subject: &str) {
         })
     };
     let state = rows();
-    let error = reopen_owner_for_test(|| {
+    let error = reopen_owner_for_test(&retained, || {
         RuntimeOwner::open_mode(&path, crate::config::ExecutionMode::CliPipeline)
     })
     .err()

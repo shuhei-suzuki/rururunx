@@ -296,7 +296,7 @@ async fn b6_f4_goal_abandon_restart_cleanup() {
             assert!(Instant::now() < deadline, "old owner retained");
             tokio::task::yield_now().await;
         }
-        let owner = crate::execution::owner::reopen_owner_for_test(|| {
+        let owner = crate::execution::owner::reopen_owner_for_test(&old, || {
             RuntimeOwner::open_mode(&state, crate::config::ExecutionMode::CliPipeline)
         })
         .unwrap();

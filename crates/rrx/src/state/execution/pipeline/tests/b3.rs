@@ -5,7 +5,7 @@ use crate::execution::owner::reopen_owner_for_test;
 fn refuses_pipeline(legacy: &crate::runtime::LegacyFixture, store: &Store) {
     let before = store.pipeline_mode_inventory().unwrap();
     let epoch = store.connection_epoch_for_test();
-    let error = reopen_owner_for_test(|| {
+    let error = reopen_owner_for_test(&legacy.migrated_owner, || {
         RuntimeOwner::open_mode(&legacy.path().join("state.db"), ExecutionMode::CliPipeline)
     })
     .err()
@@ -231,7 +231,7 @@ async fn refuses_native(f: Fixture) {
         assert!(tokio::time::Instant::now() < deadline, "owner retained");
         tokio::task::yield_now().await;
     }
-    let error = reopen_owner_for_test(|| RuntimeOwner::open(&path))
+    let error = reopen_owner_for_test(&retained, || RuntimeOwner::open(&path))
         .err()
         .expect("non-quiescent native startup");
     assert!(
@@ -416,11 +416,13 @@ fn b3_owner_native_exhaustion() {
         .unwrap()
         .pipeline_mode_inventory()
         .unwrap();
+    let old = std::sync::Arc::downgrade(&owner);
     drop(owner);
-    let error =
-        reopen_owner_for_test(|| RuntimeOwner::open_mode(&path, ExecutionMode::CliPipeline))
-            .err()
-            .expect("exhaustion prevents startup");
+    let error = reopen_owner_for_test(&old, || {
+        RuntimeOwner::open_mode(&path, ExecutionMode::CliPipeline)
+    })
+    .err()
+    .expect("exhaustion prevents startup");
     assert_eq!(
         error
             .downcast_ref::<crate::execution::owner::ExecutionModeNotQuiescent>()
@@ -485,8 +487,9 @@ async fn b3_owner_native_cookie_process() {
     )
     .unwrap()
     .is_none();
-    let reopened =
-        reopen_owner_for_test(|| RuntimeOwner::open_mode(&path, ExecutionMode::CliPipeline));
+    let reopened = reopen_owner_for_test(&legacy.migrated_owner, || {
+        RuntimeOwner::open_mode(&path, ExecutionMode::CliPipeline)
+    });
     child.stop_and_reap().await.unwrap();
     assert!(running, "fixture process exited before discovery");
     assert!(
@@ -520,8 +523,10 @@ fn b3_owner_native_own_recovery() {
         )
         .unwrap();
     assert!(store.pipeline_mode_inventory().is_err());
-    let owner =
-        reopen_owner_for_test(|| RuntimeOwner::open(&legacy.path().join("state.db"))).unwrap();
+    let owner = reopen_owner_for_test(&legacy.migrated_owner, || {
+        RuntimeOwner::open(&legacy.path().join("state.db"))
+    })
+    .unwrap();
     assert_eq!(owner.epoch(), epoch + 1);
 }
 
@@ -557,9 +562,10 @@ async fn b3_q_blocks_claim() {
         assert!(tokio::time::Instant::now() < deadline);
         tokio::task::yield_now().await;
     }
-    let owner =
-        reopen_owner_for_test(|| RuntimeOwner::open_mode(&path, ExecutionMode::CliPipeline))
-            .unwrap();
+    let owner = reopen_owner_for_test(&old, || {
+        RuntimeOwner::open_mode(&path, ExecutionMode::CliPipeline)
+    })
+    .unwrap();
     run.owner_epoch = owner.epoch();
     let mut store = owner.store.lock().unwrap();
     assert!(
@@ -592,9 +598,10 @@ async fn b3_q_blocks_internal_launch() {
         assert!(tokio::time::Instant::now() < deadline);
         tokio::task::yield_now().await;
     }
-    let owner =
-        reopen_owner_for_test(|| RuntimeOwner::open_mode(&path, ExecutionMode::CliPipeline))
-            .unwrap();
+    let owner = reopen_owner_for_test(&old, || {
+        RuntimeOwner::open_mode(&path, ExecutionMode::CliPipeline)
+    })
+    .unwrap();
     let mut store = owner.store.lock().unwrap();
     let takeover = store.pipeline_takeover_view().unwrap();
     store.pipeline_take_over(&owner, &takeover).unwrap();
