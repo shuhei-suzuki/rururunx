@@ -404,7 +404,7 @@ Cloud execution, web dashboards, and long-term memory are outside MVP and should
 
 Rust 2024 / minimum Rust 1.91 is the core standard; development and CI pin 1.100.1.
 Neither CI nor the local verification script builds with the minimum version, so
-they do not detect code or dependencies that need a newer one.
+they do not reliably detect code or dependencies that need a newer one.
 Rust CI checks pull requests and pushes to main with one Ubuntu job named `check`.
 Code changes run fmt and locked all-targets workspace clippy with warnings denied.
 Actions does not run tests, macOS or release builds; its independent successful
@@ -443,6 +443,8 @@ macOS it runs one test body at a time. Controls exercise concurrency within
 their own test bodies. On Linux the child uses libtest's default parallelism.
 The inventory and audit children share a 60-second deadline. Any child failure
 fails the parent test.
+Host Cargo steps set `CARGO_INCREMENTAL=0`, as CI and the Linux container do, so
+stale incremental state cannot crash the compiler on correct code.
 The host test step takes about an hour. Both host and Linux workspace tests use
 `--no-fail-fast`, so every test target runs and the record shows all failures.
 This does not change PASS/FAIL or the exit status.

@@ -12,6 +12,10 @@ if [[ -n ${GITHUB_TOKEN+x}${GH_TOKEN+x}${GH_ENTERPRISE_TOKEN+x}${GITHUB_ENTERPRI
     exit 1
 fi
 
+# Compile from scratch per crate, as CI and the Linux container do: stale
+# incremental state can crash the compiler on correct code.
+export CARGO_INCREMENTAL=0
+
 host_only=false
 allow_partial=false
 for arg in "$@"; do
@@ -210,7 +214,7 @@ else
     for name in rustc cargo rustfmt clippy; do
         if ! grep -m 1 -E "^$name [0-9]" "$log_dir/linux/linux-components.log" |
             sed 's/^/Linux /' | tee -a "$log_dir/metadata.log" "$summary"; then
-            printf 'Linux %s version was not recorded.\n' "$name" >&2
+            printf 'Linux %s version was not recorded.\n' "$name" | tee -a "$summary" >&2
             failed=1
         fi
     done
