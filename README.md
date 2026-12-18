@@ -342,7 +342,7 @@ The genuine original-attempt recovery producer and whole #14 recovery remain ope
 publication (#43) that preserves the unchanged Task version; the current coordinated write
 increments it and can invalidate the provider's admitted snapshot.
 
-The repository pins Rust 1.91.1 (minimum supported Rust 1.91) with rustfmt/clippy.
+The repository pins Rust 1.100.1 (minimum supported Rust 1.91) with rustfmt/clippy.
 
 ```bash
 cargo build --locked --workspace

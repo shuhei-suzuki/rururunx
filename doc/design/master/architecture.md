@@ -402,7 +402,7 @@ Cloud execution, web dashboards, and long-term memory are outside MVP and should
 
 ## 12. Implemented Rust foundation
 
-Rust 2024 / minimum Rust 1.91 is the core standard; development and CI pin 1.91.1.
+Rust 2024 / minimum Rust 1.91 is the core standard; development and CI pin 1.100.1.
 Rust CI checks pull requests and pushes to main with one Ubuntu job named `check`.
 Code changes run fmt and locked all-targets workspace clippy with warnings denied.
 Actions does not run tests, macOS or release builds; its independent successful
@@ -467,7 +467,7 @@ environment before local execution.
 The host archives only tracked content from the captured HEAD SHA with
 `git archive --format=tar <sha>`
 into a fresh per-run log directory. Linux fmt/clippy/tests run in one
-`rust:1.91.1` verification container with `--rm`, label `rururunx-local-ci=1`,
+`rust:1.100.1` verification container with `--rm`, label `rururunx-local-ci=1`,
 the host UID/GID, that tar mounted read-only, a writable per-run results mount,
 fixed non-secret HOME/USER/LOGNAME, and no forwarded host environment. The
 worktree and ignored `worktree/`, `.rrx/` and `target/` are not mounted. Before

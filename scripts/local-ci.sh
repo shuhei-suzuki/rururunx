@@ -140,15 +140,15 @@ else
         --mount type=volume,src=rururunx-local-ci-registry,dst=/cache/registry \
         --mount type=volume,src=rururunx-local-ci-git,dst=/cache/git \
         --mount type=volume,src=rururunx-local-ci-target,dst=/cache/target \
-        rust:1.91.1 chmod 1777 /cache/registry /cache/git /cache/target
+        rust:1.100.1 chmod 1777 /cache/registry /cache/git /cache/target
 
     # Invoked indirectly by run_step, after Docker has made the image available.
     # shellcheck disable=SC2329
     image_metadata() {
         local identity
-        identity=$(docker image inspect --format '{{index .RepoDigests 0}}' rust:1.91.1 2>/dev/null) || identity=''
+        identity=$(docker image inspect --format '{{index .RepoDigests 0}}' rust:1.100.1 2>/dev/null) || identity=''
         if [[ -z "$identity" || "$identity" == '<no value>' ]]; then
-            identity=$(docker image inspect --format '{{.Id}}' rust:1.91.1) || return 1
+            identity=$(docker image inspect --format '{{.Id}}' rust:1.100.1) || return 1
         fi
         [[ -n "$identity" ]] || return 1
         printf 'Linux image %s\n' "$identity"
@@ -177,7 +177,7 @@ else
         --env CARGO_TARGET_DIR=/target/target --env CARGO_INCREMENTAL=0 \
         --env CARGO_PROFILE_DEV_DEBUG=line-tables-only \
         --env CARGO_BUILD_JOBS=2 \
-        rust:1.91.1 flock --exclusive --close /target/.local-ci.lock bash -c '
+        rust:1.100.1 flock --exclusive --close /target/.local-ci.lock bash -c '
             set -u
             failed=0
             run_step() {
