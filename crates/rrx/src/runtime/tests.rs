@@ -617,8 +617,10 @@ impl ControlFixture {
             );
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-        let owner =
-            reopen_owner_for_test(|| RuntimeOwner::open(&_dir.path().join("state.db"))).unwrap();
+        let owner = reopen_owner_for_test(&released, || {
+            RuntimeOwner::open(&_dir.path().join("state.db"))
+        })
+        .unwrap();
         assert!(owner.epoch() > old_epoch, "SETUP: restart has a new epoch");
         let runtime = Arc::new(Runtime::new(owner.clone(), config).unwrap());
         let project = owner
@@ -712,13 +714,15 @@ impl LegacyTask {
 /// into the historical schema at `user_version = 2`, and `RuntimeOwner::open`
 /// runs the ordered migration (precedent `66f170b`). No authority, scheduler,
 /// Driver or execution row is copied, and no guard or writer is changed.
-/// The fixture holds no owner: `legacy_fixture` returns the only one, so a
-/// test can drop it and reopen the same state.
+/// `legacy_fixture` returns the strong owner reference so a test can drop it
+/// and reopen the same state.
 pub(crate) struct LegacyFixture {
     dir: tempfile::TempDir,
     pub(crate) tasks: Vec<crate::domain::Task>,
     /// One Task per sibling Project, in `LegacySibling` order.
     pub(crate) siblings: Vec<crate::domain::Task>,
+    #[cfg(target_os = "macos")]
+    pub(crate) migrated_owner: std::sync::Weak<RuntimeOwner>,
 }
 impl LegacyFixture {
     /// The fixture directory: `repo/` is the Project root, `state.db` the
@@ -1079,6 +1083,8 @@ pub(crate) async fn legacy_fixture_with_siblings(
             dir,
             tasks,
             siblings,
+            #[cfg(target_os = "macos")]
+            migrated_owner: Arc::downgrade(&owner),
         },
         owner,
     )
@@ -1971,6 +1977,7 @@ async fn c_s2a_legacy_unit_alone_keeps_same_project_accepted_task_out() {
         dir,
         tasks,
         siblings,
+        ..
     } = legacy;
     let a = tasks[0].clone();
     let other_project = siblings[0].project_id;

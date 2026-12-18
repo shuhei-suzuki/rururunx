@@ -4,11 +4,11 @@
 
 ## 1. 方針
 
-`#[cfg(test)]` の `reopen_owner_for_test` に `&Weak<RuntimeOwner>` を必須引数として足す。呼び出し元は、開き直す状態ルートを実際に持っていた `Arc<RuntimeOwner>` から `Arc::downgrade` で弱参照を取る。補助は `Weak::strong_count(weak) == 0` を `assert!` で確認してから `retry_owner_open` を呼ぶ。`strong_count` は強参照を作らずに数を調べられる。`upgrade` で作った強参照が最後の 1 本になると、その解放時に確認の中で owner の `Drop` が走り、ロックの解放や DB を閉じる処理が起きる。強参照が残っていれば、旧 owner が残っていることを示すメッセージで直ちに失敗する。取得クロージャは一度も呼ばれない。強参照がゼロになった同じ `Arc` は復活しないので、確認は入口の 1 回で足りる。
+`#[cfg(test)]` の `reopen_owner_for_test` に `&Weak<RuntimeOwner>` を必須引数として足す。呼び出し元は、開き直す状態ルートを実際に持っていた `Arc<RuntimeOwner>` から `Arc::downgrade` で弱参照を取る。`reopen_owner_for_test` は `assert_owner_released_for_test` を呼んでから `retry_owner_open` を呼ぶ。試験専用の `assert_owner_released_for_test` は `Weak::strong_count(weak) == 0` を `assert!` で確認する。`strong_count` は強参照を作らずに数を調べられる。`upgrade` で作った強参照が最後の 1 本になると、その解放時に確認の中で owner の `Drop` が走り、ロックの解放や DB を閉じる処理が起きる。強参照が残っていれば、旧 owner が残っていることを示すメッセージで直ちに失敗する。取得クロージャは一度も呼ばれない。強参照がゼロになった同じ `Arc` は復活しないので、確認は入口の 1 回で足りる。
 
 既存の shutdown や解放待ちは呼び出し元で行う。`retry_owner_open` は `WOULDBLOCK` の場合だけ、残り時間と 10 ms の短い方だけ待つ。2 秒の期限に達したら次の取得を始めず、直近のエラーを返す。他のエラーは直ちに返す。
 
-routing 試験の旧 owner は親にある。親は `drop(owner)` の直後に、旧 owner の弱参照を使って `reopen_owner_for_test` と同じ解放確認を行い、成功してから子を起動する。子のプロセスは旧 owner を一度も持っていないため、`reopen_owner_for_test(&Weak::new(), || RuntimeOwner::open(Path::new(&state)))` を呼ぶ。この呼び出しのコメントで、親が起動前に行う解放確認を指す。子は引き続き別プロセスで環境変数を受け取り、保持結果を検証する。
+routing 試験の旧 owner は親にある。親は `drop(owner)` の直後に、旧 owner の弱参照を使って `assert_owner_released_for_test` を呼び、成功してから子を起動する。親と `reopen_owner_for_test` は同じ関数で解放を確認するため、失敗時のメッセージも共通になる。子のプロセスは旧 owner を一度も持っていないため、`reopen_owner_for_test(&Weak::new(), || RuntimeOwner::open(Path::new(&state)))` を呼ぶ。この呼び出しのコメントで、親が起動前に行う解放確認を指す。子は引き続き別プロセスで環境変数を受け取り、保持結果を検証する。
 
 ## 2. 採らなかった案
 
@@ -53,7 +53,7 @@ routing 試験の旧 owner は親にある。親は `drop(owner)` の直後に�
 
 `epoch_fence.rs:182` の `stopped_with` は旧 owner を落とす `:303` の前に弱参照を取り、戻り値に加える。`:164` の `bound_and_stopped` がそのまま返す。`:319` の対照試験は追加の値を読み捨て、古い epoch で終端を書いた結果を引き続き調べる。既存の custody 待ち、Session の検査、故障注入の順序を保つ。
 
-`runtime/tests.rs:1078` で `LegacyFixture` に移行後の owner の弱参照を入れる。`legacy_store_with_siblings` は `:959` で強参照数を確認し、owner を落としてから `Store` を返す。弱参照は `round2.rs:1021,1026` の fixture を通って B3 に届く。既存の戻り値の形で渡せるため、`round2.rs:1074,1084` と `tests/fix2.rs:537` の `Store` を調べる試験に追加の配線は要らない。`runtime/tests.rs:1970` の `LegacyFixture` の分解は `..` で追加フィールドを読み捨てる。弱参照を持つ fixture が増えても、ロックや `RuntimeOwner` 本体の寿命は延びない。
+`runtime/tests.rs:1078` で `LegacyFixture` に移行後の owner の弱参照を入れる。このフィールドは、それを読む B3 試験に合わせて macOS の試験でコンパイルする。`legacy_store_with_siblings` は `:959` で強参照数を確認し、owner を落としてから `Store` を返す。弱参照は `round2.rs:1021,1026` の fixture を通って B3 に届く。既存の戻り値の形で渡せるため、`round2.rs:1074,1084` と `tests/fix2.rs:537` の `Store` を調べる試験に追加の配線は要らない。`runtime/tests.rs:1970` の `LegacyFixture` の分解は `..` で追加フィールドを読み捨てる。弱参照を持つ fixture が増えても、ロックや `RuntimeOwner` 本体の寿命は延びない。
 
 `retry_owner_open` の直接呼び出しは `execution/owner.rs:509` の補助と、`:574`、`:597`、`:613` の再試行処理自体を検査する試験。再試行の間隔、期限、エラーの扱いはこの内部関数に置く。`state/execution/pipeline/tests/b6/host/r5fix.rs:468` からの daemon 起動前の `probe_lock` は、既に弱参照を使って解放を待ってから行っている。変更は試験用の引数、fixture と入口に限る。マスター設計書の [`agent-execution.md`](master/agent-execution.md#process-launch-boundary) は製品の owner 取得を説明しており、今回の試験の手順はこの設計書に記録する。
 

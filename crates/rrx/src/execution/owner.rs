@@ -500,12 +500,22 @@ mod mode_inventory {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn assert_owner_released_for_test(old: &Weak<RuntimeOwner>) {
+    assert!(
+        old.strong_count() == 0,
+        "old RuntimeOwner still has strong references"
+    );
+}
+
 /// Reopen after dropping the old owner. A concurrent test's fork can keep
 /// the flock alive until exec closes the inherited CLOEXEC descriptor.
 #[cfg(test)]
 pub(crate) fn reopen_owner_for_test(
+    old: &Weak<RuntimeOwner>,
     open: impl FnMut() -> Result<Arc<RuntimeOwner>>,
 ) -> Result<Arc<RuntimeOwner>> {
+    assert_owner_released_for_test(old);
     retry_owner_open(open, std::time::Duration::from_secs(2))
 }
 
@@ -550,9 +560,27 @@ mod tests {
     use rustix::io::Errno;
     use std::time::Duration;
 
+    /// A live reference to the old owner prevents even the first acquisition attempt.
+    #[test]
+    #[should_panic(expected = "old RuntimeOwner still has strong references")]
+    fn owner_reopen_rejects_live_owner_before_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = RuntimeOwner::open(&dir.path().join("state.db")).unwrap();
+        let old = Arc::downgrade(&owner);
+        let retained = owner.clone();
+        drop(owner);
+        let _ = reopen_owner_for_test(&old, || panic!("unexpected open attempt"));
+        drop(retained);
+    }
+
     /// The entry the tests use retries a lock refusal and returns the next owner.
     #[test]
     fn owner_reopen_retries_wouldblock() {
+        let old_dir = tempfile::tempdir().unwrap();
+        let old_owner = RuntimeOwner::open(&old_dir.path().join("state.db")).unwrap();
+        let old = Arc::downgrade(&old_owner);
+        drop(old_owner);
+
         let dir = tempfile::tempdir().unwrap();
         let owner = RuntimeOwner::open(&dir.path().join("state.db")).unwrap();
         let mut outcomes = [
@@ -562,7 +590,8 @@ mod tests {
         ]
         .into_iter();
         let reopened =
-            reopen_owner_for_test(|| outcomes.next().expect("unexpected open attempt")).unwrap();
+            reopen_owner_for_test(&old, || outcomes.next().expect("unexpected open attempt"))
+                .unwrap();
         assert!(Arc::ptr_eq(&reopened, &owner));
     }
 
@@ -651,8 +680,9 @@ mod tests {
         let epoch: u64 = owner.store.lock().unwrap().connection_epoch_for_test();
         assert_eq!(epoch, owner.epoch());
         std::fs::remove_file(&hardlink).unwrap();
+        let old = Arc::downgrade(&owner);
         drop(owner);
-        let successor = reopen_owner_for_test(|| RuntimeOwner::open(&state)).unwrap();
+        let successor = reopen_owner_for_test(&old, || RuntimeOwner::open(&state)).unwrap();
         assert_eq!(successor.epoch(), epoch + 1);
     }
 }

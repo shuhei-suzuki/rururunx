@@ -86,8 +86,10 @@ async fn retained_inspection_survives_retirement_disposal_and_runtime_restart() 
     let old_epoch = owner.epoch;
     drop(results);
     drop(attempts);
+    let old = Arc::downgrade(&owner);
     drop(owner);
-    let owner = reopen_owner_for_test(|| RuntimeOwner::open(&dir.path().join("state.db"))).unwrap();
+    let owner =
+        reopen_owner_for_test(&old, || RuntimeOwner::open(&dir.path().join("state.db"))).unwrap();
     assert!(owner.epoch > old_epoch);
     let before = preserved(&owner, &task);
     ResultStore::new(owner.clone())
