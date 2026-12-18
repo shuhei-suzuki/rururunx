@@ -625,7 +625,8 @@ fn successful_reads_observed_at_deadline_are_late() {
         (ReadPurpose::Ready, &b"ready\n"[..], ReadOutcome::Ready),
     ] {
         for late in [false, true] {
-            // CLOEXEC: a worker started by a parallel test must not inherit the ends.
+            // A worker started by another test must not inherit the ends: Linux creates
+            // them CLOEXEC, macOS sets it afterwards and runs these tests one at a time.
             let (read, mut writer) = io::pipe().unwrap();
             writer.write_all(payload).unwrap();
             drop(writer);
