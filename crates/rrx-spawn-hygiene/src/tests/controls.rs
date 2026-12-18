@@ -1,7 +1,8 @@
 use super::{
     eof_observation::{
-        DeliveryAttempt, Fault, JoinedReader, LiveObservation, LivePoint, ReadPurpose, ReaderExit,
-        WorkerObservation, classify_inheritance, poll_read, receive_reader, worker_input,
+        DeliveryAttempt, Fault, JoinedReader, LiveObservation, LivePoint, OBSERVATION_TIMEOUT,
+        ReadPurpose, ReaderExit, WorkerObservation, classify_inheritance, poll_read,
+        receive_reader, worker_input,
     },
     owner::{Classification, WorkerGroupOwner},
 };
@@ -221,21 +222,29 @@ fn inheritance_observation(
     let pid = rustix::process::Pid::from_raw(owner.child.id() as i32).ok_or("SETUP pid")?;
     let in_group = rustix::process::getpgid(Some(pid)) == Ok(rustix::process::getpgrp());
     let stdout = owner.child.stdout.take().ok_or("SETUP stdout")?;
+    let ready_deadline = Instant::now() + OBSERVATION_TIMEOUT;
     let ready = poll_read(
         std::fs::File::from(OwnedFd::from(stdout)),
         &owner.cancel,
         ReadPurpose::Ready,
         fault,
+        ready_deadline,
     );
     let before = owner.observe_live(LivePoint::Before, fault);
     // Keep the existing ready/before -> parent writer close -> EOF/after order.
     drop(write);
+    let eof_deadline = Instant::now() + OBSERVATION_TIMEOUT;
     let read = std::fs::File::from(read);
     let cancel = owner.cancel.clone();
     let (tx, rx) = std::sync::mpsc::channel();
     // A finite transport-timeout control retains a sender while the actual
     // reader completes without publishing. No timer or authority is added.
     let keepalive = (fault == Fault::TransportTimeout).then(|| tx.clone());
+    if fault == Fault::ReaderStartDelayed {
+        while Instant::now() < eof_deadline {
+            std::thread::sleep(eof_deadline.saturating_duration_since(Instant::now()));
+        }
+    }
     owner.readers.push(std::thread::spawn(move || {
         if fault == Fault::ReaderPanic {
             panic!("synthetic EOF reader panic");
@@ -243,7 +252,7 @@ fn inheritance_observation(
         if fault == Fault::Cancel {
             cancel.store(true, Ordering::Release);
         }
-        let read = poll_read(read, &cancel, ReadPurpose::Eof, fault);
+        let read = poll_read(read, &cancel, ReadPurpose::Eof, fault, eof_deadline);
         let delivery = if matches!(fault, Fault::Disconnect | Fault::TransportTimeout) {
             drop(tx);
             DeliveryAttempt::NotSent
@@ -265,6 +274,9 @@ fn inheritance_observation(
     println!(
         "P4C EOF observations ready={ready:?} before={before:?} after={after:?} transport={transport:?} joined={joined:?}"
     );
+    if fault == Fault::ReaderStartDelayed {
+        println!("P4C EOF reader start delayed transport={transport:?}");
+    }
     Ok(classify_inheritance(
         in_group, ready, before, after, transport, joined,
     ))
