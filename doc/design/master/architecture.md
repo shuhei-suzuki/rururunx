@@ -492,7 +492,9 @@ honoring `rust-toolchain.toml`, before fmt/clippy/tests and while holding the lo
 Every run installs these components into its container's own writable layer,
 discarded by `--rm`; no toolchain changes or caches persist between runs. Each
 run needs network for these components and for dependencies on cache misses.
-The repo image digest, or image ID if absent, is recorded in metadata and summary.
+The step then prints the container's rustc, cargo, rustfmt and clippy versions,
+and fails if any is unavailable. These versions and the repo image digest, or
+image ID if absent, are recorded in metadata and summary.
 
 The Linux verification container sets `CARGO_PROFILE_DEV_DEBUG=line-tables-only`
 and `CARGO_BUILD_JOBS=2` to reduce peak compile memory on the shared Docker VM.

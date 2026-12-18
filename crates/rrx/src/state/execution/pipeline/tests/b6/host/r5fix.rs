@@ -456,14 +456,7 @@ async fn b6_f5_daemon_minimal_environment() {
     let work_root = f.config.pipeline.as_ref().unwrap().work_root.clone();
     let config = f._dir.path().join("daemon.toml");
     std::fs::write(&config, toml::to_string(&f.config).unwrap()).unwrap();
-    let binary = std::env::current_exe()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join("rrx");
-    assert!(binary.is_file(), "build the rrx binary before host cases");
+    let binary = crate::cli::daemon::tests::rrx();
     drop(f.ingress);
     let released = Arc::downgrade(&f.owner);
     drop(f.owner);

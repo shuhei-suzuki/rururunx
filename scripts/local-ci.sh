@@ -195,12 +195,22 @@ else
             # closing its descriptor in this shell and all checked processes.
             # --touch refreshes source fingerprints after the preceding run.
             run_step linux-setup tar --extract --touch --file /source.tar --directory /src
-            run_step linux-components rustup component add rustfmt clippy
+            components() {
+                rustup component add rustfmt clippy &&
+                    rustc --version && cargo --version &&
+                    cargo fmt --version && cargo clippy --version
+            }
+            run_step linux-components components
             run_step linux-fmt cargo fmt --all -- --check
             run_step linux-clippy cargo clippy --locked --workspace --all-targets -- -D warnings
             run_step linux-test cargo test --locked --workspace --no-fail-fast
             exit "$failed"
         '
+    # The toolchain that ran in the container, not the host's.
+    if [[ -f "$log_dir/linux/linux-components.log" ]]; then
+        grep -E '^(rustc|cargo|rustfmt|clippy) [0-9]' "$log_dir/linux/linux-components.log" |
+            sed 's/^/Linux /' | tee -a "$log_dir/metadata.log" "$summary" || failed=1
+    fi
     # Accept exactly one newline-terminated ASCII marker, with no other bytes.
     read_linux_result() {
         local line bytes result seconds

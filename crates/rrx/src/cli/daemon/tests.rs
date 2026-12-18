@@ -66,19 +66,16 @@ pub(super) fn pause(site: &'static str, state: &Path) {
     });
 }
 
-/// The compiled service of this build (`target/<profile>/rrx`).
-fn rrx() -> PathBuf {
-    let binary = std::env::current_exe()
+/// The compiled service of this build (`target/<profile>/rrx`). Cargo does not
+/// fix how deep a test executable sits below the profile directory.
+pub(crate) fn rrx() -> PathBuf {
+    std::env::current_exe()
         .unwrap()
-        .parent()
-        .and_then(Path::parent)
-        .unwrap()
-        .join("rrx");
-    assert!(
-        binary.is_file(),
-        "SETUP: build the rrx binary first (cargo build -p rrx --tests)"
-    );
-    binary
+        .ancestors()
+        .skip(1)
+        .map(|directory| directory.join("rrx"))
+        .find(|binary| binary.is_file())
+        .expect("SETUP: build the rrx binary first (cargo build -p rrx --tests)")
 }
 
 struct Root {
