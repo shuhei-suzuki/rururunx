@@ -721,6 +721,8 @@ pub(crate) struct LegacyFixture {
     pub(crate) tasks: Vec<crate::domain::Task>,
     /// One Task per sibling Project, in `LegacySibling` order.
     pub(crate) siblings: Vec<crate::domain::Task>,
+    /// The owner `legacy_fixture*` returns, without extending its life. Use it
+    /// for the reopen check only after the caller has dropped that owner.
     #[cfg(target_os = "macos")]
     pub(crate) migrated_owner: std::sync::Weak<RuntimeOwner>,
 }

@@ -504,7 +504,8 @@ mod mode_inventory {
 pub(crate) fn assert_owner_released_for_test(old: &Weak<RuntimeOwner>) {
     assert!(
         old.strong_count() == 0,
-        "old RuntimeOwner still has strong references"
+        "old RuntimeOwner still has strong references ({})",
+        old.strong_count()
     );
 }
 
