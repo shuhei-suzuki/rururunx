@@ -71,7 +71,7 @@
 
 ready の `LateRead` は既存の `Setup` の経路で扱うため、154-D3 は EOF の分類だけを対象とする。
 
-変異を一つずつ入れて該当する試験を実行し、狙った結果の不一致で失敗したことを記録して元に戻す。通常の回帰テストは macOS と Linux の `cargo test --locked -p rrx-spawn-hygiene -- --test-threads=1`、`cargo test --locked -p rrx --lib state::execution::pipeline::tests::b4:: -- --test-threads=1` で確認する。最終の全件確認は `CLAUDE.md` の `scripts/local-ci.sh` に従い、結果は `doc/verification/issue-154.md` に書く。本設計時点では実行していない。
+変異を一つずつ入れて該当する試験を実行し、狙った結果の不一致で失敗したことを記録して元に戻す。通常の回帰テストは、`cargo test --locked -p rrx-spawn-hygiene -- --test-threads=1` を macOS で、`cargo test --locked -p rrx --lib state::execution::pipeline::tests::b4:: -- --test-threads=1` も macOS で確認する。Linux は全件確認で `rrx-spawn-hygiene` を並列に実行する。`b4` のモジュールは macOS 専用なので、マーカー待ちの回帰テストは Linux では実行されない。`rrx-spawn-hygiene` の試験プロセスで作るパイプは、並列に動く別の試験の子へ継承されないよう、作成時に CLOEXEC を付ける。最終の全件確認は `CLAUDE.md` の `scripts/local-ci.sh` に従い、結果は `doc/verification/issue-154.md` に書く。本設計時点では実行していない。
 
 ## 既知の限界
 

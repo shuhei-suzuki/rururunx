@@ -625,14 +625,14 @@ fn successful_reads_observed_at_deadline_are_late() {
         (ReadPurpose::Ready, &b"ready\n"[..], ReadOutcome::Ready),
     ] {
         for late in [false, true] {
-            let (read, write) = rustix::pipe::pipe().unwrap();
-            let mut writer = File::from(write);
+            // CLOEXEC: a worker started by a parallel test must not inherit the ends.
+            let (read, mut writer) = io::pipe().unwrap();
             writer.write_all(payload).unwrap();
             drop(writer);
             let now = Cell::new(Instant::now());
             let deadline = now.get() + OBSERVATION_TIMEOUT;
             let outcome = poll_read_with(
-                File::from(read),
+                File::from(std::os::fd::OwnedFd::from(read)),
                 &AtomicBool::new(false),
                 purpose,
                 Fault::None,
