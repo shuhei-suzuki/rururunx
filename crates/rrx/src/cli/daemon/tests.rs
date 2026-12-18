@@ -66,16 +66,27 @@ pub(super) fn pause(site: &'static str, state: &Path) {
     });
 }
 
-/// The compiled service of this build (`target/<profile>/rrx`). Cargo does not
-/// fix how deep a test executable sits below the profile directory.
+/// The compiled service of this build (`target/<profile>/rrx`). Cargo puts a
+/// test executable in `<profile>/deps/` or `<profile>/build/<package>/<hash>/out/`;
+/// any other layout fails here rather than running an unrelated `rrx`.
 pub(crate) fn rrx() -> PathBuf {
-    std::env::current_exe()
-        .unwrap()
-        .ancestors()
-        .skip(1)
-        .map(|directory| directory.join("rrx"))
-        .find(|binary| binary.is_file())
-        .expect("SETUP: build the rrx binary first (cargo build -p rrx --tests)")
+    let executable = std::env::current_exe().unwrap();
+    let directories: Vec<&Path> = executable.ancestors().skip(1).collect();
+    let named =
+        |index: usize, name: &str| directories.get(index).is_some_and(|d| d.ends_with(name));
+    let profile = if named(0, "deps") {
+        directories[1]
+    } else if named(0, "out") && named(3, "build") {
+        directories[4]
+    } else {
+        panic!("SETUP: unknown Cargo layout: {}", executable.display())
+    };
+    let binary = profile.join("rrx");
+    assert!(
+        binary.is_file(),
+        "SETUP: build the rrx binary first (cargo build -p rrx --tests)"
+    );
+    binary
 }
 
 struct Root {

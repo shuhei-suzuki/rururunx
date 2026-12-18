@@ -206,11 +206,14 @@ else
             run_step linux-test cargo test --locked --workspace --no-fail-fast
             exit "$failed"
         '
-    # The toolchain that ran in the container, not the host's.
-    if [[ -f "$log_dir/linux/linux-components.log" ]]; then
-        grep -E '^(rustc|cargo|rustfmt|clippy) [0-9]' "$log_dir/linux/linux-components.log" |
-            sed 's/^/Linux /' | tee -a "$log_dir/metadata.log" "$summary" || failed=1
-    fi
+    # The toolchain that ran in the container, not the host's. Every version is required.
+    for name in rustc cargo rustfmt clippy; do
+        if ! grep -m 1 -E "^$name [0-9]" "$log_dir/linux/linux-components.log" |
+            sed 's/^/Linux /' | tee -a "$log_dir/metadata.log" "$summary"; then
+            printf 'Linux %s version was not recorded.\n' "$name" >&2
+            failed=1
+        fi
+    done
     # Accept exactly one newline-terminated ASCII marker, with no other bytes.
     read_linux_result() {
         local line bytes result seconds

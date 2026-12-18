@@ -403,6 +403,8 @@ Cloud execution, web dashboards, and long-term memory are outside MVP and should
 ## 12. Implemented Rust foundation
 
 Rust 2024 / minimum Rust 1.91 is the core standard; development and CI pin 1.100.1.
+Neither CI nor the local verification script builds with the minimum version, so
+they do not detect code or dependencies that need a newer one.
 Rust CI checks pull requests and pushes to main with one Ubuntu job named `check`.
 Code changes run fmt and locked all-targets workspace clippy with warnings denied.
 Actions does not run tests, macOS or release builds; its independent successful
@@ -494,7 +496,8 @@ discarded by `--rm`; no toolchain changes or caches persist between runs. Each
 run needs network for these components and for dependencies on cache misses.
 The step then prints the container's rustc, cargo, rustfmt and clippy versions,
 and fails if any is unavailable. These versions and the repo image digest, or
-image ID if absent, are recorded in metadata and summary.
+image ID if absent, are recorded in metadata and summary; a version missing from
+the record fails the run.
 
 The Linux verification container sets `CARGO_PROFILE_DEV_DEBUG=line-tables-only`
 and `CARGO_BUILD_JOBS=2` to reduce peak compile memory on the shared Docker VM.
@@ -552,8 +555,8 @@ otherwise successful partial exit. Full local commands, SHA, test counts and
 outcomes are committed in `doc/verification/issue-<number>.md` and referenced
 from the PR's Test plan; public PR and issue comments carry only IDs, titles,
 severities and statuses. The record includes commands, SHAs, counts, outcomes,
-the script's metadata (UTC date, OS, Rust/Cargo/Docker versions) and the image
-digest;
+the script's metadata (UTC date, OS, Rust/Cargo/Docker versions), the container's
+tool versions and the image digest;
 no secrets, tokens, environment dumps, raw logs, real
 resource IDs or absolute home paths (use repository-relative paths).
 Follow-up commits changing only any files under `doc/verification/` keep the
