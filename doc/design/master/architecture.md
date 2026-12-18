@@ -583,9 +583,16 @@ instance/epoch Hello and retains bounded connection tasks through shutdown.
 Project routing precedes scoped Goal reads. These clients never create state,
 start an owner, advance an epoch, acknowledge controls or remove stale discovery.
 Absent/refused discovery directs the user to explicit `rrx serve`.
-The service removes its published discovery descriptor when it stops, and when
-binding fails after publishing, but only while the descriptor still matches its
-own; it leaves any descriptor that does not.
+When the service stops or binding fails after publication, the service holds
+the publication lock while it removes the discovery descriptor if the path
+still names the published device and inode and the bytes are unchanged. It
+checks the bytes through the file kept open since publication, so cleanup can
+work without owner read permission. A missing path or a different inode needs
+no cleanup. If verification or removal fails, the service attempts to write
+one diagnostic line to standard error and preserves its exit result. The lock
+excludes only rrx writers: the check and the removal are separate path
+operations, so another writer that changes the descriptor between them can
+lose its file. A service that is killed leaves its descriptor behind.
 
 The control endpoint, Runtime IPC and Codex native IPC put the path they listen
 on (or, for Codex, pass as `--listen`) in a dedicated directory that a shared
