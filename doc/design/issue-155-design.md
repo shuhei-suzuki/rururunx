@@ -4,17 +4,17 @@
 
 ## 1. 方針
 
-`#[cfg(test)]` の `reopen_owner_for_test` に `&Weak<RuntimeOwner>` を必須引数として足す。呼び出し元は、開き直す状態ルートを実際に持っていた `Arc<RuntimeOwner>` から `Arc::downgrade` で弱参照を取る。補助は `Weak::upgrade().is_none()` を `assert!` で確認してから `retry_owner_open` を呼ぶ。強参照が残っていれば、旧 owner が残っていることを示すメッセージで直ちに失敗する。取得クロージャは一度も呼ばれない。強参照がゼロになった同じ `Arc` は復活しないので、確認は入口の 1 回で足りる。
+`#[cfg(test)]` の `reopen_owner_for_test` に `&Weak<RuntimeOwner>` を必須引数として足す。呼び出し元は、開き直す状態ルートを実際に持っていた `Arc<RuntimeOwner>` から `Arc::downgrade` で弱参照を取る。補助は `Weak::strong_count(weak) == 0` を `assert!` で確認してから `retry_owner_open` を呼ぶ。`strong_count` は強参照を作らずに数を調べられる。`upgrade` で作った強参照が最後の 1 本になると、その解放時に確認の中で owner の `Drop` が走り、ロックの解放や DB を閉じる処理が起きる。強参照が残っていれば、旧 owner が残っていることを示すメッセージで直ちに失敗する。取得クロージャは一度も呼ばれない。強参照がゼロになった同じ `Arc` は復活しないので、確認は入口の 1 回で足りる。
 
 既存の shutdown や解放待ちは呼び出し元で行う。`retry_owner_open` は `WOULDBLOCK` の場合だけ、残り時間と 10 ms の短い方だけ待つ。2 秒の期限に達したら次の取得を始めず、直近のエラーを返す。他のエラーは直ちに返す。
 
-routing 試験の旧 owner は親にある。親が `drop(owner)` の直後に同じ弱参照で確認し、成功してから子を起動する。子の入口は `#[cfg(test)] pub(in crate::execution)` の `reopen_owner_in_test_child(state: &Path)` とし、同じ `retry_owner_open` で `RuntimeOwner::open(state)` を呼ぶ。この入口の呼び出し元は routing の子だけとし、親での確認を前提として記す。子は引き続き別プロセスで環境変数を受け取り、保持結果を検証する。
+routing 試験の旧 owner は親にある。親は `drop(owner)` の直後に、旧 owner の弱参照を使って `reopen_owner_for_test` と同じ解放確認を行い、成功してから子を起動する。子のプロセスは旧 owner を一度も持っていないため、`reopen_owner_for_test(&Weak::new(), || RuntimeOwner::open(Path::new(&state)))` を呼ぶ。この呼び出しのコメントで、親が起動前に行う解放確認を指す。子は引き続き別プロセスで環境変数を受け取り、保持結果を検証する。
 
 ## 2. 採らなかった案
 
 - `drop(owner)` や直前の `Arc::strong_count` で済ませると、実際に開き直す時点で強参照がゼロになったことを共通の入口で確認できない。`Weak<Runtime>` だけでは、別に残った `Arc<RuntimeOwner>` も観測できない。
 - ロックの取得結果から解放を推定すると、プロセス内の強参照と fork で残った記述子を区別できない。旧 owner の参照が消えるまで共通の補助で待つ案も、今回検出したい解放漏れを隠す。
-- `Option<Weak<RuntimeOwner>>` で弱参照の省略を許す案は、通常の開き直しでも確認を省ける入口を作る。親子の試験には親での確認と子専用の入口を使う。
+- `Option<Weak<RuntimeOwner>>` で弱参照の省略を許す案は、通常の開き直しでも確認を省ける入口を作る。空の弱参照を渡すのは、親で確認を済ませ、旧 owner を一度も持たない routing の子に限る。子も共通の入口を使う。
 
 ## 3. 影響範囲分析
 
@@ -22,13 +22,13 @@ routing 試験の旧 owner は親にある。親が `drop(owner)` の直後に�
 
 | 呼び出し元 | 旧 owner の確認方法と影響 |
 | --- | --- |
-| `execution/cleanup.rs:448` | 既存の `weak` を渡し、直前の解放確認を補助に任せる。worker を動かしたまま `drop(owner)` 直後に確認し、epoch の増加を確かめた後で worker を止める。 |
-| `execution/owner.rs:565` | 再試行の単体試験。解放済みの旧 owner と、成功の応答に使う別の owner を用意する。文脈付き `WOULDBLOCK` と成功をクロージャで返すので、実際のロック競合に依存しない。 |
+| `execution/cleanup.rs:448` | 既存の `weak` を渡す。worker が旧 owner を持ち続けないことを試験自体で確かめるため、`execution/cleanup.rs:447` の明示の解放確認を残す。worker を動かしたまま `drop(owner)` 直後に確認し、epoch の増加を確かめた後で worker を止める。 |
+| `execution/owner.rs:565` | 再試行の単体試験。先に開いて解放する旧 owner と、成功時に返す owner を別々の一時ディレクトリ（別の状態ルート）で開く。文脈付き `WOULDBLOCK` と成功をクロージャで返すので、実際のロック競合に依存しない。 |
 | `execution/owner.rs:655` | `drop(owner)` の前に弱参照を取る。owner を保持した状態で行う DB alias と二重取得の拒否は直接 `open` で調べ、最後の開き直しで epoch の増分を調べる。 |
 | `execution/owner/b3_tests.rs:105` | `drop(owner)` の前に弱参照を取る。ManagedNative の既定モードと開き直し後の epoch の増分を調べる。 |
 | `execution/pipeline/qualification/tests.rs:473` | `drop(owner)` の前に弱参照を取る。同じパスを `CliPipeline` で開き、新しい epoch で旧 Q を使えないことを調べる。 |
 | `execution/results/tests/retained_tests.rs:90` | `drop(owner)` の前に弱参照を取る。`results` と `attempts` を先に解放し、同じ DB の保持結果を調べる。 |
-| `execution/results/tests/retained_tests/routing_tests.rs:58` | 子から親の弱参照は取れない。親の `:35` で旧 owner の弱参照を確認し、子で専用の入口を使う。`GIT_COMMON_DIR` を渡す方法と、子が欠けた元の Git オブジェクトを検証する順序を保つ。 |
+| `execution/results/tests/retained_tests/routing_tests.rs:58` | 親の `:35` で旧 owner の解放を確認する。旧 owner を持ったことのない子は `reopen_owner_for_test(&Weak::new(), ...)` を呼び、コメントで親の確認を指す。`GIT_COMMON_DIR` を渡す方法と、子が欠けた元の Git オブジェクトを検証する順序を保つ。 |
 | `runtime/installation/tests/b3.rs:49` | 解放待ちに使う `retained` を渡す。driver または phase が残る場合に `ExecutionModeNotQuiescent` が返り、行と inventory が変わらないことを調べる。 |
 | `runtime/installation/tests/epoch_fence.rs:370` | `bound_and_stopped` から旧 owner の弱参照を受け取る。旧 Session の状態を採取した後の取得で fence の結果を調べる。 |
 | `runtime/installation/tests/epoch_fence.rs:568` | 2 回目の取得の直前に落とす owner から弱参照を取る。既存の Runtime と owner の待ちを経て、`Lost` が再び fence されることを調べる。 |
@@ -49,6 +49,8 @@ routing 試験の旧 owner は親にある。親が `drop(owner)` の直後に�
 | `state/execution/pipeline/tests/b9.rs:2026` | 解放待ちに使う `released` を渡す。`CliPipeline` の引継ぎと回復を調べる。 |
 | `state/execution/pipeline/tests/portable.rs:81` | `drop(owner)` の前に弱参照を取る。新しい epoch で古い owner による観測追加が拒否されることを調べる。 |
 
+`execution/owner.rs:655`、`execution/owner/b3_tests.rs:105`、`execution/pipeline/qualification/tests.rs:473`、`execution/results/tests/retained_tests.rs:90`、`state/execution/pipeline/tests/b3.rs:421`、`state/execution/pipeline/tests/portable.rs:81` は、今は待たずに `drop(owner)` の後で開き直す。新しい確認で失敗したら、強参照の解放漏れを直す。別の処理が正当に参照を持ち、解放を待つ必要がある場合は、`runtime/tests.rs:611` からの処理と同じように、期限付きの custody 待ちを呼び出し元に足す。共通の補助では custody を待たない。
+
 `epoch_fence.rs:182` の `stopped_with` は旧 owner を落とす `:303` の前に弱参照を取り、戻り値に加える。`:164` の `bound_and_stopped` がそのまま返す。`:319` の対照試験は追加の値を読み捨て、古い epoch で終端を書いた結果を引き続き調べる。既存の custody 待ち、Session の検査、故障注入の順序を保つ。
 
 `runtime/tests.rs:1078` で `LegacyFixture` に移行後の owner の弱参照を入れる。`legacy_store_with_siblings` は `:959` で強参照数を確認し、owner を落としてから `Store` を返す。弱参照は `round2.rs:1021,1026` の fixture を通って B3 に届く。既存の戻り値の形で渡せるため、`round2.rs:1074,1084` と `tests/fix2.rs:537` の `Store` を調べる試験に追加の配線は要らない。`runtime/tests.rs:1970` の `LegacyFixture` の分解は `..` で追加フィールドを読み捨てる。弱参照を持つ fixture が増えても、ロックや `RuntimeOwner` 本体の寿命は延びない。
@@ -60,8 +62,8 @@ routing 試験の旧 owner は親にある。親が `drop(owner)` の直後に�
 | 試験 | 検査と変異 |
 | --- | --- |
 | `owner_reopen_rejects_live_owner_before_open`（追加） | 旧 owner から弱参照と強参照の複製を取り、元の `Arc` を落とす。取得クロージャを呼ぶと別のメッセージで失敗させ、補助の解放確認のメッセージで失敗することを `#[should_panic(expected = ...)]` で確かめる。確認を削るか最初の取得より後ろに移す変異では、クロージャの失敗になり試験が落ちる。複製は呼び出し中も生かしておく。 |
-| `owner_reopen_retries_wouldblock`（更新） | 解放済みの弱参照を渡し、文脈付き `WOULDBLOCK`、成功の順で返す。成功として返した `Arc` が補助の結果と一致することを確かめる。補助で再試行を外して初回の結果を返す変異では `unwrap` が失敗する。 |
-| `retained_inspection_ambient_common_directory_cannot_substitute_complete_backup`（親の確認を追加） | 通常の解放後に子が起動し、従来の保持結果の検査を通ることを確かめる。変異では旧 owner の強参照を親の確認まで残し、子の起動前に解放確認のアサーションで落ちることを確かめる。複製だけを確認直前に落とす対照では先へ進める。 |
+| `owner_reopen_retries_wouldblock`（更新） | 旧 owner と成功時に返す owner を別々の一時ディレクトリで開く。旧 owner を解放してその弱参照を渡し、文脈付き `WOULDBLOCK`、成功の順で返す。成功として返した `Arc` が補助の結果と一致することを確かめる。補助で再試行を外して初回の結果を返す変異では `unwrap` が失敗する。 |
+| `retained_inspection_ambient_common_directory_cannot_substitute_complete_backup`（親の確認を追加） | 通常の解放後に子が起動し、従来の保持結果の検査を通ることを確かめる。変異では旧 owner の強参照を親の確認まで残す。親が子の起動前に解放確認の補助のメッセージで panic し、再試行の 2 秒の期限を待たずに失敗した場合だけ、変異を検出できたとする。複製だけを確認直前に落とす対照では先へ進める。 |
 | `owner_reopen_returns_other_errors`（既存） | `ACCESS` の文脈と errno をそのまま返す。errno の限定を外す変異では 2 回目の取得で落ちる。 |
 | `owner_reopen_returns_lock_error_at_deadline`（既存） | owner を保持したまま、待機枠ゼロで実際のロックエラーを返す。期限の判定を外す変異では 2 回目の取得で落ちる。 |
 | `owner_reopen_returns_the_latest_refusal_at_deadline`（既存） | 期限で直近の拒否を返す。最初の拒否を返す変異は 2 回目に到達する実行で落ちる。 |
@@ -70,6 +72,6 @@ routing 試験の旧 owner は親にある。親が `drop(owner)` の直後に�
 
 ## 5. 既知の限界
 
-- 弱参照が昇格できないことから確認できるのは、元の `Arc` の強参照がゼロになったことまで。別スレッドでの破棄処理がまだ終わっていない場合や、fork した子に記述子が残る場合は、実際の取得が一時的に拒否されうる。
+- `Weak::strong_count` で確認できるのは、元の `Arc` の強参照がゼロになったことまで。別スレッドでの破棄処理がまだ終わっていない場合や、fork した子に記述子が残る場合は、実際の取得が一時的に拒否されうる。
 - 弱参照と取得先との対応は呼び出し元が保証する。空の弱参照や別の owner の弱参照を渡すと、その取り違えを共通の補助では検出できない。routing の子は親が確認を済ませてから起動する構成に依存する。
 - 最初の試行後にスレッドが 200 ms 以上止まった場合、直近の拒否を返す既存試験は 1 回で終わり、最初の拒否を返す変異を検出できないことがある。
