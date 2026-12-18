@@ -1,6 +1,9 @@
 //! Dedicated local service discovery. Reading never opens a Store or owner epoch.
 use super::transport::{self, Hello, ServiceIdentity};
-use crate::{execution::RuntimeOwner, execution::strict_json};
+use crate::{
+    execution::{RuntimeOwner, strict_json},
+    private_tmp::{self, PrepareError},
+};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -200,6 +203,14 @@ impl tokio::io::AsyncWrite for AcceptedControlConnection {
 }
 impl ControlEndpoint {
     pub fn bind(owner: Arc<RuntimeOwner>) -> Result<Self> {
+        Self::bind_with(owner, |directory| Ok(File::open(directory)?.sync_all()?))
+    }
+
+    /// `sync_directory` runs after the descriptor is published; tests inject its failure.
+    fn bind_with(
+        owner: Arc<RuntimeOwner>,
+        sync_directory: impl FnOnce(&Path) -> Result<()>,
+    ) -> Result<Self> {
         let directory = control_directory(owner.state_path())?;
         match std::fs::DirBuilder::new().mode(0o700).create(&directory) {
             Ok(()) => {}
@@ -217,12 +228,17 @@ impl ControlEndpoint {
             // known protocol of the same shape is replaceable, never served.
             read_replaceable_descriptor(&descriptor_path, owner.state_path())?;
         }
-        let socket_directory = tempfile::Builder::new()
-            .prefix("rrx-control-")
-            .permissions(std::fs::Permissions::from_mode(0o700))
-            .tempdir_in("/tmp")?;
-        let socket = socket_directory.path().canonicalize()?.join("control.sock");
-        owned_directory(socket.parent().context("socket parent missing")?, true)?;
+        let socket_directory = private_tmp::prepare("rrx-control-")
+            .map_err(|error| match error {
+                PrepareError::Create(source) | PrepareError::Protect(source) => source,
+            })
+            .context("prepare control socket directory")?;
+        let socket_parent = socket_directory
+            .path()
+            .canonicalize()
+            .context("canonicalize control socket directory")?;
+        owned_directory(&socket_parent, true)?;
+        let socket = socket_parent.join("control.sock");
         let descriptor = Descriptor {
             protocol: transport::PROTOCOL_VERSION,
             identity: ServiceIdentity {
@@ -241,15 +257,18 @@ impl ControlEndpoint {
         temporary.write_all(&bytes)?;
         temporary.as_file().sync_all()?;
         temporary.persist(&descriptor_path)?;
-        File::open(&directory)?.sync_all()?;
-        Ok(Self {
+        // From here a failure drops the endpoint, whose `Drop` removes the
+        // published descriptor only while it is still this endpoint's own.
+        let endpoint = Self {
             owner,
             listener,
             descriptor,
             descriptor_path,
             _lock: lock,
             _socket_directory: socket_directory,
-        })
+        };
+        sync_directory(&directory)?;
+        Ok(endpoint)
     }
 
     pub async fn accept(&self) -> Result<AcceptedControlConnection> {
@@ -368,6 +387,42 @@ async fn connect_inner(state: &Path) -> Result<(ServiceIdentity, BufReader<UnixS
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The endpoint publishes a socket in the private directory prepared for this bind.
+    #[tokio::test]
+    async fn bind_uses_the_prepared_private_socket_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = RuntimeOwner::open(&dir.path().join("state.db")).unwrap();
+        let (endpoint, prepared) =
+            private_tmp::observation::observe(|| ControlEndpoint::bind(owner));
+        let endpoint = endpoint.unwrap();
+        assert_eq!(prepared.len(), 1, "bind must prepare exactly one directory");
+        let prepared = &prepared[0];
+        assert!(
+            prepared
+                .file_name()
+                .unwrap()
+                .as_encoded_bytes()
+                .starts_with(b"rrx-control-"),
+            "bind must prepare a control socket directory"
+        );
+        let published =
+            read_descriptor(&endpoint.descriptor_path, endpoint.owner.state_path()).unwrap();
+        assert_eq!(published, endpoint.descriptor);
+        assert!(
+            published
+                .socket
+                .symlink_metadata()
+                .unwrap()
+                .file_type()
+                .is_socket(),
+            "the published path must be the bound socket"
+        );
+        let parent = published.socket.parent().unwrap();
+        assert_eq!(prepared.canonicalize().unwrap(), parent);
+        let metadata = parent.symlink_metadata().unwrap();
+        assert_eq!(metadata.mode() & 0o7777, 0o700);
+    }
 
     #[tokio::test]
     async fn actual_endpoint_connects_without_epoch_effect_and_refuses_second_publisher() {
@@ -571,6 +626,71 @@ mod tests {
             discover(owner.state_path()).await,
             Discovery::Absent
         ));
+    }
+
+    /// A failure after publishing removes this endpoint's own descriptor and socket
+    /// directory, and frees the publication lock.
+    #[tokio::test]
+    async fn failure_after_publishing_removes_the_own_descriptor() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = RuntimeOwner::open(&dir.path().join("state.db")).unwrap();
+        let mut published = None;
+        let result = ControlEndpoint::bind_with(owner.clone(), |directory| {
+            let path = directory.join("endpoint.json");
+            published = Some(read_descriptor(&path, owner.state_path()).unwrap());
+            Err(anyhow::anyhow!("injected failure after publishing"))
+        });
+        assert!(result.is_err());
+        let published = published.expect("SETUP: the descriptor was published");
+        assert!(matches!(
+            discover(owner.state_path()).await,
+            Discovery::Absent
+        ));
+        let socket_directory = published.socket.parent().unwrap();
+        assert_eq!(
+            socket_directory.symlink_metadata().unwrap_err().kind(),
+            std::io::ErrorKind::NotFound,
+            "the failed bind must remove its socket directory"
+        );
+        let _replacement = ControlEndpoint::bind(owner).unwrap();
+    }
+
+    /// A failure after publishing keeps a descriptor that no longer matches this
+    /// endpoint's own, whichever field differs.
+    #[tokio::test]
+    async fn failure_after_publishing_keeps_a_descriptor_that_is_not_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = RuntimeOwner::open(&dir.path().join("state.db")).unwrap();
+        // A short sibling of the published socket, so the descriptor keeps a valid
+        // shape and `Drop` reaches the comparison.
+        let changes: [&dyn Fn(&mut Descriptor); 2] = [
+            &|descriptor| descriptor.identity.epoch += 1,
+            &|descriptor| descriptor.socket = descriptor.socket.with_file_name("other.sock"),
+        ];
+        for change in changes {
+            let mut replaced = None;
+            let result = ControlEndpoint::bind_with(owner.clone(), |directory| {
+                let path = directory.join("endpoint.json");
+                let mut other = read_descriptor(&path, owner.state_path()).unwrap();
+                change(&mut other);
+                let bytes = serde_json::to_vec(&other).unwrap();
+                write_private(&path, &bytes);
+                assert_eq!(
+                    read_descriptor(&path, owner.state_path()).unwrap(),
+                    other,
+                    "SETUP: the replaced descriptor is well formed"
+                );
+                replaced = Some((path, bytes));
+                Err(anyhow::anyhow!("injected failure after publishing"))
+            });
+            assert!(result.is_err());
+            let (path, bytes) = replaced.expect("SETUP: the descriptor was replaced");
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                bytes,
+                "a descriptor that is not its own must survive the failed bind"
+            );
+        }
     }
 
     #[tokio::test]

@@ -2,6 +2,7 @@ use super::{control::*, goal::*, *};
 use crate::{
     config::{AgentConfig, WorkflowClass},
     domain::RiskClass,
+    execution::owner::reopen_owner_for_test,
 };
 use uuid::Uuid;
 
@@ -580,8 +581,8 @@ impl ControlFixture {
     }
     /// A real restart over the same state file (FM §8.2): shutdown, release
     /// every Runtime and owner custody (each awaited, never inferred), then
-    /// `RuntimeOwner::open` (a new epoch), a new Runtime with the same config,
-    /// and a new Unix-peer pair. The temporary directory is kept.
+    /// reopen the owner (a new epoch), create a Runtime with the same config,
+    /// and open a new Unix-peer pair. The temporary directory is kept.
     pub(super) async fn restart(self) -> Self {
         let config = self.runtime.config.clone();
         let _ = self.runtime.shutdown().await;
@@ -616,7 +617,8 @@ impl ControlFixture {
             );
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-        let owner = RuntimeOwner::open(&_dir.path().join("state.db")).unwrap();
+        let owner =
+            reopen_owner_for_test(|| RuntimeOwner::open(&_dir.path().join("state.db"))).unwrap();
         assert!(owner.epoch() > old_epoch, "SETUP: restart has a new epoch");
         let runtime = Arc::new(Runtime::new(owner.clone(), config).unwrap());
         let project = owner

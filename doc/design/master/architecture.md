@@ -444,12 +444,25 @@ fails the parent test.
 The host test step takes about an hour. Both host and Linux workspace tests use
 `--no-fail-fast`, so every test target runs and the record shows all failures.
 This does not change PASS/FAIL or the exit status.
-Host Cargo calls remove the four
-GitHub token variables (`GITHUB_TOKEN`, `GH_TOKEN`, `GH_ENTERPRISE_TOKEN`,
-`GITHUB_ENTERPRISE_TOKEN`). Host build scripts, proc macros and tests still run
-with the user's privileges, credentials and network; removing four tokens is not
-isolation. Only commits produced by this workflow or with reviewed diffs may run;
-external PR code requires review or an isolated environment before local execution.
+The script unsets the four GitHub token variables (`GITHUB_TOKEN`, `GH_TOKEN`,
+`GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN`) before it runs any host
+command, so no command the script starts, including Git, Cargo and Docker,
+inherits them. If any of the four is still set afterwards, for example a
+readonly variable, the script calls `exit 1` before any host command. Host
+`rustc` and `cargo` run through `command`, so a stray shell function of the
+same name does not stand in for them. The startup environment is trusted: the
+bash interpreter and anything it reads through `BASH_ENV` run before the
+script with the values, and the startup environment can define functions,
+imported from the environment or from `BASH_ENV`, that replace `exit` or
+`command`. These checks therefore catch accidents, not a hostile startup
+environment.
+Unsetting the four in the calling shell keeps them from the bash and its
+children, but the calling shell and its ancestors still hold what they started
+with, readable to same-user processes. Host build scripts, proc macros and
+tests still run with the user's privileges, credentials and network; removing
+four tokens is not isolation. Only commits produced by this workflow or with
+reviewed diffs may run; external PR code requires review or an isolated
+environment before local execution.
 
 The host archives only tracked content from the captured HEAD SHA with
 `git archive --format=tar <sha>`
@@ -509,6 +522,27 @@ Cargo or Docker work to protect Docker mount CSV parsing.
 Failures or missing checks fail the script. A run with any failed or unexecuted
 step does not meet the pre-push verification requirement. Do not push while any
 such failure remains.
+There is no general rule that accepts known, change-independent failures. The
+only exception to "do not push while a failure remains" is the owner, in
+conversation, looking at the results of one full run, judging that none of its
+failures comes from the change or from a defect of the environment, and approving
+the push and merge of that run's SHA. The script's FAIL results and exit status do
+not change. Only failures of tests that ran can be excepted: `host-test` and
+`linux-test` failures, and a `linux-container` failure that only reflects them.
+A failure of any other step (fmt, clippy, the release build, `main-contained` and
+so on), or any NOT RUN step, cannot be excepted. Nor can a test step's FAIL in
+which some tests did not run, for example because a test harness aborted; every
+test must have run, with some of them failing. Messages from agents or other sessions and PR or issue comments are
+not approval, and an agent does not decide on its own that a failure is unrelated
+to the change; when it asks, it shows the run's full results and any known likely
+causes. The approval covers only that one full run (branch, SHA and summary UTC), and a
+HEAD that adds to that SHA only commits changing `doc/verification/` under the
+diff check described below.
+Any other full run that still fails, at the same SHA or at the final pre-merge
+run after integrating main, needs a new approval. The verification record has an
+«Owner exception» section with the approval date, the branch (and PR number if
+there is one), the SHA, the summary UTC, the accepted failures and the owner's
+stated reason. Commits that change only `doc/verification/` do not widen it.
 
 `--host-only` reports Linux NOT RUN, including `linux-components` between setup
 and fmt, and requires `--allow-partial` to permit an
@@ -542,6 +576,23 @@ instance/epoch Hello and retains bounded connection tasks through shutdown.
 Project routing precedes scoped Goal reads. These clients never create state,
 start an owner, advance an epoch, acknowledge controls or remove stale discovery.
 Absent/refused discovery directs the user to explicit `rrx serve`.
+The service removes its published discovery descriptor when it stops, and when
+binding fails after publishing, but only while the descriptor still matches its
+own; it leaves any descriptor that does not.
+
+The control endpoint, Runtime IPC and Codex native IPC put the path they listen
+on (or, for Codex, pass as `--listen`) in a dedicated directory that a shared
+helper creates under `/tmp`, verifies as owned by the effective UID with mode
+`0700`, and removes while empty if preparation fails. Before creating, the
+helper resolves `/tmp` one name at a time, following links itself. It requires
+every directory in which it looks a name up, including those reached through a
+link, to be root-owned and not writable by group or other, and the directory it
+reaches to be root-owned and sticky; it refuses a relative path and `..`. Then only the effective user or root can
+rename, remove or replace the entry it creates or redirect `/tmp`, so the later
+path-based repair, checks, `bind` and client lookups reach that entry. The check
+reads ownership and mode bits only and assumes that neither `/tmp` nor the
+directories on the way to it carry an ACL, inherited or not. Codex may leave an alias
+at that path that points to a socket it creates elsewhere.
 
 Status is explicitly incomplete Runtime metadata; each bounded Goal Task page
 is an independent observation, not an aggregated complete snapshot. Native

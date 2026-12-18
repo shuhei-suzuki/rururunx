@@ -102,7 +102,8 @@ fn b3_default_native_owner() {
     );
     let epoch = owner.epoch();
     drop(owner);
-    assert_eq!(RuntimeOwner::open(&path).unwrap().epoch(), epoch + 1);
+    let successor = reopen_owner_for_test(|| RuntimeOwner::open(&path)).unwrap();
+    assert_eq!(successor.epoch(), epoch + 1);
 }
 /// Quiescence is recorded only after the successful pipeline owner epoch begins.
 #[test]
