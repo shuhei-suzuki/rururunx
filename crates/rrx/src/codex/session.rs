@@ -1949,14 +1949,12 @@ impl AgentAdapter for CodexAdapter {
                         cause: Cause::Failed(kind, message),
                         ..
                     } => return Err(failure(*kind, message.clone())),
-                    Outcome::CheckpointCommitted { input_version, .. } => {
-                        if !matches!(control.preparation.state(), Ok(Admission::CheckpointCommitted(version)) if version == *input_version)
-                        {
-                            return Err(failure(
-                                ErrorKind::StateFailure,
-                                "native checkpoint completion lacks its committed input version",
-                            ));
-                        }
+                    Outcome::CheckpointCommitted { input_version, .. } if !matches!(control.preparation.state(), Ok(Admission::CheckpointCommitted(version)) if version == *input_version) =>
+                    {
+                        return Err(failure(
+                            ErrorKind::StateFailure,
+                            "native checkpoint completion lacks its committed input version",
+                        ));
                     }
                     _ => {}
                 }
@@ -2781,13 +2779,11 @@ fn session_event(
                 ));
             }
         }
-        "turn/started" => {
-            if params["threadId"] != thread || params["turn"]["id"] != turn {
-                return Err(failure(
-                    ErrorKind::OwnershipMismatch,
-                    "native turn announcement has foreign identity",
-                ));
-            }
+        "turn/started" if params["threadId"] != thread || params["turn"]["id"] != turn => {
+            return Err(failure(
+                ErrorKind::OwnershipMismatch,
+                "native turn announcement has foreign identity",
+            ));
         }
         _ => {}
     }

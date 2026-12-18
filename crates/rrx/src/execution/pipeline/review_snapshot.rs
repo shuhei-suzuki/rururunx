@@ -286,7 +286,7 @@ fn digest(root: &Path, oid_len: usize) -> Result<String> {
             bytes.push(b' ');
             bytes.extend(name);
             bytes.push(0);
-            for pair in oid.as_bytes().chunks_exact(2) {
+            for pair in oid.as_bytes().as_chunks::<2>().0 {
                 bytes.push(u8::from_str_radix(std::str::from_utf8(pair)?, 16)?);
             }
         }

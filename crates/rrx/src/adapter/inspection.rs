@@ -602,7 +602,7 @@ fn zombie(state: &str) -> io::Result<bool> {
     if suffix.first().is_some_and(|v| matches!(v, b'<' | b'N')) {
         cursor += 1;
     }
-    for flag in [b'X', b'E', b'V', b'L', b's', b'+'] {
+    for flag in *b"XEVLs+" {
         if suffix.get(cursor) == Some(&flag) {
             if flag == b'E' && primary == b'Z' {
                 return Err(framing(Framing::ZombieSuffix));
