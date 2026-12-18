@@ -1,7 +1,9 @@
 use super::*;
 use crate::config::PipelineClis;
+use crate::execution::owner::reopen_owner_for_test;
 use crate::execution::pipeline::test_support::FakeCli;
 use crate::execution::process::capture_probe;
+use std::sync::Arc;
 
 struct Fixture {
     _dir: tempfile::TempDir,
@@ -468,8 +470,12 @@ async fn b3_q_requires_current_epoch() {
             "qualified"
         );
     }
+    let old = Arc::downgrade(&owner);
     drop(owner);
-    let owner = RuntimeOwner::open_mode(&path, crate::config::ExecutionMode::CliPipeline).unwrap();
+    let owner = reopen_owner_for_test(&old, || {
+        RuntimeOwner::open_mode(&path, crate::config::ExecutionMode::CliPipeline)
+    })
+    .unwrap();
     assert_eq!(
         owner
             .store

@@ -1626,6 +1626,8 @@ async fn b2_native_candidates_exclude_pipeline() {
 #[tokio::test]
 #[cfg(target_os = "macos")]
 async fn b2_stale_step_trigger_after_takeover() {
+    use crate::execution::owner::reopen_owner_for_test;
+
     let f = fixture().await;
     let id = f.claim();
     f.unknown(&id);
@@ -1644,7 +1646,10 @@ async fn b2_stale_step_trigger_after_takeover() {
         );
         tokio::task::yield_now().await;
     }
-    let owner = RuntimeOwner::open_mode(&path, crate::config::ExecutionMode::CliPipeline).unwrap();
+    let owner = reopen_owner_for_test(&released, || {
+        RuntimeOwner::open_mode(&path, crate::config::ExecutionMode::CliPipeline)
+    })
+    .unwrap();
     assert!(owner.epoch > epoch);
     let mut store = owner.store.lock().unwrap();
     let expected = store.pipeline_takeover_view().unwrap();

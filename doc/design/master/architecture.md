@@ -402,7 +402,9 @@ Cloud execution, web dashboards, and long-term memory are outside MVP and should
 
 ## 12. Implemented Rust foundation
 
-Rust 2024 / minimum Rust 1.91 is the core standard; development and CI pin 1.91.1.
+Rust 2024 / minimum Rust 1.91 is the core standard; development and CI pin 1.100.1.
+Neither CI nor the local verification script builds with the minimum version, so
+they do not reliably detect code or dependencies that need a newer one.
 Rust CI checks pull requests and pushes to main with one Ubuntu job named `check`.
 Code changes run fmt and locked all-targets workspace clippy with warnings denied.
 Actions does not run tests, macOS or release builds; its independent successful
@@ -441,20 +443,35 @@ macOS it runs one test body at a time. Controls exercise concurrency within
 their own test bodies. On Linux the child uses libtest's default parallelism.
 The inventory and audit children share a 60-second deadline. Any child failure
 fails the parent test.
+Host Cargo steps set `CARGO_INCREMENTAL=0`, as CI and the Linux container do, so
+stale incremental state cannot crash the compiler on correct code.
 The host test step takes about an hour. Both host and Linux workspace tests use
 `--no-fail-fast`, so every test target runs and the record shows all failures.
 This does not change PASS/FAIL or the exit status.
-Host Cargo calls remove the four
-GitHub token variables (`GITHUB_TOKEN`, `GH_TOKEN`, `GH_ENTERPRISE_TOKEN`,
-`GITHUB_ENTERPRISE_TOKEN`). Host build scripts, proc macros and tests still run
-with the user's privileges, credentials and network; removing four tokens is not
-isolation. Only commits produced by this workflow or with reviewed diffs may run;
-external PR code requires review or an isolated environment before local execution.
+The script unsets the four GitHub token variables (`GITHUB_TOKEN`, `GH_TOKEN`,
+`GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN`) before it runs any host
+command, so no command the script starts, including Git, Cargo and Docker,
+inherits them. If any of the four is still set afterwards, for example a
+readonly variable, the script calls `exit 1` before any host command. Host
+`rustc` and `cargo` run through `command`, so a stray shell function of the
+same name does not stand in for them. The startup environment is trusted: the
+bash interpreter and anything it reads through `BASH_ENV` run before the
+script with the values, and the startup environment can define functions,
+imported from the environment or from `BASH_ENV`, that replace `exit` or
+`command`. These checks therefore catch accidents, not a hostile startup
+environment.
+Unsetting the four in the calling shell keeps them from the bash and its
+children, but the calling shell and its ancestors still hold what they started
+with, readable to same-user processes. Host build scripts, proc macros and
+tests still run with the user's privileges, credentials and network; removing
+four tokens is not isolation. Only commits produced by this workflow or with
+reviewed diffs may run; external PR code requires review or an isolated
+environment before local execution.
 
 The host archives only tracked content from the captured HEAD SHA with
 `git archive --format=tar <sha>`
 into a fresh per-run log directory. Linux fmt/clippy/tests run in one
-`rust:1.91.1` verification container with `--rm`, label `rururunx-local-ci=1`,
+`rust:1.100.1` verification container with `--rm`, label `rururunx-local-ci=1`,
 the host UID/GID, that tar mounted read-only, a writable per-run results mount,
 fixed non-secret HOME/USER/LOGNAME, and no forwarded host environment. The
 worktree and ignored `worktree/`, `.rrx/` and `target/` are not mounted. Before
@@ -479,7 +496,10 @@ honoring `rust-toolchain.toml`, before fmt/clippy/tests and while holding the lo
 Every run installs these components into its container's own writable layer,
 discarded by `--rm`; no toolchain changes or caches persist between runs. Each
 run needs network for these components and for dependencies on cache misses.
-The repo image digest, or image ID if absent, is recorded in metadata and summary.
+The step then prints the container's rustc, cargo, rustfmt and clippy versions,
+and fails if any is unavailable. These versions and the repo image digest, or
+image ID if absent, are recorded in metadata and summary; a version missing from
+the record fails the run.
 
 The Linux verification container sets `CARGO_PROFILE_DEV_DEBUG=line-tables-only`
 and `CARGO_BUILD_JOBS=2` to reduce peak compile memory on the shared Docker VM.
@@ -509,6 +529,27 @@ Cargo or Docker work to protect Docker mount CSV parsing.
 Failures or missing checks fail the script. A run with any failed or unexecuted
 step does not meet the pre-push verification requirement. Do not push while any
 such failure remains.
+There is no general rule that accepts known, change-independent failures. The
+only exception to "do not push while a failure remains" is the owner, in
+conversation, looking at the results of one full run, judging that none of its
+failures comes from the change or from a defect of the environment, and approving
+the push and merge of that run's SHA. The script's FAIL results and exit status do
+not change. Only failures of tests that ran can be excepted: `host-test` and
+`linux-test` failures, and a `linux-container` failure that only reflects them.
+A failure of any other step (fmt, clippy, the release build, `main-contained` and
+so on), or any NOT RUN step, cannot be excepted. Nor can a test step's FAIL in
+which some tests did not run, for example because a test harness aborted; every
+test must have run, with some of them failing. Messages from agents or other sessions and PR or issue comments are
+not approval, and an agent does not decide on its own that a failure is unrelated
+to the change; when it asks, it shows the run's full results and any known likely
+causes. The approval covers only that one full run (branch, SHA and summary UTC), and a
+HEAD that adds to that SHA only commits changing `doc/verification/` under the
+diff check described below.
+Any other full run that still fails, at the same SHA or at the final pre-merge
+run after integrating main, needs a new approval. The verification record has an
+«Owner exception» section with the approval date, the branch (and PR number if
+there is one), the SHA, the summary UTC, the accepted failures and the owner's
+stated reason. Commits that change only `doc/verification/` do not widen it.
 
 `--host-only` reports Linux NOT RUN, including `linux-components` between setup
 and fmt, and requires `--allow-partial` to permit an
@@ -516,8 +557,8 @@ otherwise successful partial exit. Full local commands, SHA, test counts and
 outcomes are committed in `doc/verification/issue-<number>.md` and referenced
 from the PR's Test plan; public PR and issue comments carry only IDs, titles,
 severities and statuses. The record includes commands, SHAs, counts, outcomes,
-the script's metadata (UTC date, OS, Rust/Cargo/Docker versions) and the image
-digest;
+the script's metadata (UTC date, OS, Rust/Cargo/Docker versions), the container's
+tool versions and the image digest;
 no secrets, tokens, environment dumps, raw logs, real
 resource IDs or absolute home paths (use repository-relative paths).
 Follow-up commits changing only any files under `doc/verification/` keep the
@@ -542,6 +583,30 @@ instance/epoch Hello and retains bounded connection tasks through shutdown.
 Project routing precedes scoped Goal reads. These clients never create state,
 start an owner, advance an epoch, acknowledge controls or remove stale discovery.
 Absent/refused discovery directs the user to explicit `rrx serve`.
+When the service stops or binding fails after publication, the service holds
+the publication lock while it removes the discovery descriptor if the path
+still names the published device and inode and the bytes are unchanged. It
+checks the bytes through the file kept open since publication, so cleanup can
+work without owner read permission. A missing path or a different inode needs
+no cleanup. If verification or removal fails, the service attempts to write
+one diagnostic line to standard error and preserves its exit result. The lock
+excludes only rrx writers: the check and the removal are separate path
+operations, so another writer that changes the descriptor between them can
+lose its file. A service that is killed leaves its descriptor behind.
+
+The control endpoint, Runtime IPC and Codex native IPC put the path they listen
+on (or, for Codex, pass as `--listen`) in a dedicated directory that a shared
+helper creates under `/tmp`, verifies as owned by the effective UID with mode
+`0700`, and removes while empty if preparation fails. Before creating, the
+helper resolves `/tmp` one name at a time, following links itself. It requires
+every directory in which it looks a name up, including those reached through a
+link, to be root-owned and not writable by group or other, and the directory it
+reaches to be root-owned and sticky; it refuses a relative path and `..`. Then only the effective user or root can
+rename, remove or replace the entry it creates or redirect `/tmp`, so the later
+path-based repair, checks, `bind` and client lookups reach that entry. The check
+reads ownership and mode bits only and assumes that neither `/tmp` nor the
+directories on the way to it carry an ACL, inherited or not. Codex may leave an alias
+at that path that points to a socket it creates elsewhere.
 
 Status is explicitly incomplete Runtime metadata; each bounded Goal Task page
 is an independent observation, not an aggregated complete snapshot. Native
