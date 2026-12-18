@@ -1646,7 +1646,7 @@ async fn b2_stale_step_trigger_after_takeover() {
         );
         tokio::task::yield_now().await;
     }
-    let owner = reopen_owner_for_test(|| {
+    let owner = reopen_owner_for_test(&released, || {
         RuntimeOwner::open_mode(&path, crate::config::ExecutionMode::CliPipeline)
     })
     .unwrap();

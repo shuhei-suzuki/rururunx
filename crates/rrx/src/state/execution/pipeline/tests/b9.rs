@@ -1434,7 +1434,7 @@ async fn b9_startup_reconciles_retired_launch_probe() {
         assert!(tokio::time::Instant::now() < deadline, "owner retained");
         tokio::task::yield_now().await;
     }
-    let owner = reopen_owner_for_test(|| {
+    let owner = reopen_owner_for_test(&released, || {
         RuntimeOwner::open_mode(&state, crate::config::ExecutionMode::CliPipeline)
     })
     .unwrap();
@@ -2023,7 +2023,7 @@ async fn f_k5_takeover_and_recovery() {
         assert!(tokio::time::Instant::now() < deadline);
         tokio::task::yield_now().await;
     }
-    let owner = reopen_owner_for_test(|| {
+    let owner = reopen_owner_for_test(&released, || {
         RuntimeOwner::open_mode(&state, crate::config::ExecutionMode::CliPipeline)
     })
     .unwrap();

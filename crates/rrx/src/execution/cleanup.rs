@@ -445,7 +445,7 @@ mod tests {
         let worker = CleanupWorker::start(&owner).unwrap();
         drop(owner);
         assert!(weak.upgrade().is_none());
-        let successor = reopen_owner_for_test(|| RuntimeOwner::open(&state)).unwrap();
+        let successor = reopen_owner_for_test(&weak, || RuntimeOwner::open(&state)).unwrap();
         assert!(successor.epoch() > epoch);
         worker.shutdown().await;
     }
