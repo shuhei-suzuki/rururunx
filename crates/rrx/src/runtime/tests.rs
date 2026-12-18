@@ -1372,8 +1372,8 @@ async fn actual_control_loop_persists_named_hold_without_authority_bumps() {
                     |r| r.get(0),
                 )
                 .unwrap();
-            if attention.is_some() {
-                assert!(attention.unwrap().contains("native_binding_unavailable"));
+            if let Some(attention) = attention {
+                assert!(attention.contains("native_binding_unavailable"));
                 break;
             }
             tokio::task::yield_now().await;

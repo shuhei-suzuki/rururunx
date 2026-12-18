@@ -402,7 +402,9 @@ Cloud execution, web dashboards, and long-term memory are outside MVP and should
 
 ## 12. Implemented Rust foundation
 
-Rust 2024 / minimum Rust 1.91 is the core standard; development and CI pin 1.91.1.
+Rust 2024 / minimum Rust 1.91 is the core standard; development and CI pin 1.100.1.
+Neither CI nor the local verification script builds with the minimum version, so
+they do not reliably detect code or dependencies that need a newer one.
 Rust CI checks pull requests and pushes to main with one Ubuntu job named `check`.
 Code changes run fmt and locked all-targets workspace clippy with warnings denied.
 Actions does not run tests, macOS or release builds; its independent successful
@@ -441,6 +443,8 @@ macOS it runs one test body at a time. Controls exercise concurrency within
 their own test bodies. On Linux the child uses libtest's default parallelism.
 The inventory and audit children share a 60-second deadline. Any child failure
 fails the parent test.
+Host Cargo steps set `CARGO_INCREMENTAL=0`, as CI and the Linux container do, so
+stale incremental state cannot crash the compiler on correct code.
 The host test step takes about an hour. Both host and Linux workspace tests use
 `--no-fail-fast`, so every test target runs and the record shows all failures.
 This does not change PASS/FAIL or the exit status.
@@ -467,7 +471,7 @@ environment before local execution.
 The host archives only tracked content from the captured HEAD SHA with
 `git archive --format=tar <sha>`
 into a fresh per-run log directory. Linux fmt/clippy/tests run in one
-`rust:1.91.1` verification container with `--rm`, label `rururunx-local-ci=1`,
+`rust:1.100.1` verification container with `--rm`, label `rururunx-local-ci=1`,
 the host UID/GID, that tar mounted read-only, a writable per-run results mount,
 fixed non-secret HOME/USER/LOGNAME, and no forwarded host environment. The
 worktree and ignored `worktree/`, `.rrx/` and `target/` are not mounted. Before
@@ -492,7 +496,10 @@ honoring `rust-toolchain.toml`, before fmt/clippy/tests and while holding the lo
 Every run installs these components into its container's own writable layer,
 discarded by `--rm`; no toolchain changes or caches persist between runs. Each
 run needs network for these components and for dependencies on cache misses.
-The repo image digest, or image ID if absent, is recorded in metadata and summary.
+The step then prints the container's rustc, cargo, rustfmt and clippy versions,
+and fails if any is unavailable. These versions and the repo image digest, or
+image ID if absent, are recorded in metadata and summary; a version missing from
+the record fails the run.
 
 The Linux verification container sets `CARGO_PROFILE_DEV_DEBUG=line-tables-only`
 and `CARGO_BUILD_JOBS=2` to reduce peak compile memory on the shared Docker VM.
@@ -550,8 +557,8 @@ otherwise successful partial exit. Full local commands, SHA, test counts and
 outcomes are committed in `doc/verification/issue-<number>.md` and referenced
 from the PR's Test plan; public PR and issue comments carry only IDs, titles,
 severities and statuses. The record includes commands, SHAs, counts, outcomes,
-the script's metadata (UTC date, OS, Rust/Cargo/Docker versions) and the image
-digest;
+the script's metadata (UTC date, OS, Rust/Cargo/Docker versions), the container's
+tool versions and the image digest;
 no secrets, tokens, environment dumps, raw logs, real
 resource IDs or absolute home paths (use repository-relative paths).
 Follow-up commits changing only any files under `doc/verification/` keep the
