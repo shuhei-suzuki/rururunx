@@ -47,13 +47,14 @@
 - `crates/rrx-spawn-hygiene/src/tests/api_wiring.rs:187` などの通常ファイルの読み取りには EOF 観測期限が無い。
 - `crates/rrx-spawn-hygiene/src/tests/controls.rs:343–358` の stdio 対照は stdout と stderr を `read_to_string` で EOF まで読む。読み取りの期限が無いため対象外とする。
 - `crates/rrx-process-tracker/src/macos/host.rs:158`、235、275 行の `read_line` は子の出力から PID や ready を読む。読み取りの期限が無いため対象外とする。
+- `crates/rrx/src/execution/pipeline/custody/tests.rs:139–142` の `read_line` と `crates/rrx/tests/daemon_native.rs:489–490` の `lines()` は子の出力から PID などを読む。読み取りの期限が無いため対象外とする。
 
 製品の公開契約やマスター設計書の更新箇所は無し。#89 の分類契約と #149 の観測期限の契約は維持する。
 
 ## テスト方針
 
 - `poll_read` のループを、時計と 1 バイトの読み取りを引数で差し替えられる同ファイル内の補助に置き、通常は `Instant::now` と `File::read` を使う。試験専用モジュールの中だけの差し替えとする。空のパイプを作り書き込み端を閉じ、実際に EOF を読む。試験の時計はループの入口と poll の後では期限前を返し、読み取りが成功した時点で同じスレッドから期限ちょうどに進める（`Cell` で時刻を保持する）。読み取り前の判定を通った後の `Ok(0)` を `LateRead` とすることを検査する。purpose を EOF と ready の両方で試し、ready の最終バイトを同じように期限後に読んだ場合も検査する。時計を進めない正常対照では `Eof` または `Ready` になる。睡眠や別スレッドの実行時刻には依存しない。
-- 遅い観測の結果を分類器に渡す試験を追加する。正常な group・ready・生存確認・一致する受信と join のもとで EOF が `LateRead` の場合に `NoResult` を検査する。正常の EOF と、読み取り試行があった通常の EOF 用 `Deadline` は既存の worker 対照で確かめる。
+- 遅い観測の結果を分類器に渡す試験を追加する。正常な group・ready・生存確認・一致する受信と join のもとで EOF が `LateRead` の場合に `NoResult` を検査する。同じ試験の正の対照で `Deadline { purpose: Eof, attempted_read: true }` が `DelayedEof` になることを検査し、正常の EOF は既存の worker 対照で確かめる。
 - `CONTROLS` に EOF reader の開始遅れの fault と normal の組を加える。`controls.rs` の親側で `drop(write)` の直後に期限を取得し、fault の場合だけ `std::thread::spawn` の前にその期限に達するまで単調時計を確認しながら待つ。期限は更新せず、そのまま読み取りスレッドを経て `poll_read` に渡す。書き込み端が継承されない正常な worker と同じ条件で、`Deadline { purpose: Eof, attempted_read: false }` と `NoResult`、完全な回収、mutant kill に数えられないことを既存の `observation_failures_have_normal_worker_pairs` で確かめる。新 fault では回収後に `P4C EOF reader start delayed transport={transport:?}` の行も出し、専用の witness `P4C EOF reader start delayed transport=Received(Deadline { purpose: Eof, attempted_read: false })` で `EOF_INACTIVE_DEADLINE` と区別する。normal では `Eof` と `Pass` を検査する。ready や閉鎖前の生存確認の前に EOF 用の期限を設定する経路が無いことは、`poll_read` の 2 つの実呼び出し元を読んで確認する。
 - マーカー待ちの回帰テストは `#[tokio::test(start_paused = true)]` と既存の一時ディレクトリを使う。起動準備や製品タスクは起動しない。観測開始時に期限を決め、期限前にマーカーが存在する場合に成功すること、マーカーの生成を期限ちょうど又は期限後まで遅らせた場合に失敗することを確かめる。同じ絶対期限を渡し、期限後に初めて補助が実行される場合も含める。実際の `b4_stdin_eof` で起動後の期限設定、通常の終了・入力内容、失敗時の回収の経路を確認する。
 

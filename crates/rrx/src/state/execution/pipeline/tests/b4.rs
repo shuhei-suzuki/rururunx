@@ -2,7 +2,13 @@ use super::*;
 use crate::execution::pipeline::{
     LaunchResult, PipelineRole, StepCustody, StepInput, step_arguments, test_support::FakeCli,
 };
-use std::{collections::BTreeSet, path::PathBuf, sync::Arc};
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+use tokio::time::{Instant, sleep_until};
 
 struct Harness {
     f: Fixture,
@@ -240,13 +246,8 @@ async fn b4_stdin_eof() {
     h.fake.control("exec-last", "complete\n");
     let custody = h.started().await;
     // Bound the regression test well below the production input and step deadlines.
-    let result = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        while !h.fake.directory.join("stdin-eof").exists() {
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-    })
-    .await;
-    if result.is_err() {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    if !wait_for_stdin_eof(&h.fake.directory.join("stdin-eof"), deadline).await {
         // Clean up the stalled child only on failure, never to produce success.
         custody.request_stop();
         custody.wait().await.unwrap();
@@ -264,6 +265,47 @@ async fn b4_stdin_eof() {
         h.prompt
     );
     h.close().await;
+}
+
+async fn wait_for_stdin_eof(path: &Path, deadline: Instant) -> bool {
+    loop {
+        let exists = path.exists();
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        if exists {
+            return true;
+        }
+        sleep_until((now + Duration::from_millis(10)).min(deadline)).await;
+    }
+}
+
+/// The marker must be observed strictly before the deadline even if a pending wait resumes late.
+#[tokio::test(start_paused = true)]
+async fn b4_stdin_eof_marker_deadline() {
+    for (elapsed, expected) in [(9, true), (10, false), (11, false)] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("stdin-eof");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let wait = wait_for_stdin_eof(&path, deadline);
+        tokio::pin!(wait);
+        assert!(futures_util::poll!(&mut wait).is_pending());
+        tokio::time::advance(Duration::from_secs(elapsed)).await;
+        std::fs::write(&path, b"").unwrap();
+        assert_eq!(wait.await, expected, "elapsed={elapsed}s");
+    }
+}
+
+/// Starting the marker wait after expiry cannot grant another observation window.
+#[tokio::test(start_paused = true)]
+async fn b4_stdin_eof_marker_late_start() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("stdin-eof");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    tokio::time::advance(Duration::from_secs(11)).await;
+    std::fs::write(&path, b"").unwrap();
+    assert!(!wait_for_stdin_eof(&path, deadline).await);
 }
 
 /// Agent launches never inherit credentials or environment keys outside the allowlist.

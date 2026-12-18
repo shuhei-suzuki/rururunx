@@ -10,6 +10,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(super) const OBSERVATION_TIMEOUT: Duration = Duration::from_secs(2);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ReadPurpose {
     Ready,
@@ -47,6 +49,9 @@ pub(super) enum ReadOutcome {
     Deadline {
         purpose: ReadPurpose,
         attempted_read: bool,
+    },
+    LateRead {
+        purpose: ReadPurpose,
     },
     Cancelled,
     IoFailure {
@@ -122,6 +127,7 @@ pub(super) enum Fault {
     BeforeExited,
     AfterExited,
     InactiveDeadline,
+    ReaderStartDelayed,
 }
 impl Fault {
     pub fn live_observation(self, point: LivePoint) -> LiveObservation {
@@ -152,10 +158,31 @@ impl Fault {
 }
 
 pub(super) fn poll_read(
+    file: File,
+    cancel: &AtomicBool,
+    purpose: ReadPurpose,
+    fault: Fault,
+    deadline: Instant,
+) -> ReadOutcome {
+    poll_read_with(
+        file,
+        cancel,
+        purpose,
+        fault,
+        deadline,
+        Instant::now,
+        File::read,
+    )
+}
+
+fn poll_read_with(
     mut file: File,
     cancel: &AtomicBool,
     purpose: ReadPurpose,
     fault: Fault,
+    deadline: Instant,
+    now: impl Fn() -> Instant,
+    mut read_byte: impl FnMut(&mut File, &mut [u8]) -> io::Result<usize>,
 ) -> ReadOutcome {
     if purpose == ReadPurpose::Ready && fault == Fault::ReadyCancel {
         cancel.store(true, Ordering::Release);
@@ -176,14 +203,13 @@ pub(super) fn poll_read(
     if let Err(error) = rustix::fs::fcntl_setfl(&file, flags | rustix::fs::OFlags::NONBLOCK) {
         return ReadOutcome::error(Operation::Configure, error.into());
     }
-    let deadline = Instant::now() + Duration::from_secs(2);
     let mut attempted_read = false;
     let mut bytes = Vec::new();
     loop {
         if cancel.load(Ordering::Acquire) {
             return ReadOutcome::Cancelled;
         }
-        if Instant::now() >= deadline {
+        if now() >= deadline {
             return ReadOutcome::Deadline {
                 purpose,
                 attempted_read,
@@ -210,7 +236,7 @@ pub(super) fn poll_read(
         if cancel.load(Ordering::Acquire) {
             return ReadOutcome::Cancelled;
         }
-        if Instant::now() >= deadline {
+        if now() >= deadline {
             return ReadOutcome::Deadline {
                 purpose,
                 attempted_read,
@@ -220,9 +246,10 @@ pub(super) fn poll_read(
         let read = if fault.read_error(purpose) {
             Err(io::Error::from_raw_os_error(libc::EIO))
         } else {
-            file.read(&mut byte)
+            read_byte(&mut file, &mut byte)
         };
         match read {
+            Ok(_) if now() >= deadline => return ReadOutcome::LateRead { purpose },
             Ok(0) => {
                 return match purpose {
                     ReadPurpose::Ready => ReadOutcome::ReadyClosed,
@@ -499,6 +526,13 @@ const CONTROLS: &[Control] = &[
         expected: Expected::NoResult,
         witness: "read: Deadline { purpose: Eof, attempted_read: false }",
     },
+    Control {
+        fault_case: "EOF_READER_START_DELAYED",
+        normal_case: "EOF_READER_START_DELAYED_NORMAL",
+        fault: Fault::ReaderStartDelayed,
+        expected: Expected::NoResult,
+        witness: "P4C EOF reader start delayed transport=Received(Deadline { purpose: Eof, attempted_read: false })",
+    },
 ];
 
 pub(super) fn worker_input(case: &str) -> Option<WorkerInput> {
@@ -526,6 +560,7 @@ pub(super) fn worker_input(case: &str) -> Option<WorkerInput> {
     None
 }
 
+/// Observation failures retain their witnesses and complete recovery alongside passing normal controls.
 #[test]
 fn observation_failures_have_normal_worker_pairs() {
     use super::owner::{Classification, WorkerGroupOwner};
@@ -577,6 +612,82 @@ fn observation_failures_have_normal_worker_pairs() {
             }
         }
     }
+}
+
+/// EOF and ready reads can succeed only if observed strictly before the deadline.
+#[test]
+fn successful_reads_observed_at_deadline_are_late() {
+    use std::{cell::Cell, io::Write};
+
+    for (purpose, payload, expected) in [
+        (ReadPurpose::Eof, &b""[..], ReadOutcome::Eof),
+        (ReadPurpose::Ready, &b""[..], ReadOutcome::ReadyClosed),
+        (ReadPurpose::Ready, &b"ready\n"[..], ReadOutcome::Ready),
+    ] {
+        for late in [false, true] {
+            let (read, write) = rustix::pipe::pipe().unwrap();
+            let mut writer = File::from(write);
+            writer.write_all(payload).unwrap();
+            drop(writer);
+            let now = Cell::new(Instant::now());
+            let deadline = now.get() + OBSERVATION_TIMEOUT;
+            let outcome = poll_read_with(
+                File::from(read),
+                &AtomicBool::new(false),
+                purpose,
+                Fault::None,
+                deadline,
+                || now.get(),
+                |file, byte| {
+                    let count = file.read(byte)?;
+                    if late && (count == 0 || byte[0] == b'\n') {
+                        now.set(deadline);
+                    }
+                    Ok(count)
+                },
+            );
+            assert_eq!(
+                outcome,
+                if late {
+                    ReadOutcome::LateRead { purpose }
+                } else {
+                    expected
+                },
+                "purpose={purpose:?} payload={payload:?} late={late}"
+            );
+        }
+    }
+}
+
+/// A late EOF read cannot establish a delayed-EOF witness even with matching reader evidence.
+#[test]
+fn late_eof_is_no_result() {
+    let classify = |read| {
+        classify_inheritance(
+            true,
+            ReadOutcome::Ready,
+            LiveObservation::Alive,
+            LiveObservation::Alive,
+            TransportOutcome::Received(read),
+            &[JoinedReader::Completed(ReaderExit {
+                read,
+                delivery: DeliveryAttempt::Sent,
+            })],
+        )
+    };
+    assert!(matches!(
+        classify(ReadOutcome::LateRead {
+            purpose: ReadPurpose::Eof,
+        }),
+        WorkerObservation::NoResult(_)
+    ));
+    assert!(matches!(
+        classify(ReadOutcome::Deadline {
+            purpose: ReadPurpose::Eof,
+            attempted_read: true,
+        }),
+        WorkerObservation::DelayedEof
+    ));
 }
 
 #[test]
