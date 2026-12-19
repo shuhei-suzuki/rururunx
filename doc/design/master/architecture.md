@@ -440,7 +440,10 @@ process groups within short windows can interfere with each other. The
 `git_owner` audit child reruns the same test binary with a cleared environment
 and explicit selectors to audit private-pool isolation in a fresh process. On
 macOS it runs one test body at a time. Controls exercise concurrency within
-their own test bodies. On Linux the child uses libtest's default parallelism.
+their own test bodies. On macOS under host load, at libtest's default
+parallelism, short shells of success-expected operations can end by SIGKILL
+before they are observed; the sender is not identified, so the macOS child stays
+serial. On Linux the child uses libtest's default parallelism.
 The inventory and audit children share a 60-second deadline. Any child failure
 fails the parent test.
 Host Cargo steps set `CARGO_INCREMENTAL=0`, as CI and the Linux container do, so
