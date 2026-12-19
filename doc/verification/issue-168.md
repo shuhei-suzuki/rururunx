@@ -52,6 +52,18 @@ The `Deserialize` test reads each case from a JSON value and then from JSON text
 | `Deserialize` as a Visitor that trims in `visit_str` but not in `visit_string` | ok | FAILED | `leading space from body` accepted (assertion) |
 | `Deserialize` as a Visitor that also reads a number array as UTF-8 | ok | FAILED | the ASCII byte array of the reference from value accepted (assertion) |
 
+## Reviews
+
+- Design: Sol, 2 rounds. All findings fixed (Medium 4, Low 7).
+- Implementation, round 1: Sol (diff) and Opus (security and contract) in parallel. Neither found Critical or High.
+- Rounds 2–5: the reviewer that raised each finding checked its fix.
+- Severities found:
+  - Sol: Medium 4, Low 10 over three rounds.
+  - Opus: Medium 1, Low 11, minor 3 over five rounds.
+- All test and product-code findings are resolved.
+- Pre-authentication responses: the design's description was wrong in two consecutive rounds. The design now keeps only the fact that the query token reaches `from_str` with no authentication check before it. The responses are left to #170, together with the query extraction and the per-route refusals.
+- Last Opus check: one Low remained, a mismatch between the requirements and the design about what #170 covers. The requirements were aligned in the same commit as this record, with no further round.
+
 ## Full local CI
 
 Not run yet. It will run with `scripts/local-ci.sh` on a clean HEAD that contains these tests. The run will be recorded here with its SHA and results.
