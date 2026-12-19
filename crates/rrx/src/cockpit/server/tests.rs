@@ -2692,11 +2692,12 @@ fn target_token_case<T>(label: &str, run: impl FnOnce() -> T + std::panic::Unwin
     std::panic::catch_unwind(run).unwrap_or_else(|_| panic!("{label}: panicked"))
 }
 
-/// A JSON string literal that writes every character of `text` as an escape.
+/// A JSON string literal that writes every UTF-16 code unit of `text` as an
+/// escape.
 fn escaped_json_string(text: &str) -> String {
     let escapes: String = text
-        .chars()
-        .map(|c| format!("\\u{:04x}", c as u32))
+        .encode_utf16()
+        .map(|unit| format!("\\u{unit:04x}"))
         .collect();
     format!("\"{escapes}\"")
 }
@@ -2707,12 +2708,14 @@ fn escaped_json_string(text: &str) -> String {
 fn target_token_parses_only_64_lowercase_hex() {
     let token = target_token_case("reference", || TOKEN_TEXT.parse::<TargetToken>());
     assert_eq!(token, Ok(TargetToken(TOKEN_VALUE)));
-    assert_eq!(token.unwrap().to_string(), TOKEN_TEXT);
+    let shown = target_token_case("reference", || token.unwrap().to_string());
+    assert_eq!(shown, TOKEN_TEXT);
     for (label, text, accepted) in target_token_cases() {
         match target_token_case(&label, || text.parse::<TargetToken>()) {
             Ok(token) => {
                 assert!(accepted, "{label}: accepted {text:?}");
-                assert_eq!(token.to_string(), text, "{label}");
+                let shown = target_token_case(&label, || token.to_string());
+                assert_eq!(shown, text, "{label}");
             }
             Err(refusal) => {
                 assert!(!accepted, "{label}: refused {text:?}");
@@ -2731,7 +2734,6 @@ fn target_token_deserialize_uses_the_same_check() {
     });
     assert_eq!(read.unwrap(), TargetToken(TOKEN_VALUE));
     for (label, text, accepted) in target_token_cases() {
-        let parsed = target_token_case(&label, || text.parse::<TargetToken>()).ok();
         let value = Value::String(text.clone());
         let from_value = target_token_case(&label, || serde_json::from_value::<TargetToken>(value));
         let body = serde_json::to_vec(&text).unwrap();
@@ -2739,7 +2741,8 @@ fn target_token_deserialize_uses_the_same_check() {
         for (source, read) in [("value", from_value.ok()), ("body", from_body.ok())] {
             assert_eq!(read.is_some(), accepted, "{label} from {source}: {text:?}");
             if let Some(token) = read {
-                assert_eq!(Some(token), parsed, "{label} from {source}");
+                let parsed = target_token_case(&label, || text.parse::<TargetToken>());
+                assert_eq!(Ok(token), parsed, "{label} from {source}");
             }
         }
     }
@@ -2761,7 +2764,10 @@ fn target_token_deserialize_uses_the_same_check() {
         json!({ "token": TOKEN_TEXT }),
     ] {
         let label = value.to_string();
-        let read = target_token_case(&label, || serde_json::from_value::<TargetToken>(value));
-        assert!(read.is_err(), "{label}");
+        let body = serde_json::to_vec(&value).unwrap();
+        let from_value = target_token_case(&label, || serde_json::from_value::<TargetToken>(value));
+        assert!(from_value.is_err(), "{label} from value");
+        let from_body = target_token_case(&label, || serde_json::from_slice::<TargetToken>(&body));
+        assert!(from_body.is_err(), "{label} from body");
     }
 }
