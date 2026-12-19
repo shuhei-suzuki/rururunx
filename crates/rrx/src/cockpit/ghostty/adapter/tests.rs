@@ -164,6 +164,11 @@ impl Fixture {
         generation().binding_target(id)
     }
 
+    /// Report Automation consent as not granted to every later check.
+    pub(in crate::cockpit) fn deny_consent(&self) {
+        self.processes.consent.store(false, Ordering::Relaxed);
+    }
+
     /// Answer every later check of a stored generation's process with `answer`.
     pub(in crate::cockpit) fn stored_process(&self, answer: Result<bool, Refusal>) {
         *self.processes.stored.lock().unwrap() = Some(answer);
@@ -375,8 +380,8 @@ fn t_ghostty_gen_adapter_refuses_unproven_and_ambiguous() {
 }
 
 // Consent mutations: treat an unknown token as a request to run JXA, skip
-// the fresh permission check after a successful Discover, or gate Discover
-// on pre-existing consent.
+// the fresh permission check after a successful Discover (for Focus or a
+// binding List), or gate Discover on pre-existing consent.
 #[test]
 fn t_ghostty_consent_only_discover_may_run_without_consent() {
     let fixture = Fixture::new(&[VERSION], &[br#"{"status":"consent_required"}"#, LISTED]);
@@ -395,6 +400,12 @@ fn t_ghostty_consent_only_discover_may_run_without_consent() {
     let token = fixture.discover_token();
     fixture.processes.consent.store(false, Ordering::Relaxed);
     assert_eq!(fixture.focus(token), Err(Refusal::ConsentRequired));
+    assert_eq!(
+        fixture
+            .adapter
+            .binding_observation(&generation().binding_target("fixture-terminal")),
+        Err(Refusal::ConsentRequired)
+    );
     assert_eq!(fixture.calls(), 2);
 }
 

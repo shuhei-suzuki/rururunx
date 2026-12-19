@@ -9,6 +9,7 @@ pub mod domain;
 pub mod execution;
 pub mod git;
 mod goal;
+mod private_tmp;
 pub mod project;
 pub mod runtime;
 pub mod state;

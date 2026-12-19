@@ -395,8 +395,8 @@ mod tests {
             "const code = String(error).match(/\\((-\\d+)\\)$/);",
             // JXA puts the number in `errorNumber` with no suffix in the text.
             "const number = Number(error.errorNumber || error.number || (code && code[1]));",
-            "if (!addressed) {",
-            "return JSON.stringify({status: number === -2700 ? \"process_gone\" : \"script_error\"});",
+            "if (!addressed && number === -2700) {",
+            "return JSON.stringify({status: \"process_gone\"});",
             "}",
         ];
         const GONE: [&str; 3] = [

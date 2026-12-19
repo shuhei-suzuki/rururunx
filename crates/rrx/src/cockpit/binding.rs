@@ -1079,17 +1079,29 @@ impl Control {
             TerminalBindingTarget::Ghostty { .. } => {
                 let ghostty = state.ghostty.clone().ok_or("target_unavailable")?;
                 let target = target.clone();
-                time::timeout(
-                    GHOSTTY_SCRIPT_TIMEOUT + COCKPIT_HEADER_TIMEOUT,
+                // The deadline bounds which observation this request may use,
+                // not the worker: a result first seen after it is dropped and
+                // nothing is written. An abandoned worker holds the adapter's
+                // lock until its observation returns, so a retry meanwhile is
+                // refused as unavailable; a native call may outlast its wait.
+                let deadline = Instant::now() + GHOSTTY_SCRIPT_TIMEOUT + COCKPIT_HEADER_TIMEOUT;
+                let observed = time::timeout_at(
+                    deadline,
                     task::spawn_blocking(move || ghostty.binding_observation(&target)),
                 )
                 .await
                 .map_err(|_| "target_unavailable")?
-                .map_err(|_| "target_unavailable")?
+                .map_err(|_| "target_unavailable")?;
+                // A result ready but first polled after the deadline is refused too.
+                if Instant::now() > deadline {
+                    return Err("target_unavailable");
+                }
+                observed
             }
         }
         .map_err(|refusal| match refusal {
             Refusal::UnreadableCandidate => "target_unreadable",
+            Refusal::ConsentRequired => "consent_required",
             _ => "target_unavailable",
         })?;
         let Some((target, cwd)) = observed else {
@@ -1724,6 +1736,32 @@ mod tests {
         ));
         assert_eq!(rrxd.clears(), 1);
         assert_eq!(fixture.calls(), 0);
+    }
+
+    // Consent mutations (Ghostty): skip the consent check before the
+    // re-observation's List, or map its refusal to `target_unavailable`.
+    #[tokio::test]
+    async fn unbind_reports_missing_ghostty_consent_without_a_list() {
+        use super::rrxd_fixture::Rrxd;
+        use crate::cockpit::{ghostty, local_socket::Reply, tmux};
+
+        let mut rrxd = Rrxd::start().await;
+        let fixture = ghostty::Fixture::proven(&[ghostty::LISTED]);
+        let (id, version) = rrxd.set(fixture.binding_target("fixture-terminal")).await;
+        rrxd.serve(State::with_terminals(
+            tmux::Adapter::product().unwrap(),
+            fixture.adapter(),
+        ))
+        .await;
+        fixture.discover_token();
+        fixture.deny_consent();
+        let reply = rrxd.unbind(id, version, |_| {}).await;
+        assert!(matches!(
+            &reply,
+            Reply::BindingRefused { reason } if reason == "consent_required"
+        ));
+        assert_eq!(rrxd.clears(), 0);
+        assert_eq!(fixture.calls(), 1);
     }
 
     // Rule 2 mutations (Ghostty): report gone when the scan omits a live

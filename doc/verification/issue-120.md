@@ -55,10 +55,12 @@ tests and uses `-S <temp>/s -f /dev/null` for fixtures.
 | P-T4 | Bind path through the direct path, hard link and symlink, stale pathname after shutdown where present, changed inode/generation after restart, stale adapter handle refusal with zero spawns | not run |
 | P-T7 | Byte-exact 0x00–0xFF through the product input path, with the recorder drained by a sentinel | not run |
 | P-T7 restricted | Entire reserved byte set delivered byte-exactly. Each other byte refuses a mixed frame before spawn | not run |
-| P-T8 | Target screen markers and dimensions in normal, alternate, copy mode and a resized non-active pane. Equal-nonce pane text cannot forge either refusal line or duplicate the proof. Compare the same modes against a Ghostty tmux client on the host. The test records `P-T8-adapter` and then fails with `not proven` until that comparison exists, so the entry cannot pass on the adapter part alone | not run |
+| P-T8 | Target screen markers and dimensions in normal, alternate, copy mode and a resized non-active pane. Equal-nonce pane text cannot forge either refusal line or duplicate the proof. Compare the same modes against a Ghostty tmux client on the host. The test records `P-T8-adapter` and then always fails with `not proven`, so the entry cannot pass on the adapter part alone. The comparison is the separate `cockpit-tmux-visual` entry (procedure below). P-T8 passes only with `P-T8-adapter` pass from `cockpit-tmux-adapter` and `P-T8-visual` pass from `cockpit-tmux-visual`, both at the same commit and limits digest; the adapter entry's own `P-T8-visual-required` line is not a P-T8 result, and that entry always ends `FAIL` (4 of 5 tests) | not run |
 | P-T9 | Maximum input frame fits the WebSocket message limit and reaches the recorder byte-exactly with either pin restriction | not run |
 | P-T14 | Read the guarded list before and after synthetic visible output and record whether decimal last-output time advances | not run |
 | Headed Chrome | On the qualified fixture path, check the authenticated overview, stale listing, view, grant, delivery, revocation and console/network results | not run |
+
+P-T8 visual procedure. Run `/bin/bash scripts/test-outside.sh cockpit-tmux-visual` from a terminal (it needs the controlling terminal) wider than the fixture pane, on a clean source tree. The harness prints an `attach-session` command with `-N`, `-f read-only` and the fixture session; run it in a new Ghostty window, then do not type into or resize that window. `ready` is accepted only when exactly one client is attached, it is read-only and the terminal type it reports itself (XTVERSION, `client_termtype`) starts with `ghostty ` (ASCII case ignored) followed by a version that is not empty after trimming spaces (the log records it with `TERM`; `TERM=xterm-ghostty` alone, or a type without a version, is refused). The Ghostty reference is identified by that reported version only; no binary hash is taken, because a tmux client cannot name the Ghostty process that runs it. The record counts for B4 only if the reported version is one with a passing B3 record in `doc/verification/issue-118.md`. The client is identified with its tty, pid and creation time (a client missing any of them is refused), so a client that re-attaches from the same window is a different client. For the normal screen, the alternate screen, copy mode and the pane resized while not active (its height must become smaller than just before the resize and differ from its sibling), the harness writes a marker into the bottom-right cell, shows the product snapshot with its size and cursor, and asks `same` or `different`. The cursor is not compared for the inactive pane, where the tmux client draws none. An answer counts only if the same client is attached before the frame is shown and after the fresh capture that follows the answer, and a fresh snapshot is unchanged after it; each answer is logged with the mode, size, cursor, the alternate-screen and mode flags and the SHA-256 of the shown cells. For B4, pair this log with the `cockpit-tmux-adapter` log only when both name the same commit, limits digest and tmux client and server versions (each test's first record). The shown frame is the sanitized product snapshot drawn by the controlling terminal, not the browser view. Limit: a `SIGTERM` sent to the entry's PID alone does not reach the test while it waits on the terminal; stop with `stop` or Ctrl+C. Mutations: emitting pass when one mode is `different` (kept in the test comment, needs a host run); the unit test `p_t8_reference_is_one_read_only_ghostty_client` caught accepting a second client, a writable client, a client that reports another terminal, `TERM=xterm-ghostty` without a reported type, a reported type without a version, a version of only spaces, a case-sensitive type match, and a client without a tty, pid or creation time (8 of 8). The unit test `p_t8_re_attached_client_is_another_client` caught comparing the tty only, accepting a second client, and accepting the reference beside another client (3 of 3).
 
 The guard has two nonce refusal lines and neither names the failed term.
 `refused-generation` comes from the outer condition, which holds only the
@@ -90,6 +92,96 @@ that digest before adding a pin.
 | `cockpit-tmux-adapter` | `df0e0efe` | P-T4, P-T7, P-T7 restricted, P-T9, P-T14 and P-T8-adapter pass; P-T8 fails as not proven (no Ghostty comparison), as intended; 4 of 5 tests passed |
 | `cockpit-tmux-qualify` (#118 harness with the nested guard) | `df0e0efe`, harness SHA-256 `aa8bef621b34fcb1edd3617c86fe01e2d2339e055d7e02bbda0c9c23d970f399` | B1 (measured), P-T1, P-T5, B2 view, P-T6 and P-T13 pass; P-T2 not proven (`0:1` not produced; accepted residual), so B2 fails. P-T5 over 7 cohorts of 10,000 deliveries: 0 wrong proofs and 0 invalid bytes; the server-restart cohort was refused as `refused-generation` (6,576) and the pane cohorts as `refused-pane` (respawn 7,949, kill pane 8,418, window sync 7,498, pane sync 7,510, copy mode 7,495, input off 7,515), so the nested guard separates the two on the real server |
 
+### Host runs (2026-12-07, macOS, tmux 3.8, same binary SHA-256, at the #123 merge `85d0f0dbbd84a20b009c7cd79232f862f2cfa9ec`)
+
+Limits digests: unrestricted `4b4c3de08ef28213e5888082883651c03f1d87ee8a6e3017cc98f817ff1f7d23`, restricted `d7d5fd6e6ed717c84ba716fefbfb9dd7cc2634351360fdf01ed9678b5f77e17e`. Logs are under `.rrx/test-outside/` (not committed).
+
+| Entry | Result |
+| --- | --- |
+| `cockpit-tmux-qualify`, harness SHA-256 `23d6a9854216790c7d51f2e75e9ba2df41914f68b46ca364d1e23e571203b1b0` | Entry `FAIL`, as on `df0e0efe`: B1, P-T1, P-T5, B2 view, P-T6 and the P-T13 template part pass (the handed-then-lost part is not run); P-T2 not proven (`0:1` not produced; accepted residual), so B2 fails. P-T5 over 7 cohorts of 10,000 deliveries: 0 wrong proofs and 0 invalid bytes; restart refused as `refused-generation` 6,316 (and `refused-pane` 1), the pane cohorts as `refused-pane` (7,209 to 7,537) |
+| `cockpit-tmux-adapter` | Entry `FAIL`, as intended: P-T4, P-T7, P-T7 restricted, P-T9, P-T14 and P-T8-adapter pass (4 of 5 tests); P-T8 not proven (no Ghostty visual comparison) |
+
+### Host runs (2026-12-08, macOS, tmux 3.8, same binary SHA-256, at `d667a6fe6e5b13bb897cace78c77f4672223066b`)
+
+Limits digest: unrestricted `4b4c3de08ef28213e5888082883651c03f1d87ee8a6e3017cc98f817ff1f7d23`. Harness SHA-256 `35239644005128360b1875ce2549018e4357afe208fd55c28adaeae4ff452548` for both entries. Logs are under `.rrx/test-outside/` (not committed).
+
+| Entry | Result |
+| --- | --- |
+| `cockpit-tmux-visual` (2026-12-08T00:51:28Z) | `PASS (1 test)`: one read-only client, `client_termname` `xterm-ghostty`, `client_termtype` `ghostty 1.4.0` (the Ghostty version with a passing B3 record in `issue-118.md`). Answers `same` for normal (60x27, cursor 0,0), alternate (60x27, cursor 0,0), copy mode (60x27, cursor 0,0) and resized while not active (60x7, cursor not compared); `P-T8-visual` pass |
+| `cockpit-tmux-adapter` (2026-12-08T00:59:34Z) | Entry `FAIL`, as intended: P-T4, P-T7, P-T7 restricted, P-T9, P-T14 and `P-T8-adapter` pass (4 of 5 tests); `P-T8-visual-required` not proven by that entry |
+
+P-T8 passes for client `tmux 3.8`, server `3.8` and this digest: `P-T8-adapter` and `P-T8-visual` both pass at this commit.
+
+B4 status for this pair and digest: not yet met. P-T13 has passed only its template part (pane loss, client loss, deliberate failure); its handed-then-lost part with revocation (1,000 counted runs, bytes read after the completion matched against the completion list, design §18.3.1, in `cockpit-tmux-adapter`) has not run on any route (`revocation: not_run_product_path_required` in the qualify log). No tmux entry is pinned until that part is recorded.
+
+### Host run of the P-T13 handed-then-lost part (2026-12-08, macOS, tmux 3.8, same binary SHA-256, at `47907be8419353498dc4d1b036402e826520f5d7`)
+
+Command: `/bin/bash scripts/test-outside.sh cockpit-tmux-adapter` from a clean worktree. Limits digest: unrestricted `4b4c3de08ef28213e5888082883651c03f1d87ee8a6e3017cc98f817ff1f7d23`. Harness SHA-256 `e24bd3c3b894d2f40d82d004dd006dd764b9b0448e95b8886e8c8ba35a61e45d`. Log under `.rrx/test-outside/` (not committed).
+
+| Entry | Result |
+| --- | --- |
+| `cockpit-tmux-adapter` (2026-12-08T05:01:44Z) | Entry `FAIL`, as intended: 5 of 6 tests pass (P-T4, P-T7 with its restricted set, P-T9, P-T14 and P-T13 handed-then-lost); the P-T8 test fails because `P-T8-visual-required` is not proven by that entry, although its `P-T8-adapter` condition passes |
+| `P-T13-handed-then-lost` | `pass`: 10 control runs (insertion only, each delivery accepted and received once), swap control rejected by the judge, 1,000 counted runs, 0 not produced. In every counted run both clients were killed by the harness stop and reaped before the revocation returned, the completion listed exactly the two deliveries as `unknown`, and each pane's bytes, read only after the completion, were its own delivery's payload once |
+
+Two harness defects found by the first host runs at `1c3f273a` and `7c43113e` were fixed before this run, and neither changes the product: the test-only view recorded its first frame as seen only after asking for the grant (refused `FrameStale`), and a recorder whose pane process was `cat` itself could not stay stopped because the tmux server resumes a stopped pane process (the recorder's `cat` is now a child of the pane's shell).
+
+Re-run after the round 2 review fixes at `ad2fff0e0acadb4a20d6dbedabf8b4defaf6f6b7` (2026-12-08T08:04:28Z, harness SHA-256 `0d76052e1cd8b4ad210c218b4142859ef23c62ffc1bfad047d112f20dc6002d9`, same command, tmux binary and limits digest): the same result, entry `FAIL` only through the P-T8 visual condition, and `P-T13-handed-then-lost` `pass` with 10 control runs, the swap control rejected, 1,000 counted runs and 0 not produced. Each counted client was now also required to have been stopped at the harness's own request and to have ended by `SIGKILL`.
+
+Re-run after the round 3 review fixes at `82a59835e7a6ec2abdb6dae61ba70f8772aead0e` (2026-12-08T08:31:43Z, harness SHA-256 `d0fce5e6062abdb39caf8a2c28400f2a271f6499c247e57e5dd3ee6eea602f12`, same command, tmux binary and limits digest): the same result, entry `FAIL` only through the P-T8 visual condition, and `P-T13-handed-then-lost` `pass` with 10 control runs, the swap control rejected, 1,000 counted runs and 0 not produced. A stop now counts as the harness's own only if the probe set the shared flag first.
+
+Final re-run after the round 4 review fixes at `a576f3fd03fd51bcec60db0d33940dac54294916` (2026-12-08T08:50:19Z, harness SHA-256 `543a0b36136314e167716e6bbf9ab2532a492243a70786e264b70bbbedc36a1e`, same command, tmux binary and limits digest): the same result, entry `FAIL` only through the P-T8 visual condition, and `P-T13-handed-then-lost` `pass` with 10 control runs, the swap control rejected, 1,000 counted runs and 0 not produced.
+
+Local checks at `a576f3fd`: `cargo fmt --all -- --check` and `cargo clippy --locked --workspace --all-targets -- -D warnings` pass; the 5 harness unit tests pass (`p_t13_judge_matches_bytes_to_the_completion`, `p_t13_judge_matches_outcomes_to_kill_causes`, `p_t13_listed_clients_reaped_before_the_return`, `p_t13_fault_follows_send_keys`, `t_spawn_probe_reports_stop_and_reap`); the cockpit library tests passed (241) at `1c3f273a`, before the later harness-only changes.
+
+Harness mutations at `a576f3fd`, each run against the unit tests named in its row (21 of 21 caught):
+
+| Mutation | Result |
+| --- | --- |
+| The judge skips the matcher | caught |
+| The matcher accepts bytes of any delivery | caught |
+| The matcher drops the refused-disjoint check | caught |
+| The matcher drops the repeat check | caught |
+| The matcher drops the per-pane exactly-once check | caught |
+| The judge drops the counted completion listing | caught |
+| The judge drops killed-means-unknown | caught |
+| The judge drops the counted stop cause | caught |
+| A set-aside completion accepts an unstarted entry | caught |
+| A set-aside completion accepts a repeat | caught |
+| `stopped_by_probe` ignores the request | caught |
+| `stopped_by_probe` ignores the signal | caught |
+| The probe claims a stop the product asked for first | caught |
+| The set-aside reap check ignores the return | caught |
+| The probe never records the request | caught |
+| The judge drops the control accepted check | caught |
+| The judge drops the set-aside completion check | caught |
+| The fault is inserted after the begin line | caught |
+| The probe reports a stop for any other failure | caught |
+| The probe reports a stop for a child that exited by itself | caught |
+| The probe reports the deadline for a requested stop | caught |
+
+Implementation review of the harness: round 1 by Sol (implementation) and Opus (security and contract), rounds 2 to 5 on the fix diffs. Opus approved at round 2 (no exploitable weakness; the product `spawn.rs` returns the same results and kills and reaps children as before). Sol's round 5 left two Low items, recorded with the other items not fixed below; none affects the judge's evidence for a counted run.
+
+Items not fixed (harness only, no product change):
+
+- A recorder whose pane was created but whose start check then failed is not tracked, so its `cat` exit is not confirmed (the server stop ends it). Medium, cleanup on a path that has already failed.
+- `ps` calls in the recorder stop check get the fixed command bound rather than the time left. Low.
+- A `ready` seen only after the 1 s bound is accepted rather than set aside; that run is still judged in full. Low.
+- The reap-before-return negative control uses equal reap instants for both deliveries. Low.
+
+The P-T13 handed-then-lost part is now recorded for client `tmux 3.8`, server `3.8` and the unrestricted digest at these commits. Its harness hash differs from the 2026-12-08 records above, so the tmux entries were re-run at one commit (`a324fcca`, below) before B4 was assessed; the pin commit itself changes only `limits.rs` and records.
+
+### Host runs for the pin (2026-12-08 and 2026-12-09, macOS, tmux 3.8, same binary SHA-256, at `a324fcca6601429af703f75d98b6d46d88f1e4ed`)
+
+Limits digest: unrestricted `4b4c3de08ef28213e5888082883651c03f1d87ee8a6e3017cc98f817ff1f7d23`; the restricted P-T7 set in the adapter run is at the restricted digest `d7d5fd6e6ed717c84ba716fefbfb9dd7cc2634351360fdf01ed9678b5f77e17e` and is not part of the unrestricted `E-tmux-3-8` entry. Logs (not committed): `.rrx/test-outside/cockpit-tmux-qualify/run.cgergB`, `.rrx/test-outside/cockpit-tmux-adapter/run.LIxWtg`, `.rrx/test-outside/cockpit-tmux-visual/run.mMk4N1`.
+
+| Entry | Result |
+| --- | --- |
+| `cockpit-tmux-qualify` (2026-12-08T09:45:59Z), harness SHA-256 `72d9d8d5504903d92ff8a11735473decd5a1050b430a0ea3457075771f078376` | Entry `FAIL`, as before: B1 (205 positive controls), P-T1, P-T5, B2 view, P-T6 and `P-T13-template` pass; P-T2 not proven (`0:1` not produced; accepted residual), so B2 fails. P-T5 over 7 cohorts of 10,000 deliveries: 0 wrong proofs and 0 invalid bytes; restart refused as `refused-generation` 6,576 (and `refused-pane` 2), the pane cohorts as `refused-pane` (7,499 to 8,213). The template part's revocation case is recorded there as `not_run_product_path_required`; it is the handed-then-lost part of the adapter entry |
+| `cockpit-tmux-adapter` (2026-12-08T10:08:22Z), harness SHA-256 `543a0b36136314e167716e6bbf9ab2532a492243a70786e264b70bbbedc36a1e` | Entry `FAIL`, as intended: 5 of 6 tests pass (P-T4, P-T7 with 256 of 256 bytes and its restricted set, P-T9, P-T14 with an advancing decimal value, and `P-T13-handed-then-lost` with 10 control runs, the swap control rejected, 1,000 counted runs and 0 not produced); the P-T8 test fails because `P-T8-visual-required` is not proven by that entry, although `P-T8-adapter` passes |
+| `cockpit-tmux-visual` (2026-12-09T08:15:39Z), harness SHA-256 `543a0b36136314e167716e6bbf9ab2532a492243a70786e264b70bbbedc36a1e` | `PASS (1 test)`: one read-only client, `client_termname` `xterm-ghostty`, `client_termtype` `ghostty 1.4.0` (the Ghostty version with a passing B3 record in `issue-118.md`). Answers `same` for normal (60x27, cursor 0,0), alternate (60x27, cursor 0,0), copy mode (60x27, cursor 0,0) and resized while not active (60x7, cursor not compared); `P-T8-visual` pass |
+
+P-T8 passes for client `tmux 3.8`, server `3.8` and this digest: `P-T8-adapter` and `P-T8-visual` both pass at this commit. P-T13 passes: the template part and the handed-then-lost part, both at this commit.
+
 ## Implementation review round 1 (fixed at `d67b8102`)
 
 Fixes from the initial implementation review. All tests and mutations below
@@ -104,7 +196,7 @@ host.
 | A kept page showed expired inferences and View | Rows carry `observed_at_ms` and `observation_ttl_ms`; the page shows expired rows as `unknown (observation_stale)` without View, and a View button drawn earlier rechecks the TTL on click | `overview_marks_a_partial_terminal_list_and_carries_the_ttl` (server fields); headed browser check | Omit either field; in the page, keep the inferred state or the View button past the TTL |
 | An over-budget terminal list was cut silently | Final `terminals_partial` item with the omitted count, shown by the page | `overview_marks_a_partial_terminal_list_and_carries_the_ttl` | Drop the marker or miscount |
 | T-ADMIT orderings | Fake hooks after the per-command lstat and between commit and spawn; restart from a live admission | `t_admit_unadmit_after_lstat_before_commit_spawns_nothing`, `t_admit_unadmit_between_commit_and_spawn_waits_for_the_child`, `t_admit_restart_with_a_live_admission_sends_nothing` | Drop the admission check in `Registry::commit`; take the flight after the spawn; complete unadmit without the barrier; share the registry with a restart |
-| P-T8 passed without the Ghostty comparison | `p_t8_snapshot_modes_size_and_markers` records `P-T8-adapter` and fails with `not proven` | Outside entry (host) | Return `Ok` or emit `pass` for P-T8 |
+| P-T8 passed without the Ghostty comparison | `p_t8_snapshot_modes_size_and_markers` records `P-T8-adapter` and fails with `not proven` | Outside entry (host) | Return `Ok` or emit `pass` for `P-T8-visual-required` |
 | T-PROVEN accepted an empty evidence cell | `pin_evidence` requires a named record with the same pair, flag, digest and a commit | `t_proven_pin_index_names_a_matching_record` | Accept an empty cell, another digest or pair, a missing record, or no commit |
 
 The closed template set keeps its six operations; the guard shape differs
@@ -197,6 +289,39 @@ shipped pin without such a record.
 
 | Client | Server | Restricted input | Limits digest | Evidence |
 | --- | --- | --- | --- | --- |
+| `tmux 3.8` | `3.8` | `false` | `4b4c3de08ef28213e5888082883651c03f1d87ee8a6e3017cc98f817ff1f7d23` | `E-tmux-3-8` |
+
+### E-tmux-3-8
+
+- Client: `tmux 3.8`
+- Server: `3.8`
+- Restricted input: `false`
+- Limits digest: `4b4c3de08ef28213e5888082883651c03f1d87ee8a6e3017cc98f817ff1f7d23`
+- Commit: `a324fcca6601429af703f75d98b6d46d88f1e4ed`
+
+Tool: `/opt/homebrew/bin/tmux`, SHA-256 `dfbb8c547d6df2aafdf3d106bff3480b7e9a751753f9e77da0257897c629998b`. Every condition below ran at the commit above, the measured commit; the change that adds this pin changes only `limits.rs` and records. Runs are in "Host runs for the pin".
+
+| Condition | Result | Record |
+| --- | --- | --- |
+| B1, B2, P-T1, P-T2, P-T5, P-T6, P-T13 template part | B1, P-T1, P-T5, B2 view, P-T6 and `P-T13-template` pass; P-T2 `0:1` not proven and B2 failed only through it, the version-limited exception of design §18.3 B4 (owner acceptance 2026-11-29, `issue-118.md`) | `cockpit-tmux-qualify`, harness `72d9d8d5504903d92ff8a11735473decd5a1050b430a0ea3457075771f078376` |
+| P-T4, P-T7, P-T9, P-T14, P-T13 handed-then-lost part, `P-T8-adapter` | pass (P-T13: 10 control runs, swap control rejected, 1,000 counted runs, 0 not produced) | `cockpit-tmux-adapter`, harness `543a0b36136314e167716e6bbf9ab2532a492243a70786e264b70bbbedc36a1e` |
+| `P-T8-visual` | pass (Ghostty 1.4.0, read-only client, four modes `same`) | `cockpit-tmux-visual`, harness `543a0b36136314e167716e6bbf9ab2532a492243a70786e264b70bbbedc36a1e` |
+
+P-T14 passed for server `3.8`, so the same change adds `3.8` to `TMUX_LAST_OUTPUT_PROVEN_VERSIONS` and last activity is shown for it.
+
+### Pin review (`5dda2cb1` to `dd067de0`)
+
+| Round | Reviewer | Result |
+| --- | --- | --- |
+| 2 (`5dda2cb1`) | Opus, security and contract | Approved. Round 1 M1, L1, L3 and L4 fixed; records and the three logs agree on commit, harness, digest and versions |
+| 2 (`5dda2cb1`) | Sol | Medium: a proven client with an unproven fixture server ended without an observed refusal; fixed in `b9283cde` (records `not_proven` and stops). Three Lows fixed in the same commit |
+| 3 (`b9283cde`) | Sol | Medium closed; three Lows (operator text, restricted P-T7 row, error text) fixed in `4a043bd3` |
+| 4 (`4a043bd3`) | Sol | One Low (`Admit` printed for an unproven client), fixed in `dd067de0` |
+| 5 (`dd067de0`) | Sol | One Low (`restart-server` text), deferred to #138 |
+
+Deferred items: #138 (Medium 2, Low 7, Nit 1). Each fix round ran fmt, clippy (`-p rrx --all-targets`) and the 242 cockpit library tests.
+
+Full library run at `a336ca4d` (2026-12-10, macOS, no other heavy job on the machine): `cargo fmt --all` left no change; `cargo clippy --locked -p rrx --all-targets -- -D warnings` passed; `cargo test --locked -p rrx --lib -- --test-threads=4` passed 1,779, failed 0, ignored 39. T-PROVEN mutation (the record's `Limits digest` changed by one character): `cockpit::tmux::tests` failed, so the mutation was caught; the record was restored and the worktree was clean.
 
 ## Step A mutations observed at `fe927e56`
 

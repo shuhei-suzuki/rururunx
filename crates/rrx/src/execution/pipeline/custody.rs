@@ -33,6 +33,9 @@ const CLAUDE_BYTES: usize = WIRE_JSON_LIMITS.frame_bytes;
 pub(crate) const LAST_BYTES: usize = 256 * 1024;
 const PRODUCTION_DEATH_BOUND: Duration = Duration::from_secs(2);
 const DEATH_CONFIRMATION_BOUND: Duration = death_confirmation_bound(cfg!(test));
+// Every test runs in a cfg(test) build, so only a non-test build can check the shipped value.
+#[cfg(not(test))]
+const _: () = assert!(DEATH_CONFIRMATION_BOUND.as_secs() == 2);
 const DISCOVERY_RETRY_PAUSE: Duration = Duration::from_millis(5);
 
 const fn death_confirmation_bound(test_build: bool) -> Duration {

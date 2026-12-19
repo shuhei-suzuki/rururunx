@@ -713,7 +713,8 @@ async fn t_ghostty_discover_and_focus_share_a_per_session_interval() {
 }
 
 /// The state `serve` builds, over a Ghostty adapter with fake processes and
-/// scripts. The tmux adapter has no pins, as in the shipped build.
+/// scripts. The tmux adapter is the product one with the shipped pins; these
+/// tests start no observation loop, so it contacts no tmux server.
 fn ghostty_state(ghostty: &crate::cockpit::ghostty::Fixture) -> Arc<State> {
     let tmux = crate::cockpit::tmux::Adapter::product().unwrap();
     State::with_terminals(tmux, ghostty.adapter())

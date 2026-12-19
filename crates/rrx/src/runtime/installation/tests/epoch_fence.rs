@@ -3,8 +3,11 @@
 //! issuer and the protocol fixture; nothing is SQL-seeded and no authority is
 //! constructed. Raw reads only observe.
 use super::*;
-use crate::domain::{Session, SessionState};
-use std::collections::BTreeMap;
+use crate::{
+    domain::{Session, SessionState},
+    execution::{RuntimeOwner, owner::reopen_owner_for_test},
+};
+use std::{collections::BTreeMap, sync::Weak};
 
 const LINKS: &str = "SELECT kind FROM audit WHERE kind LIKE 'rrx.private.workflow.%' AND task_id=?1 ORDER BY sequence";
 
@@ -165,6 +168,7 @@ async fn bound_and_stopped(
     std::path::PathBuf,
     crate::config::Config,
     Task,
+    Weak<RuntimeOwner>,
 ) {
     stopped_with(provider, CoreTerminal::AfterCustody).await
 }
@@ -184,6 +188,7 @@ async fn stopped_with(
     std::path::PathBuf,
     crate::config::Config,
     Task,
+    Weak<RuntimeOwner>,
 ) {
     use crate::runtime::phase_jobs::{CORE_TERMINAL, WritePause};
     struct Release(Arc<WritePause>);
@@ -297,6 +302,7 @@ async fn stopped_with(
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    let old = Arc::downgrade(&owner);
     drop(owner);
     if order == CoreTerminal::AfterCustody {
         let conn = crate::state::current_test_writer(&state).unwrap();
@@ -306,14 +312,14 @@ async fn stopped_with(
             "SETUP: {provider}: the Session stays open after the old owner, got {open:?}"
         );
     }
-    (_dir, state, config, task)
+    (_dir, state, config, task, old)
 }
 
 /// CONTROL for the EF setup: a Core terminal released while the custody is
 /// still held commits within the old epoch, so the Session is no longer open
 /// and the EF premise is lost. Ordering alone decides it.
 async fn ef_setup_control(provider: &str) {
-    let (_dir, state, _, task) = stopped_with(provider, CoreTerminal::WhileCustodyHeld).await;
+    let (_dir, state, _, task, _) = stopped_with(provider, CoreTerminal::WhileCustodyHeld).await;
     let conn = crate::state::current_test_writer(&state).unwrap();
     let closed = session(&conn, &session_id(&conn, &task)).1.state;
     assert!(
@@ -326,7 +332,7 @@ async fn ef_setup_control(provider: &str) {
 /// with its exact postimage, the same epoch fences the Unit, nothing else
 /// changes, and nothing is reconstructed.
 async fn ef1(provider: &str) {
-    let (_dir, state, config, task) = bound_and_stopped(provider).await;
+    let (_dir, state, config, task, old) = bound_and_stopped(provider).await;
     let conn = crate::state::current_test_writer(&state).unwrap();
     let sid = session_id(&conn, &task);
     let (before_record, before) = session(&conn, &sid);
@@ -364,7 +370,7 @@ async fn ef1(provider: &str) {
     use crate::state::epoch_fence_fault::{Observation, observations};
     let _ = observations();
     let t0 = now_ms();
-    let owner = crate::execution::RuntimeOwner::open(&state).unwrap();
+    let owner = reopen_owner_for_test(&old, || RuntimeOwner::open(&state)).unwrap();
     let t1 = now_ms();
     let seen = observations();
     let conn = crate::state::current_test_writer(&state).unwrap();
@@ -559,10 +565,11 @@ async fn ef1(provider: &str) {
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    let old = Arc::downgrade(&owner);
     drop(owner);
     // EF4: Lost is not a skip state; a second restart re-fences Lost -> Lost.
     let _ = observations();
-    let owner = crate::execution::RuntimeOwner::open(&state).unwrap();
+    let owner = reopen_owner_for_test(&old, || RuntimeOwner::open(&state)).unwrap();
     let seen = observations();
     let (again_record, again) = session(&conn, &sid);
     assert_eq!(
@@ -604,14 +611,14 @@ async fn ef1_codex_managed_session_fenced_lost_exactly() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ef3_wrong_or_missing_permit_rolls_back_the_whole_epoch() {
     use crate::state::epoch_fence_fault::{Fault, Observation, arm, observations};
-    let (_dir, state, _config, task) = bound_and_stopped("claude").await;
+    let (_dir, state, _config, task, old) = bound_and_stopped("claude").await;
     let conn = crate::state::current_test_writer(&state).unwrap();
     let sid = session_id(&conn, &task);
     let before = dump(&conn);
     for fault in [Fault::NoPermit, Fault::WrongOld] {
         let _ = observations();
         arm(fault);
-        let error = match crate::execution::RuntimeOwner::open(&state) {
+        let error = match reopen_owner_for_test(&old, || RuntimeOwner::open(&state)) {
             Ok(_) => panic!("EF3 {fault:?}: open must fail"),
             Err(error) => error,
         };
@@ -648,7 +655,7 @@ async fn ef3_wrong_or_missing_permit_rolls_back_the_whole_epoch() {
     );
     assert_eq!(dump(&conn), before, "EF3: refusal left no change");
     // The contrast: no fault, the same state opens and fences.
-    let owner = crate::execution::RuntimeOwner::open(&state).unwrap();
+    let owner = reopen_owner_for_test(&old, || RuntimeOwner::open(&state)).unwrap();
     assert_eq!(session(&conn, &sid).1.state, SessionState::Lost);
     assert!(
         matches!(
@@ -735,8 +742,9 @@ async fn ef4_terminal_managed_session_is_skipped() {
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    let old = Arc::downgrade(&owner);
     drop(owner);
-    let owner = crate::execution::RuntimeOwner::open(&state).unwrap();
+    let owner = reopen_owner_for_test(&old, || RuntimeOwner::open(&state)).unwrap();
     let (record, after) = session(&conn, &sid);
     assert_eq!(
         (record.version, after.state),

@@ -1403,6 +1403,8 @@ async fn b9_tick_implementation_input_uses_admitted_scope() {
 /// Restart fences an unknown launch and settles its probe before admitting work.
 #[tokio::test]
 async fn b9_startup_reconciles_retired_launch_probe() {
+    use crate::execution::owner::reopen_owner_for_test;
+
     let (_owner_dir, f) = fixture_with_modeled_qualification(None).await;
     let id = f.claim();
     // The first eligible Agent becomes the recorded probe after the wait matures.
@@ -1432,7 +1434,10 @@ async fn b9_startup_reconciles_retired_launch_probe() {
         assert!(tokio::time::Instant::now() < deadline, "owner retained");
         tokio::task::yield_now().await;
     }
-    let owner = RuntimeOwner::open_mode(&state, crate::config::ExecutionMode::CliPipeline).unwrap();
+    let owner = reopen_owner_for_test(&released, || {
+        RuntimeOwner::open_mode(&state, crate::config::ExecutionMode::CliPipeline)
+    })
+    .unwrap();
     assert!(owner.epoch > old);
     model_pipeline_qualification(&owner, &config);
     let runtime = Arc::new(Runtime::new(owner.clone(), config).unwrap());
@@ -1991,6 +1996,8 @@ async fn f_k4_native_execution_refused() {
 /// Takeover retains original binding epochs and retry refuses unresolved scope while abandonment remains available.
 #[tokio::test]
 async fn f_k5_takeover_and_recovery() {
+    use crate::execution::owner::reopen_owner_for_test;
+
     let f = fixture().await;
     let id = f.claim();
     f.unknown(&id);
@@ -2016,7 +2023,10 @@ async fn f_k5_takeover_and_recovery() {
         assert!(tokio::time::Instant::now() < deadline);
         tokio::task::yield_now().await;
     }
-    let owner = RuntimeOwner::open_mode(&state, crate::config::ExecutionMode::CliPipeline).unwrap();
+    let owner = reopen_owner_for_test(&released, || {
+        RuntimeOwner::open_mode(&state, crate::config::ExecutionMode::CliPipeline)
+    })
+    .unwrap();
     let runtime = Runtime::new(owner.clone(), config).unwrap();
     let (stream, _peer) = tokio::net::UnixStream::pair().unwrap();
     let ingress = HumanIngress::from_connection(&runtime, &stream).unwrap();

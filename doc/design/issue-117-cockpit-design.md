@@ -916,7 +916,13 @@ report completion with [{connection_id, delivery_id, outcome} for R in W]
   queues commands from a client (tmux manual, command queue) independently of
   the client's process. An `unknown` delivery may therefore still be executed
   by tmux after completion is reported — at most once, because it is never
-  re-sent. The completion list and the UI show `unknown` deliveries separately
+  re-sent. Here, in the UI ("arrived", "may still arrive") and in §18.4, a
+  delivery arrives when tmux runs its `send-keys` and takes the bytes for the
+  pane, which the matching begin and end lines with exit status 0 show
+  (§10.6). When tmux writes them
+  to the pane's terminal and when the program in the pane reads them come later
+  and are outside this contract: a full terminal or a slow reader can delay
+  both past the completion for a delivery that arrived before it. The completion list and the UI show `unknown` deliveries separately
   as "may still arrive"; `accepted_by_tmux` ones as "arrived".
 - Each completion entry carries the `connection_id`, so equal `delivery_id`s on
   two connections are attributed to their own connection. A late or duplicate
@@ -1214,16 +1220,19 @@ unproven version runs); more than one → `ambiguous_instances`. Nothing is sent
 
 Exactly two operations, `List` and `Focus(id)`, each one compile-time embedded
 JavaScript-for-Automation file run as
-`/usr/bin/osascript -l JavaScript <script-file> <pid> [<id>]`:
+`/usr/bin/osascript -l JavaScript - <pid> [<id>]`, with the embedded script
+written to its standard input:
 
 - Both scripts create the application object only from the numeric `pid`
   argument (`Application(<pid>)`); the script text contains no application name,
   bundle id or path. An Apple Event addressed to a process id cannot start an
   application; when no application process has the pid (it exited, or a
-  process that is not an application holds it), addressing it fails with
-  -2700 before any event and the script reports `process_gone` — this is a
-  condition to prove (P-G6), not an assumption. A -2700 after addressing stays
-  `script_error`.
+  process that is not an application holds it), the script fails with a
+  process-gone code (-2700 while addressing, or -600/-609 when the event finds
+  no running application) and reports `process_gone`: no application receives
+  an event. This is a condition to prove (P-G6), not an assumption; P-G6
+  observes the `process_gone` reply and the screen, not which code occurred.
+  A -2700 after addressing stays `script_error`.
 - `list.js` → `{id, title, working directory}` per terminal.
 - `focus.js <pid> <id>` counts terminals whose id equals `<id>`. Exactly one →
   that terminal's dedicated focus verb. Zero → `stale`. More → `ambiguous`.
@@ -1244,21 +1253,36 @@ JavaScript-for-Automation file run as
 - What the post-check cannot undo: a focus already performed on the same pid.
   The post-check only reports; it is not what keeps a wrong focus from
   happening. What must keep it from happening is proven by P-G6, on the
-  product script path: when the pid has exited, addressing it fails with
-  -2700 before any event is sent and nothing is started; when the pid
+  product script path: when the pid has exited, the script replies
+  `process_gone` (no application receives an event) and nothing is started;
+  when the pid
   belongs to a non-Ghostty process that is not an application (P-G6 uses
-  `/bin/sleep`), addressing fails the same way and nothing is sent (a GUI
+  `/bin/sleep`), the script fails with a process-gone code and no application
+  receives an event: -2700 while addressing, or -600/-609 when the event finds
+  no running application. P-G6 requires the script's own reply to be
+  `process_gone`, so a refusal for any other reason does not pass; which of
+  those codes occurred is not distinguished (a GUI
   application taking over the pid is not measured and stays the residual
-  recorded in the #118 verification record); when it belongs to a new Ghostty generation,
-  `focus.js` counts zero terminals with the old `terminal_id` (ids are not
-  reused across a relaunch, P-G1–P-G4) and does nothing. If P-G6 does not show all
-  three together with its positive control, the Ghostty focus path stops
-  (§19.1 B3). A process that takes over the pid inside one script run and also
-  has a terminal with the same id is not excluded beyond this (§17).
+  recorded in the #118 verification record); when it belongs to a new Ghostty generation
+  whose terminals were created fresh, `focus.js` counts zero terminals with the
+  old `terminal_id` and does nothing. If P-G6 does not show all three together
+  with its positive control, the Ghostty focus path stops (§19.1 B3).
+- A Ghostty `terminal_id` names a terminal surface, not a process generation.
+  Ghostty 1.4.0 restores its windows after a relaunch when window state is
+  saved, and a restored terminal keeps its id (measured, P-G4). The token
+  therefore pairs the id with the generation, and the generation reads above,
+  not id uniqueness, refuse a token from an earlier generation. A Ghostty that
+  takes over the pid inside one script run and has restored the focused
+  surface can have that surface brought forward; focus sends no input, and the
+  surface is the one Ghostty itself restored under that id (§17).
 - The first Apple Event is sent only after the operator presses "Discover
   Ghostty terminals". Denied or not-determined consent → typed message pointing
   to System Settings → Privacy & Security → Automation. No `tccutil`, no retry
-  loop, no UI-scripting fallback. Focus needs a view session and is limited to
+  loop, no UI-scripting fallback. Every script outside Discover (Focus, and
+  the List of a bind or unbind re-observation) runs only after a fresh
+  non-interactive check that consent is granted; consent withdrawn between
+  that check and the event can still prompt (the check and the event are
+  not atomic). Focus needs a view session and is limited to
   one per `GHOSTTY_FOCUS_MIN_INTERVAL`.
 - Each Discover re-derives the WorktreeKey from each listed working directory
   (§8.2); a terminal whose working directory changed is reclassified (P-G7).
@@ -1399,7 +1423,15 @@ only through the pure readers.
   id, is not excluded beyond the combined COND terms. For Ghostty, a process
   that takes over the pid inside one script run and also has a terminal with
   the focused `terminal_id` is not excluded beyond P-G6 and the before and after
-  generation reads (§12.3).
+  generation reads (§12.3). With window-state restoration such a terminal is
+  the restored surface itself, so the second condition is the ordinary case;
+  the takeover inside one script run is what remains unlikely. The script
+  sends no input. Bringing the surface forward shows its content, and keys
+  the operator types next go to the restored shell; the same id does not
+  promise the same shell or working directory. A GUI application other than
+  Ghostty that takes over the pid would receive the Apple Event itself and
+  could show an Automation prompt outside Discover; this is not measured
+  (#118 verification record).
 - Long keys on a seek path: a continuation page's B-tree seek compares the
   cursor key with stored keys on its search path, and SQLite loads a compared
   key in full when it overflows. Product writers store only typed ids, so such
@@ -1532,9 +1564,10 @@ The entry MUST:
 | Name | Runs | Unit |
 | --- | --- | --- |
 | `rrxd-endpoint` | Endpoint and protocol tests that bind Unix sockets (T-A-PROTO) | #119 |
-| `cockpit-tmux-qualify` | B1, B2, P-T1, P-T2, P-T5, P-T6, P-T13 on an isolated tmux server (`-S <temp>/s -f /dev/null`) | #118 |
-| `cockpit-ghostty-qualify` | B3, P-G1–P-G7; needs the operator's GUI session and the operator's own Automation consent action | #118 |
-| `cockpit-tmux-adapter` | P-T4, P-T7 (and its restricted-set condition), P-T8, P-T9, P-T14 through the product adapter on an isolated server. Each record names the limits digest of the build it ran (§10.3); after a Q6 lowering, B2 and P-T9 are re-run at the commit with the lowered constant (`cockpit-tmux-qualify` for B2) and recorded with that digest | #120 |
+| `cockpit-tmux-qualify` | B1, B2, P-T1, P-T2, P-T5, P-T6, the template part of P-T13 on an isolated tmux server (`-S <temp>/s -f /dev/null`) | #118 |
+| `cockpit-ghostty-qualify` | B3, P-G1–P-G7; needs the operator's GUI session and the operator's own Automation consent action. Only these operator steps check the fixture before accepting `ready`, and otherwise name what is missing and ask again; every other step ends B3 on a wrong state as before. Each check asks only what the step then requires again: before P-G3, where no Apple Event may be sent, a single Ghostty process (libproc); both P-G7 `cd` steps, one List of the original generation with `rrx-118-a` in the given directory (compared as reported, as P-G7 records it) and, as a preparation condition only, `rrx-118-b` in `/tmp`; the P-G5 relaunch, a new generation at a new pid whose List shows both titles and every first-generation id restored; the P-G6 Ghostty-reuse step, the harness-launched replacement (same pid, new start time) whose List shows both titles and no old id. In P-G5 and the reuse step the generation found ready is the one measured, and P-G5 hands it to P-G4. Each List goes only to a generation the step already sends a List to; a List that fails is shown as a gap, and `stop` ends a step whose Ghostty is gone. A same-pid relaunch at P-G5, or a running Ghostty that is not the replacement at the reuse step, ends the case as not produced. A P-G5 case that ends without a result reports the step's own error | #118 |
+| `cockpit-tmux-adapter` | P-T4, P-T7 (and its restricted-set condition), the adapter part of P-T8, P-T9, the handed-then-lost part of P-T13 (§18.3.1), P-T14 through the product adapter on an isolated server. Each record names the limits digest of the build it ran (§10.3); after a Q6 lowering, B2 and P-T9 are re-run at the commit with the lowered constant (`cockpit-tmux-qualify` for B2) and recorded with that digest | #120 |
+| `cockpit-tmux-visual` | The visual part of P-T8: the operator attaches one read-only Ghostty tmux client to the isolated fixture server and answers, for the normal screen, the alternate screen, copy mode and the pane resized while not active, whether Ghostty shows the same pane as the product snapshot. Runs from the controlling terminal. P-T8 passes only with `P-T8-adapter` pass from `cockpit-tmux-adapter` and `P-T8-visual` pass (four `same` answers), both at the same commit and digest. The visual comparison covers text, colours, the edge marker and the size in all four modes, and the cursor in the three modes where the pane is active; the tmux client draws no cursor in an inactive pane, so its cursor position is outside P-T8. The Ghostty reference is identified by the version it reports (XTVERSION), which must have a passing B3 record; a `TMUX_PROVEN_VERSIONS` entry `{client, server, restricted_input, limits_digest}` (§10.3, B4 in §18.3) holds no Ghostty binary hash | #120 |
 | `cockpit-serve` | Listener tests that bind `127.0.0.1` (T-HOST, T-ORIGIN, T-AUTH, T-LIMITS over a real socket, T-FRAME-REVOKE with a real WS client, T-BIND-NET) | #121 |
 | `cockpit-accept` | Product-path fixtures for #123: one tmux server `-L rrx-accept-<random> -f /dev/null` in the default per-UID directory, two temp repos registered as Projects in a temp rrxd state, cockpit serve; the operator admits the fixture server with `rrx cockpit admit`; other sockets in the directory are listed `not_admitted` and receive no command (I10, T-ADMIT); prints the canonical URL and stays up until interrupted or a fixed timeout | #123 |
 
@@ -1551,8 +1584,8 @@ binary SHA-256, rrx source commit, harness hash and synthetic fixtures only.
 | --- | --- | --- | --- |
 | B1 (measurement) | What can first contact or a guarded template trigger through hooks or `command-alias` on a server that has them? Isolated server with `command-alias` shadowing each template's command names to a marker-writing command, and `set-hook -g` and session/window/pane-scope hooks on every `after-*`, `command-error` and client hook. **Positive control first:** a non-product command known to trigger each trap writes its marker. Then run every product argv from `src/cockpit/tmux/template.rs` once, and repeat with a concurrent mutator toggling aliases and hooks during a loop of guarded commands | The run is valid when every positive control writes its marker. The per-argv marker counts are recorded either way | A missing positive marker → run invalid (fix the harness, rerun; never recorded as a result). Markers from product argv are recorded and cited by the `admit` warning; they do not stop any path (Q7) |
 | B2 | Two fixture panes; cohorts with a concurrent mutator each: `respawn-pane`, `kill-pane`, `kill-server` + new server at the same path, `synchronize-panes` toggle (window, pane), copy-mode enter, `select-pane -d`. Each cohort mixes deliveries whose identity matches and deliveries that must not match (10,000 deliveries per cohort, P-T5). Snapshot and tail isolation run separately: no frame or tail from a new generation or another pane under the old identity | In every cohort ≥ 1 matching delivery arrives byte-exactly at the target **and** zero bytes reach any non-matching pane or new generation; snapshot/tail isolation holds. A run that refuses everything fails | §19.1 branch B2 |
-| B3 | Ghostty via the product scripts and generation checks: quit Ghostty and run list and focus (no process started); quit and relaunch at the boundary between the generation read and the script, by an injected pause in the test build; restart with the same version; a second copy of the bundle at another path (→ `ambiguous_instances`); two windows/tabs with synthetic titles: focus each by id and confirm the frontmost id (list output + screenshot); stale id; relaunch and check id reuse; consent prompt appears only after Discover | No Ghostty process started by any script; after a restart at the boundary the result is `stale` and no terminal of the new process is focused; exact terminal frontmost every time otherwise; stale → `stale` with no focus change; ids not reused | §19.1 branch B3 |
-| B4 | Qualification route: the #118 and #120 harnesses are `#[cfg(test)]` `#[ignore]` tests that inject the measured version; they record tool binary hash, the client (`tmux -V`) and server (`#{version}`) version strings actually used, the limits digest of the build (§10.3), rrx commit and harness hash. An entry `{client, server, restricted_input, limits_digest}` is added to `TMUX_PROVEN_VERSIONS` only in the change that records, **for that exact client/server pair and that digest**, a valid B1 and passing B2, P-T1, P-T2, P-T4–P-T9, P-T13 (P-T14 decides only whether last activity is shown). If P-T9 lowered a constant, the digest is that of the final constants, and B2 and P-T9 records with the old digest do not count. To `GHOSTTY_PROVEN_VERSIONS` only with passing B3, P-G1–P-G7. An entry with a P-T7 failure is added with `restricted_input = true` only if the P-T7 restricted-set condition passed. Then #123 runs the product path of a build containing the entry | Fixture route passes; product path passes (§18.4 and P-T10–P-T12, P-C1–P-C2, Ghostty no-launch and exact focus, two-Project delivery, reconnect, unauthorized/stale refusal); a release build contains no override (a unique marker string of the test-only override is absent from the release binary) | The version is not added, or is removed by the change that records the #123 failure; nothing is enabled by the fixture route alone |
+| B3 | Ghostty via the product scripts and generation checks: quit Ghostty and run list and focus (no process started); quit and relaunch at the boundary between the generation read and the script, by an injected pause in the test build; restart with the same version; a second copy of the bundle at another path (→ `ambiguous_instances`); two windows/tabs with synthetic titles: focus each by id and confirm the frontmost id (list output + screenshot); stale id; relaunch and record whether ids are kept by restored windows; consent prompt appears only after Discover | No Ghostty process started by any script; after a restart at the boundary the result is `stale` and no terminal of the new process is focused (the takeover of the same pid inside one script run with a restored terminal is the accepted exception of §17, not produced here); exact terminal frontmost every time otherwise; stale → `stale` with no focus change; id persistence across relaunch recorded | §19.1 branch B3 |
+| B4 | Qualification route: the #118 and #120 harnesses are `#[cfg(test)]` `#[ignore]` tests that inject the measured version; they record tool binary hash, the client (`tmux -V`) and server (`#{version}`) version strings actually used, the limits digest of the build (§10.3), rrx commit and harness hash. An entry `{client, server, restricted_input, limits_digest}` is added to `TMUX_PROVEN_VERSIONS` only in the change that records, **for that exact client/server pair and that digest**, a valid B1 and passing B2, P-T1, P-T2, P-T4–P-T9, P-T13 (P-T14 decides only whether last activity is shown). Version-limited exception: for client `tmux 3.8` and server `3.8` only, the P-T2 `0:1` case that tmux 3.8 cannot produce is an owner-accepted residual (`issue-118.md`, 2026-11-29); it rests on the input guard requiring `#{pane_synchronized}` to be 0, P-T2 and B2 stay recorded as not proven and failed. The exception applies only while that unproduced case is the sole reason B2 fails; a produced `0:1` that is not refused, or any other failing B2 condition, blocks the entry. All other conditions, P-T13 included, must still pass for the same pair and digest, and no other version is covered. If P-T9 lowered a constant, the digest is that of the final constants, and B2 and P-T9 records with the old digest do not count. To `GHOSTTY_PROVEN_VERSIONS` only with passing B3, P-G1–P-G7. An entry with a P-T7 failure is added with `restricted_input = true` only if the P-T7 restricted-set condition passed. Then #123 runs the product path of a build containing the entry | Fixture route passes; product path passes (§18.4 and P-T10–P-T12, P-C1–P-C2, Ghostty no-launch and exact focus, two-Project delivery, reconnect, unauthorized/stale refusal); a release build contains no override (a unique marker string of the test-only override is absent from the release binary) | The version is not added, or is removed by the change that records the #123 failure; nothing is enabled by the fixture route alone |
 | P-T1 | `tmux -N` with each template against an absent socket starts no server and fails typed | — | §19.1 P-T1 |
 | P-T2 | `synchronize-panes` on at window level / pane level / both / via `pane_synchronized`: the guard refuses and no sibling receives a byte; off: only the target receives | — | Input disabled (§19.1 B2) |
 | P-T3 | Withdrawn: the hook-eligibility gate was removed (Q7); B1 records hook and alias effects | — | — |
@@ -1565,16 +1598,41 @@ binary SHA-256, rrx source commit, harness hash and synthetic fixtures only.
 | P-T10 | Observation at the §15 intervals does not change `session_attached`, client lists, window size, or trigger `destroy-unattached`; a Ghostty tmux client keeps working with unchanged size | — | Not accepted |
 | P-T11 | Two Projects (two temp repos, one pane each on one admitted server): input granted to A reaches only A byte-exactly; B stays empty; grouping correct | — | Not accepted |
 | P-T12 | Close tab, kill Chrome, kill cockpit, reconnect: panes keep `pane_pid`; no byte replayed; a new grant (and after a cockpit restart, a new admission) is required | — | Not accepted |
-| P-T13 | Partial failure inside TRUE: the target pane is killed, or the client is killed, between the begin line and the operation (by a concurrent mutator, 1,000 runs each), and a deliberately failing later command: the result is never `proven`; input is `unknown`; no byte is re-sent. **Handed-then-lost with revocation**, two fixture panes, 1,000 runs: the client is killed or its pipe closed after the server has received the `send-keys` command, while `revoke --all` runs on grants for both panes; the recorder timestamps each byte's arrival and the harness records the completion time. Pass: each such delivery is reported `unknown` (never `accepted_by_tmux` without the end line); no delivery is re-sent; every byte that arrives after completion belongs to a delivery listed `unknown` in that completion and arrives at most once; no byte of a delivery committed after the revocation's locked step arrives | — | Input disabled (§19.1 B2) |
+| P-T13 | Partial failure inside TRUE: the target pane is killed, or the client is killed, between the begin line and the operation (by a concurrent mutator, 1,000 runs each), and a deliberately failing later command: the result is never `proven`; input is `unknown`; no byte is re-sent. **Handed-then-lost with revocation**, two fixture panes, 1,000 counted runs (§18.3.1): each client is killed right after tmux ran its `send-keys`, while `revoke --all` runs on grants for both panes; the receiving programs are held stopped until the completion, so every byte they read is read after it. Pass: each such delivery is reported `unknown` (never `accepted_by_tmux` without the end line) and listed in the completion with its connection; no delivery is re-sent; the bytes each pane received, all read after the completion, are exactly that pane's listed `unknown` delivery, once; no byte of a commit tried after the revocation's locked step is ever received. Route: the template part runs in `cockpit-tmux-qualify`; the handed-then-lost part runs in `cockpit-tmux-adapter` through the product `State` (§18.3.1). P-T13 passes only when both parts pass for the same client/server pair and limits digest | — | Input disabled (§19.1 B2) |
 | P-T14 | `#{pane_last_output_time}` is a decimal time that advances when the pane prints | — | Last activity `unavailable` for that version |
-| P-G1–P-G4 | Pinned Ghostty exposes list and an exact focus verb by stable id through a pid-addressed application object; ids not reused after relaunch; denied/not-determined consent detectable without prompting outside Discover; focus brings exactly the chosen terminal forward | — | §19.1 B3 |
-| P-G5 | Measure the quit/relaunch window between the generation read and the script within B3 | — | Any observed launch or focus of a new process fails B3 |
-| P-G6 | Through the product `focus.js` and argv (`/usr/bin/osascript -l JavaScript <script-file> <pid> <id>`), each case with the frontmost application, its frontmost terminal id (list output) and a screenshot recorded before and after, and the process list before and after: (1) **positive control first** — a live qualified Ghostty with two synthetic terminals: focusing each by id makes exactly that terminal frontmost (1,000 alternating runs); a run where this fails makes the whole condition invalid; (2) exited pid → `process_gone`, no process started, frontmost unchanged (1,000 runs); (3) the pid taken over by a non-Ghostty fixture process (the harness cycles pids until the old pid is reused; the product script is run on it through the test-only pause between the generation read and the script) → no application activated, no focus change, result `stale`; (4) the pid taken over by a new Ghostty generation (relaunch placed at the old pid by the same pid cycling) with terminals whose ids differ from the old one → no focus change in the new process, result `stale`. A post-run `stale` alone does not pass any case; the before/after observations must show no focus or activation | All four cases produced and observed as stated | Any case not produced by the harness (recorded as "not produced"), or observed otherwise → P-G6 not passed: §19.1 B3 |
+| P-G1–P-G4 | Pinned Ghostty exposes list and an exact focus verb by stable id through a pid-addressed application object; after a relaunch Ghostty restores both windows with their ids (P-G4 fails as not produced otherwise); a product token whose Focus call succeeded before the relaunch reports `target_stale` after it, before and after a new Discover (that no script runs for it is shown by the adapter unit tests); denied/not-determined consent detectable without prompting outside Discover; focus brings exactly the chosen terminal forward | — | §19.1 B3 |
+| P-G5 | Measure the quit/relaunch window between the generation read and the script within B3 | — | Any observed launch or focus of a new process fails B3 (a relaunch here gets a new pid; the same-pid takeover with a restored terminal is the §17 exception) |
+| P-G6 | Through the product `focus.js` and argv (`/usr/bin/osascript -l JavaScript - <pid> <id>`, script on stdin), each case with the frontmost application, its frontmost terminal id (list output) and a screenshot recorded before and after, and the process list before and after: (1) **positive control first** — a live qualified Ghostty with two synthetic terminals: focusing each by id makes exactly that terminal frontmost (1,000 alternating runs); a run where this fails makes the whole condition invalid; (2) exited pid → `process_gone`, no process started, frontmost unchanged (1,000 runs); (3) the pid taken over by a non-Ghostty fixture process (the harness cycles pids until the old pid is reused; the product script is run on it through the test-only pause between the generation read and the script) → no application activated, no focus change, result `stale`; (4) the pid taken over by a new Ghostty generation (relaunch placed at the old pid by the same pid cycling) with fresh terminals whose ids differ from the old one (windows Ghostty restored are closed first) → no focus change in the new process, result `stale`. A post-run `stale` alone does not pass any case; the before/after observations must show no focus or activation | All four cases produced and observed as stated | Any case not produced by the harness (recorded as "not produced"), or observed otherwise → P-G6 not passed: §19.1 B3 |
 | P-G7 | The working directory that `list.js` reports follows a `cd` in the terminal's shell, and the cockpit reclassifies the terminal on the next Discover | — | Ghostty grouping only through bindings; RC1 (Ghostty grouping) not met: §19.1 B3 |
 | P-C1 | Chrome sends `Origin` on same-origin POST and WS to `127.0.0.1`; the fragment never appears in requests or logs; `sessionStorage` is port-scoped; a synthetic code opened through `/usr/bin/open` is exchanged once and a second exchange fails | — | Not accepted |
 | P-C2 | A page on another local port cannot `fetch`/WS the cockpit | — | Not accepted |
 
 A condition not run is reported as **not proven**, never as passed.
+
+#### 18.3.1 P-T13 handed-then-lost harness
+
+The test `cockpit::tmux::outside::p_t13::p_t13_handed_then_lost_revocation` (with the test-only `State` access in `cockpit::server::outside`) runs in `cockpit-tmux-adapter` and is listed in that entry's fixed test list (`adapter_tests` in `scripts/test-outside.sh`). It uses the product `State` (views, frames offered from the adapter's capture, `grant`, `commit`, `deliver`, `revoke(None)`, the call behind `revoke --all`) and the pinned fixture adapter on the isolated server, with two recorder panes. Test-only `#[cfg(test)] pub(in crate::cockpit)` items let it build that adapter, the spawner wrapper and the probe below; nothing is added to the release build. The harness hash of the `tmux-adapter` group covers this test's file and the product `State` files it drives. This entry records the unrestricted input set only (`restricted_input = false`); a pin with the restricted set needs this part recorded at that digest, which this entry does not offer yet.
+
+**What is observed.** Arrival is the tmux acceptance defined in §9.5. The harness does not rely on when tmux would run a queued command: it puts the client loss right after `send-keys`, so each delivery has arrived exactly once before the revocation starts, and it checks that nothing else is ever received by either pane in the run. It also holds each recorder stopped from before the delivery until after the completion, so every counted run matches real bytes read after the completion against the completion list.
+
+**Recorder.** A dedicated recorder per pane: the pane process is `/bin/sh`, which sets `stty raw -echo`, starts `/bin/cat >> <tag>.bytes` as a background list reading the terminal through a duplicated descriptor, writes the `cat` pid, and waits for it. Without job control the `cat` stays in the shell's process group, the terminal's foreground group. The `cat` is not the pane process because the tmux server sends `SIGCONT` to a pane process that stops (other than for `SIGTTIN`/`SIGTTOU`), and the terminal-stop signals sent to a pane process, whose process group is orphaned, are discarded; a stopped child is seen only by its parent shell, which without job control does not resume it. Every run starts on a drained recorder (each new recorder is drained once when it is created, and every run ends with a drain), so the terminal's input queue is empty; the harness then checks that the pane is live with the same shell pid and that the recorded pid is still a `cat` whose parent is that shell, sends it `SIGSTOP`, and checks with `ps -o stat= -p <pid>` that it is stopped (`T`) before `T0`. Every signal is sent only after the same identity check, and whatever a run leaves, the harness resumes every recorder it still tracks (a recorder is tracked from its creation until its exit is seen) before it stops the server and waits until each `cat` has exited; a `cat` that does not exit fails the test and is not signalled, because without its pane it cannot be told apart from a process that reuses the pid. Each payload is a fixed 16-byte marker unique to the run, the pane and the delivery; each pane receives at most one delivered payload while stopped, far below the terminal's input buffer. Every drain waits for the sentinel it sent itself, counted cumulatively on that recorder (as `drained_nth` does), never for an earlier one.
+
+**Fault point and probe.** A test spawner wraps the product `System` spawner. For input invocations only, it passes a copy of the product argv in which `wait-for -S <ready_i> ; wait-for -L <channel_i> ; wait-for -U <channel_i>` is inserted right after the `send-keys` command, before the end line. The wrapper requires exactly one `send-keys` in the innermost TRUE branch, directly followed by the end line, and checks that the copy minus the inserted text equals the product argv; every other invocation passes unchanged. The copy goes through the same `System` launch, output collection and `classify`, through a test-only `spawn_probed` that also returns a probe: a handle to the collector's stop flag, and the collector's own record, made at the branch it took, of why it killed the child (the stop flag, the deadline, another failure such as too much output, or not killed), the monotonic instant its wait for the child succeeded and the signal that ended the child (none if the wait failed), and whether the probe had asked for the stop. The product maps both kill causes to `unavailable` as before.
+
+**The run judge.** One function decides every run: it takes the bytes each recorder read in the run (per pane), the run's table of started deliveries (pane, connection, delivery ID, payload, reported outcome), the payloads of the refused commits, and the completion list when there is one. Every byte check of a run is the matcher inside it: each pane's bytes must be a concatenation of payloads of that pane's started deliveries, each at most once, and in a counted run exactly its listed `unknown` delivery, once; a refused, other-pane or other-run payload, an unlisted delivery or a repeat fails. The judge makes no other comparison of the bytes. Besides the bytes it requires every started delivery to have an outcome, a killed client's delivery to be `unknown` and an `accepted_by_tmux` delivery's client not to have been killed; in a counted run every delivery is `unknown`, its client killed by the harness's own stop and ended by `SIGKILL`, and the completion lists exactly them, `unknown`; when a run set aside has a completion, it lists only started deliveries (those still in flight at the locked step), each once, with the outcomes their records report. After every run the number of input clients launched since the harness started must equal the number of deliveries it handed to `deliver`.
+
+**Controls before the counted runs.** (1) Ten runs with the same insertion, the recorder running and no revocation: after `ready`, and 200 ms later, the record is still in flight and the probe shows the collector has not finished; after the harness releases the channel, the delivery is `accepted_by_tmux` with a zero exit and the judge accepts its payload once. This shows the client really waits on the lock and the insertion alone does not cause `unknown`. (2) One run as below, not counted itself, whose real per-pane bytes are passed to the judge exchanged between the two panes, with the started deliveries and the completion list unchanged: the judge must reject it (and accept the bytes as received). A mutation that removes the matcher from the judge fails this control.
+
+**One counted run.** Each run first refreshes the adapter's observation of both panes (outside the measured steps, so no view meets an expired observation), then opens a new session, two new views of that session and two new grants, and closes the views of the previous run (`revoke(None)` removes the session and leaves its invalidated views until closed).
+
+1. The harness holds `wait-for -L <channel_i>` for both channels and stops both recorders as above. It records instant `T0`, then commits both deliveries and hands them to `deliver`. Both deadlines (the collector's and `deliver`'s `TMUX_COMMAND_TIMEOUT`) start after `T0`. It waits on `wait-for <ready_i>` for both clients (tmux keeps a signal sent before the wait): `send-keys` has run and each client is blocked on the held lock.
+2. It starts `revoke(None)` and waits until both views are invalidated (the locked step has run). Both records must still be in flight. From each old grant it tries a `commit` with a new delivery ID and its own payload: both are refused `revoked`, and the spawn count is unchanged. `revoke` must not have returned yet.
+3. It sets both probes' stop flags. Each probe must report the kill cause "stop flag", the harness's own request (the probe records the request as its own only if it set the flag the product also sets first, so an earlier product stop keeps its origin), a reap instant before `T0 + TMUX_COMMAND_TIMEOUT` and a child ended by `SIGKILL`.
+4. When `revoke` returns (instant `C`, taken in the task that called it as the call returned, same clock, after both reap instants), the completion lists exactly the two original `(connection_id, delivery_id)` pairs, each `unknown`, and both records read `unknown`. Each recorder file still holds none of the run's bytes.
+5. After `C` both `deliver` tasks have returned. The harness releases both channels and must take each lock again (both queues have passed or dropped their commands), then releases them, resumes both recorders (`SIGCONT`) and drains each. All bytes read in this step were read after the completion.
+6. The judge accepts the run, and the spawn count rose by exactly two.
+
+**Not produced and recovery.** A run is **not produced** only when an observation could not be made: a bounded wait (1 s) for `ready` or for the invalidation expired, or a probe reported the deadline or a reap at or after `T0 + TMUX_COMMAND_TIMEOUT`. Any other departure fails the test: in particular a delivery that has an outcome before step 3, unless its client's probe reported the deadline or a late reap, and a probe that reports another kill cause, no kill, or no reap after step 3, or a stop that is not the harness's own ending in `SIGKILL`, which fail even when a reap is late. When a run set aside has a completion, every delivery it lists was reaped no later than `revoke` returned. Before such a run is set aside the harness also checks, within the same bound, that every record has its outcome before it releases the locks. Before such a run is set aside, the harness sets the stop flag of every started client and waits, within one bound (5 s) that also covers the return of `revoke` if it was started, until every committed delivery's `deliver` task has returned, so each record has its outcome and none can still spawn, and every started client's probe has reported the reap; only then does it release the locks and take each again, resumes both recorders and drains them, and passes the bytes to the judge with the run's started deliveries (and the completion list if `revoke` returned). A `revoke`, deliveries or clients that do not settle within that bound, a lock that cannot be taken again, a recorder that cannot be drained, or bytes the judge rejects fail the test; such a run is never set aside. Only after a clean drain does it close the views, kill both recorder panes and split new ones (new pane IDs), and go on. The test runs until 1,000 runs are counted and fails at the first failing run or at the 100th run not produced. It emits the control, counted and not produced counts (with the reasons) whether it passes or fails, after the server has stopped; every counted run has bytes read after the completion.
 
 ### 18.4 Headed Chrome verification (#123; product path)
 
@@ -1591,16 +1649,29 @@ Synthetic markers and the `cockpit-accept` fixtures only, screenshots for each:
    in a Ghostty `tmux attach` client of that fixture server), not in B.
 5. Revoke: input disabled immediately; the completion lists the deliveries
    that were in flight, `accepted_by_tmux` as "arrived" and `unknown` as "may
-   still arrive"; no key typed after the revoke click arrives; a delivery
-   listed `unknown` arrives at most once or not at all, and nothing else
-   arrives. The view of a revoked session is cleared and shows no frame after
+   still arrive". Before the step the operator notes the recorder's length;
+   the browser's sent input frames (bytes per `(connection_id, delivery_id)`)
+   and their results, with the completion list, give the expected bytes: the
+   bytes appended to the pane are exactly the deliveries reported
+   `accepted_by_tmux` and each delivery listed `unknown` at most once or not at
+   all, and nothing else. Right after the click, before the `revoked` result
+   appears, the operator clicks the pane's input area and types a marker: the
+   input area is already disabled, and DevTools shows no sent `input` frame
+   for it and the pane gets no bytes; a run in which that window could not be
+   observed is not proven. If the frames or results cannot be obtained, the
+   step is not proven. The view of a revoked session is cleared and shows no frame after
    `revoked`.
 6. Regrant on the same tab, then send a frame carrying the old grant id (DevTools):
    refused; the new grant's input arrives.
 7. Two tabs on A and B with grants; `rrx cockpit revoke --all` while typing in
-   both: the completion lists the deliveries in flight with their connection;
-   in either pane, after completion, only bytes of deliveries listed `unknown`
-   may arrive (at most once); no key typed after the click arrives.
+   both: the completion lists the deliveries in flight with their connection.
+   With the recorder lengths noted before the step and the sent frames and
+   results matched by `(connection_id, delivery_id)` as in step 5, each pane's
+   appended bytes are exactly its `accepted_by_tmux` deliveries and each of its
+   listed `unknown` deliveries at most once, and nothing else. After the CLI
+   reports completion, a confirmation marker typed in each tab produces no sent
+   `input` frame in DevTools and no bytes. If the frames or results cannot be
+   obtained, the step is not proven.
 8. Toggle `synchronize-panes` on from Ghostty: the next input is refused with
    `target_stale`; B receives nothing.
 9. Kill and respawn pane A: the view shows `target_stale` and clears; no byte
@@ -1633,7 +1704,7 @@ command, SHA, counts and outcome in `doc/verification/issue-<n>.md`.
 | Prerequisites | None. Independent of #119 |
 | Files | `src/cockpit/mod.rs` (module, not wired to the CLI), `src/cockpit/limits.rs`, `src/cockpit/tmux/template.rs` (pure argv builder, grammars, result parser, §10.6–§10.7), `src/cockpit/ghostty/list.js`, `src/cockpit/ghostty/focus.js`, `src/cockpit/ghostty/scripts.rs` (`include_str!`), `src/cockpit/ghostty/process.rs` (libproc generation, §12.1), `src/cockpit/qualify.rs` (`#[cfg(test)]`, `#[ignore]` harness), `scripts/test-outside.sh` (`cockpit-tmux-qualify`, `cockpit-ghostty-qualify`), `doc/verification/issue-118.md` |
 | In-process tests | T-TMUX-CMDSET, T-TMUX-GUARD, T-TMUX-RESULT, T-GHOSTTY-CLOSED, T-GHOSTTY-GEN (each with its mutation) |
-| Real-machine | B1 (valid run recorded), B2 (incl. P-T2, P-T5), P-T1, P-T6, P-T13, B3 (incl. P-G1–P-G7), all through the product template and script modules, so the qualified argv is the product argv |
+| Real-machine | B1 (valid run recorded), B2 (incl. P-T2, P-T5), P-T1, P-T6, the template part of P-T13, B3 (incl. P-G1–P-G7), all through the product template and script modules, so the qualified argv is the product argv |
 
 Branches when a condition is not met (no condition has been run yet):
 
@@ -1645,7 +1716,7 @@ Branches when a condition is not met (no condition has been run yet):
 | P-T1: `-N` started a server | All tmux I/O for that version | Whether another tmux version should be qualified |
 | P-T4: a new server at the same path can keep `(dev, ino)` | Nothing stops; the inode-reuse residual (§17) is recorded as applying to every restart and shown in the `admit` warning | Whether that residual is acceptable for release |
 | P-T6: pane id reused | Input path | Whether to redesign pane identity |
-| B3 / P-G1–P-G7: launch observed, focus of a new process, wrong focus, id reuse, no exact verb, no pid-addressed object, cwd not followed, prompt outside Discover, a P-G6 positive control that did not focus the chosen terminal, or a P-G6 case not produced or showing a focus or activation | Ghostty part of #120 and #121 for that version. RC1 (Ghostty) and RC4 (Ghostty focus) not met | Whether another Ghostty version or a different focus mechanism should be designed |
+| B3 / P-G1–P-G7: launch observed, focus of a new process, wrong focus, a token from an earlier generation not refused, no exact verb, no pid-addressed object, cwd not followed, prompt outside Discover, a P-G6 positive control that did not focus the chosen terminal, or a P-G6 case not produced or showing a focus or activation | Ghostty part of #120 and #121 for that version. RC1 (Ghostty) and RC4 (Ghostty focus) not met | Whether another Ghostty version or a different focus mechanism should be designed |
 | P-T7 failed and its restricted-set condition failed | Input path for that entry | Whether to qualify another tmux version |
 | A required record (B2, P-T9, …) carries a limits digest other than the entry's | The entry is not added | — (re-run at the final constants) |
 
@@ -1668,9 +1739,9 @@ through #121–#123 for the view part only; the release is not accepted (RC4, RC
 | Item | Content |
 | --- | --- |
 | Prerequisites | #118 merged with its recorded results. Only passing parts are made eligible; failing parts follow §19.1 |
-| Files | `src/cockpit/tmux/{spawn,listing,admission,identity,guard,observe,snapshot,input}.rs`, `src/cockpit/sanitize.rs`, `src/cockpit/ghostty/{adapter,plist}.rs`, `src/cockpit/limits.rs` (proven versions), `scripts/test-outside.sh` (`cockpit-tmux-adapter`), `doc/verification/issue-120.md` |
+| Files | `src/cockpit/tmux/{spawn,listing,admission,identity,guard,observe,snapshot,input}.rs`, `src/cockpit/sanitize.rs`, `src/cockpit/ghostty/{adapter,plist}.rs`, `src/cockpit/limits.rs` (proven versions), `scripts/test-outside.sh` (`cockpit-tmux-adapter`, `cockpit-tmux-visual`), `doc/verification/issue-120.md` |
 | Tests | T-TMUX-ENV, T-SOCK, T-ADMIT, T-PROVEN, T-UNKNOWN, T-STALE, T-SANITIZE, T-INFER, T-GHOSTTY-CLOSED and T-GHOSTTY-GEN (adapter level), each with a fake spawner and its mutation |
-| Real-machine | P-T4, P-T7, P-T8, P-T9, P-T14 via `cockpit-tmux-adapter`; then the B4 change adding the qualified versions. That change enables the versions for #123 on the product path; the release is not accepted until #123 passes, and a #123 failure removes the version |
+| Real-machine | P-T4, P-T7, P-T9, P-T14, the adapter part of P-T8 and the handed-then-lost part of P-T13 via `cockpit-tmux-adapter`, and the visual part of P-T8 via `cockpit-tmux-visual` at the same commit and digest; then the B4 change adding the qualified versions. That change enables the versions for #123 on the product path; the release is not accepted until #123 passes, and a #123 failure removes the version |
 
 ### 19.4 #121 Loopback server and UI
 
@@ -1715,7 +1786,7 @@ closures, and the items marked "follow-up Issue" are not closed here.
 | # | Finding | Exists? (evidence) | Closure | Test |
 | --- | --- | --- | --- | --- |
 | 1 High | `admit`'s checked socket and the connected server can differ; `unadmit` does not stop prepared sends | Yes (design): `lstat` and `tmux -S` connect are separate operations; the first query is unguarded; the previous §17 named only inode reuse; the previous §10.2 had no commit point for admissions | The directory check (root-owned sticky `/tmp`, UID-owned 0700 `tmux-<uid>`, recorded `(dev, ino)`) before first contact and every command, so only same-UID or root can swap; the swap window at first contact and later commands is a stated Q8 residual (§10.2, §17); the `admit` warning states that hooks and aliases can change the meaning of guards, operations and replies; admissions live in the Authority, each command commits under the lock just before spawn, and `unadmit` completes only after in-flight commands end (§10.2) | T-ADMIT (directory changes, `unadmit` with prepared and committed commands, warning text) |
-| 2 High | Revocation completion cannot prove tmux finished an `unknown` send | Yes (design): the previous contract said no command carrying the input "is running or can start" after completion; a killed client does not withdraw a command tmux already queued | Completion guarantees only "no new send starts" and "every started send has an outcome"; `unknown` may still be executed by tmux, at most once; same wording in AC10, §9.5, §17, §18.4 steps 5 and 7 and the UI ("may still arrive") | T-COMMIT (handed-then-lost on two targets during `revoke --all`), P-T13 (handed-then-lost with arrival times vs completion) |
+| 2 High | Revocation completion cannot prove tmux finished an `unknown` send | Yes (design): the previous contract said no command carrying the input "is running or can start" after completion; a killed client does not withdraw a command tmux already queued | Completion guarantees only "no new send starts" and "every started send has an outcome"; `unknown` may still be executed by tmux, at most once; same wording in AC10, §9.5, §17, §18.4 steps 5 and 7 and the UI ("may still arrive") | T-COMMIT (handed-then-lost on two targets during `revoke --all`), P-T13 (handed-then-lost: bytes read after the completion matched against the completion list, §18.3.1) |
 | 3 Medium | Ghostty focus generation is not fixed by the pid; post-run `stale` cannot undo a focus | Yes (design): `focus.js` receives only the pid; the previous P-G6 covered only exited pids | P-G6 rewritten: positive control with the product script, exited pid, pid taken over by a non-Ghostty process, pid taken over by a new Ghostty generation; observation of focus/activation before and after; a post-run `stale` alone passes nothing; not produced or not observed → §19.1 B3 (§12.3, §18.3) | P-G6, B3 |
 | 4 Medium | SQLite reads the body (and `root`) before the budget decision | Yes (design): the previous §5.4–§5.6 used `length(CAST(c AS BLOB))` and selected `root` in the Projects scan; rusqlite 0.37 `bundled` (`Cargo.toml:17`), `libsqlite3-sys` 0.35.0 (`Cargo.lock:434–435`) | Sizes only by `octet_length(c)`, text only by `CASE WHEN octet_length(c) <= cap THEN c END`; `root` fetched with the body for admitted rows only; Task key sizes checked before the key sort; long keys on a seek path stated as a same-UID residual; `sqlite_version()` ≥ 3.43.0 asserted (§5.3–§5.6, §5.9, §17). T-A-PURE-SRC becomes an allowlist of reachable items with alias resolution | T-A-WORK (64 × cap body, `root`, worktree, branch, keys; mutations `length(CAST …)`, `root` in scan, sort before size check), T-A-PURE-SRC (mutation `reconcile_one as settle` via a helper) |
 | 5 Medium | Empty key skipped on the first page; lookahead rule contradicts the decode plan | Yes: primary keys are plain `TEXT` (`src/state/schema.sql:2`, `:8`, `:15`), so `''` can be stored, and the previous first-page bound `id > ''` excluded it; the previous steps 6 and 9 conflicted | First page has no key condition, continuation pages `id > after`; candidates are raw rows 1..=`maximum`, the lookahead is raw row `maximum + 1` whether valid or not; invalid rows (incl. `''`) counted once on the consuming page (§5.2–§5.6) | T-A-PAGE (`maximum = 1` with `''`, bad version, valid rows; mutations `id > ''` and lookahead after valid rows) |

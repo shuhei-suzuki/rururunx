@@ -392,6 +392,20 @@ Executor writes require one unfinished owned search_replace before any syscall; 
 host write with possible effects denies transport success even after native end_turn and
 matching inventory.
 
+Grok requests mode `0700` when creating each temporary profile directory. Before
+use, it checks without following links that the entry is a directory owned by
+the effective user, sets mode `0700` to account for a restrictive umask, and
+checks the resulting mode. It creates `agent.md` exclusively and sets its final
+mode to `0400`. Before spawning Grok and before sending `session/prompt`, the
+adapter verifies the profile file's type, mode, device and inode identity, and
+content digest. The temporary root selected by `TMPDIR` or the platform default
+must prevent other UIDs from replacing the profile directory entry or its
+ancestors, and must not pass on inherited ACL entries that grant other UIDs
+access to the profile directory or the files created in it. A user-private root or a root-owned sticky
+shared `/tmp` without such inherited ACL entries provides this protection. The
+adapter relies on these properties of the temporary root without validating
+its parent directories or ACLs.
+
 The additive object-safe `AgentAdapter::start_structured(request, schema)` accepts
 caller-owned per-turn constraints. Its default returns UnsupportedCapability;
 Grok implements it; Codex now refuses Unsupported while workload ownership and
@@ -450,8 +464,11 @@ Implementations must validate the persisted owner on status/resume and require
 checkpoint input Scope to equal Session Scope. Generic prepared payload size is
 observable in bytes; provider token/cache values remain unknown.
 
-On macOS, native /bin/ps inspection must be available. Its trusted direct-child
-observation and EOF/output are bounded by the post-spawn250ms budget with nonblocking drains; mandatory post-KILL direct-child reap is not hard bounded. Failed inspection preserves Lost reservations. Launch
+On macOS, native `/bin/ps` inspection must be available. Nonblocking drains and
+frame validation share a post-spawn deadline of 250 ms in production. `rrx`
+macOS unit-test builds allow 60 s for ordinary inspection and use 250 ms for
+real expiry fixtures. Mandatory post-KILL direct-child reap can outlast the
+observation deadline. Failed inspection preserves Lost reservations. Launch
 post-spawn executor cleanup diagnostics use scoped audit events and preserve
 Blocked Project native ownership metadata. Preflight/cancelled Lost may lack
 native PID evidence; generic reconnection is unsupported and explicit recovery
@@ -463,7 +480,8 @@ remains necessary.
 have two narrowed approvals; [component design](../issue-60-inspection-design.md) has
 two independent Design2 approvals. The diagnostic-only implementation now attaches
 finite value-free site/stream/EOF/status/cleanup facts at common inspector error exits,
-preserving selected argv/env,250ms observation, Unknown and original authority.
+with fixed argv and environment and bounded observation. Inspector failure
+stays Unknown and keeps the original error kind.
 Source2 twice approved scoped source with no C/H/M; final gates remain pending.
 Local release555 FAILED (inspector deadline, stdout EOF pending) remains open;
 cause and regression status unknown; not repaired.
@@ -571,9 +589,11 @@ STRICT [requirements](../../requirements/issue-46-requirements.md) and
 [design](../issue-46-design.md) define the implemented exact owned process-group query with
 bounded stderr and expected unreaped-leader evidence under explicit UNIX2003
 selection semantics. Empty/error/malformed or
-incomplete observations must remain Unknown; exit0 alone is insufficient.
-250ms, uncertainty and kill-before-reap remain authoritative. Published XNU still
-traverses/allocates against global processes. This contract does not explain prior
+incomplete observations must remain Unknown. A zero exit status alone is
+insufficient. Group inspection runs before leader reap. On observation failure,
+cleanup attempts to kill the inspector's direct child before waiting for it if the
+child is still owned and unreaped. Published XNU still traverses/allocates against
+global processes. This contract does not explain prior
 CI timeouts or contain detached native descendants. Non-atomic fork/exit sampling and existing partial-success
 KILL with non-signalable survivors remain residual limits; Linux cleanup semantics
 remain unchanged.

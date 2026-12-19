@@ -5,6 +5,8 @@ mod listener;
 mod ws;
 
 #[cfg(test)]
+pub(in crate::cockpit) mod outside;
+#[cfg(test)]
 mod tests;
 
 use super::{
@@ -78,7 +80,7 @@ impl FromStr for TargetToken {
         {
             return Err(Refusal::TargetStale);
         }
-        for (byte, hex) in digest.iter_mut().zip(text.as_bytes().chunks_exact(2)) {
+        for (byte, hex) in digest.iter_mut().zip(text.as_bytes().as_chunks::<2>().0) {
             let digit = |n: u8| {
                 if n.is_ascii_digit() {
                     n - b'0'

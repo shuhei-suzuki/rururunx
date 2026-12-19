@@ -384,7 +384,7 @@ fn reject_control_grants(which: usize) {
         seatbelt(
             &checkout,
             &tmp,
-            &[target.to_path_buf()],
+            std::slice::from_ref(&target),
             &config.work_root,
             &forbidden
         )
@@ -406,7 +406,7 @@ fn reject_control_grants(which: usize) {
         seatbelt(
             &checkout,
             &tmp,
-            &[target.to_path_buf()],
+            std::slice::from_ref(&target),
             &config.work_root,
             &config.test_protected_paths().unwrap()
         )

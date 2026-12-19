@@ -23,13 +23,13 @@ function run(argv) {
     } catch (error) {
         const code = String(error).match(/\((-\d+)\)$/);
         const number = Number(error.errorNumber || error.number || (code && code[1]));
-        if (!addressed) {
+        if (!addressed && number === -2700) {
             // Measured: when no application process has this pid (it exited,
             // or a process that is not an application holds it), addressing
             // it fails with -2700 before any event is sent. The caller's
             // generation check decides staleness. A later -2700 stays a
-            // script error.
-            return JSON.stringify({status: number === -2700 ? "process_gone" : "script_error"});
+            // script error; every other code, at any step, uses the table.
+            return JSON.stringify({status: "process_gone"});
         }
         switch (number) {
         case -600:

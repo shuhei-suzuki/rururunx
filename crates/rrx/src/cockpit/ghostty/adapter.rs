@@ -582,6 +582,9 @@ impl<'v> Adapter<'v> {
         {
             return Err(Refusal::TargetStale);
         }
+        // The List sends an Apple Event, like Focus: consent must be granted
+        // now, so no prompt appears outside Discover.
+        self.check_consent(current.pid)?;
         let rows = self
             .run_checked(Script::List, &current, &mut skipped, &|| true)?
             .ok_or(Refusal::Unavailable)?;

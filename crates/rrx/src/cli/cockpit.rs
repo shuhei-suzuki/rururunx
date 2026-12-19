@@ -281,6 +281,9 @@ fn binding_reply(reply: Reply) -> Result<()> {
             );
             Ok(())
         }
+        Reply::BindingRefused { reason } if reason == "consent_required" => bail!(
+            "cockpit refused binding change: \"consent_required\": in System Settings → Privacy & Security → Automation, under the app that started `rrx cockpit serve`, allow Ghostty"
+        ),
         Reply::BindingRefused { reason } => bail!(
             "cockpit refused binding change: {}",
             serde_json::to_string(&reason)?

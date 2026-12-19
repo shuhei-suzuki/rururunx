@@ -1,6 +1,9 @@
 use super::*;
+use crate::execution::owner::assert_owner_released_for_test;
+use std::sync::Weak;
 use tokio::io::AsyncWriteExt;
 
+/// A child with an ambient Git common directory still requires the original graph.
 #[tokio::test]
 async fn retained_inspection_ambient_common_directory_cannot_substitute_complete_backup() {
     let (dir, owner, task) = fixture().await;
@@ -32,7 +35,9 @@ async fn retained_inspection_ambient_common_directory_cannot_substitute_complete
     );
     let metadata = dir.path().join("artifact.json");
     std::fs::write(&metadata, serde_json::to_vec(&artifact).unwrap()).unwrap();
+    let old = Arc::downgrade(&owner);
     drop(owner);
+    assert_owner_released_for_test(&old);
     let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
     command.args(["--exact",
         "execution::results::tests::retained_tests::routing_tests::retained_inspection_routing_worker",
@@ -55,7 +60,9 @@ async fn retained_inspection_routing_worker() {
         std::env::var_os("RRX_RETAINED_TEST_ARTIFACT").expect("owned fixture artifact required");
     let artifact: ResultArtifact =
         serde_json::from_slice(&std::fs::read(metadata).unwrap()).unwrap();
-    let owner = RuntimeOwner::open(Path::new(&state)).unwrap();
+    // The routing parent checks the old owner's release before spawning this child.
+    let owner =
+        reopen_owner_for_test(&Weak::new(), || RuntimeOwner::open(Path::new(&state))).unwrap();
     assert!(
         ResultStore::new(owner).verify(&artifact).await.is_err(),
         "public retained verification accepted missing original graph"

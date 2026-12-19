@@ -2089,7 +2089,9 @@ impl WorkflowEngine {
             if phase.actor() == Actor::EvidencePort {
                 return self.evaluate(snapshot, index, None).await;
             }
-            if attempt.unit.is_some() && attempt.native_wait.is_some() {
+            if let Some(unit_ref) = attempt.unit.as_ref()
+                && attempt.native_wait.is_some()
+            {
                 if attempt.next_due.is_some_and(|due| due > now_ms()) {
                     return Ok(StepResult::Waiting {
                         phase,
@@ -2133,7 +2135,7 @@ impl WorkflowEngine {
                     .store
                     .lock()
                     .map_err(|_| anyhow::anyhow!("state poisoned"))?
-                    .execution_unit(attempt.unit.as_ref().unwrap().unit)?;
+                    .execution_unit(unit_ref.unit)?;
                 let mut snapshot = snapshot;
                 snapshot.workflow.history[index].native_wait = None;
                 snapshot.workflow.history[index].next_due = None;

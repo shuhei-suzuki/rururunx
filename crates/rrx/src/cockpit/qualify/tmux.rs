@@ -264,6 +264,54 @@ impl Server<'_> {
         Ok(reply.stdout)
     }
 
+    /// A fixture command with its own bound: `false` only if it did not
+    /// finish within it (the client is then killed and waited for); too
+    /// much output or a failing exit is an error.
+    pub(in crate::cockpit) fn fixture_within(
+        &self,
+        args: &[&str],
+        bound: Duration,
+    ) -> Result<bool> {
+        let name = args.first().copied().unwrap_or_default();
+        let mut cmd = command(Path::new(TMUX), self.dir);
+        cmd.args(["-N", "-S", &self.socket]).args(args);
+        let reply = run(cmd, self.dir, COCKPIT_LIST_BYTES, bound)?;
+        ensure!(
+            reply.stdout.len() <= COCKPIT_LIST_BYTES && reply.stderr.len() <= COCKPIT_LIST_BYTES,
+            "fixture tmux command printed too much: {name}"
+        );
+        match reply.status {
+            None => Ok(false),
+            Some(status) => {
+                ensure!(status.success(), "fixture tmux command failed: {name}");
+                Ok(true)
+            }
+        }
+    }
+
+    /// `ps -o <field>= -p <pid>` for a fixture process, bounded: `None`
+    /// when no process has the pid.
+    pub(in crate::cockpit) fn process(&self, pid: &str, field: &str) -> Result<Option<String>> {
+        ensure!(
+            !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()),
+            "invalid pid"
+        );
+        let mut ps = command(Path::new("/bin/ps"), self.dir);
+        ps.args(["-o", &format!("{field}="), "-p", pid]);
+        let reply = run(ps, self.dir, 4096, TMUX_COMMAND_TIMEOUT)?;
+        let status = reply.status.context("ps did not finish")?;
+        if status.success() {
+            return Ok(Some(String::from_utf8(reply.stdout)?));
+        }
+        // `ps -p` exits 1 with no output when no process has the pid; any
+        // other failure is not an observation of absence.
+        ensure!(
+            status.code() == Some(1) && reply.stdout.is_empty() && reply.stderr.is_empty(),
+            "ps failed"
+        );
+        Ok(None)
+    }
+
     fn fixture_reply(&self, args: &[&str]) -> Result<Reply> {
         let mut cmd = command(Path::new(TMUX), self.dir);
         cmd.args(["-N", "-S", &self.socket]).args(args);

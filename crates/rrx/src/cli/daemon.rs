@@ -596,4 +596,4 @@ async fn exited(state: &Path, log: &Path, code: Option<i32>) -> StartOutcome {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

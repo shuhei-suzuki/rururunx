@@ -214,7 +214,12 @@ meet RC4/RC5 and the release is not accepted.
   `ambiguous`. That no focus happens when the pid has exited or belongs to
   another process or another Ghostty generation is shown by observation on the
   product script path, next to a positive control that focuses the chosen
-  terminal; a `stale` reported after the run is not sufficient.
+  terminal; a `stale` reported after the run is not sufficient. Accepted
+  exception: a Ghostty that takes over the same pid inside one script run and
+  has restored the chosen terminal under the same id can have that terminal
+  brought forward (design §17). A token from an earlier generation is
+  refused before any script runs: the adapter unit tests count the scripts,
+  and P-G4 shows the refusal on the real machine for restored terminals.
 - AC14. Bindings are created and cleared only through the local CLI path, with
   compare-and-set on record id, version and target, and on the Project and Goal
   versions shown in the confirmation; the target and worktree are re-checked

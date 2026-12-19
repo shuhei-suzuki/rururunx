@@ -342,21 +342,26 @@ The genuine original-attempt recovery producer and whole #14 recovery remain ope
 publication (#43) that preserves the unchanged Task version; the current coordinated write
 increments it and can invalidate the provider's admitted snapshot.
 
-The repository pins Rust 1.91.1 (minimum supported Rust 1.91) with rustfmt/clippy.
+The repository pins Rust 1.100.1 (minimum supported Rust 1.91) with rustfmt/clippy.
 
 ```bash
 cargo build --locked --workspace
 cargo run --locked -p rrx -- --help
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
-cargo test --locked --workspace --no-fail-fast -- --test-threads=4
+cargo test --locked --workspace --no-fail-fast -- --test-threads=1
 cargo build --locked --release --workspace
 cargo install --locked --path crates/rrx
 ```
 
-The test command uses the macOS host settings from local CI. Four test threads
-reduce contention on shared development machines because pipeline tests spawn
-many child processes and have short observation windows.
+The test command uses the macOS host settings from local CI. `--test-threads=1`
+runs tests one at a time in the harnesses Cargo starts because tests that spawn
+many child processes and observe process groups within short windows interfere
+with each other when run concurrently. To audit private-pool isolation in a fresh
+process, the `git_owner` audit child reruns the same test binary with a cleared
+environment and explicit arguments, using libtest's default parallelism. A child
+failure fails the parent `host-test` step. Issue #139 tracks these failures. The
+host test step takes about an hour.
 
 Builds run from this checkout read `.cargo/config.toml`, which compiles the bundled
 SQLite without allocator statistics (Issue #87). `cargo install --git`, use as a

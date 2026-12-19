@@ -6,7 +6,7 @@ use super::{
 };
 use crate::cockpit::{
     limits::*,
-    qualify::{self, tmux::Server},
+    qualify::{self, FIXTURE_PIN_MARKER, tmux::Server},
     sanitize,
     server::{Outcome, Pane, Refusal, Screen},
 };
@@ -28,7 +28,7 @@ use std::{
 };
 use tokio::time::{self, Instant};
 
-const FIXTURE_PIN_MARKER: &str = "rrx-tmux-adapter-test-only-pin-issue-120";
+mod p_t13;
 
 #[derive(Default)]
 struct MeasuredSpawner(AtomicUsize);
@@ -76,9 +76,9 @@ fn create_server(dir: &Path) -> Result<Server<'_>> {
     Ok(Server { dir, socket })
 }
 
-async fn adapter(
+async fn adapter<S: Spawner + 'static>(
     dir: &Path,
-    spawner: Arc<MeasuredSpawner>,
+    spawner: Arc<S>,
     generation: &ServerGeneration,
     restricted: bool,
     condition: &str,
@@ -460,11 +460,436 @@ async fn p_t8_snapshot_modes_size_and_markers() -> Result<()> {
     // same server. This harness has no such comparison, so the condition is
     // not proven and the test fails, as P-T2 does in the #118 harness: a
     // passing outside entry must not read as a qualified P-T8.
-    // Mutation: return Ok here, or emit "pass" for P-T8.
-    qualify::emit(
-        json!({"condition": "P-T8", "status": "not proven", "ghostty_visual_comparison": "not run"}),
+    // Mutation: return Ok here, or emit "pass" for P-T8-visual-required.
+    qualify::emit(json!({
+        "condition": "P-T8-visual-required", "status": "not proven",
+        "entry": "cockpit-tmux-visual",
+    }));
+    anyhow::bail!("P-T8 not proven by this entry: run cockpit-tmux-visual at the same commit")
+}
+
+/// Ask on the controlling terminal until the answer is one of `accepted`.
+/// End of input is an error, so a closed terminal cannot pass a step.
+fn operator_answer(prompt: &str, accepted: &[&str]) -> Result<String> {
+    use std::io::{BufRead, BufReader};
+    let mut tty = fs::File::options()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")?;
+    writeln!(tty, "rrx #120 — {prompt}")?;
+    let mut reader = BufReader::new(tty.try_clone()?);
+    loop {
+        let mut answer = String::new();
+        ensure!(
+            reader.read_line(&mut answer)? > 0,
+            "operator input ended; P-T8 stops"
+        );
+        let answer = answer.trim();
+        if accepted.contains(&answer) {
+            return Ok(answer.to_owned());
+        }
+        writeln!(
+            tty,
+            "rrx #120 — Not recognized. Type {}.",
+            accepted.join(", ")
+        )?;
+    }
+}
+
+fn operator_ready(prompt: &str) -> Result<()> {
+    let answer = operator_answer(prompt, &["ready", "stop"])?;
+    ensure!(answer == "ready", "operator stopped P-T8");
+    Ok(())
+}
+
+/// The attached clients, as `tty<TAB>termname<TAB>termtype<TAB>readonly<TAB>pid<TAB>created`;
+/// the pid and creation time tell a re-attached client from the first.
+fn attached_clients(server: &Server<'_>) -> Result<Vec<String>> {
+    let listing = server.fixture(&[
+        "list-clients",
+        "-F",
+        "#{client_tty}\t#{client_termname}\t#{client_termtype}\t#{client_readonly}\t#{client_pid}\t#{client_created}",
+    ])?;
+    Ok(std::str::from_utf8(&listing)?
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect())
+}
+
+/// A Ghostty reference client: exactly one client, read-only, whose terminal
+/// type as reported by the terminal itself (XTVERSION) names Ghostty, so the
+/// log carries its version; `TERM` alone is not enough. The error names what
+/// is missing.
+fn ghostty_client(clients: &[String]) -> std::result::Result<String, String> {
+    let [client] = clients else {
+        return Err(format!(
+            "exactly one attached client is needed, found {}",
+            clients.len()
+        ));
+    };
+    let fields: Vec<&str> = client.split('\t').collect();
+    let [tty, termname, termtype, readonly, pid, created] = fields[..] else {
+        return Err("the client listing was not understood".to_owned());
+    };
+    if tty.is_empty() || pid.is_empty() || created.is_empty() {
+        return Err("the client has no tty, pid or creation time to identify it".to_owned());
+    }
+    if readonly != "1" {
+        return Err("the client is not read-only; attach with the printed command".to_owned());
+    }
+    let version = termtype
+        .get(..8)
+        .filter(|name| name.eq_ignore_ascii_case("ghostty "))
+        .map(|_| termtype[8..].trim());
+    if version.is_none_or(str::is_empty) {
+        return Err(format!(
+            "the client does not look like Ghostty (TERM {termname:?}, type {termtype:?})"
+        ));
+    }
+    Ok(client.clone())
+}
+
+/// The reference is still attached and is the only client: the whole row,
+/// so a client re-attached on the same tty (other pid or creation time) is
+/// another client.
+fn same_reference(clients: &[String], client: &str) -> bool {
+    matches!(clients, [only] if only == client)
+}
+
+// Mutations: compare the tty only, or accept a second client.
+#[test]
+fn p_t8_re_attached_client_is_another_client() {
+    let row = |pid: &str, created: &str| {
+        format!("ttys9\txterm-ghostty\tghostty 1.4.0\t1\t{pid}\t{created}")
+    };
+    let reference = row("4242", "1765100000");
+    assert!(same_reference(std::slice::from_ref(&reference), &reference));
+    for other in [
+        vec![row("4243", "1765100000")],
+        vec![row("4242", "1765100001")],
+        vec![reference.clone(), reference.clone()],
+        vec![
+            reference.clone(),
+            row("4243", "1765100002").replace("ttys9", "ttys8"),
+        ],
+        vec![],
+    ] {
+        assert!(!same_reference(&other, &reference), "{other:?}");
+    }
+}
+
+// Mutations: accept a second client, a writable client, a client that
+// reports another terminal, `TERM=xterm-ghostty` without a reported type, a
+// reported type without a version (or only spaces), a case-sensitive type
+// match, or a client without an identity.
+#[test]
+fn p_t8_reference_is_one_read_only_ghostty_client() {
+    let line = |term: &str, kind: &str, readonly: &str| {
+        format!("ttys9\t{term}\t{kind}\t{readonly}\t4242\t1765100000")
+    };
+    for valid in [
+        line("xterm-ghostty", "ghostty 1.4.0", "1"),
+        line("xterm-256color", "ghostty 1.4.0", "1"),
+        line("xterm-256color", "Ghostty 1.4.0", "1"),
+    ] {
+        assert_eq!(
+            ghostty_client(std::slice::from_ref(&valid)),
+            Ok(valid.clone())
+        );
+    }
+    let ghostty = line("xterm-ghostty", "ghostty 1.4.0", "1");
+    for invalid in [
+        vec![],
+        vec![ghostty.clone(), ghostty.clone()],
+        vec![line("xterm-ghostty", "ghostty 1.4.0", "0")],
+        vec![line("xterm-256color", "iTerm2 3.5.0", "1")],
+        vec![line("xterm-256color", "", "1")],
+        vec![line("xterm-ghostty", "", "1")],
+        vec![line("xterm-ghostty", "iTerm2 3.5.0", "1")],
+        vec![line("xterm-256color", "ghostty", "1")],
+        vec![line("xterm-256color", "ghostty ", "1")],
+        vec![line("xterm-256color", "ghostty   ", "1")],
+        vec![line("xterm-256color", "ghosttyx 1.0", "1")],
+        vec!["\txterm-ghostty\tghostty 1.4.0\t1\t4242\t1765100000".to_owned()],
+        vec!["ttys9\txterm-ghostty\tghostty 1.4.0\t1\t\t1765100000".to_owned()],
+        vec!["ttys9\txterm-ghostty\tghostty 1.4.0\t1\t4242\t".to_owned()],
+        vec!["ttys9\txterm-ghostty".to_owned()],
+    ] {
+        assert!(ghostty_client(&invalid).is_err(), "{invalid:?}");
+    }
+}
+
+/// Capture with a fresh observation; the operator's answers outlast the
+/// observation TTL.
+async fn fresh_screen(fixture: &Fixture<'_>, test: impl Fn(&Screen) -> bool) -> Result<Screen> {
+    fixture.adapter.refresh().await;
+    wait_screen(fixture, test).await
+}
+
+struct Shown<'s> {
+    key: &'s str,
+    mode: &'s str,
+    // What the operator can find in that pane in this mode.
+    hint: &'s str,
+    // The tmux client puts the terminal cursor in the active pane only.
+    cursor_compared: bool,
+}
+
+/// Show the product snapshot of one mode and ask whether the operator's
+/// Ghostty client of the same server shows the same pane. The answer counts
+/// only if the same client is attached before the frame and after the
+/// fresh capture that follows the answer, and the pane is unchanged.
+async fn compare_with_ghostty(
+    fixture: &Fixture<'_>,
+    client: &str,
+    shown: Shown<'_>,
+    screen: &Screen,
+) -> Result<bool> {
+    let Shown {
+        key,
+        mode,
+        hint,
+        cursor_compared,
+    } = shown;
+    ensure!(
+        same_reference(&attached_clients(&fixture.server)?, client),
+        "the reference client changed before the {mode} comparison"
     );
-    anyhow::bail!("P-T8 not proven: no Ghostty visual comparison evidence for this run")
+    let lines: Vec<&str> = screen.cells.lines().collect();
+    let cursor = match screen.cursor {
+        _ if !cursor_compared => "not compared (the pane is not active)".to_owned(),
+        None => "hidden".to_owned(),
+        Some([x, y]) => format!("column {x}, row {y}"),
+    };
+    let mut frame = format!(
+        "P-T8 {mode}: the product snapshot of the pane that shows {hint}. \
+         Size {}x{} (columns x rows), cursor {cursor}, \
+         {} lines between the rulers; this terminal must be wider than {} columns:\n----\n",
+        screen.width,
+        screen.height,
+        lines.len(),
+        screen.width
+    );
+    for line in &lines {
+        frame.push_str(line);
+        frame.push('\n');
+    }
+    frame.push_str(&format!(
+        "\x1b[0m----\nCompare that pane in the Ghostty window: text, colours, the edge marker, \
+         the size{}. Type same if Ghostty shows the same, different if not, or stop.",
+        if cursor_compared {
+            " and the cursor"
+        } else {
+            ""
+        }
+    ));
+    let answer = operator_answer(&frame, &["same", "different", "stop"])?;
+    ensure!(answer != "stop", "operator stopped P-T8");
+    let after = fresh_screen(fixture, |_| true).await?;
+    ensure!(
+        same_reference(&attached_clients(&fixture.server)?, client),
+        "the reference client changed during the {mode} comparison"
+    );
+    ensure!(
+        after.cells == screen.cells
+            && (after.width, after.height, after.cursor)
+                == (screen.width, screen.height, screen.cursor)
+            && (after.alternate_on, after.mode_on) == (screen.alternate_on, screen.mode_on),
+        "the pane changed during the {mode} comparison"
+    );
+    use sha2::Digest as _;
+    let same = answer == "same";
+    qualify::emit(json!({
+        "condition": "P-T8-visual", "mode": key,
+        "answer": if same { "same" } else { "different" },
+        "width": screen.width, "height": screen.height, "cursor": screen.cursor,
+        "cursor_compared": cursor_compared,
+        "alternate_on": screen.alternate_on, "mode_on": screen.mode_on,
+        "cells_sha256": format!("{:x}", sha2::Sha256::digest(screen.cells.as_bytes())),
+    }));
+    Ok(same)
+}
+
+/// Put a marker in the bottom-right cell, so a wrong width or height shows.
+fn write_edge_marker(server: &Server<'_>, pane: &str, screen: &Screen, marker: char) -> Result<()> {
+    write_screen(
+        server,
+        pane,
+        format!("\x1b[{};{}H{marker}\x1b[H", screen.height, screen.width).as_bytes(),
+    )
+}
+
+// P-T8 visual part: a read-only Ghostty client attached to the fixture
+// server is the reference. The operator compares the product snapshot with
+// it in the normal screen, the alternate screen, copy mode, and after
+// resizing the pane while it is not active. P-T8 passes only with this
+// record and `P-T8-adapter` at the same commit and digest.
+// Mutation: emit pass when one mode is different.
+#[tokio::test]
+#[ignore = "isolated real tmux and an operator Ghostty client; use scripts/test-outside.sh cockpit-tmux-visual"]
+async fn p_t8_ghostty_visual_comparison() -> Result<()> {
+    let dir = qualify::directory()?;
+    let (fixture, target) = fixture(&dir, "t8v", "P-T8-visual").await?;
+    let id = target.pane_id.as_str();
+    let sibling = fixture.server.split(id, "t8v-other")?;
+    let session =
+        fixture
+            .server
+            .fixture(&["display-message", "-p", "-t", id, "#{session_name}"])?;
+    let session = std::str::from_utf8(&session)?.trim_end().to_owned();
+    ensure!(
+        !session.is_empty()
+            && session
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b)),
+        "fixture session name is not plain"
+    );
+    let mut prompt = format!(
+        "Open a new Ghostty window and run\n  {TMUX} -N -S {} attach-session -f read-only -t {session}\n\
+         Do not type into or resize that window afterwards. Type ready when it shows the \
+         two fixture panes, or stop.",
+        fixture.server.socket
+    );
+    let client = loop {
+        operator_ready(&prompt)?;
+        match ghostty_client(&attached_clients(&fixture.server)?) {
+            Ok(client) => break client,
+            Err(gap) => {
+                prompt = format!("Not ready yet: {gap}. Type ready to look again, or stop.")
+            }
+        }
+    };
+    let fields: Vec<&str> = client.split('\t').collect();
+    qualify::emit(json!({
+        "condition": "P-T8-visual", "client_termname": fields[1], "client_termtype": fields[2],
+    }));
+
+    let mut results = Vec::new();
+    let normal = fresh_screen(&fixture, |screen| {
+        !screen.alternate_on
+            && !screen.mode_on
+            && screen.cells.contains("fixture-t8v")
+            && !screen.cells.contains("fixture-t8v-other")
+    })
+    .await?;
+    write_edge_marker(&fixture.server, id, &normal, '#')?;
+    let normal = fresh_screen(&fixture, |screen| {
+        !screen.alternate_on && screen.cells.contains('#')
+    })
+    .await?;
+    let fixture_hint = "fixture-t8v (not fixture-t8v-other)";
+    let shown = |key, mode, hint, cursor_compared| Shown {
+        key,
+        mode,
+        hint,
+        cursor_compared,
+    };
+    results.push(
+        compare_with_ghostty(
+            &fixture,
+            &client,
+            shown("normal", "normal screen", fixture_hint, true),
+            &normal,
+        )
+        .await?,
+    );
+
+    write_screen(
+        &fixture.server,
+        id,
+        b"\x1b[?1049h\x1b[2J\x1b[H\x1b[1;32malternate-fixture\x1b[0m",
+    )?;
+    let alternate = fresh_screen(&fixture, |screen| {
+        screen.alternate_on && screen.cells.contains("alternate-fixture")
+    })
+    .await?;
+    write_edge_marker(&fixture.server, id, &alternate, '@')?;
+    let alternate = fresh_screen(&fixture, |screen| {
+        screen.alternate_on && screen.cells.contains('@')
+    })
+    .await?;
+    results.push(
+        compare_with_ghostty(
+            &fixture,
+            &client,
+            shown("alternate", "alternate screen", "alternate-fixture", true),
+            &alternate,
+        )
+        .await?,
+    );
+    write_screen(&fixture.server, id, b"\x1b[?1049l")?;
+    fresh_screen(&fixture, |screen| {
+        !screen.alternate_on && screen.cells.contains("fixture-t8v")
+    })
+    .await?;
+
+    fixture.server.fixture(&["copy-mode", "-t", id])?;
+    let mode = fresh_screen(&fixture, |screen| screen.mode_on).await?;
+    results.push(
+        compare_with_ghostty(
+            &fixture,
+            &client,
+            shown("copy_mode", "copy mode", fixture_hint, true),
+            &mode,
+        )
+        .await?,
+    );
+    fixture
+        .server
+        .fixture(&["send-keys", "-X", "-t", id, "cancel"])?;
+
+    fixture
+        .server
+        .fixture(&["select-pane", "-t", &sibling.pane.pane_id])?;
+    let before = fixture
+        .server
+        .fixture(&["display-message", "-p", "-t", id, "#{pane_height}"])?;
+    let before: u32 = std::str::from_utf8(&before)?.trim_end().parse()?;
+    fixture
+        .server
+        .fixture(&["resize-pane", "-t", id, "-y", "7"])?;
+    let resized = fresh_screen(&fixture, |screen| !screen.mode_on && screen.height == 7).await?;
+    let sibling_height = fixture.server.fixture(&[
+        "display-message",
+        "-p",
+        "-t",
+        &sibling.pane.pane_id,
+        "#{pane_height}",
+    ])?;
+    ensure!(
+        resized.height < before
+            && resized.height.to_string() != std::str::from_utf8(&sibling_height)?.trim_end(),
+        "resize did not distinguish the non-active pane from its sibling",
+    );
+    write_edge_marker(&fixture.server, id, &resized, '%')?;
+    let resized = fresh_screen(&fixture, |screen| {
+        !screen.mode_on && screen.height == 7 && screen.cells.contains('%')
+    })
+    .await?;
+    results.push(
+        compare_with_ghostty(
+            &fixture,
+            &client,
+            shown(
+                "resized_inactive",
+                "resized while not active",
+                fixture_hint,
+                false,
+            ),
+            &resized,
+        )
+        .await?,
+    );
+
+    fixture.server.kill()?;
+    let all_same = results.iter().all(|same| *same);
+    qualify::emit(json!({
+        "condition": "P-T8-visual",
+        "status": if all_same { "pass" } else { "fail" },
+    }));
+    ensure!(all_same, "a mode differed from the Ghostty client");
+    Ok(())
 }
 
 #[tokio::test]

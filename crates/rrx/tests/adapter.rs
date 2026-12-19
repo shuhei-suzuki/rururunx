@@ -1,13 +1,18 @@
 use rrx::{adapter::*, config::Config, domain::*, state::Store};
+use rustix::fs::{Mode, OFlags, open};
 use serde_json::json;
 use std::{
     collections::BTreeMap,
+    fs::File,
+    io::{self, Read, Write},
+    os::unix::net::UnixStream,
     path::Path,
     process::Command,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tempfile::TempDir;
+use tokio::{io::AsyncReadExt, net::UnixListener};
 #[path = "support/legacy.rs"]
 mod legacy;
 
@@ -333,39 +338,23 @@ async fn explicit_unsupported_operations_and_registry_preserve_provider_independ
 #[tokio::test]
 async fn stop_reaps_child_and_descendants_and_is_idempotent() {
     let fixture = Fixture::new();
-    let adapter = fixture.adapter("/bin/cat; sleep 60 & printf 'descendant=%s\n' \"$!\"; wait");
-    let session = adapter.start(fixture.request.clone()).await.unwrap();
-    let mut events = adapter.subscribe((&session).into()).unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while !String::from_utf8_lossy(&events.borrow().stdout).contains("descendant=") {
-            events.changed().await.unwrap();
-        }
-    })
-    .await
-    .unwrap();
-    let descendant: i32 = String::from_utf8_lossy(&events.borrow().stdout)
-        .lines()
-        .find_map(|line| line.strip_prefix("descendant="))
-        .unwrap()
-        .parse()
-        .unwrap();
+    let (adapter, session, mut descendant, _socket_dir) =
+        launch_redirected_descendant(&fixture, "wait").await;
     let stopped = adapter.stop((&session).into()).await.unwrap();
     assert_eq!(stopped.session.state, SessionState::Stopped);
     assert_eq!(
         adapter.stop((&session).into()).await.unwrap().session.state,
         SessionState::Stopped
     );
-    // A killed descendant may briefly be a zombie pending the host's init reaper.
-    let output = rrx_spawn_hygiene::output_std({
-        let mut command = Command::new("ps");
-        command.args(["-o", "stat=", "-p", &descendant.to_string()]);
-        command
-    })
-    .unwrap();
-    let state = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        state.trim().is_empty() || state.trim().starts_with('Z'),
-        "descendant still alive: {state}"
+    // The descendant has no timer of its own and the test keeps its connection
+    // open, so EOF here comes only from group cleanup.
+    let observed = tokio::task::spawn_blocking(move || read_descendant(&mut descendant))
+        .await
+        .unwrap();
+    assert_eq!(
+        observed.expect("descendant socket read failed after stop"),
+        0,
+        "expected EOF after stop"
     );
 }
 
@@ -566,40 +555,174 @@ async fn immediate_stop_and_adapter_drop_do_not_leave_running_children() {
     assert_eq!(events.borrow().session.state, SessionState::Stopped);
 }
 
-fn assert_process_dead(pid: i32) {
-    let output = rrx_spawn_hygiene::output_std({
-        let mut command = Command::new("ps");
-        command.args(["-o", "stat=", "-p", &pid.to_string()]);
-        command
-    })
-    .unwrap();
-    let state = String::from_utf8_lossy(&output.stdout);
-    let alive = !state.trim().is_empty() && !state.trim().starts_with('Z');
-    // Clean a failed regression's known fixture child before asserting, so mutations
-    // cannot leave an unrelated long-lived process behind.
-    if alive {
-        let _ = rustix::process::kill_process(
-            rustix::process::Pid::from_raw(pid).unwrap(),
-            rustix::process::Signal::KILL,
-        );
-    }
-    assert!(!alive, "fixture descendant still running: {state}");
+/// Reads one byte or EOF from the descendant's connection, rejecting success
+/// observed at or after the deadline. An interrupted read retries only while
+/// time remains, checked again just before the retry.
+///
+/// The launch helper already set the full timeout on the connection. macOS
+/// refuses `SO_RCVTIMEO` with EINVAL once the peer has shut the connection
+/// down, so the retry can read EOF using the existing socket timeout.
+fn read_descendant(descendant: &mut UnixStream) -> io::Result<usize> {
+    read_descendant_until(descendant, Instant::now() + DESCENDANT_READ_TIMEOUT)
 }
 
+fn read_descendant_until(descendant: &mut UnixStream, deadline: Instant) -> io::Result<usize> {
+    loop {
+        match descendant.read(&mut [0]) {
+            Ok(_) if Instant::now() >= deadline => return Err(io::ErrorKind::TimedOut.into()),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                match descendant.set_read_timeout(Some(remaining)) {
+                    Err(error) if error.kind() != io::ErrorKind::InvalidInput => {
+                        return Err(error);
+                    }
+                    _ => {}
+                }
+                if Instant::now() >= deadline {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+            }
+            result => return result,
+        }
+    }
+}
+
+/// EOF observed after a deadline that had already passed is a timeout.
+#[test]
+fn descendant_eof_after_a_passed_deadline_times_out() {
+    let (mut descendant, peer) = UnixStream::pair().unwrap();
+    let deadline = Instant::now();
+    drop(peer);
+
+    let error = read_descendant_until(&mut descendant, deadline).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+}
+
+/// EOF that arrives only after the deadline is rejected, even when the read
+/// starts before it.
+#[test]
+fn descendant_eof_arriving_after_the_deadline_is_rejected() {
+    let (mut descendant, peer) = UnixStream::pair().unwrap();
+    descendant
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_millis(200);
+    // The peer closes only once the deadline has passed, however the threads
+    // are scheduled, so any EOF is observed at or after the deadline.
+    let closer = std::thread::spawn(move || {
+        while Instant::now() < deadline {
+            std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+        }
+        drop(peer);
+    });
+
+    let result = read_descendant_until(&mut descendant, deadline);
+    closer.join().unwrap();
+    // The property is that no success is accepted after the deadline. The
+    // error kind depends on scheduling: a closer delayed past the socket
+    // timeout ends the read with WouldBlock instead of TimedOut.
+    result.unwrap_err();
+}
+
+const DESCENDANT_READ_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// The returned `TempDir` holds the socket path; dropping it removes the path,
+/// so callers keep it until the end of the test.
+async fn launch_redirected_descendant(
+    fixture: &Fixture,
+    leader_finish: &str,
+) -> (GenericCliAdapter, Session, UnixStream, TempDir) {
+    // A short /tmp path keeps the socket under the 104-byte macOS sun_path
+    // limit even when TMPDIR is long; owner-only mode keeps other users from
+    // connecting in place of the descendant.
+    let socket_dir = tempfile::Builder::new()
+        .prefix("rrx-a-")
+        .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
+        .tempdir_in("/tmp")
+        .unwrap();
+    let socket = socket_dir.path().join("d.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let mut request = fixture.request.clone();
+    request
+        .environment
+        .insert("FIXTURE_SOCKET".into(), socket.to_str().unwrap().into());
+    // The background process reports readiness, then exits only when killed or
+    // when the test closes its connection (EOF), so dropping the connection on
+    // a failed test still ends it. It has no timer of its own: a self-imposed
+    // deadline could close the socket and stand in for group cleanup.
+    let adapter = fixture.adapter(&format!(
+        r#"
+/bin/cat
+/usr/bin/perl -MIO::Socket::UNIX -e '
+    my $socket = IO::Socket::UNIX->new(Peer => $ENV{{FIXTURE_SOCKET}}) or die $!;
+    $socket->autoflush(1);
+    print {{$socket}} "R" or die $!;
+    sysread($socket, my $release, 1);
+' </dev/null >/dev/null 2>&1 &
+{leader_finish}
+"#
+    ));
+    let session = adapter.start(request).await.unwrap();
+    let connection = tokio::time::timeout(Duration::from_secs(5), async {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut ready = [0];
+        stream.read_exact(&mut ready).await.unwrap();
+        assert_eq!(&ready, b"R", "unexpected fixture readiness byte");
+        stream.into_std().unwrap()
+    })
+    .await
+    .expect("fixture descendant did not connect");
+    connection.set_nonblocking(false).unwrap();
+    connection
+        .set_read_timeout(Some(DESCENDANT_READ_TIMEOUT))
+        .unwrap();
+    (adapter, session, connection, socket_dir)
+}
+
+/// The two-second EOF observation starts after releasing the leader with persistence blocked.
+/// Saving follows reaping because the terminal state depends on the reaped exit status.
 #[tokio::test]
 async fn natural_exit_cleans_redirected_background_descendants_before_terminal_persistence() {
     let fixture = Fixture::new();
-    let adapter = fixture
-        .adapter("/bin/cat; sleep 60 >/dev/null 2>&1 & printf 'descendant=%s\n' \"$!\"; exit 0");
-    let session = adapter.start(fixture.request.clone()).await.unwrap();
-    let status = finished(&adapter, &session).await;
-    let pid = String::from_utf8_lossy(&status.stdout)
-        .lines()
-        .find_map(|line| line.strip_prefix("descendant="))
+    let exit_gate = fixture.request.worktree.join("leader-exit");
+    assert!(
+        rrx_spawn_hygiene::status_std({
+            let mut command = Command::new("/usr/bin/mkfifo");
+            command.args(["-m", "600"]).arg(&exit_gate);
+            command
+        })
         .unwrap()
-        .parse()
-        .unwrap();
-    assert_process_dead(pid);
+        .success()
+    );
+    // Keep a read end open so we can open and write the gate without blocking,
+    // even if the shell has yet to open its own read end.
+    let flags = OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let _gate_reader = open(&exit_gate, OFlags::RDONLY | flags, Mode::empty()).unwrap();
+    let mut gate_writer =
+        File::from(open(&exit_gate, OFlags::WRONLY | flags, Mode::empty()).unwrap());
+    let (adapter, session, mut descendant, _socket_dir) =
+        launch_redirected_descendant(&fixture, "IFS= read -r release < leader-exit").await;
+    let store = fixture.store.clone();
+    let observed = tokio::task::spawn_blocking(move || -> std::io::Result<usize> {
+        // Hold save_session's Store lock before letting the leader exit. EOF must
+        // arrive while terminal persistence is still blocked on this lock.
+        let _save_blocked = store.lock().unwrap();
+        gate_writer
+            .write_all(b"\n")
+            .expect("failed to release the leader");
+        read_descendant(&mut descendant)
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        observed.expect("descendant socket read failed while terminal persistence was blocked"),
+        0,
+        "expected EOF before terminal persistence"
+    );
+    let status = finished(&adapter, &session).await;
     assert_eq!(status.session.state, SessionState::Exited);
     assert_eq!(
         fixture
@@ -762,32 +885,19 @@ async fn executable_symlink_keeps_configured_argv_zero_and_terminal_goal_cannot_
 #[test]
 fn runtime_shutdown_terminates_native_group_and_preserves_uncertain_reservation() {
     let fixture = Fixture::new();
-    let adapter = fixture
-        .adapter("/bin/cat; sleep 60 >/dev/null 2>&1 & printf 'descendant=%s\n' \"$!\"; wait");
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
-    let (session, descendant) = runtime.block_on(async {
-        let session = adapter.start(fixture.request.clone()).await.unwrap();
-        let mut events = adapter.subscribe((&session).into()).unwrap();
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while !String::from_utf8_lossy(&events.borrow().stdout).contains("descendant=") {
-                events.changed().await.unwrap();
-            }
-        })
-        .await
-        .unwrap();
-        let pid: i32 = String::from_utf8_lossy(&events.borrow().stdout)
-            .lines()
-            .find_map(|line| line.strip_prefix("descendant="))
-            .unwrap()
-            .parse()
-            .unwrap();
-        (session, pid)
-    });
+    let (_adapter, session, mut descendant, _socket_dir) =
+        runtime.block_on(launch_redirected_descendant(&fixture, "wait"));
     drop(runtime);
-    assert_process_dead(descendant);
+    assert_eq!(
+        read_descendant(&mut descendant)
+            .expect("descendant socket read failed after runtime shutdown"),
+        0,
+        "expected EOF after runtime shutdown"
+    );
     assert_eq!(
         fixture
             .store
