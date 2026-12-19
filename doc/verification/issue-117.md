@@ -4,7 +4,8 @@
 
 - Branch `feature/issue-117-cockpit`, based on `feature/issue-114-codex-mvp` at
   `ba268e5720c6148d408e1ae9ba1f98bde823bbcd` (owner decision 2026-11-27). The
-  cockpit PR targets `main` only after #114 is merged.
+  cockpit PR targets `main` only after #114 is merged (see «Integration with
+  `main`» below).
 - `feature/issue-114-codex-mvp` was pushed before its local CI run as a one-time
   exception against loss of unpublished work (owner decision 2026-11-27). No PR
   is opened for it until `scripts/local-ci.sh` passes. This is not a precedent.
@@ -55,7 +56,56 @@ Owner decisions recorded during review (2026-11-27):
 Items deferred to #124: holding and progress near the limits, the detail of
 `unknown` reasons, and the frame-id history and Ghostty discover bounds.
 
-## Real-machine and local CI status
+## Real-machine status
 
-No tmux, Ghostty or Chrome condition has been run. This branch changes only
-`doc/` relative to its base, so `scripts/local-ci.sh` is not required for it.
+The tmux, Ghostty and Chrome conditions and the product-path acceptance are
+recorded in `doc/verification/issue-118.md`, `issue-120.md`, `issue-121.md`,
+`issue-122.md`, `issue-122-assoc.md` and `issue-123.md`. Conditions marked
+**not proven** there are not counted as passed.
+
+## Integration with `main`
+
+#114 was merged into `main` (PR #140). The branch then took in `main` up to
+`4d6747cc9e6de1d0e06a3ad224487c3b3ddc0da5` (Rust 1.100.1) with a merge
+commit and no conflicts. Rust 1.100 adds the clippy lint
+`chunks_exact_to_as_chunks`, which failed on the target token parse in
+`crates/rrx/src/cockpit/server/mod.rs`; `fcf40fe5` replaces `chunks_exact(2)`
+with `as_chunks::<2>().0`, as `main` already does in
+`execution/pipeline/review_snapshot.rs`.
+
+| Check of `fcf40fe5` | Result |
+| --- | --- |
+| Review (Sol, high) of the change | Approved, no finding on the change. One Low on missing direct unit tests for rejected token input (pre-existing), recorded as #168 |
+| `cargo fmt --all -- --check` and `cargo clippy --locked --workspace --all-targets -- -D warnings` on macOS | PASS |
+
+## `scripts/local-ci.sh` at `fcf40fe5960f3d7ef2441a1fa948df55c65f0dd9` (PASS)
+
+- Command: `bash scripts/local-ci.sh` from a clean worktree at the commit above.
+- Started 2026-12-19T07:13:07Z. Darwin arm64 (Apple M1 Max), rustc 1.100.1,
+  cargo 1.100.1, Docker 29.9.3.
+- Linux image: `rust@sha256:197e079cca950a0a98a9f397bc58ba4a2f5880904437a92cd43c02bf42245401`.
+  Versions in the container: rustc 1.100.1, cargo 1.100.1, rustfmt
+  1.11.0-stable, clippy 0.1.100.
+- `origin/main`: `4d6747cc9e6de1d0e06a3ad224487c3b3ddc0da5` (contained in the
+  commit).
+- Before the start: no rustup override, and none of the compiler, wrapper or
+  target directory variables in the environment. The 1-minute load average
+  was 9.8 a minute before the start and 23.2 at the start.
+
+| Step | Result |
+| --- | --- |
+| metadata, main-contained, host-fmt, host-clippy | PASS |
+| host-test (4718 s) | PASS: 2,115 passed, 0 failed, 45 ignored across all host targets (library 1,819; `git_owner` audit child 44, run one test at a time) |
+| host-release (91 s) | PASS |
+| linux-archive, linux-cache-setup, linux-image, linux-container, linux-setup, linux-components, linux-fmt, linux-clippy | PASS |
+| linux-test (502 s) | PASS: 1,512 passed, 0 failed, 36 ignored (library 1,285; `git_owner` audit child 41 at the default parallelism). Tests gated to macOS do not build on Linux; 209 of the 226 `cockpit::` library tests ran there |
+| source-unchanged | PASS |
+
+The logs of clippy, the tests and the release build contain no compiler or
+Cargo warning on macOS or Linux. The Linux test log has one warning line,
+printed by Git in a test (`re-init: ignored --initial-branch=main`).
+
+The real-tmux, Ghostty and Chrome tests are `#[ignore]` and run only through
+`scripts/test-outside.sh`; they were not run again for this merge. The
+installed tmux is now 3.8a, which is not in `TMUX_PROVEN_VERSIONS`; whether to
+qualify it is #167.
