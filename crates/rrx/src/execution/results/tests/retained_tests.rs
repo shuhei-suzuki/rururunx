@@ -1,5 +1,5 @@
 use super::*;
-use crate::execution::retained_io::RetainedGit;
+use crate::execution::{owner::reopen_owner_for_test, retained_io::RetainedGit};
 mod routing_tests;
 
 async fn captured(owner: &Arc<RuntimeOwner>, task: &Task) -> (ExecutionUnit, ResultArtifact) {
@@ -86,8 +86,12 @@ async fn retained_inspection_survives_retirement_disposal_and_runtime_restart() 
     let old_epoch = owner.epoch;
     drop(results);
     drop(attempts);
+    let released = Arc::downgrade(&owner);
     drop(owner);
-    let owner = RuntimeOwner::open(&dir.path().join("state.db")).unwrap();
+    let owner = reopen_owner_for_test(&released, || {
+        RuntimeOwner::open(&dir.path().join("state.db"))
+    })
+    .unwrap();
     assert!(owner.epoch > old_epoch);
     let before = preserved(&owner, &task);
     ResultStore::new(owner.clone())

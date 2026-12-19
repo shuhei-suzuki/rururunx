@@ -2,6 +2,7 @@ use super::{control::*, goal::*, *};
 use crate::{
     config::{AgentConfig, WorkflowClass},
     domain::RiskClass,
+    execution::owner::reopen_owner_for_test,
 };
 use uuid::Uuid;
 
@@ -580,8 +581,8 @@ impl ControlFixture {
     }
     /// A real restart over the same state file (FM §8.2): shutdown, release
     /// every Runtime and owner custody (each awaited, never inferred), then
-    /// `RuntimeOwner::open` (a new epoch), a new Runtime with the same config,
-    /// and a new Unix-peer pair. The temporary directory is kept.
+    /// reopen the owner (a new epoch), create a Runtime with the same config,
+    /// and open a new Unix-peer pair. The temporary directory is kept.
     pub(super) async fn restart(self) -> Self {
         let config = self.runtime.config.clone();
         let _ = self.runtime.shutdown().await;
@@ -616,7 +617,10 @@ impl ControlFixture {
             );
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-        let owner = RuntimeOwner::open(&_dir.path().join("state.db")).unwrap();
+        let owner = reopen_owner_for_test(&released, || {
+            RuntimeOwner::open(&_dir.path().join("state.db"))
+        })
+        .unwrap();
         assert!(owner.epoch() > old_epoch, "SETUP: restart has a new epoch");
         let runtime = Arc::new(Runtime::new(owner.clone(), config).unwrap());
         let project = owner
@@ -710,13 +714,17 @@ impl LegacyTask {
 /// into the historical schema at `user_version = 2`, and `RuntimeOwner::open`
 /// runs the ordered migration (precedent `66f170b`). No authority, scheduler,
 /// Driver or execution row is copied, and no guard or writer is changed.
-/// The fixture holds no owner: `legacy_fixture` returns the only one, so a
-/// test can drop it and reopen the same state.
+/// `legacy_fixture` returns the strong owner reference so a test can drop it
+/// and reopen the same state.
 pub(crate) struct LegacyFixture {
     dir: tempfile::TempDir,
     pub(crate) tasks: Vec<crate::domain::Task>,
     /// One Task per sibling Project, in `LegacySibling` order.
     pub(crate) siblings: Vec<crate::domain::Task>,
+    /// The owner `legacy_fixture*` returns, without extending its life. Use it
+    /// for the reopen check only after the caller has dropped that owner.
+    #[cfg(target_os = "macos")]
+    pub(crate) migrated_owner: std::sync::Weak<RuntimeOwner>,
 }
 impl LegacyFixture {
     /// The fixture directory: `repo/` is the Project root, `state.db` the
@@ -1077,6 +1085,8 @@ pub(crate) async fn legacy_fixture_with_siblings(
             dir,
             tasks,
             siblings,
+            #[cfg(target_os = "macos")]
+            migrated_owner: Arc::downgrade(&owner),
         },
         owner,
     )
@@ -1370,8 +1380,8 @@ async fn actual_control_loop_persists_named_hold_without_authority_bumps() {
                     |r| r.get(0),
                 )
                 .unwrap();
-            if attention.is_some() {
-                assert!(attention.unwrap().contains("native_binding_unavailable"));
+            if let Some(attention) = attention {
+                assert!(attention.contains("native_binding_unavailable"));
                 break;
             }
             tokio::task::yield_now().await;
@@ -1969,6 +1979,7 @@ async fn c_s2a_legacy_unit_alone_keeps_same_project_accepted_task_out() {
         dir,
         tasks,
         siblings,
+        ..
     } = legacy;
     let a = tasks[0].clone();
     let other_project = siblings[0].project_id;

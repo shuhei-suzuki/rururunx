@@ -1085,10 +1085,12 @@ impl Store {
                 serde_json::from_value(previous.data.clone())?;
             let after: crate::workflow::WorkflowSnapshot =
                 serde_json::from_value(workflow.data.clone())?;
-            if before.active.is_some() && after.active != before.active {
-                let attempt = &before.history[before.active.unwrap()];
+            if let Some(active_index) = before.active
+                && after.active != before.active
+            {
+                let attempt = &before.history[active_index];
                 if attempt.unit.is_some()
-                    && after.history[before.active.unwrap()].state
+                    && after.history[active_index].state
                         == crate::workflow::AttemptState::Interrupted
                 {
                     ensure!(
@@ -1101,7 +1103,7 @@ impl Store {
                         && attempt.phase.actor() != crate::workflow::Actor::EvidencePort
                         && attempt.dispatch_started
                         && attempt.session_id.is_none()
-                        && !(after.history[before.active.unwrap()].state
+                        && !(after.history[active_index].state
                             == crate::workflow::AttemptState::Interrupted
                             && execution::managed_attempt_retired(&tx, &task.scope(), attempt)?)),
                     crate::workflow::UNBOUND_NATIVE_RECOVERY_REQUIRED
@@ -1131,7 +1133,7 @@ impl Store {
                     }
                     if retired
                         && own
-                        && after.history[before.active.unwrap()].state
+                        && after.history[active_index].state
                             == crate::workflow::AttemptState::Interrupted
                     {
                         own_found = true;

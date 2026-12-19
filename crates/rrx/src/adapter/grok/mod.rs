@@ -92,7 +92,11 @@ use cleanup::{CleanupReceipt, CleanupState, DrainState, ReapKind};
 use files::{Inventory, ScopedFiles, digest};
 use ownership::{OwnershipStage, ProcessOwnership, ScopeSnapshot, filesystem};
 use protocol::{Rpc, TurnEvidence};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::{
+    fs::{self, OpenOptions, Permissions},
+    io::{self, Write},
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+};
 use tokio::sync::Notify;
 
 #[cfg(test)]
@@ -1493,23 +1497,13 @@ struct Profile {
 }
 impl Profile {
     fn new(decision: bool) -> AdapterResult<Self> {
-        let directory = tempfile::Builder::new()
-            .prefix("rrx-grok-")
-            .tempdir()
-            .map_err(|_| {
-                failure(
-                    ErrorKind::LaunchFailure,
-                    "native profile directory unavailable",
-                )
-            })?;
-        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))
-            .map_err(|_| {
-                failure(
-                    ErrorKind::LaunchFailure,
-                    "profile directory protection failed",
-                )
-            })?;
-        let path = directory.path().join("agent.md");
+        let directory = create_profile_directory().map_err(|_| {
+            failure(
+                ErrorKind::LaunchFailure,
+                "native profile directory unavailable",
+            )
+        })?;
+        protect_profile_directory(directory.path())?;
         let text = format!(
             "---\nname: {}\ndescription: Scoped native Grok runtime profile preserving native instructions\ninjectDefaultTools: false\ntoolConfig:\n  tools:\n    - id: GrokBuild:read_file\n    - id: GrokBuild:search_replace\ntools: [read_file, search_replace]\ndisallowedTools: [{}search_tool, use_tool, web_search, x_search, web_fetch]\npermissionMode: {}\n---\n",
             if decision {
@@ -1524,18 +1518,12 @@ impl Profile {
             },
             if decision { "dontAsk" } else { "default" }
         );
-        std::fs::write(&path, &text)
-            .map_err(|_| failure(ErrorKind::LaunchFailure, "profile write failed"))?;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400))
-            .map_err(|_| failure(ErrorKind::LaunchFailure, "profile protection failed"))?;
-        let metadata = path
-            .symlink_metadata()
-            .map_err(|_| failure(ErrorKind::LaunchFailure, "profile metadata unavailable"))?;
+        let (path, identity) = write_profile(directory.path(), &text)?;
         Ok(Self {
             _directory: directory,
             path,
             hash: digest(text.as_bytes()),
-            identity: (metadata.dev(), metadata.ino()),
+            identity,
         })
     }
     fn verify(&self) -> AdapterResult<()> {
@@ -1557,6 +1545,52 @@ impl Profile {
     }
 }
 
+fn create_profile_directory() -> io::Result<tempfile::TempDir> {
+    tempfile::Builder::new()
+        .prefix("rrx-grok-")
+        .permissions(Permissions::from_mode(0o700))
+        .tempdir()
+}
+
+fn protect_profile_directory(path: &Path) -> AdapterResult<()> {
+    let protection_failed = || {
+        failure(
+            ErrorKind::LaunchFailure,
+            "profile directory protection failed",
+        )
+    };
+    let metadata = path.symlink_metadata().map_err(|_| protection_failed())?;
+    if !metadata.is_dir() || metadata.uid() != rustix::process::geteuid().as_raw() {
+        return Err(protection_failed());
+    }
+    fs::set_permissions(path, Permissions::from_mode(0o700)).map_err(|_| protection_failed())?;
+    let metadata = path.symlink_metadata().map_err(|_| protection_failed())?;
+    if metadata.mode() & 0o7777 != 0o700 {
+        return Err(protection_failed());
+    }
+    Ok(())
+}
+
+fn write_profile(dir: &Path, text: &str) -> AdapterResult<(PathBuf, (u64, u64))> {
+    let path = dir.join("agent.md");
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+        .open(&path)
+        .map_err(|_| failure(ErrorKind::LaunchFailure, "profile write failed"))?;
+    file.write_all(text.as_bytes())
+        .map_err(|_| failure(ErrorKind::LaunchFailure, "profile write failed"))?;
+    file.set_permissions(Permissions::from_mode(0o400))
+        .map_err(|_| failure(ErrorKind::LaunchFailure, "profile protection failed"))?;
+    let metadata = file
+        .metadata()
+        .map_err(|_| failure(ErrorKind::LaunchFailure, "profile metadata unavailable"))?;
+    drop(file);
+    Ok((path, (metadata.dev(), metadata.ino())))
+}
+
 async fn index_digest(
     root: &Path,
     ownership: &mut ProcessOwnership,
@@ -1576,6 +1610,139 @@ async fn index_digest(
     )
     .await?;
     Ok(digest(&bytes))
+}
+
+#[cfg(test)]
+mod profile_tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn profile_directory_is_private_at_creation() {
+        let fixture = tempfile::tempdir().unwrap();
+        let control = fixture.path().join("control");
+        fs::create_dir(&control).unwrap();
+        assert_ne!(
+            control.symlink_metadata().unwrap().mode() & 0o077,
+            0,
+            "the inherited umask must leave group or other permissions on the control directory"
+        );
+
+        let directory = create_profile_directory().unwrap();
+        assert_eq!(
+            directory.path().symlink_metadata().unwrap().mode() & 0o077,
+            0
+        );
+    }
+
+    #[test]
+    fn profile_directory_protection_restores_owner_permissions() {
+        let directory = tempfile::tempdir().unwrap();
+        fs::set_permissions(directory.path(), Permissions::from_mode(0o500)).unwrap();
+
+        protect_profile_directory(directory.path()).unwrap();
+
+        assert_eq!(
+            directory.path().symlink_metadata().unwrap().mode() & 0o7777,
+            0o700
+        );
+    }
+
+    #[test]
+    fn profile_directory_protection_rejects_symlink_to_directory() {
+        let fixture = tempfile::tempdir().unwrap();
+        let target_name = "directory";
+        let target = fixture.path().join(target_name);
+        fs::create_dir(&target).unwrap();
+        fs::set_permissions(&target, Permissions::from_mode(0o755)).unwrap();
+        let link = fixture.path().join("link");
+        symlink(target_name, &link).unwrap();
+
+        let error = protect_profile_directory(&link).unwrap_err();
+
+        assert_eq!(error.kind, ErrorKind::LaunchFailure);
+        assert_eq!(error.message, "profile directory protection failed");
+        assert_eq!(target.symlink_metadata().unwrap().mode() & 0o7777, 0o755);
+    }
+
+    fn assert_profile_write_rejected(dir: &Path) {
+        let error = write_profile(dir, "new profile").unwrap_err();
+        assert_eq!(error.kind, ErrorKind::LaunchFailure);
+        assert_eq!(error.message, "profile write failed");
+    }
+
+    #[test]
+    fn profile_write_preserves_existing_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("agent.md");
+        fs::write(&path, b"existing profile").unwrap();
+        fs::set_permissions(&path, Permissions::from_mode(0o600)).unwrap();
+
+        assert_profile_write_rejected(directory.path());
+
+        assert_eq!(fs::read(&path).unwrap().as_slice(), b"existing profile");
+        assert_eq!(path.symlink_metadata().unwrap().mode() & 0o7777, 0o600);
+    }
+
+    #[test]
+    fn profile_write_preserves_symlink_and_its_target() {
+        let directory = tempfile::tempdir().unwrap();
+        let target_name = Path::new("existing");
+        let target = directory.path().join(target_name);
+        fs::write(&target, b"existing target").unwrap();
+        fs::set_permissions(&target, Permissions::from_mode(0o600)).unwrap();
+        let link = directory.path().join("agent.md");
+        symlink(target_name, &link).unwrap();
+
+        assert_profile_write_rejected(directory.path());
+
+        assert_eq!(fs::read_link(&link).unwrap(), target_name);
+        assert_eq!(fs::read(&target).unwrap().as_slice(), b"existing target");
+        assert_eq!(target.symlink_metadata().unwrap().mode() & 0o7777, 0o600);
+    }
+
+    #[test]
+    fn profile_write_preserves_dangling_symlink_without_creating_target() {
+        let directory = tempfile::tempdir().unwrap();
+        let target_name = Path::new("missing");
+        let target = directory.path().join(target_name);
+        let link = directory.path().join("agent.md");
+        symlink(target_name, &link).unwrap();
+
+        assert_profile_write_rejected(directory.path());
+
+        assert_eq!(fs::read_link(&link).unwrap(), target_name);
+        assert_eq!(
+            target.symlink_metadata().unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+    }
+
+    #[test]
+    fn new_profile_is_read_only_and_verifies() {
+        let profile = Profile::new(false).unwrap();
+        let metadata = profile.path.symlink_metadata().unwrap();
+        assert!(metadata.is_file());
+        assert_eq!(metadata.mode() & 0o7777, 0o400);
+        profile.verify().unwrap();
+    }
+
+    /// The generated profile text stays compatible with the saved digests checked on resume.
+    #[test]
+    fn profile_text_matches_saved_resume_digests() {
+        for (decision, expected) in [
+            (
+                true,
+                "2f8d18ac034e476986d354bd5c68daf1d90a517d4b3e2f6b010aea150ba245fc",
+            ),
+            (
+                false,
+                "0fb9180f33a8154cc8af2c21d3af0857581707eace610bc9af4ff7a45e1ba8a6",
+            ),
+        ] {
+            assert_eq!(Profile::new(decision).unwrap().hash, expected);
+        }
+    }
 }
 
 #[cfg(test)]

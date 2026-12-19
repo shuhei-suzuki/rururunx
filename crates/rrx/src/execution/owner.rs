@@ -501,8 +501,155 @@ mod mode_inventory {
 }
 
 #[cfg(test)]
+pub(crate) fn assert_owner_released_for_test(old: &Weak<RuntimeOwner>) {
+    let count = old.strong_count();
+    assert!(
+        count == 0,
+        "old RuntimeOwner still has strong references ({count})"
+    );
+}
+
+/// Reopen after dropping the old owner. A concurrent test's fork can keep
+/// the flock alive until exec closes the inherited CLOEXEC descriptor.
+#[cfg(test)]
+pub(crate) fn reopen_owner_for_test(
+    old: &Weak<RuntimeOwner>,
+    open: impl FnMut() -> Result<Arc<RuntimeOwner>>,
+) -> Result<Arc<RuntimeOwner>> {
+    assert_owner_released_for_test(old);
+    retry_owner_open(open, std::time::Duration::from_secs(2))
+}
+
+#[cfg(test)]
+fn retry_owner_open<T>(
+    mut open: impl FnMut() -> Result<T>,
+    timeout: std::time::Duration,
+) -> Result<T> {
+    use rustix::io::Errno;
+    use std::io::Write;
+    use std::time::{Duration, Instant};
+
+    let started = Instant::now();
+    let deadline = started + timeout;
+    let mut attempts = 0_u32;
+    loop {
+        attempts += 1;
+        let error = match open() {
+            Err(error) if error.downcast_ref::<Errno>() == Some(&Errno::WOULDBLOCK) => error,
+            result => return result,
+        };
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if !remaining.is_zero() {
+            std::thread::sleep(Duration::from_millis(10).min(remaining));
+        }
+        if Instant::now() >= deadline {
+            // Tells a refusal after retrying apart from an immediate one; a
+            // failed write must not hide the refusal.
+            let _ = writeln!(
+                std::io::stderr(),
+                "owner reopen: still refused after {attempts} attempts in {:?}",
+                started.elapsed()
+            );
+            return Err(error);
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use rustix::io::Errno;
+    use std::time::Duration;
+
+    /// A live reference to the old owner prevents even the first acquisition attempt.
+    #[test]
+    #[should_panic(expected = "old RuntimeOwner still has strong references")]
+    fn owner_reopen_rejects_live_owner_before_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = RuntimeOwner::open(&dir.path().join("state.db")).unwrap();
+        let old = Arc::downgrade(&owner);
+        let retained = owner.clone();
+        drop(owner);
+        let _ = reopen_owner_for_test(&old, || panic!("unexpected open attempt"));
+        drop(retained);
+    }
+
+    /// The entry the tests use retries a lock refusal and returns the next owner.
+    #[test]
+    fn owner_reopen_retries_wouldblock() {
+        let old_dir = tempfile::tempdir().unwrap();
+        let old_owner = RuntimeOwner::open(&old_dir.path().join("state.db")).unwrap();
+        let old = Arc::downgrade(&old_owner);
+        drop(old_owner);
+
+        let dir = tempfile::tempdir().unwrap();
+        let owner = RuntimeOwner::open(&dir.path().join("state.db")).unwrap();
+        let mut outcomes = [
+            Err(anyhow::Error::new(Errno::WOULDBLOCK)
+                .context("another Runtime owns this state root")),
+            Ok(owner.clone()),
+        ]
+        .into_iter();
+        let reopened =
+            reopen_owner_for_test(&old, || outcomes.next().expect("unexpected open attempt"))
+                .unwrap();
+        assert!(Arc::ptr_eq(&reopened, &owner));
+    }
+
+    /// At the deadline the latest refusal is returned and no further open runs.
+    #[test]
+    fn owner_reopen_returns_the_latest_refusal_at_deadline() {
+        let timeout = Duration::from_millis(200);
+        let mut attempts = 0;
+        let error = retry_owner_open(
+            || -> Result<()> {
+                attempts += 1;
+                assert!(attempts <= 2, "unexpected open after the deadline");
+                if attempts == 2 {
+                    // Outlast the deadline, which is fixed before the first attempt.
+                    std::thread::sleep(timeout);
+                }
+                Err(anyhow::Error::new(Errno::WOULDBLOCK).context(format!("attempt {attempts}")))
+            },
+            timeout,
+        )
+        .unwrap_err();
+        // A stalled thread may stop after one attempt; the latest is returned either way.
+        assert_eq!(error.to_string(), format!("attempt {attempts}"));
+    }
+
+    /// An unrelated errno is returned after a single attempt.
+    #[test]
+    fn owner_reopen_returns_other_errors() {
+        let mut outcome = Some(Err::<(), _>(
+            anyhow::Error::new(Errno::ACCESS).context("opening the test state"),
+        ));
+        let error = retry_owner_open(
+            || outcome.take().expect("unexpected open attempt"),
+            Duration::from_secs(2),
+        )
+        .unwrap_err();
+        assert_eq!(error.downcast_ref::<Errno>(), Some(&Errno::ACCESS));
+        assert_eq!(error.to_string(), "opening the test state");
+    }
+
+    /// An expired retry deadline preserves the lock error from the attempted open.
+    #[test]
+    fn owner_reopen_returns_lock_error_at_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state.db");
+        let owner = RuntimeOwner::open(&state).unwrap();
+        let mut attempt = Some(|| RuntimeOwner::open(&state));
+        let error = retry_owner_open(
+            || attempt.take().expect("unexpected open after the deadline")(),
+            Duration::ZERO,
+        )
+        .err()
+        .expect("the owner still holds the lock");
+        assert_eq!(error.downcast_ref::<Errno>(), Some(&Errno::WOULDBLOCK));
+        assert_eq!(error.to_string(), "another Runtime owns this state root");
+        drop(owner);
+    }
 
     /// The runtime socket directory satisfies the private root contract used by publication.
     #[test]
@@ -534,8 +681,9 @@ mod tests {
         let epoch: u64 = owner.store.lock().unwrap().connection_epoch_for_test();
         assert_eq!(epoch, owner.epoch());
         std::fs::remove_file(&hardlink).unwrap();
+        let old = Arc::downgrade(&owner);
         drop(owner);
-        let successor = RuntimeOwner::open(&state).unwrap();
+        let successor = reopen_owner_for_test(&old, || RuntimeOwner::open(&state)).unwrap();
         assert_eq!(successor.epoch(), epoch + 1);
     }
 }
