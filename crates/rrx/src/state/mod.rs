@@ -9,6 +9,8 @@ mod runtime;
 #[cfg(test)]
 mod sqlite_build_tests;
 pub(crate) use environment::EnvironmentAdmission;
+#[cfg(test)]
+pub(crate) use runtime::TERMINAL_BINDING_SET_BYTES;
 pub use runtime::driver::ProjectLimitUnsupported;
 pub(crate) use runtime::driver::{
     CandidateKey, CandidatePage, DriverExitPublication, DriverPreparationAdvance,
@@ -17,9 +19,9 @@ pub(crate) use runtime::driver::{
 };
 #[cfg(test)]
 pub(crate) use runtime::driver::{CapacityScope, DriverCapacityUnavailable};
-pub(crate) use runtime::read::ResumeInputs;
 #[cfg(test)]
-pub(crate) use runtime::read::{READ_PAGE_BYTES, observation as read_observation};
+pub(crate) use runtime::read::observation as read_observation;
+pub(crate) use runtime::read::{READ_PAGE_BYTES, ResumeInputs};
 use std::{path::Path, time::Duration};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -29,13 +31,14 @@ use serde_json::{Value, json};
 
 use crate::domain::*;
 
-pub const SCHEMA_VERSION: i64 = 17;
+pub const SCHEMA_VERSION: i64 = 18;
 pub(crate) const PIPELINE_LAYOUT_VERSION: i64 = 12;
 pub(crate) const PIPELINE_SLOT_INDEX_VERSION: i64 = 13;
 pub(crate) const PIPELINE_PUBLICATION_VERSION: i64 = 14;
 pub(crate) const PIPELINE_PR_DISPATCH_VERSION: i64 = 15;
 pub(crate) const PIPELINE_BRANCH_DISPATCH_VERSION: i64 = 16;
 pub(crate) const PIPELINE_ISSUE_DISPATCH_VERSION: i64 = 17;
+const TERMINAL_BINDING_LAYOUT_VERSION: i64 = 18;
 pub(crate) const READ_INDEX_LAYOUT_VERSION: i64 = 11;
 /// The managed-binding layout was introduced at 10 and is unchanged at 11.
 pub(crate) const BINDING_LAYOUT_VERSION: i64 = 10;
@@ -134,6 +137,28 @@ pub(in crate::state) fn install_read_indexes(tx: &Transaction<'_>) -> Result<()>
     Ok(())
 }
 
+fn read_supported_schema(connection: &Connection, supported: i64) -> Result<i64> {
+    let version = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    ensure!(
+        (0..=supported).contains(&version),
+        "unsupported state schema {version}, supported {supported}"
+    );
+    Ok(version)
+}
+
+/// The Store reads and writes only a UTF-8 database. Its readers bound stored
+/// text with `octet_length`, which counts bytes in the database encoding,
+/// and its writers bound the same text in Rust UTF-8 bytes; in one encoding
+/// both measure the same bytes.
+fn ensure_utf8(connection: &Connection) -> Result<()> {
+    let encoding: String = connection.pragma_query_value(None, "encoding", |row| row.get(0))?;
+    ensure!(
+        encoding == "UTF-8",
+        "unsupported state text encoding {encoding}, supported UTF-8"
+    );
+    Ok(())
+}
+
 fn register_writer_contract(
     connection: &Connection,
 ) -> Result<std::sync::Arc<managed_binding::PrivatePermitManager>> {
@@ -194,11 +219,7 @@ impl Store {
     ) -> Result<Self> {
         let binding_permits = register_writer_contract(&connection)?;
         connection.busy_timeout(Duration::from_secs(5))?;
-        let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        ensure!(
-            (0..=SCHEMA_VERSION).contains(&version),
-            "unsupported state schema {version}, supported {SCHEMA_VERSION}"
-        );
+        let version = read_supported_schema(&connection, SCHEMA_VERSION)?;
         after_read(version);
         let application: i64 =
             connection.pragma_query_value(None, "application_id", |row| row.get(0))?;
@@ -206,12 +227,16 @@ impl Store {
             application == APPLICATION_ID || (version == 0 && application == 0),
             "not an rrx state database (application_id={application})"
         );
+        ensure_utf8(&connection)?;
         connection.pragma_update(None, "foreign_keys", true)?;
         if version < SCHEMA_VERSION {
             let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             // Recheck under the write lock: another runtime may have initialized it.
             let locked_version: i64 =
                 tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+            // An empty file gets its encoding from its first writer: recheck
+            // under the write lock, before anything is created or migrated.
+            ensure_utf8(&tx)?;
             if locked_version == SCHEMA_VERSION {
                 // A concurrent initializer completed while this connection waited
                 // for Immediate. Recheck its application, then do not reinstall
@@ -246,6 +271,7 @@ impl Store {
                     | PIPELINE_PUBLICATION_VERSION
                     | PIPELINE_PR_DISPATCH_VERSION
                     | PIPELINE_BRANCH_DISPATCH_VERSION
+                    | PIPELINE_ISSUE_DISPATCH_VERSION
             ) {
                 let application: i64 =
                     tx.pragma_query_value(None, "application_id", |row| row.get(0))?;
@@ -339,6 +365,9 @@ impl Store {
                     tx.pragma_update(None, "user_version", next)?;
                 }
             }
+            if locked_version < TERMINAL_BINDING_LAYOUT_VERSION {
+                runtime::install_terminal_binding_schema(&tx, SCHEMA_VERSION)?;
+            }
             if locked_version < BINDING_LAYOUT_VERSION {
                 managed_binding::install_retained_guards(&tx)?;
             }
@@ -362,6 +391,7 @@ impl Store {
                 current == SCHEMA_VERSION && application == APPLICATION_ID,
                 "current state version/application changed"
             );
+            ensure_utf8(&tx)?;
             managed_binding::validate_current_layout(&tx)?;
             tx.commit()?;
         }
@@ -457,6 +487,8 @@ impl Store {
         )?;
         if project.state == ProjectState::Removed {
             ensure_project_idle(&tx, project.id)?;
+            // The removal commits only together with its bindings' Clear.
+            runtime::clear_removed_project(&tx, project.id)?;
         }
         if let Some(previous) = read_tx::<Project>(&tx, "projects", &project.id.to_string())? {
             ensure!(

@@ -1,0 +1,361 @@
+/* rrx cockpit page. Served from /assets/ under `style-src 'self'`. */
+
+:root {
+  color-scheme: light dark;
+  --fg: #1d1f21;
+  --bg: #f7f7f5;
+  --panel: #ffffff;
+  --line: #d6d6d0;
+  --muted: #5f6368;
+  --active: #1e7b34;
+  --waiting: #a15c00;
+  --stopped: #4a4f57;
+  --failed: #b3261e;
+  --unknown: #6b5b95;
+  --term-font: Menlo, Monaco, "Courier New", monospace;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --fg: #e6e6e3;
+    --bg: #17181a;
+    --panel: #202225;
+    --line: #3a3d42;
+    --muted: #a0a4aa;
+    --active: #6fcf86;
+    --waiting: #f0b35a;
+    --stopped: #b5b9bf;
+    --failed: #ff8a80;
+    --unknown: #c3b3f0;
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif;
+  color: var(--fg);
+  background: var(--bg);
+}
+
+h1 {
+  font-size: 18px;
+  margin: 0;
+}
+
+h2 {
+  font-size: 16px;
+  margin: 18px 0 8px;
+}
+
+h3 {
+  font-size: 14px;
+  margin: 14px 0 6px;
+}
+
+h4 {
+  font-size: 13px;
+  margin: 10px 0 4px;
+  word-break: break-all;
+}
+
+button {
+  font: inherit;
+  padding: 3px 10px;
+  margin: 2px 4px 2px 0;
+}
+
+.bar {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--line);
+  background: var(--panel);
+}
+
+.session strong {
+  font-family: var(--term-font);
+}
+
+.badge {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 0 8px;
+  font-size: 12px;
+}
+
+.status {
+  margin: 6px 16px;
+  min-height: 1.45em;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.column .status {
+  margin: 6px 0;
+}
+
+.banner {
+  padding: 6px 10px;
+  border: 1px solid var(--failed);
+  color: var(--failed);
+  border-radius: 4px;
+}
+
+.muted {
+  color: var(--muted);
+}
+
+.layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr);
+  gap: 20px;
+  padding: 0 16px 24px;
+}
+
+@media (max-width: 900px) {
+  .layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.project,
+.terminal,
+.worktree {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 8px 10px;
+  margin: 8px 0;
+}
+
+.worktree {
+  margin-left: 8px;
+}
+
+.project-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 10px;
+}
+
+.project-head h3 {
+  margin: 0;
+}
+
+.meta {
+  margin: 2px 0;
+  color: var(--muted);
+  font-size: 12px;
+  word-break: break-all;
+}
+
+.note {
+  margin: 2px 0;
+  font-size: 12px;
+  color: var(--unknown);
+}
+
+table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+th,
+td {
+  text-align: left;
+  vertical-align: top;
+  padding: 3px 6px 3px 0;
+  border-top: 1px solid var(--line);
+  word-break: break-word;
+}
+
+th {
+  color: var(--muted);
+  font-weight: 600;
+}
+
+.source {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.status-active {
+  color: var(--active);
+}
+
+.status-waiting_for_human {
+  color: var(--waiting);
+  font-weight: 600;
+}
+
+.status-stopped {
+  color: var(--stopped);
+}
+
+.status-failed {
+  color: var(--failed);
+  font-weight: 600;
+}
+
+.status-unknown {
+  color: var(--unknown);
+}
+
+.plain {
+  list-style: none;
+  padding: 0;
+  margin: 4px 0;
+}
+
+.plain li {
+  padding: 2px 0;
+  word-break: break-word;
+}
+
+.controls {
+  margin: 6px 0;
+}
+
+.input-label {
+  display: block;
+  margin-top: 6px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+#pane-input {
+  width: 100%;
+  font-family: var(--term-font);
+  font-size: 13px;
+}
+
+.pane-screen {
+  min-height: 120px;
+  overflow: auto;
+  background: #000000;
+  border-radius: 4px;
+  padding: 4px;
+}
+
+.identity {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 2px 12px;
+  font-family: var(--term-font);
+  font-size: 12px;
+  word-break: break-all;
+}
+
+.identity dt {
+  color: var(--muted);
+}
+
+.identity dd {
+  margin: 0;
+}
+
+dialog {
+  max-width: 560px;
+  color: var(--fg);
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+
+/*
+ * Rules of the xterm.js DOM renderer. xterm.js writes these into <style>
+ * elements, which the page's style-src policy does not apply, so the page
+ * supplies them here for the fixed options of cockpit.js (font, size and the
+ * default theme). The 256 palette classes come from cockpit.js as a
+ * constructed stylesheet.
+ */
+.xterm .xterm-rows {
+  color: #ffffff;
+  font-family: var(--term-font);
+  font-size: 13px;
+  font-kerning: none;
+  white-space: pre;
+}
+
+.xterm .xterm-rows span {
+  display: inline-block;
+  height: 100%;
+  vertical-align: top;
+}
+
+.xterm .xterm-rows .xterm-dim {
+  color: rgba(255, 255, 255, 0.5);
+}
+
+.xterm span:not(.xterm-bold) {
+  font-weight: normal;
+}
+
+.xterm span.xterm-bold {
+  font-weight: bold;
+}
+
+.xterm span.xterm-italic {
+  font-style: italic;
+}
+
+.xterm .xterm-rows .xterm-cursor.xterm-cursor-block {
+  background-color: #ffffff;
+  color: #000000;
+}
+
+.xterm .xterm-rows .xterm-cursor.xterm-cursor-block:not(.xterm-cursor-blink) {
+  background-color: #ffffff !important;
+  color: #000000 !important;
+}
+
+.xterm .xterm-rows .xterm-cursor.xterm-cursor-outline {
+  outline: 1px solid #ffffff;
+  outline-offset: -1px;
+}
+
+.xterm .xterm-rows .xterm-cursor.xterm-cursor-bar {
+  box-shadow: 1px 0 0 #ffffff inset;
+}
+
+.xterm .xterm-rows .xterm-cursor.xterm-cursor-underline {
+  border-bottom: 1px #ffffff;
+  border-bottom-style: solid;
+  height: calc(100% - 1px);
+}
+
+.xterm .xterm-selection {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 1;
+  pointer-events: none;
+}
+
+.xterm .xterm-selection div {
+  position: absolute;
+  background-color: #4d4d4d;
+}
+
+.xterm.focus .xterm-selection div {
+  background-color: #4d4d4d;
+}
+
+.xterm .xterm-fg-257 {
+  color: #000000;
+}
+
+.xterm .xterm-fg-257.xterm-dim {
+  color: rgba(0, 0, 0, 0.5);
+}
+
+.xterm .xterm-bg-257 {
+  background-color: #ffffff;
+}

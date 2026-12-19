@@ -92,6 +92,685 @@ Responsibilities:
 
 The TUI must not become a proprietary replacement chat interface.
 
+### Cockpit read projection
+
+rrxd serves control protocol 16 over a same-UID Unix socket and binds no TCP
+listener. The protocol exposes the pure, bounded, paged readers
+`CockpitProjects`, `CockpitGoals` and `CockpitTasks` to the cockpit. rrxd derives
+Goal and Task status from stored state and scope-matched pipeline runs within
+the reader's transaction.
+
+The cockpit client sweeps these scopes over one connection at a time. It reads
+one page per turn in round-robin order and alternates turns with the selected
+Project's scopes when those scopes have work. A sweep starts a new turn only
+before its deadline; a started turn runs to the end of its discovery and
+request timeouts, so a slow rrxd still advances and a sweep can outlast its
+deadline by one turn.
+
+Each scope holds two generations in a bounded in-memory snapshot: the
+published chain and the chain being read. Each generation keeps the count caps
+(Projects, Goals per Project and in total, Tasks in total), so the snapshot
+holds at most twice the capped rows, and both generations together stay within
+the snapshot byte cap. A chain is published when its last page has no cursor.
+A page that takes a chain past its scope's own count cap ends it: the rows
+within the cap are published and the scope is marked `truncated`. The cut
+itself makes no status unknown. A status that is already unknown (a parent
+that does not match, or a change seen after the chain's first page) stays
+unknown after that publication, until a later chain whose first page is newer
+than the change completes with a matching parent. When rows that other scopes
+hold leave a global count cap (Goals or Tasks in total) too little room, so
+that the chain would hold fewer rows than the published chain, the chain being
+read is discarded instead: the published chain stays as the last observation,
+the scope is marked `truncated`, and a later chain replaces it once the cap has
+room. A page that would take the snapshot past its byte cap discards the chain
+being read and marks the scope `truncated` with unknown statuses; the published
+chain stays as the last observation. Publishing a chain keeps the child scopes
+of the rows it still lists and drops the others.
+
+A published chain carries the observation time of its first page. A newer page
+that shows a row changed or unreadable, a newer parent observation, or a read
+failure makes statuses unknown before a chain completes. A parent refusal also
+clears stale child statuses and human-wait counts until a later successful
+read restores them. A change of rrxd instance or epoch clears the snapshot and
+starts the sweep at Projects.
+
+### Cockpit terminal bindings
+
+rrxd stores a terminal identity and its observed worktree together with the
+associated Project, optional Goal and optional Issue. The identity includes
+the tmux server and pane generation or the Ghostty process generation and
+terminal ID. The worktree key includes the Git common directory, Git directory,
+canonical root, device and inode, and sorted base root commits. The binding is
+association metadata. Input grants, admission, scheduling, occupancy, stop and
+settlement are independent of it.
+
+The same-UID control API accepts `TerminalBindingSet`, `TerminalBindingClear`
+and `TerminalBindingList`. Both writes require the current instance and epoch,
+a non-nil request ID and a current Store owner. rrxd trusts the peer's terminal
+and worktree observations and compares the repository identity against the
+stored Project. The cockpit HTTP surface has no binding mutation route.
+
+The browser shows an eight-character base32 candidate code for an observed
+live terminal without a verifying binding. The cockpit draws the code from OS
+randomness and associates it with one observed identity for
+`CANDIDATE_CODE_TTL` (ten minutes). A code takes only the reply room left
+after the terminal rows and their stored binding values. Codes are process-local and grant no
+terminal authority. Redisplay within the TTL uses the same code and deadline.
+The process keeps at most `COCKPIT_CANDIDATES` live codes and remembers up to
+`COCKPIT_ISSUED_CANDIDATE_CODES` issued codes to prevent reuse.
+
+`rrx cockpit bind <candidate> --project <name-or-id> [--goal <id>] [--issue <n>]`
+and `rrx cockpit unbind <binding-id> --expected <version>` use the private
+cockpit socket. The directory is mode 0700, the socket is mode 0600 and both
+peers check the other's UID. The cockpit reads fresh Project and Goal
+versions through `CockpitProjects` and `CockpitGoals`, and the binding
+preimage through `TerminalBindingList`. Those reads are bounded by time and
+bytes and tied to one rrxd service identity. The cockpit escapes the same
+control and format characters in the observed values as the browser before
+computing the SHA-256 digest of the confirmation text. The CLI checks the
+text for raw display controls, verifies the digest, prints both and reads
+an explicit `y` on terminal stdin with terminal stderr. The cockpit repeats
+the reads after the answer.
+A different digest or rrxd identity, or a failed re-check, returns
+`changed_while_confirming` before any write. Otherwise it sends the displayed
+versions to rrxd.
+
+tmux re-observation uses a guarded pane list through the adapter's current
+admission. Ghostty re-observation lists a freshly scanned generation that
+Discover previously observed, with the generation checked before and after
+the script. Native arguments come from adapter observations. Saved terminal
+and worktree identities serve as comparison data. In Clear, a terminal found
+gone at both observations can be cleared. `gone` needs positive evidence of
+absence. A guarded tmux list can establish that the matching live pane is
+absent, including when the matching row reports an exited pane. An exited
+pane displays any attached binding as stale when the binding list is current.
+A tmux target is also gone when its socket file is missing, or when the file
+remains and a connect proves that no server answers there. A Ghostty
+target is gone when its stored process generation has ended: the PID is
+absent, or it now belongs to another user, start time or executable. A PID
+whose executable or identity cannot be read is `target_unreadable`, not
+gone, and no Clear is sent. The Project and optional Goal must
+still supply versions through the projection. A native change between the
+last observation and the rrxd transaction can still race a Clear. rrxd checks
+the stored preimage and versions within the transaction.
+
+The bind and unbind confirmations resolve the terminal's worktree with the
+same association classifier as the terminal polls: the same worker cap, the
+same in-flight claim per working directory and the same Git home. The
+confirmation text names the observed WorktreeKey. When the key cannot be
+read, it names the typed reason, the reported working directory, either its
+canonical path or why that path could not be resolved, and `git_location`:
+every location identity Git returned (worktree root, Git directory, common
+directory, and the root's device and inode), or `not_returned`. Git's
+location stays in the text whether or not the base history was read, so a
+worktree replaced at the same path changes the digest. The cockpit
+canonicalizes a working directory only inside a Registered Project root.
+
+- Set checks the version of the Registered Project, the ownership and version
+  of the optional Goal, and equality of the common directory and base root
+  commits. `Absent` requires a free target. `Record` requires the exact live
+  binding ID, version, target key and Project.
+- Set refuses with `terminal_binding_too_large` when the stored target key or
+  body would exceed `TERMINAL_BINDING_SET_BYTES` (128 KiB less 64 bytes) or
+  the binding's one-row List page would not fit. List returns such a binding
+  as a value before and after its Clear, and a Clear naming its target key
+  fits the 1 MiB request limit at any JSON escaping.
+- Clear checks the exact live binding ID, version, target key and Project. It
+  checks the current Project version and the exact optional Goal and its
+  current version. A stored body that cannot be read or decoded refuses as a
+  changed preimage. Clear retains the row and its confirmation time and marks
+  it cleared. Every successful write advances the version of an existing row.
+- `ProjectRemove` soft-clears every Live binding of that Project in the same
+  transaction that marks the Project Removed: each row is marked cleared and
+  its version advances, its body and confirmation time are retained, and
+  List still returns it. A refused removal clears nothing. A later Set may
+  bind the same target again.
+- List seeks in binding ID order. It uses the Project index for scoped pages
+  and the primary key for the global page. The cursor epoch is checked before
+  any Project or binding row is read; the cursor key must exist in the scope.
+  Pages include live and cleared records within bounded scan, decode and
+  response budgets. A stored value that is oversized is withheld as too
+  large without reading its text. Stored text that is not valid UTF-8, or a
+  body that does not decode or match its columns, withholds that row as
+  invalid; later rows are still returned.
+
+CAS failures return typed reasons and preserve the preimage. rrxd's writes
+run in one immediate transaction, with no terminal or filesystem probe.
+
+### Cockpit listener and browser authority
+
+The cockpit runs in the foreground as a separate rrxd client and serves HTTP/1
+on `127.0.0.1` at a configured or OS-assigned port. The listener verifies its
+bound address. The TCP and private Unix listeners retry interrupted and aborted
+accepts and back off briefly when descriptors, socket buffers or memory are
+exhausted. Other accept errors end the server. Browser requests use the exact
+loopback host and port. A Host refusal returns 421 with a fixed body and omits
+the build identifier. JSON APIs require POST, the canonical Origin and the
+current build identifier.
+Overview reads a page of the published in-memory snapshot while the sweep
+continues independently. Static assets are embedded and responses carry
+`Cache-Control: no-store` and a same-origin Content Security Policy.
+
+The cockpit CLI uses a private Unix socket with same-UID peer checks. `open`
+issues a short-lived, single-use launch code in the canonical URL's fragment.
+Exchanging the code consumes it and fixes the new session's input eligibility
+in the same locked transition. In-memory digests represent launch codes and
+view tokens. `revoke --all` clears unexchanged launch codes in the same locked
+transition as session revocation. A pending `open` for a cleared code receives
+the expiration reply. Sessions expire after 30 minutes without a token
+authentication, view open, grant request or input commit attempt that reaches
+the live-session check, and after 12 hours regardless of activity. Passive
+frame delivery does not reset the idle deadline. WebSockets
+require the current build subprotocol and a view token in the first message
+within the authentication timeout. The listener caps all connections and
+unauthenticated connections separately and bounds header and message reads.
+
+A connection holds a slot of the unauthenticated budget from its accept until
+a request carries a valid view token or its WebSocket authenticates. It closes
+when that does not happen within the header timeout of the accept; the
+timeout covers the wait for the first byte, the wait between requests and the
+WebSocket upgrade. Authentication succeeds only before that deadline: a valid
+token checked at or after it fails, whether the request or the deadline timer
+is processed first. The close frame for a refused or oversized first
+WebSocket message is not awaited past the deadline. A response to a request without a valid view token closes
+its connection, also on a connection that authenticated before, and a
+WebSocket upgrade is accepted only on a connection that has not authenticated.
+When the unauthenticated budget is full, a new connection displaces the oldest
+unauthenticated connection that has not sent a request with the canonical
+Origin. Connections that have sent one are not displaced; when only such
+connections remain, the new connection is refused. The listener writes only
+response heads that carry the response policy, so a malformed request that the
+HTTP parser answers itself ends without a response.
+
+A pane connection binds one opaque target token. An input-eligible session
+can request a connection-specific grant against a fresh frame of that pane.
+One authority mutex orders grant changes, delivery commits and view
+invalidation. A separate start gate orders client spawn against invalidation.
+Revocation waits for committed delivery outcomes and in-progress frame writes.
+A delivery is started at its final check, which holds the start gate and is
+followed by the client spawn under the same gate. Revocation and other
+invalidations take the start gate, so they come either before the final check
+(no client starts) or after the spawn (the outcome is awaited). When the
+reading or writing side of a pane connection ends, the authority records the
+disconnect at once, without the start gate and before the transport is
+dropped. A disconnect is not a cancellation: a start whose final check follows
+it refuses, and a delivery whose final check preceded it is started; its
+client stops and the delivery resolves `unknown`, even when the terminal
+accepts the bytes afterwards.
+An uncertain delivery is recorded as `unknown` and input is never resent.
+Deliveries are kept in a bounded memory ring without input bytes. A view has
+one queued frame, and revocation aborts a frame write in progress.
+Ghostty Discover and Focus share a one-second interval per session. Requests
+inside that interval receive HTTP 429 (`rate_limited`) before calling the
+backend. A call that returns a backend refusal still consumes the interval.
+
+### Cockpit tmux adapter
+
+The cockpit lists same-UID, single-link sockets in the UID's 0700 directory
+under the canonical root-owned sticky temporary directory. A directory with
+an ACL or an unreadable ACL check is refused. On macOS the ACL check is a
+`/bin/ls` child with bounded output and the tmux command deadline, whose
+stderr shares the output pipe; async paths run the socket checks on a
+blocking thread. A local Unix datagram lookup
+distinguishes a stale socket pathname without opening a tmux stream or sending
+a command. The first authenticated overview page carries the socket names
+and terminal display metadata within half the overview byte budget. When
+entries do not fit, the list ends with a `terminals_partial` item that
+counts the omitted entries, and the page says the list is partial. Each
+terminal row carries its observation time and the observation TTL. The page
+shows a row whose TTL has passed as `unknown (observation_stale)` without a
+View button. It rechecks the drawn rows every second, independently of
+overview reads, so this also holds while reads are pending, failing or
+dropped, and a View click rechecks the TTL. The server row of an admitted
+server whose latest listing was unavailable, including the first listing
+after admission, carries the reason `observation_unavailable`.
+
+The private CLI socket handles `admit` and `unadmit`. Admission checks the
+fixed client version against the build's pin table. The CLI prints the fixed
+hook, alias and socket-swap warning on stderr and waits for `y` with both
+stdin and stderr attached to terminals. The `y` is an operator prompt. The
+private socket authorizes peers by UID alone, so any same-UID process can
+confirm an admission. This grants nothing beyond the tmux access that
+process already has.
+
+The cockpit rechecks the directory and socket before the first query and records
+the returned generation only if the bind path, client/server pair and
+limits digest match. If the CLI disconnects after confirming, the query
+can finish. A registered generation is listed as `admitted`. On failure
+the listing shows `admission_failed` even if the socket disappears, until
+the bounded admission registry reuses the slot. Pending tickets and
+admissions are process-local.
+The identity includes the device and inode of both the directory and the
+socket entry, plus the entry's birth time or, where birth time is
+unavailable, its ctime. On filesystems using the fallback, a ctime change
+expires the admission. Equal timestamps on inode reuse and replacement
+between the filesystem check and connection remain possible.
+A pane listing row that does not fit the call marker, field count or grammar
+makes the whole listing of that server `observation_unavailable`
+(fail-closed). Anyone who can create a directory whose name holds a newline
+or tab (the author of a cloned repository or an archive, for example) can
+therefore stop the observation of every pane of that server while the
+operator's shell sits in it; nothing is misrouted and the admission stays.
+A socket, directory or client executable change or a proven refusal of the
+generation guard expires the admission. A proven refusal of the pane guard
+stops only that snapshot, tail or input with `target_stale`; other panes of
+the same generation stay usable. Unadmit invalidates matching views and waits for their
+delivery, frame-write and adapter client barriers before listing the delivery
+outcomes. It can cancel pending first contact or prevent an in-flight first
+contact from registering. Unadmit reports `not_admitted` when the name has
+no admission and preserves the `expired` reason for an expired entry.
+
+Each tmux command runs a one-shot `-N -S` client with fixed argv, cleared
+environment, working directory `/`, bounded output and a deadline. The
+version check also runs from `/`. The client starts through std's
+spawn; a launch error means no process ran. A blocking collector owns every
+launched client from the launch: it reads the bounded output and waits for
+the exit, and at the deadline or on stop kills the client before waiting. A
+command's admission flight ends only after that wait. After first contact, every
+closed template runs inside an `if-shell -F` whose condition holds only the
+admitted generation terms (version, socket path, server pid and start time);
+its FALSE branch prints the nonce line `refused-generation`. The list
+template's operation sits directly in that TRUE branch. The identity,
+snapshot, tail and input templates nest a second `if-shell -F -t <pane>`
+there, with the pane identity terms (and, for input, the synchronization,
+mode and input-off terms) single-quoted as its condition, the operation
+between the begin and end nonce lines in its TRUE brace block and the nonce
+line `refused-pane` in its FALSE brace block. Each `list-panes` row starts
+with the call's nonce row marker; one row without it, with surplus fields or
+outside the fixed grammar makes that whole listing unavailable without
+expiring the admission or keeping the previous observation. A launch error
+after the admission commit is a refusal: nothing was sent, a first contact
+registers nothing, and the command is not retried. After a launch, a lost
+result or the deadline is an unknown reply and is not resent. Background observation lists panes and scans a bounded portion of
+the visible screen of known agents. The cockpit holds the latest observation
+and derived rule result. Screen captures retain printable text, newline and
+SGR. Browser target tokens are process-keyed HMACs of the complete pane
+identity. Input preparation checks the qualified byte set, builds the
+guarded invocation and rechecks the filesystem before the Authority start
+gate. The final Authority check still commits the delivery under that gate,
+and the prepared operation commits the admission before spawning the client.
+An incomplete proof yields an unknown outcome.
+
+The shipped tmux version and last-output qualification lists are empty, so
+terminal sessions cannot be admitted. Socket inventory remains available.
+The public page receives display fields and opaque tokens.
+
+### Cockpit Ghostty adapter
+
+On macOS, explicit Discover enumerates processes with libproc and reads bundle
+metadata with CoreFoundation. A candidate must match the caller's effective
+UID, the canonical bundle executable layout and the Ghostty bundle identifier.
+A plausible candidate with unreadable or unstable metadata is skipped.
+Discover reports the count as `skipped.reason = unreadable_candidate`.
+An initial identity read refused with `EPERM` is treated as a foreign
+process and excluded from the count.
+A failed process inventory is `unobservable`. Multiple verified generations
+of proven versions are `ambiguous_instances`.
+
+For one proven generation, the adapter runs one of two embedded JXA scripts
+by PID through `/usr/bin/osascript -l JavaScript - <pid> [<id>]`. A pipe supplies
+the body on stdin. The child has a 45-second deadline for the Automation
+dialog and a 1 MiB stdout cap. The adapter checks the generation before and
+after the child. A generation change returns `target_stale` and discards the
+reply. Each successful Discover refreshes the display title and working
+directory. A browser token refers to a validated terminal ID in that process
+generation and is bound to the authenticated session that received it. It
+becomes stale on relaunch and unusable when that session ends.
+
+Only Discover may attempt the first scripting event. Focus requires a token
+from Discover and a fresh PID-addressed Automation preflight with prompting
+disabled. Discover still lists readable terminals when candidates are
+skipped. Focus returns `unreadable_candidate` until a Discover succeeds
+with no skipped candidates. The preflight calls the safe macOS API in
+`rrx-process-tracker` on a worker thread inside the `rrx` process. Missing or
+denied consent returns `consent_required`. Focus waits at most 45 seconds
+for the query and returns `unavailable` on timeout. A stalled native query
+can keep its worker occupied, in which case subsequent queries return
+`unavailable`. Discover can use the inventory while the worker is running.
+The preflight and JXA child are separate calls, so product qualification must
+verify caller attribution and consent transitions. The HTTP routes keep the
+per-session interval. The adapter serializes its scripts independently of
+the server's Authority lock.
+
+Both HTTP routes check the session before the blocking call and again after
+it returns. A session revoked or expired in between receives `unauthorized`
+with no titles, directories or tokens. Focus also checks the session just
+before it starts the child; that check takes the Authority lock briefly and
+releases it before the child starts.
+
+Remaining risk: nothing stops a prompt inside the `osascript` event itself.
+The preflight is a point-in-time check, followed by a generation read and the
+child's start. If consent returns to unset in that gap (the operator resets
+it after the preflight passed), the Focus event can show the Automation
+prompt. The same holds if macOS attributes the preflight and the child's
+event to different callers, so that the preflight's answer does not describe
+the event. Qualification covers a kept token after consent was withdrawn
+before the Focus, not a change inside the gap.
+
+Automation consent is granted to the calling app that started
+`rrx cockpit serve`. Every process started from that app can script Ghostty
+under the grant, including using Ghostty's input verbs. When the cockpit
+runs inside Ghostty, the sender and target can be the same app.
+
+The shipped Ghostty proven-version list is empty pending B3 and P-G1–P-G7.
+An unproven instance reports `unsupported_version` from process detection.
+Terminal listing and focus require a proven version. Other platforms return
+`terminal_disabled`.
+
+### Cockpit worktree association and terminal state
+
+Association uses the pane working directories from the admitted tmux
+inventory and the working directories from each explicit Ghostty Discover.
+Every poll computes its result from scratch: no Git result, key or
+association is kept for a later poll. Each poll runs in a worker thread of
+its own. The caller waits at most `COCKPIT_ASSOC_TIMEOUT` and at most
+`COCKPIT_ASSOC_WORKERS` workers run at once, a stuck one included. A poll
+that cannot start reports `association_busy`, and one that is not answered
+in time reports `association_timeout`. A late worker's result is dropped.
+tmux replaces every pane's association with each poll's result; after a
+poll that did not finish, every pane shows that reason and no older value.
+Ghostty shows the reason on every terminal.
+
+A working directory is a Git input only when it lies inside the canonical
+`root` of a Registered Project. The check compares path components of the
+reported directory with each root, before any filesystem or Git call; a
+relative path or a `..` component is never inside. A directory outside
+every root is `unregistered` (or `unknown (projects_incomplete)` when the
+Project list is incomplete), and its worktree and branch are
+`unknown (outside_project_roots)`. Ghostty terminal output can set the
+reported working directory through OSC 7.
+
+The location probe runs `git rev-parse`, canonicalizes the three paths Git
+prints and stats the canonical worktree root once for its device and inode.
+Immediately after the probe, one function checks all three canonical paths.
+The worktree root must lie inside a Registered Project root. The Git
+directory and common Git directory must each lie inside a Registered Project
+root, unless the common Git directory equals a Registered Project's stored
+`repository.common_dir`. That match allows repositories registered with
+`--separate-git-dir`. A failed check gives the same
+`outside_project_roots` result before further filesystem access, a HEAD or
+history read, or publication of the worktree path or ID.
+
+Workers share only the set of paths whose filesystem or Git work has started
+and not returned, and the worker count, through short locks never held across
+Git or the filesystem. A working directory or Task path in that set is
+skipped by other polls. The terminals of a skipped working directory show
+`unknown (association_busy)`, so one directory that never returns holds one
+worker at most.
+
+The worker probes distinct working directories with fixed `/usr/bin/git`
+argv. The Git child has a cleared environment, the private cockpit directory
+as HOME, `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_NOSYSTEM=1`, no optional
+locks, no prompts, `GIT_NO_LAZY_FETCH=1` and an empty `GIT_ALLOW_PROTOCOL`.
+The bounded child collector owns, kills on timeout and reaps each Git child.
+One poll shares `COCKPIT_GIT_TIMEOUT` and `COCKPIT_GIT_PROBES_PER_POLL`
+invocations across its directories, and a later poll starts at the next
+directory. Each directory costs one
+`rev-parse --show-toplevel --git-common-dir --git-dir` call. Each distinct
+`(common_dir, base)` among the candidate Projects costs two calls in the
+poll: `for-each-ref --format=%(refname)%00%(objectname) refs/heads/<base>`,
+which lists the stored ref names, and `rev-list --max-parents=0 <object ID>
+--` on the object ID of the one listed name that is byte for byte
+`refs/heads/<base>`. No other ref stands in for a missing branch: neither
+one that revision lookup would complete the name to (such as
+`refs/tags/refs/heads/<base>`) nor a branch whose name differs only in case,
+which a case-insensitive filesystem opens for the requested name. Its
+Project is then `unknown (git_history_unavailable)`. Two Projects in distinct
+repositories with three worktrees take seven invocations. A base name
+reaches Git only if it passes the `check-ref-format` branch rules, checked
+without Git, and only as the full `refs/heads/<base>`. The terminal branch is
+read from the worktree's own `<git_dir>/HEAD` file, at most one branch name
+long: `ref: refs/heads/<name>` gives that name; any other content, such as a
+detached HEAD, makes only the branch `unknown`. The location and the Project
+match never depend on HEAD.
+
+The probe relies on Git's repository owner check, which refuses a repository
+owned by another user because HOME holds no `safe.directory`, and on the
+empty `GIT_ALLOW_PROTOCOL`, which refuses every transport, including a lazy
+fetch from a promisor remote. The argv reads neither the index nor the work
+tree and runs no hook or `core.fsmonitor` program. The cockpit needs Git
+2.35.2 or later (the owner check); `GIT_NO_LAZY_FETCH` takes effect from Git
+2.44, and earlier Git relies on the empty protocol list alone.
+
+A worktree observation records its canonical root, root device and inode,
+Git directory, common Git directory and the sorted root-commit set for each
+read base branch. A Registered Project matches when its projected common
+directory and root-commit set both agree. A completed lookup with zero
+matches shows `unregistered`. Several matches show `ambiguous` with their
+count and Project IDs. A lookup that could not read every candidate base
+history shows `unknown`. A binding stores the worktree key of its Project
+(location and base root commits). A probe compared with a stored key is
+`mismatch` when the common directory or the base history differs, `moved`
+when the worktree root, its device and inode, or its Git directory differs,
+and unverified when it did not read that history.
+
+Worktree attribution reads current published Task locations from the rrxd
+projection. A scope-equal pipeline run supplies its Task's location, branch
+and phase. A projected directory matches an observed root by device and
+inode, including paths that resolve through a symlink. The projection marks
+whether every Task row of every readable Project's Goals was read; a withheld
+row, a withheld location, an invalidated row or an unread or truncated Goals
+or Tasks scope clears the mark, and then every worktree's Tasks show
+`unknown (tasks_incomplete)`. A poll stats at most `COCKPIT_ASSOC_STATS`
+distinct Task paths before the Git deadline. If any path is not resolved, the
+worktree's Tasks show `unknown (task_paths_incomplete)`. One matching Task
+provides the worktree's runtime Goal, Phase, Issue and branch. Several Tasks
+are `ambiguous` with their count. For a terminal, a verifying Live binding
+supplies its Goal and Issue as `operator_confirmed`. A Task of that Project
+and Goal at the same verified worktree root supplies Task and Phase as
+`runtime` when it is the only match. Multiple matches yield `ambiguous`
+with candidates and zero matches yield `unknown`.
+
+The cockpit refreshes its Live binding display from `TerminalBindingList`.
+For attribution, it computes the key from the current raw terminal identity
+and checks the freshly probed WorktreeKey against the binding's stored key.
+A matching record with an unverified target or key shows `stale`, as does
+an unobserved record or the former binding of a reused terminal slot. The
+stale view carries the previous worktree, the available current values and
+the target comparison result. Native target identifiers stay out of the
+browser. tmux refreshes through the guarded overview poll and Ghostty through
+Discover.
+
+Each terminal shows exactly one binding state: `operator_confirmed` (target
+and worktree verified in this observation), `stale` (stored and current
+values) or `unknown` (a typed reason, with the stored values when a row was
+read). "No binding" is shown only when the last complete List had no row for
+the target and no commit changed it since. Before the first complete List
+every terminal is `unknown (binding_list_not_read)`. A List that fails or
+returns an unreadable row keeps the last complete rows, and every row and
+every terminal shows `unknown` (`binding_list_unavailable` or
+`binding_list_partial`) until a complete List. A bind or unbind commit
+marks only its target `unknown (binding_changed)`; a List that began before
+the commit does not replace that mark. Issue numbers go to the page as
+decimal strings, in the stored and current values. The page applies the
+same rule to tmux and Ghostty rows. Once a row's observation TTL has passed,
+the page drops each Ghostty row's association and shows its binding `stale`
+with that reason (or `unknown` when it had none). The shown Ghostty list is
+the last complete state. A Discover that returns no terminal list (a refusal,
+a network failure, an unreadable reply or `429`) replaces only the shown rows
+of the bindings its `stale_bindings` carries and adds carried rows not yet
+shown; every other shown row stays with its stored Goal and Issue, `stale` or
+`unknown` for that reason, and its terminal rows lose their associations. A
+successful Discover replaces the list, except that when its `stale_bindings`
+is partial each shown binding it does not carry stays as a `stale` or
+`unknown` row with reason `stale_bindings_partial`. No shown binding leaves
+the page without a replacement row until a complete reply; only the end of
+the session clears the list. The server sets `stale_bindings_partial: true`
+on a Discover reply or refusal whose `stale_bindings` stopped at
+`COCKPIT_OVERVIEW_PAGE_BYTES`. The page draws a tmux overview's
+`terminal_binding` rows (bindings of no shown pane) in the terminals list
+with their stored values, `stale` or `unknown`. A Ghostty Discover reply
+carries `observed_at_ms` and `observation_ttl_ms` when it carries
+associations.
+
+The rrxd sweep numbers its association input with an epoch that changes only
+when that input changes: a Project, a Task location, field or version, an
+invalidation or an rrxd failure. Each association records the epoch it read.
+The sweep builds each `/api/overview` reply in one step from one snapshot: it
+takes that snapshot's epoch, builds the terminal rows with it, then builds
+the page. A Discover compares with the epoch read after its poll. An
+association from another epoch shows no value from it: Project and worktree
+Tasks show `unknown` with the current reason (`rrxd_absent`,
+`rrxd_unavailable`, `rrxd_unreachable` or `projection_changed`). The
+Git-derived worktree and branch stay. Values return with the first
+association computed from the current input.
+
+Each matched worktree has a server-side identity, `worktree_id`, derived
+from its root's device and inode. The page groups terminals and links them to
+their worktree's candidate row by this identity, never by a path string.
+Terminals without one are grouped by their labels and reasons. A terminal
+row reserves its association summary and its brief binding before any
+association or binding detail. The summary keeps each label, reason,
+candidate count and the `worktree_id`, and the operator-confirmed Project,
+Goal and Issue values; it carries no path, Task or Phase value. The brief
+binding keeps the binding ID, version, state, reason and the stored Project,
+Goal and Issue, and names `overview_byte_limit` in `detail` when paths or
+keys are left out. In a tmux overview, every pane row is reserved first,
+then the brief binding row of each binding of no shown pane, then candidate
+codes from what is left: a code is issued only when it fits, so it never
+takes the room of a terminal row or its stored values. Ghostty Discover
+reserves every terminal's summary and brief binding before its codes. The
+remaining terminal budget is then taken in this order. First,
+one pass reserves one `worktree` row per worktree with several candidates,
+taking the worktrees in ascending size of their row with path and candidate
+Task IDs (`listed_by_task_id`), then by `worktree_id`. Each worktree takes
+that row whole if it fits, otherwise its row with identity, count and
+`overview_byte_limit` if that fits, otherwise no row. Then each terminal's
+full association of at most `COCKPIT_TERMINAL_ASSOC_BYTES`, or else its
+summary with the prefix of its candidate Task IDs that fits, the cut list
+and Phase naming `overview_byte_limit`; then each row that carries Task
+IDs, with candidate fields instead; then each terminal's full binding view
+in place of its brief one, if the difference fits; then the bindings of no
+shown terminal: in tmux each reserved brief row becomes full if the
+difference fits, and in Ghostty each is full or else brief. A binding detail
+never takes the room of another terminal's row. Rows are sent in
+`worktree_id` order. Because the lists are tried smallest first, once one
+does not fit no later one does, so every count-only row is reserved after
+every list that fits: neither a count-only row nor a terminal detail ever
+takes the room of a row's Task IDs. A list can still be cut when the
+smaller lists reserved before it use the room. A terminal names
+`listed_on_worktree_row` only when its worktree's row is in the same reply; when that row does not fit, it names
+`overview_byte_limit` with the count. In a tmux overview the page describes
+a Task listed by ID from the Task with that ID in the same overview read. A
+Ghostty Discover reply carries no Tasks, so the page shows its candidates
+listed by ID as the ID alone and never joins them with an overview. Each
+terminal shows its own `worktree tasks` field, including the ambiguity and
+count. The page refreshes an open view's header
+from each overview. A pane that is missing or expired there shows no fields.
+
+Background tmux observation uses the guarded pane list and the guarded
+visible-screen template even when no pane view is open. The pane list
+includes `pane_in_mode`, the number of modes the pane is in. The
+visible-screen template reads `#{pane_in_mode}` with `display-message` in
+the same guarded command as `capture-pane`, and its first reply line is that
+count. A pane that the list or the capture shows in a mode (any non-zero
+count: copy mode or another) shows the mode screen, so its capture is not
+used and no wait is inferred from it. A count that is not a number affects
+only its pane: the list keeps the pane, and a capture with such a line is
+`tail_unavailable`. Only the latest matching rule ID and observation time
+are kept. A later screen without a match clears that wait. A proven dead pane
+with an exit code is `stopped` or `failed`. A qualified recent output
+timestamp supports `active`. The page labels these terminal states and their
+rules as `inferred`. A missing, failed or expired observation yields
+`unknown`. Runtime waits stay in the rrxd projection and are counted there.
+Ghostty provides a working directory for association. Its agent, activity and
+elapsed time are `unavailable`.
+
+Stated bounds and remaining limits:
+
+- A stat, Git or filesystem call that never returns keeps its worker slot.
+  Once `COCKPIT_ASSOC_WORKERS` slots are held by distinct stuck directories,
+  every poll reports `association_busy`.
+- A skipped Task path keeps every worktree's Tasks `unknown` while its stat
+  runs; a skipped Task row keeps them `unknown` until it is read.
+- An existing outward symlink or gitfile inside a Registered Project root can
+  lead the location probe outside every root. Its `git rev-parse`, path
+  canonicalization and worktree root stat can trigger an automount. The
+  cockpit discards locations that fail the path checks before reading HEAD
+  or base history or publishing the worktree path or ID.
+- With a large history, each poll runs `rev-list --max-parents=0` once per
+  `(common_dir, base)` up to the shared Git deadline. When the history keeps
+  reaching that deadline, the Project stays `unknown (git_history_unavailable)`.
+- A worktree row whose candidate Task IDs exceed what is left of the reply
+  after the terminal rows and the smaller lists reserved before it (several
+  thousand Tasks in one worktree, or many crowded worktrees) shows only the
+  count and `overview_byte_limit`, or no row when that does not fit either.
+- Several distinct working directories each cost one location call, so a
+  poll with more than `COCKPIT_GIT_PROBES_PER_POLL` minus the two calls per
+  base history it needs shows `unknown (git_probe_budget)` for the rest; the
+  next poll starts elsewhere.
+
+### Cockpit page
+
+`GET /` returns the page with the build identifier in a `meta` element. The
+page loads only the closed asset list below; any other path under `/assets/`
+is not found and another method is not allowed. Assets need no token, pass the
+Host check first and close their connection.
+
+| Path | Content |
+| --- | --- |
+| `/assets/cockpit.js`, `/assets/cockpit.css` | The app |
+| `/assets/vendor/xterm-5.5.0/xterm.js`, `xterm.css`, `LICENSE` | xterm.js 5.5.0 (`@xterm/xterm`), unchanged, no addons |
+
+The page has no inline script, inline style or event attribute. The app
+inserts external UI strings as text. It shows every C0, DEL and C1 character
+as `\xNN` and every bidi and zero-width format character as `\u{NNNN}`
+(lower-case hex, at least four digits). Under `style-src 'self'`,
+the page carries the xterm.js DOM renderer rules in `cockpit.css`, builds the
+palette classes as a constructed stylesheet, and rewrites direct SGR colours
+to palette colours. xterm.js otherwise uses `<style>` elements and inline
+style attributes.
+
+The page reads the launch code from the URL fragment, removes the fragment
+before setting up the page or exchanging the code, and keeps the view token
+in memory only. `pagehide`, logout, `401` and `reload_required` forget the
+token and advance the session generation. Every HTTP reply and timer changes the
+page only while the generation it started in is current. `pagehide` ends the
+session on the server, also one whose exchange was still in flight. Logout
+copies the deliveries in flight in the tab at the click, sends the end
+request and holds the connected view (no drawing, no input) until the reply.
+It lists the union of the copied deliveries, those in `revoked` and those in
+the reply; each shows its confirmed outcome (`delivery` or `refused` on the
+view, `revoked` or the reply) or that it may still arrive. A delivery copied
+at the click is never shown as absent, in any order of arrival. After the
+reply the view ends; while a copied delivery has no outcome, its connection
+is kept for at most 10 seconds and its late results update only that list.
+A failed end request is shown as unconfirmed. The page polls the overview
+with one poll at a time, the next one starting an interval after the
+previous ended. Each poll reads one snapshot from its first page until the
+page without `next`, at most the pages of a full snapshot plus one
+(`COCKPIT_SNAPSHOT_BYTES / COCKPIT_OVERVIEW_PAGE_BYTES` rounded up, plus one);
+a larger snapshot is shown as partial. No cursor is kept between polls. A
+later page that begins with the Projects scope belongs to another revision:
+the poll's rows are dropped and the shown snapshot stays, so rows of two
+revisions are never combined. It shows Projects, Goals and Tasks grouped by known worktree with status,
+reason, observation time and age, read time, rrxd banners, scope issues,
+invalid rows and withheld reasons; Tasks without a known worktree are listed
+apart and are never `ambiguous`. A failed read keeps the last page with its
+age. Agent, model and PR are `unavailable`. Terminal entries appear when the
+overview lists them; the disabled terminal backend lists none.
+
+A pane view is one WebSocket with the build subprotocol and the token as its
+first message. Frames are drawn with xterm.js, with link activation disabled.
+Each view has a generation. `revoked`, the close, logout, `pagehide` and
+opening another view end it, drop the queued frame, dispose the terminal and
+clear the screen. Every WebSocket event, render and write-completion
+callback checks the generation. A frame is
+drawn only if its generation is current immediately before drawing, and
+counts as shown (for the grant button and `seen_frame_id`) only when
+xterm.js has parsed its write. Input needs an input-eligible session, a shown
+frame and a grant confirmed in a dialog that shows the target and focuses
+Cancel by default. Grants have their own generation, so a `grant` reply that
+arrives after Revoke or after the grant ended is ignored. A paste containing
+any C0 control other than tab, DEL or any C1 control needs an additional
+confirmation that identifies the presence of control characters. This
+includes CR and LF. Keystrokes use the grant without this paste confirmation.
+One delivery is in flight at a time. Bytes typed meanwhile wait in memory,
+tagged with their grant, up to the session's limit. The page drops them with
+a visible count when the grant changes or ends, also
+across a switch to another view. Ghostty Discover and Focus show their typed
+result.
+
 ### Project Manager
 
 Owns registered repository/workspace identity and project-scoped configuration.
@@ -631,18 +1310,23 @@ retain the input file path. macOS/Linux source installation produces one release
 
 ## 13. Durable state implementation
 
-The Rust domain uses distinct UUID types for Project/Goal/Task/Session/Record. Issue
+The Rust domain uses distinct UUID types for Projects, Goals, Tasks, Sessions,
+records and terminal bindings. Issue
 numbers and PIDs are metadata, not global identity. Goal snapshots preserve explicit
 criteria/DAG data; task workflow and process state are separate from phase.
 
 SQLite (bundled via rusqlite) stores indexed ownership columns with JSON snapshots.
-`PRAGMA user_version = 12` marks the current snapshot format and
+`PRAGMA user_version = 18` marks the current snapshot format and
 `application_id = 0x52525831` identifies rrx databases. Tagged v1/v2 databases upgrade
 atomically through ordered v2/v3 markers; Project blocked_reason defaults to None,
 v3 adds authoritative Task Workflow records, and SQL
 ownership/audit layout is unchanged. Foreign/unmarked v1 and nonempty v0 databases
 are rejected. New databases initialize in one transaction; unsupported future
-versions fail before migration. Each connection
+versions fail before migration. The Store opens, creates and migrates only a
+database whose `PRAGMA encoding` is `UTF-8`, checked with the version and
+application id before any reader or writer runs and again under the
+initialization lock. Store readers bound stored text with `octet_length`, and
+writers bound text in Rust UTF-8 bytes, so both measure the same bytes. Each connection
 enables foreign keys and a bounded busy timeout; WAL supports concurrent readers.
 Composite foreign keys enforce Goal/Task ownership and scoped records/context/usage.
 Project roots/identity and Goal/Task ownership cannot silently change on updates.
@@ -652,6 +1336,22 @@ edges, duplicate ordered pairs and hard cycles; advisory cycles are permitted.
 TaskDag::hard_order returns deterministic hard ordering only. Managed readiness
 and verified completion authority remain pending.
 Snapshot revision checks reject stale writers.
+
+The `terminal_bindings` table uses UUID `id` as its primary key and
+`project_id` as a foreign key to `projects`. Its columns are, in order,
+`version` (an integer of at least 1), `state` (`live` or `cleared`), `id`,
+`project_id`, `target_key` (the canonical JSON target key) and `body` (a JSON
+snapshot). Every fixed-size or checked column comes before every
+variable-length text column, so reading `version` or `state` never walks the
+overflow pages of a text value. The List scan loads only an `id` within its
+bound and reads the other text columns only for their size; the row
+projection loads a text value only when every text column of the row is
+within its bound. A
+partial unique index on `target_key` applies to live rows. The
+`terminal_bindings_by_project` index is ordered by `(project_id, id)`.
+A new binding after a clear receives a new UUID. The writer contract guards
+cover inserts, updates and deletes. Initialization and migration install the
+same catalog as the compiled layout reference, and publish it atomically.
 
 Pipeline storage has ten separate tables: `goal_execution_profiles`, `pipeline_task_bindings`,
 `pipeline_runs`, `pipeline_steps`, `pipeline_recoveries`, `pipeline_ref_journal`,

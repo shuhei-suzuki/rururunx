@@ -1,4 +1,7 @@
 //! Public SDK proc_info.h/libproc.h and KERN_PROCARGS2; no private entitlement.
+//! `metadata` also links the public CoreFoundation property list API
+//! (`CFPropertyListCreateWithData` and the CFData, CFString and CFDictionary
+//! accessors) to read the bundle identifier and version from `Info.plist`.
 //! Safety: all pointer destinations below have their exact writable allocation;
 //! initialized lengths and struct return sizes are checked before interpretation.
 use super::*;
@@ -179,6 +182,14 @@ fn process_path(pid: u32) -> io::Result<std::path::PathBuf> {
         &bytes[..end],
     )))
 }
+
+mod automation;
+pub use automation::{AutomationPermission, automation_permission};
+
+#[path = "macos/metadata.rs"]
+mod metadata;
+pub use metadata::{bundle_identity, executable, live_identity, process_ids};
+
 fn platform_directory(path: &std::path::Path) -> bool {
     path.parent().is_some_and(|parent| {
         ["/bin", "/usr/bin", "/sbin", "/usr/sbin"]

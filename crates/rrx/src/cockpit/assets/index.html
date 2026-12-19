@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="rrx-build" content="__RRX_COCKPIT_BUILD_ID__">
+<title>rrx cockpit</title>
+<link rel="stylesheet" href="/assets/vendor/xterm-5.5.0/xterm.css">
+<link rel="stylesheet" href="/assets/cockpit.css">
+<script src="/assets/vendor/xterm-5.5.0/xterm.js" defer></script>
+<script src="/assets/cockpit.js" defer></script>
+</head>
+<body>
+<header class="bar">
+  <h1>rrx cockpit</h1>
+  <span class="session">Session <strong id="session-label">none</strong></span>
+  <span id="session-input" class="badge">no session</span>
+  <button id="logout" type="button" disabled>End session</button>
+</header>
+<p id="status" class="status" role="status">Starting.</p>
+<main class="layout">
+  <section class="column" aria-labelledby="overview-title">
+    <h2 id="overview-title">Projects and worktrees</h2>
+    <p id="banner" class="banner" hidden></p>
+    <p id="overview-freshness" class="muted"></p>
+    <div id="overview"></div>
+  </section>
+  <section class="column" aria-labelledby="terminals-title">
+    <h2 id="terminals-title">Terminals</h2>
+    <div id="terminals"></div>
+    <h3>Ghostty</h3>
+    <p class="muted">Discover sends the first Apple Event to Ghostty. Focus brings one terminal forward; it never types.</p>
+    <button id="ghostty-discover" type="button" disabled>Discover Ghostty terminals</button>
+    <p id="ghostty-status" class="status"></p>
+    <ul id="ghostty-list" class="plain"></ul>
+    <h2 id="pane-title">Pane</h2>
+    <p id="pane-target" class="muted">No pane is open.</p>
+    <p id="pane-status" class="status"></p>
+    <div id="pane-screen" class="pane-screen"></div>
+    <div class="controls">
+      <button id="pane-grant" type="button" disabled>Allow input to this pane</button>
+      <button id="pane-revoke" type="button" disabled>Revoke and end view</button>
+      <button id="pane-close" type="button" disabled>Close view</button>
+    </div>
+    <label class="input-label" for="pane-input">Input (sent only with a grant)</label>
+    <textarea id="pane-input" rows="2" disabled autocomplete="off" autocapitalize="off" spellcheck="false"></textarea>
+    <p id="pane-input-status" class="status"></p>
+    <h3>Deliveries</h3>
+    <ul id="pane-deliveries" class="plain"></ul>
+  </section>
+</main>
+<dialog id="grant-dialog" aria-labelledby="grant-title">
+  <h2 id="grant-title">Allow input to this pane only</h2>
+  <p>Keys typed in the input box are sent to this exact pane while this view stays open. The grant ends with the view.</p>
+  <dl id="grant-identity" class="identity"></dl>
+  <div class="controls">
+    <button id="grant-confirm" type="button">Allow input</button>
+    <button id="grant-cancel" type="button" autofocus>Cancel</button>
+  </div>
+</dialog>
+</body>
+</html>

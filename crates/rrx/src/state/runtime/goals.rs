@@ -2,6 +2,7 @@
 use super::super::*;
 use super::read::ResumeInputs;
 use super::recorded::{self, GOAL_TASK_PAGE_BYTES};
+use crate::cockpit::limits::COCKPIT_GOAL_TASKS;
 use crate::runtime::{
     control::{
         ControlAction, ControlRequest, ControlResponse, CriterionEvaluation, GoalReadView,
@@ -318,7 +319,7 @@ pub(in crate::state) fn current_goal(
 pub(super) fn scoped_tasks(tx: &Transaction<'_>, goal: &Goal) -> Result<Vec<Task>> {
     let (count,bytes):(usize,usize)=tx.query_row("SELECT count(*),COALESCE(sum(length(CAST(body AS BLOB))),0) FROM tasks WHERE goal_id=?1 AND project_id=?2",params![goal.id.to_string(),goal.project_id.to_string()],|r|Ok((r.get(0)?,r.get(1)?)))?;
     ensure!(
-        count <= 4096 && bytes <= 32 * 1024 * 1024,
+        count <= COCKPIT_GOAL_TASKS && bytes <= 32 * 1024 * 1024,
         "Runtime Task inventory exceeds bound"
     );
     let mut s = tx.prepare(

@@ -91,7 +91,7 @@ fn control_directory(state: &Path) -> Result<PathBuf> {
     Ok(root.join("control"))
 }
 
-fn private_file(path: &Path, create: bool) -> Result<File> {
+pub(crate) fn private_file(path: &Path, create: bool) -> Result<File> {
     let file = OpenOptions::new()
         .read(true)
         .write(create)
