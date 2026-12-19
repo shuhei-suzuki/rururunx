@@ -24,7 +24,11 @@ The cases run in this order:
 4. surrounding whitespace
 5. all-`0` and all-`f` tokens
 
-The `Deserialize` test reads each case from a JSON value and then from JSON text, and calls `parse` for the expected value only after `Deserialize` accepts. Non-string JSON is read the same two ways. The first failing case is the one named in the table. The three `Deserialize` panics below happen inside `Deserialize`, which calls `parse`.
+The `Deserialize` test reads each case from a JSON value and then from JSON text, and calls `parse` for the expected value only after `Deserialize` accepts. Non-string JSON is read the same two ways. The first failing case is the one named in the table. Where both tests fail, the label is the `parse` test's, and the `Deserialize` test fails on the same case read from a value:
+
+- An assertion carries the label with `from value` added (for example `length 0 from value`).
+- A panic carries the same label (for example `byte 0x00 at 63: panicked`). These three panics happen inside `Deserialize`, which calls `parse`.
+- A reference value mismatch fails on the reference read from a value.
 
 | Mutation | `parse` test | `Deserialize` test | First failing case and reason |
 | --- | --- | --- | --- |

@@ -6,13 +6,19 @@
 
 ブラウザからトークンが届く経路は 3 つあり、`TargetToken` の層で拒んだ後の応答はそれぞれ違う。
 
-| 経路 | 前提 | 読み方 | 形の崩れたトークンへの応答 | 形は正しいが知らないトークン |
-| --- | --- | --- | --- | --- |
-| WebSocket の `target_token` クエリ | 最初のメッセージの認証が通った後（通らなければ先に close `auth_required`） | `parse::<TargetToken>().ok()` の後、`ok_or(Refusal::TargetStale)` | `refused`（`target_stale`、`delivery_id` は null）の後に close（Policy、`view_unavailable`） | `resolve_pane`・`open_view` の拒否を同じ形で返す |
-| HTTP の Focus の本文 | 認証済みの要求 | `http::object`（`serde_json::from_slice`）で、普通の struct の中の `Deserialize` | 400 `invalid_request` | `ghostty_focus` の拒否（`target_stale` なら 409） |
-| WebSocket の `grant_request` | view が開いた後 | `http::object` で、内部タグの enum `ClientMessage` の中の `Deserialize` | `refused`（`invalid_input`、`delivery_id` は null）。接続は続く | 対象外（#170） |
+| 経路 | トークンを読む時点 | 読み方 | 応答が出る前提 | 形の崩れたトークンへの応答 | 形は正しいが知らないトークン |
+| --- | --- | --- | --- | --- | --- |
+| WebSocket の `target_token` クエリ | アップグレードの時点で、認証の前（手前の検査は同じ origin と、認証済みの接続でないことだけ） | `parse::<TargetToken>().ok()` の後、`ok_or(Refusal::TargetStale)` | 最初のメッセージの認証が通った後 | `refused`（`target_stale`、`delivery_id` は null）の後に close（Policy、`view_unavailable`） | `resolve_pane`・`open_view` の拒否を同じ形で返す |
+| HTTP の Focus の本文 | 認証済みの要求を処理する時点 | `http::object`（`serde_json::from_slice`）で、普通の struct の中の `Deserialize` | 認証済みの要求 | 400 `invalid_request` | `ghostty_focus` の拒否（`target_stale` なら 409） |
+| WebSocket の `grant_request` | view が開いた後のメッセージを処理する時点 | `http::object` で、内部タグの enum `ClientMessage` の中の `Deserialize` | view が開いた後 | `refused`（`invalid_input`、`delivery_id` は null）。接続は続く | `grant` の拒否を `refused`（`delivery_id` は null）で返し、接続は続く |
 
-[ws.rs:73](../../crates/rrx/src/cockpit/server/ws.rs#L73) [ws.rs:259](../../crates/rrx/src/cockpit/server/ws.rs#L259) [ws.rs:263](../../crates/rrx/src/cockpit/server/ws.rs#L263) [ws.rs:361](../../crates/rrx/src/cockpit/server/ws.rs#L361) [http.rs:93](../../crates/rrx/src/cockpit/server/http.rs#L93) [http.rs:342](../../crates/rrx/src/cockpit/server/http.rs#L342) [http.rs:455](../../crates/rrx/src/cockpit/server/http.rs#L455)
+WebSocket のクエリでは、認証されていない相手の入力が `TargetToken::from_str` に届く。`from_str` は長さと文字を見て、最大 32 バイトを書くだけで、状態を持たない。最初のメッセージの認証に失敗したときの応答は、次のとおり。
+
+- 最初のメッセージが大きすぎるときは、close（Size、`message_too_large`）を返す。
+- 期限切れや接続の予算の終了のときは、close を送らずに終わる。
+- それ以外は、close（Policy、`auth_required`）を返す。
+
+[ws.rs:73](../../crates/rrx/src/cockpit/server/ws.rs#L73) [ws.rs:81](../../crates/rrx/src/cockpit/server/ws.rs#L81) [ws.rs:241](../../crates/rrx/src/cockpit/server/ws.rs#L241) [ws.rs:250](../../crates/rrx/src/cockpit/server/ws.rs#L250) [ws.rs:259](../../crates/rrx/src/cockpit/server/ws.rs#L259) [ws.rs:263](../../crates/rrx/src/cockpit/server/ws.rs#L263) [ws.rs:327](../../crates/rrx/src/cockpit/server/ws.rs#L327) [ws.rs:361](../../crates/rrx/src/cockpit/server/ws.rs#L361) [http.rs:93](../../crates/rrx/src/cockpit/server/http.rs#L93) [http.rs:242](../../crates/rrx/src/cockpit/server/http.rs#L242) [http.rs:342](../../crates/rrx/src/cockpit/server/http.rs#L342) [http.rs:455](../../crates/rrx/src/cockpit/server/http.rs#L455)
 
 既存の試験は正しいトークンをこれらの経路で通すだけで、拒む側の入力を直接は与えていない。この Issue は `TargetToken` の層だけを試験する。クエリの切り出しの規則（重複・`%xx`・空の値）と経路ごとの応答は #170 で扱う。
 
