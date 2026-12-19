@@ -2639,12 +2639,12 @@ const TOKEN_VALUE: [u8; 32] = [
 ];
 const TOKEN_TEXT: &str = "0b30557a9fc4e90e33587da2c7ec11365b80a5caef14395e83a8cdf2173c6186";
 
-/// Inputs that differ from `TOKEN_TEXT` in one way, with a label and whether a
-/// target token may be read from each.
+/// Inputs that differ from `TOKEN_TEXT` in one way, and other well-formed
+/// tokens, with a label and whether a target token may be read from each.
 fn target_token_cases() -> Vec<(String, String, bool)> {
     let mut cases = Vec::new();
-    let repeated = TOKEN_TEXT.repeat(3);
-    for len in 0..=130 {
+    let repeated = TOKEN_TEXT.repeat(6);
+    for len in (0..=130).chain([320]) {
         cases.push((
             format!("length {len}"),
             repeated[..len].to_owned(),
@@ -2652,7 +2652,7 @@ fn target_token_cases() -> Vec<(String, String, bool)> {
         ));
     }
     for position in 0..TOKEN_TEXT.len() {
-        for byte in 0..=127u8 {
+        for byte in (0..=127u8).filter(|&byte| byte != TOKEN_TEXT.as_bytes()[position]) {
             let mut text = TOKEN_TEXT.as_bytes().to_vec();
             text[position] = byte;
             let accepted = matches!(byte, b'0'..=b'9' | b'a'..=b'f');
@@ -2660,20 +2660,29 @@ fn target_token_cases() -> Vec<(String, String, bool)> {
             cases.push((format!("byte {byte:#04x} at {position}"), text, accepted));
         }
     }
-    for position in 0..TOKEN_TEXT.len() - 1 {
-        let text = format!(
-            "{}é{}",
-            &TOKEN_TEXT[..position],
-            &TOKEN_TEXT[position + 2..]
-        );
-        cases.push((format!("non-ASCII at {position}"), text, false));
+    // Both are two bytes in UTF-8; U+0661 is a decimal digit outside ASCII.
+    for other in ['é', '\u{0661}'] {
+        for position in 0..TOKEN_TEXT.len() - 1 {
+            let text = format!(
+                "{}{other}{}",
+                &TOKEN_TEXT[..position],
+                &TOKEN_TEXT[position + 2..]
+            );
+            cases.push((format!("{other:?} at {position}"), text, false));
+        }
     }
     for (label, text) in [
         ("leading space", format!(" {TOKEN_TEXT}")),
         ("trailing space", format!("{TOKEN_TEXT} ")),
+        ("leading tab", format!("\t{TOKEN_TEXT}")),
+        ("trailing tab", format!("{TOKEN_TEXT}\t")),
         ("trailing newline", format!("{TOKEN_TEXT}\n")),
+        ("trailing CRLF", format!("{TOKEN_TEXT}\r\n")),
     ] {
         cases.push((label.to_owned(), text, false));
+    }
+    for digit in ['0', 'f'] {
+        cases.push((format!("all {digit}"), digit.to_string().repeat(64), true));
     }
     cases
 }
@@ -2683,13 +2692,22 @@ fn target_token_case<T>(label: &str, run: impl FnOnce() -> T + std::panic::Unwin
     std::panic::catch_unwind(run).unwrap_or_else(|_| panic!("{label}: panicked"))
 }
 
+/// A JSON string literal that writes every character of `text` as an escape.
+fn escaped_json_string(text: &str) -> String {
+    let escapes: String = text
+        .chars()
+        .map(|c| format!("\\u{:04x}", c as u32))
+        .collect();
+    format!("\"{escapes}\"")
+}
+
 /// A target token is read only from 64 lowercase hex digits; anything else is
 /// refused as stale.
 #[test]
 fn target_token_parses_only_64_lowercase_hex() {
-    let token: TargetToken = TOKEN_TEXT.parse().unwrap();
-    assert_eq!(token, TargetToken(TOKEN_VALUE));
-    assert_eq!(token.to_string(), TOKEN_TEXT);
+    let token = target_token_case("reference", || TOKEN_TEXT.parse::<TargetToken>());
+    assert_eq!(token, Ok(TargetToken(TOKEN_VALUE)));
+    assert_eq!(token.unwrap().to_string(), TOKEN_TEXT);
     for (label, text, accepted) in target_token_cases() {
         match target_token_case(&label, || text.parse::<TargetToken>()) {
             Ok(token) => {
@@ -2704,25 +2722,42 @@ fn target_token_parses_only_64_lowercase_hex() {
     }
 }
 
-/// Reading a target token from JSON accepts exactly the strings and values the
-/// parser accepts, and nothing that is not a string.
+/// Reading a target token from a JSON value or from JSON text accepts exactly
+/// the strings and values the parser accepts, and nothing that is not a string.
 #[test]
 fn target_token_deserialize_uses_the_same_check() {
-    let token: TargetToken = serde_json::from_value(json!(TOKEN_TEXT)).unwrap();
-    assert_eq!(token, TargetToken(TOKEN_VALUE));
+    let read = target_token_case("reference", || {
+        serde_json::from_value::<TargetToken>(json!(TOKEN_TEXT))
+    });
+    assert_eq!(read.unwrap(), TargetToken(TOKEN_VALUE));
     for (label, text, accepted) in target_token_cases() {
+        let parsed = target_token_case(&label, || text.parse::<TargetToken>()).ok();
         let value = Value::String(text.clone());
-        let read = target_token_case(&label, || serde_json::from_value::<TargetToken>(value));
-        assert_eq!(read.is_ok(), accepted, "{label}: {text:?}");
-        if let Ok(token) = read {
-            assert_eq!(Ok(token), text.parse::<TargetToken>(), "{label}");
+        let from_value = target_token_case(&label, || serde_json::from_value::<TargetToken>(value));
+        let body = serde_json::to_vec(&text).unwrap();
+        let from_body = target_token_case(&label, || serde_json::from_slice::<TargetToken>(&body));
+        for (source, read) in [("value", from_value.ok()), ("body", from_body.ok())] {
+            assert_eq!(read.is_some(), accepted, "{label} from {source}: {text:?}");
+            if let Some(token) = read {
+                assert_eq!(Some(token), parsed, "{label} from {source}");
+            }
         }
     }
+    let escaped = escaped_json_string(TOKEN_TEXT);
+    let read = target_token_case("escaped", || serde_json::from_str::<TargetToken>(&escaped));
+    assert_eq!(read.unwrap(), TargetToken(TOKEN_VALUE));
+    let escaped = escaped_json_string(&TOKEN_TEXT.to_ascii_uppercase());
+    let read = target_token_case("escaped upper", || {
+        serde_json::from_str::<TargetToken>(&escaped)
+    });
+    assert!(read.is_err());
     for value in [
         Value::Null,
         json!(true),
         json!(64),
         json!(TOKEN_VALUE),
+        json!(TOKEN_TEXT.as_bytes()),
+        json!([TOKEN_TEXT]),
         json!({ "token": TOKEN_TEXT }),
     ] {
         let label = value.to_string();
