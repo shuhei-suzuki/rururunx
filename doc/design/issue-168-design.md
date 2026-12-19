@@ -6,13 +6,13 @@
 
 ブラウザからトークンが届く経路は 3 つあり、`TargetToken` の層で拒んだ後の応答はそれぞれ違う。
 
-| 経路 | 読み方 | 拒んだときの応答 |
-| --- | --- | --- |
-| WebSocket の `target_token` クエリ | `parse::<TargetToken>().ok()` の後、`ok_or(Refusal::TargetStale)` | `target_stale` |
-| HTTP の Focus の本文 | `http::object`（`serde_json::from_slice`）で `Deserialize` | 400 `invalid_request` |
-| WebSocket の `grant_request` | `http::object` で `Deserialize` | `invalid_input` |
+| 経路 | 前提 | 読み方 | 形の崩れたトークンへの応答 | 形は正しいが知らないトークン |
+| --- | --- | --- | --- | --- |
+| WebSocket の `target_token` クエリ | 最初のメッセージの認証が通った後（通らなければ先に close `auth_required`） | `parse::<TargetToken>().ok()` の後、`ok_or(Refusal::TargetStale)` | `refused`（`target_stale`、`delivery_id` は null）の後に close（Policy、`view_unavailable`） | `resolve_pane`・`open_view` の拒否を同じ形で返す |
+| HTTP の Focus の本文 | 認証済みの要求 | `http::object`（`serde_json::from_slice`）で、普通の struct の中の `Deserialize` | 400 `invalid_request` | `ghostty_focus` の拒否（`target_stale` なら 409） |
+| WebSocket の `grant_request` | view が開いた後 | `http::object` で、内部タグの enum `ClientMessage` の中の `Deserialize` | `refused`（`invalid_input`、`delivery_id` は null）。接続は続く | 対象外（#170） |
 
-[ws.rs:73](../../crates/rrx/src/cockpit/server/ws.rs#L73) [ws.rs:263](../../crates/rrx/src/cockpit/server/ws.rs#L263) [http.rs:342](../../crates/rrx/src/cockpit/server/http.rs#L342) [http.rs:455](../../crates/rrx/src/cockpit/server/http.rs#L455)
+[ws.rs:73](../../crates/rrx/src/cockpit/server/ws.rs#L73) [ws.rs:259](../../crates/rrx/src/cockpit/server/ws.rs#L259) [ws.rs:263](../../crates/rrx/src/cockpit/server/ws.rs#L263) [ws.rs:361](../../crates/rrx/src/cockpit/server/ws.rs#L361) [http.rs:93](../../crates/rrx/src/cockpit/server/http.rs#L93) [http.rs:342](../../crates/rrx/src/cockpit/server/http.rs#L342) [http.rs:455](../../crates/rrx/src/cockpit/server/http.rs#L455)
 
 既存の試験は正しいトークンをこれらの経路で通すだけで、拒む側の入力を直接は与えていない。この Issue は `TargetToken` の層だけを試験する。クエリの切り出しの規則（重複・`%xx`・空の値）と経路ごとの応答は #170 で扱う。
 
@@ -30,16 +30,18 @@
 - 前後の空白: 前に空白・タブ、後ろに空白・タブ・改行・CRLF を付けたもの。
 - 数字だけ・英字だけ: 全部 `0`、全部 `f`（受け付ける）。
 
-補助 `target_token_case` は、製品のコードの呼び出しを `std::panic::catch_unwind` で包み、panic したときもラベルを付けて失敗させる（試験の profile は unwind で、整数の桁あふれの検査が有効）。どちらの試験も、製品のコードの呼び出しはすべてこれで包む。補助 `escaped_json_string` は、文字列のすべての文字を `\uXXXX` で書いた JSON の文字列を作る。
+補助 `target_token_case` は、製品のコードの呼び出しを `std::panic::catch_unwind` で包み、panic したときもラベルを付けて失敗させる（試験の profile は unwind で、整数の桁あふれの検査が有効）。どちらの試験も、製品のコードの呼び出しはすべてこれで包む。補助 `escaped_json_string` は、文字列のすべての UTF-16 の単位を `\uXXXX` で書いた JSON の文字列を作る。
 
 1. `target_token_parses_only_64_lowercase_hex`
    - 基準の文字列が基準の値になり、`Display` で同じ文字列に戻る。
    - 表の各組を `parse` し、受け付ける組は `Display` で同じ文字列に戻り、拒む組は `Err(Refusal::TargetStale)` になる。失敗の文にはラベル（位置・バイト値）を入れる。
 2. `target_token_deserialize_uses_the_same_check`
    - 基準の文字列を JSON の値から読むと基準の値になる。
-   - 表の各組を、JSON の値から（`serde_json::from_value`）と、JSON の本文から（`serde_json::to_vec` で書いて `serde_json::from_slice`。HTTP と WebSocket の経路と同じ読み方）の両方で読み、受け付けるかどうかが表と一致し、受け付けた値は `parse` の値と等しい。
+   - 表の各組を、JSON の値から（`serde_json::from_value`）と、JSON の本文から（`serde_json::to_vec` で書いて `serde_json::from_slice`）の両方で読み、受け付けるかどうかが表と一致する。受け付けたときだけ、その組を `parse` して値が等しいことを確かめる（`Deserialize` を先に呼ぶ）。
    - すべての文字をエスケープで書いた基準は基準の値になり、大文字にしてエスケープで書いたものは拒む。
-   - 文字列でない JSON（`null`・真偽値・数・32 バイトの値の配列・基準の文字列の ASCII のバイトの配列・文字列 1 つの配列・オブジェクト）はエラーになる。
+   - 文字列でない JSON（`null`・真偽値・数・32 バイトの値の配列・基準の文字列の ASCII のバイトの配列・文字列 1 つの配列・オブジェクト）は、JSON の値からと本文からのどちらでもエラーになる。
+
+本文からの読み方は、HTTP の Focus（普通の struct）の中の読み方と同じ deserializer を通る。WebSocket の `grant_request` は内部タグの enum なので、serde は本文をいったん内部の値（`Content`）に読み、そこから `TargetToken::deserialize` を呼ぶ。この経路は単独の `from_slice` と別の deserializer で、この試験は通さない。今の `Deserialize`（`String::deserialize`）が呼ぶ visitor の種類（所有の文字列・借用の文字列・配列など）は、値からと本文からの 2 通りの読み方で覆われる。経路を通した試験は #170 で扱う。
 
 ## 影響範囲分析
 
@@ -83,8 +85,8 @@
 | `Deserialize` で `parse` の失敗を `TargetToken([0; 32])` にする | 2: 長さ 0（assertion） |
 | `Deserialize` で `String::deserialize` の失敗を 64 個の `0` の文字列にする | 2: 文字列でない JSON の `null`（assertion） |
 | `Deserialize` で復号の後に先頭バイトを `& 0x7f` にする | 2: 位置 0 のバイト `8`（値が `parse` と合わない。assertion） |
-| `Deserialize` を Visitor にし、借用の文字列（`visit_str`）だけ前後の空白を削る | 2: 前の空白（JSON の本文から。JSON の値からは通る。assertion） |
-| `Deserialize` を Visitor にし、数の配列も UTF-8 の文字列として読む | 2: 基準の文字列の ASCII のバイトの配列（assertion） |
+| `Deserialize` を Visitor にし、`visit_str` では前後の空白を削り、`visit_string` では削らない | 2: 前の空白（JSON の本文から。JSON の値からは通る。assertion） |
+| `Deserialize` を Visitor にし、数の配列も UTF-8 の文字列として読む | 2: 基準の文字列の ASCII のバイトの配列（JSON の値から。assertion） |
 
 `str::len` を `chars().count()` にする変異は、16 進の検査が ASCII でないバイトを必ず拒むので観測できない（等価な変異）。この試験では扱わない。
 
