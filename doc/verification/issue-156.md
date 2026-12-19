@@ -39,10 +39,10 @@ Lines are of `crates/rrx/src/adapter/git_owner/tests.rs` at `bcfd86ef` (the copy
 
 | Test | Runs | Where it failed | Operation | Diagnostic |
 | --- | --- | --- | --- | --- |
-| `actual_release_wake_after_expiry_keeps_waited_diagnostic_without_new_effects` | 4, 7, 8, 9 | line 304, an `exit 0` call returned an error | `exit 0` started while the test holds the worker at `after_spawn`; expected to succeed | D |
-| `actual_worker_join_precedes_success_and_capacity_release` | 4, 7 | line 479, `printf joined` returned an error | `printf joined` held at `after_reap_send`; expected to succeed | D |
-| `active_ticket_poison_returns_unknown_without_releasing_its_record` | 7, 9 | line 715, expected `SessionLost`, got the error below | `exit 0` held at `after_spawn` while the test poisons the ticket; the shell is expected to exit 0 | D |
-| `actual_mixed_capacity_pressure_reports_bounded_jobs_without_new_effects` | 7, 9 | line 1358, expected `ProcessFailure`, got `OwnershipMismatch` | the assertion shows only the kind | none shown |
+| `actual_release_wake_after_expiry_keeps_waited_diagnostic_without_new_effects` | 4, 7, 8, 9 | line 304, an `exit 0` call returned an error | `exit 0`, whose supervisor the test holds at `after_spawn`; expected to succeed | D |
+| `actual_worker_join_precedes_success_and_capacity_release` | 4, 7 | line 479, `printf joined` returned an error | `printf joined`, whose native worker the test holds at `after_reap_send` after the reap; expected to succeed | D |
+| `active_ticket_poison_returns_unknown_without_releasing_its_record` | 7, 9 | line 715, expected `SessionLost`, got the error below | `exit 0`, whose supervisor the test holds at `after_spawn` while it poisons the ticket; the shell is expected to exit 0 | D |
+| `actual_mixed_capacity_pressure_reports_bounded_jobs_without_new_effects` | 7, 9 | line 1358, expected `ProcessFailure`, got `OwnershipMismatch` | `exit 0` with the `missing_executable` hook, a control expected to fail with `ProcessFailure`; the assertion shows only the kind | none shown |
 | `actual_stdout_cap_failure_aborts_and_observes_pending_peer` | 4, 7 | line 623, expected `InvalidInput`, got `ProcessFailure` | `printf` of 65,537 bytes; expected to stop at the output budget | none shown |
 
 D, all 8 diagnostics of the 4 failed runs (2, 3, 1 and 2), word for word:
@@ -57,14 +57,15 @@ The two tests with the `exit 7` controls (`binary_output_and_settled_error_clear
 
 - What can be said:
   - At observation the shell had already ended by signal 9: `si_code` 2 is `CLD_KILLED`. The reaped status is the same.
-  - So `git_owner::observe` did not treat a running child as ended. The observe hypothesis of the design is ruled out for these failures.
+  - So, for these 8 diagnostics, `git_owner::observe` did not treat a running child as ended. The observe hypothesis of the design is ruled out for them.
   - `cancel` and `lost` were both false at the diagnostic. So the only cleanup of that operation was the `CleanupAndReap` after the observation, and the operation's own cancel cleanup did not send the signal.
-  - The failures are success-expected shells (`exit 0`, `printf joined`) held by a test hook after spawn or after reap. They happen only with the audit child at default parallelism, under load, in 4 of 10 runs.
+  - The diagnostics come from success-expected shells (`exit 0`, `printf joined`) of operations that a test hook holds after spawn (the supervisor) or after reap (the native worker). They were seen with the audit child at default parallelism under load, in 4 of 10 runs.
 - What cannot be said:
   - Which process sent the SIGKILL. Candidates include another test's signal in the same audit child, or something outside the test process. The diagnostic cannot tell them apart.
-  - Whether the two failures without a diagnostic (lines 623 and 1358) have the same cause.
-- The cause is the requirement's first class, "the child's shell actually ended unsuccessfully (by a signal)". The sender is not identified. Finding it is #165.
+  - Whether the failures without a diagnostic (two kinds, lines 623 and 1358, 4 failures in all) have the same cause.
+  - Whether the failures need default parallelism or load: this experiment had no serial or unloaded control.
+- For the 8 diagnostics, the cause is the requirement's first class, "the child's shell actually ended unsuccessfully (by a signal)". The sender is not identified. Finding it is #165.
 
 ## Product change
 
-None: the cause is not in `git_owner::observe`. The macOS audit child keeps `--test-threads=1`.
+None: no diagnostic shows a defect in `git_owner::observe`, and the cause of the failures without a diagnostic is not determined. The macOS audit child keeps `--test-threads=1`.
