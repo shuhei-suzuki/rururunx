@@ -19,8 +19,12 @@
 
 - `fixture_with_target(target: TargetToken)`：今の `fixture()` の中身をこの関数に移し、`fixture()` は `fixture_with_target(TargetToken([1; 32]))` を返す。既存の試験の状態は変わらない。この Issue の試験は `TargetToken([0x1a; 32])`（`1a` の繰り返し。数字と英字の両方を含む）を使う。
 - `Fake` に `resolves: AtomicUsize` を足し、`resolve_pane` の先頭で 1 足す。`Fake` を作るのは `fixture` だけなので、ほかの作り手は無い。
-- `assert_close_reason(message, code, reason)`：close の code と理由を両方確かめる。既存の `assert_close` は変えない。
-- `refused_null(reply, reason)`：`reply["type"] == "refused"`、`reply["reason"] == reason`、`reply.get("delivery_id") == Some(&Value::Null)`（欄の欠落と null を区別する）を確かめる。
+- `assert_close_reason(message, code, reason, label)`：close の code と理由を両方確かめる。失敗の表示に `label`（ケースの名前）を添える。既存の `assert_close` は変えない。
+- `refused_null(reply, reason, label)`：`reply["type"] == "refused"`、`reply["reason"] == reason`、`reply.get("delivery_id") == Some(&Value::Null)`（欄の欠落と null を区別する）を確かめる。
+
+- `malformed_token_texts`・`malformed_token_values`・`with_target_token`：下の崩れたトークンの代表を作り、JSON の本文に入れる（`None` は欄を省く）。
+- `unissued_token(issued)`：発行したトークンの最後の桁だけを替えた、同じ長さの発行していないトークン。
+- `close_client(client)`：client を閉じ、サーバーが接続を終えるまで読む（次のケースの接続が前の view と重ならないようにする）。
 
 崩れたトークンの代表は、正しい値 `<正>`（`fake.target` の `Display` の 64 文字）から作る。
 
