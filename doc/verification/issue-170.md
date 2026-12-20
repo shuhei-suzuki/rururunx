@@ -1,0 +1,71 @@
+# #170 verification
+
+Scope: the four tests added to `crates/rrx/src/cockpit/server/tests.rs`
+(T1–T4 in `doc/design/issue-170-design.md`). The product code is not
+changed.
+
+## Host checks
+
+Code SHA `e6b942f752b48a4939f7891156defd2db544bce0` (branch `fix/issue-170`),
+macOS host (Apple M1 Max), rustc and cargo 1.100.1.
+
+| Command | Result |
+| --- | --- |
+| `cargo fmt --all -- --check` | pass |
+| `cargo clippy --locked -p rrx --all-targets -- -D warnings` | pass |
+| `cargo test --locked -p rrx --lib -- cockpit::server::tests` | 65 passed, 0 failed, 0 ignored (the four new tests included) |
+
+The full `scripts/local-ci.sh` run is still required before push and is
+recorded here when it runs.
+
+## Mutations
+
+Run at the same SHA by an untracked helper in the worktree's ignored
+directory. It puts one mutation at a time into the product file, runs
+`cargo test --locked -p rrx --lib` on the four tests, and restores the file.
+The SHA-256 of `ws.rs`, `http.rs` and `authority.rs` under
+`crates/rrx/src/cockpit/server/` matched their values from before the run
+after every mutation and at the end. Before the first mutation and after the
+last one, all four tests passed on the unchanged code.
+
+A mutant counts as caught only if it compiles, the four tests run, and a test
+fails at an assertion in `tests.rs`. All 31 mutants from the design compiled
+and were caught.
+
+| Mutation | Failing test | Where it failed |
+| --- | --- | --- |
+| `upgrade` drops the duplicate check and uses the first pair | T1 | `<good>&<good>` gets `ready`, not `refused` |
+| `upgrade` uses the last pair | T1 | `<good>&<good>` gets `ready` |
+| `upgrade` skips a pair that does not parse | T1 | empty pair then `<good>` gets `ready` |
+| `upgrade` falls back to `TargetToken([0; 32])` | T1 | the `resolves` count grows on the empty query |
+| `upgrade` percent-decodes the value | T1 | `%31…` gets `ready` |
+| `upgrade` strips a trailing `%20` | T1 | `<good>%20` gets `ready` |
+| `upgrade` turns `+` into a space and trims | T1 | `<good>+` gets `ready` |
+| `upgrade` cuts the value at `=` | T1 | `<good>=x` gets `ready` |
+| `upgrade` percent-decodes the name | T1 | `%74arget_token=<good>` gets `ready` |
+| `upgrade` compares the name ignoring case | T1 | `Target_Token=<good>` gets `ready` |
+| `upgrade` finds `target_token=` inside a pair | T1 | `xtarget_token=<good>` gets `ready` |
+| `upgrade` counts a bare `target_token` as a duplicate | T1 | reached case `<good>&target_token` gets `refused` |
+| `run` checks the target before authentication | T2 | unissued token, empty query: a `refused` text arrives instead of the close frame |
+| `run` calls `resolve_pane` before authentication | T2, T1 | the `resolves` count is not 0 (T2) and grows twice for one reached query (T1) |
+| `run` closes an authentication failure with another code | T2 | close code |
+| `run` closes an authentication failure with another reason | T2 | close reason |
+| `run` reads a binary message as text | T2 | binary message: `ready` arrives instead of the close frame |
+| `run` sends no close when the target is missing | T1 | the connection resets without a close handshake |
+| `run` uses another code for `view_unavailable` | T1 | close code |
+| `run` uses another reason for `view_unavailable` | T1 | close reason |
+| `run` sends the close before `refused` | T1 | the first message is not a `refused` text |
+| `run` sends `refused` with `invalid_input` | T1 | `reason` |
+| `Refused` omits a `None` `delivery_id` | T1, T3 | the `delivery_id` field is missing |
+| `read_loop` answers an unreadable message with `target_stale` | T3 | `reason` of the first malformed value |
+| `read_loop` closes on an unreadable message | T3 | the connection resets without a close handshake |
+| `read_loop` ignores an unreadable message | T3 | no reply within the timeout |
+| `grant` no longer compares with the view's token | T3 | another target gets `grant`, not `refused` |
+| `route` parses the Focus body before the session check | T4 | no bearer with a malformed body gets 400, not 401 |
+| `Focus` defaults a missing `target_token` | T4 | the missing field is not 400 |
+| Focus answers an unreadable body with 409 | T4 | status of the first malformed value |
+| Focus answers an unreadable body with another error string | T4 | body of the first malformed value |
+
+The design listed "empty pair then `<good>`" as the case for the last-pair
+mutant. It failed first on `<good>&<good>`, which T1 checks earlier; the
+empty-then-good case would also fail, since the last pair is good.
