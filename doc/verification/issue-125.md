@@ -15,8 +15,37 @@ outside the repository.
 | `cargo clippy --locked -p rrx --all-targets -- -D warnings` | pass |
 | `cargo test --locked -p rrx --lib -- cockpit t_a_` | 234 passed, 0 failed, 7 ignored |
 
-The full `scripts/local-ci.sh` run is still required before push and is
-recorded here when it runs.
+## `scripts/local-ci.sh` at `b59bf7fb0fc6f6b00be0298ae5dd997c05139f31` (PASS)
+
+The branch with the current `main` merged in.
+
+- Command: `bash scripts/local-ci.sh` from a clean worktree at the commit above.
+- Started 2026-12-20T08:42:29Z. Darwin arm64 (Apple M1 Max), rustc 1.100.1,
+  cargo 1.100.1, Docker 29.9.3.
+- Linux image: `rust@sha256:197e079cca950a0a98a9f397bc58ba4a2f5880904437a92cd43c02bf42245401`.
+  Versions in the container: rustc 1.100.1, cargo 1.100.1, rustfmt
+  1.11.0-stable, clippy 0.1.100.
+- `origin/main`: `13201804c7b6a433dd18f0487375abeeca3bb259` (contained in the
+  commit).
+- Before the start: no rustup override, and none of the compiler, wrapper or
+  target directory variables in the environment. CPU used was 27.4% over 5
+  seconds just before the start.
+
+| Step | Result |
+| --- | --- |
+| metadata, main-contained, host-fmt, host-clippy | PASS |
+| host-test (4727 s) | PASS: 2,117 passed, 0 failed, 45 ignored across all host targets (library 1,821; `git_owner` audit child 44, run one test at a time) |
+| host-release (90 s) | PASS |
+| linux-archive, linux-cache-setup, linux-image, linux-container, linux-setup, linux-components, linux-fmt, linux-clippy | PASS |
+| linux-test (522 s) | PASS: 1,514 passed, 0 failed, 36 ignored (library 1,287; `git_owner` audit child 41 at the default parallelism) |
+| source-unchanged | PASS |
+
+The change edits existing tests and adds none, so the counts equal those of
+the #168 run at `85979437`.
+
+The logs of clippy, the tests and the release build contain no compiler or
+Cargo warning on macOS or Linux. The Linux test log has one warning line,
+printed by Git in a test (`re-init: ignored --initial-branch=main`).
 
 ## Negative controls in T-A-WORK
 
