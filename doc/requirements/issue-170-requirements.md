@@ -5,7 +5,7 @@
 #168 は `TargetToken::from_str` と `Deserialize` が 64 文字の小文字 16 進だけを受け付けることを単体試験で守った。その手前と後ろの規則は、まだ試験が無い。
 
 - WebSocket の `/ws/pane` は、URL のクエリから `target_token` を切り出す（`ws.rs` の `upgrade`）。同じ名前の重複・`%xx`・空の値・名前の綴りの違い・値の終わりの扱いを守る試験が無い。
-- 形の崩れたトークンをブラウザに返す拒否は、経路ごとに違う。WebSocket のクエリは認証の後に `refused`（`target_stale`）と close（`view_unavailable`）、WebSocket の `grant_request` は `refused`（`invalid_input`）で接続が続く、HTTP の Focus は 400 の `invalid_request`。どれも試験が無い。ブラウザ（`cockpit.js`）は close の理由を画面に出し、`delivery_id` が null の `refused` を受けると grant の要求を取り下げて理由を表示するので、理由の文字列と `delivery_id` の null も契約である。
+- 形の崩れたトークンをブラウザに返す拒否は、経路ごとに違う。WebSocket のクエリは認証の後に `refused`（`target_stale`）と close（`view_unavailable`）、WebSocket の `grant_request` は `refused`（`invalid_input`）で接続が続く、HTTP の Focus は 400 の `invalid_request`。どれも試験が無い。ブラウザ（`cockpit.js`）は close の理由を画面に出し、grant を要求している最中に `delivery_id` が整数でない `refused` を受けると、要求を取り下げて理由を表示する。理由の文字列と、サーバーが `delivery_id` の欄を null で送ることは、サーバーの応答の契約である。
 - 認証されていない相手に、トークンの誤りを認証の結果より先に知らせないこと、認証の前に端末の側（`resolve_pane`・Ghostty）へ処理を届かせないことを守る試験が無い。
 - WebSocket の最初のメッセージの認証に失敗したときの応答は、配列・未知の欄・期限切れ・URL のトークンを試験している。知らないトークン・失効したトークン・JSON でない本文・バイナリのメッセージは試験が無く、close の理由（`auth_required`）はどの試験も確かめていない。
 
@@ -27,13 +27,13 @@
 
 ## 受け入れ条件
 
-1. WebSocket のクエリ：期限内に正しく認証した接続で、クエリが次のどれかなら、最初の応答が `refused`（`reason` は `target_stale`、`delivery_id` の欄があって null）で、続いて close（code 1008、理由 `view_unavailable`）が来る。`ready` は来ない。
+1. WebSocket のクエリ：期限内に正しく認証した接続で、クエリが次のどれかなら、最初の応答が `refused`（`reason` は `target_stale`、`delivery_id` の欄があって null）で、続いて close（code 1008、理由 `view_unavailable`）が来る。`ready` は来ず、端末の側の `resolve_pane` も呼ばれない（target が無いので解決しない）。
    - `target_token` が無い（クエリが無い、`target_token` だけで `=` が無い、名前の大文字小文字が違う、名前の前に文字が付く、名前が `%xx` で書かれている）
    - 値が空
    - 同じ名前が 2 回ある（正しい値の 2 回、正しい値と空の値、空の値と正しい値）
    - 値が `%xx` で書かれている（正しいトークンの 1 文字を `%xx` にしたもの）
    - 値の後ろに `%20`・`+`・`=` と文字が付く、値が大文字
-2. 同じ作りで、`?target_token=<正しい値>`、前後にほかの名前の組が付いたもの（`?a=1&target_token=<正しい値>&b=2`）、`=` の無い同じ名前の組や綴りの違う名前の組が別に付いたもの（`?target_token=<正しい値>&target_token`、`?Target_Token=<正しい値>&target_token=<正しい値>`）は `ready` に届く（1 の対照）。
+2. 同じ作りで、`?target_token=<正しい値>`、前後にほかの名前の組が付いたもの（`?a=1&target_token=<正しい値>&b=2`）、`=` の無い同じ名前の組や綴りの違う名前の組が別に付いたもの（`?target_token=<正しい値>&target_token`、`?Target_Token=<正しい値>&target_token=<正しい値>`）は `ready` に届き、`resolve_pane` が 1 回呼ばれる（1 の対照）。
 3. 期限内に最初のメッセージを受けて認証に失敗した接続には、クエリの target が崩れていても正しくても、`refused` などのメッセージを送らずに close（code 1008、理由 `auth_required`）だけが来る。端末の側の `resolve_pane` は呼ばれない。失敗の形は、知らないトークン（形は正しい）、失効させた発行済みのトークン、JSON でない本文、発行済みの有効なトークンを持つ認証のオブジェクトをバイナリのメッセージで送ったもの。
 4. `grant_request`：開いた view で、`target_token` が崩れた `grant_request`（長さ違い・大文字・16 進でない文字・前後の空白・数値・null・欄の欠落）には `refused`（`reason` は `invalid_input`、`delivery_id` の欄があって null）が返り、接続は続く。その後の正しい `grant_request` は `grant` に届く。形は正しいが view のものでないトークンには `refused`（`target_stale`、`delivery_id` は null）が返る（崩れたトークンとの区別）。
 5. HTTP の Focus：認証した要求で、制限内に読み終えた本文の `target_token` が崩れていれば（長さ違い・大文字・16 進でない文字・前後の空白・数値・null・欄の欠落）、400 `{"error":"invalid_request"}` で、端末の側（Ghostty）を呼ばない。Bearer が無い・正しくない要求は、制限内に読み終えた本文が崩れていても正しくても 401 `{"error":"unauthorized"}` で、端末の側を呼ばない。

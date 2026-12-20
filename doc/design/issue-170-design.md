@@ -9,7 +9,7 @@
 | `grant_request`（`read_loop`） | `ClientMessage` として読めないメッセージは `refused`（`invalid_input`、`delivery_id` null）で、接続は続く。読めたトークンが view のものでなければ `grant` が `target_stale` | 配列の形（`t_sep_websocket_messages_are_exact_json_objects`。読めないメッセージが `invalid_input` で、その後も grant が出ることを見ている）。崩れたトークンは試験が無い |
 | HTTP の Focus（`route`・`execute`） | 頭の検査、Bearer の認証、本文の読み取り（制限・時間切れの検査を含む）の後、セッションが生きていなければ 401 `unauthorized`。その後 `execute` で本文を `Focus` として読み、読めなければ 400 `invalid_request`。読めたときだけ間隔の制限と端末の側（`ghostty_focus`）に進む | 正しいトークンが端末の側に届く経路と、ほかのセッションのトークン（409 `target_stale`）。崩れた本文は試験が無い |
 
-ブラウザ（`crates/rrx/src/cockpit/assets/cockpit.js`）は close の理由を画面に出す（`endPane`）。`delivery_id` が null の `refused` を受けると、grant の要求を取り下げて «Input was not allowed (理由)» を出す（`refused` の関数）。理由の文字列と `delivery_id` の null は、ブラウザとの契約である。
+ブラウザ（`crates/rrx/src/cockpit/assets/cockpit.js`）は close の理由を画面に出す（`endPane`）。`refused` の `delivery_id` が整数でなく、grant を要求している最中なら、要求を取り下げて «Input was not allowed (理由)» を出す（`refused` の関数）。ブラウザは null と欄の欠落を同じ分岐で扱うが、サーバーは `delivery_id` を null として送る（`ServerMessage::Refused` の `Option<u64>`）。理由の文字列と、`delivery_id` の欄を null で送ることを、サーバーの応答の契約として固定する。
 
 ## 変更
 
@@ -42,7 +42,7 @@ JSON の本文で送る経路（T3・T4）は、これに数値（`1`）・null�
   - 値の書き方：`?target_token=%31a<正の 3 文字目以降>`（先頭の `1` を `%31` にしたもの）、`?target_token=<正>%20`、`?target_token=<正>+`、`?target_token=<正>=x`、`?target_token=<大文字>`
 - 届くケース（受け入れ条件 2）：`?target_token=<正>`、`?a=1&target_token=<正>&b=2`、`?target_token=<正>&target_token`、`?Target_Token=<正>&target_token=<正>` は最初のメッセージが `ready`。
 
-拒むケースのラベルはクエリの文字列にし、失敗したときにどのケースかが分かるようにする。最後に `fake.resolves` が 0 でないことを確かめる（T2 の 0 の対照）。
+拒むケースのラベルはクエリの文字列にし、失敗したときにどのケースかが分かるようにする。ケースごとに `fake.resolves` の増分を確かめる。拒むケースは 0（target が無いので `resolve_pane` を呼ばない）、届くケースは 1。これで、切り出しに失敗したときに別の値を target にして `resolve_pane` に渡す形（その値が `Fake` で `target_stale` になって応答だけでは区別できない形）も区別する。届くケースの 1 は、T2 の 0 の対照にもなる。
 
 ### T2 `t_auth_failure_sends_only_auth_required_over_tcp`（受け入れ条件 3）
 
@@ -57,7 +57,7 @@ JSON の本文で送る経路（T3・T4）は、これに数値（`1`）・null�
 
 ### T3 `t_grant_request_refuses_malformed_tokens_and_keeps_the_view`（受け入れ条件 4）
 
-`memory_view(&state, fake.target, &token)` で input 可の view を開く。拒否の応答を待つ処理（`reply_of`）は、frame が届き続けても終わるように、呼び出しごとに `time::timeout(COCKPIT_HEADER_TIMEOUT, ...)` で囲む。
+`memory_view(&state, fake.target, &token)` で input 可の view を開く。応答を待つ処理（`reply_of`）は、frame が届き続けても終わるように、最後の `grant` を含むすべての呼び出しを `time::timeout(COCKPIT_HEADER_TIMEOUT, ...)` で囲む。
 
 1. 崩れたトークンの代表（JSON の 8 つ）の `grant_request` を順に送る。どれも `refused_null(..., "invalid_input")`。
 2. 形は正しいが view のものでないトークン（`<正>` の最後の桁を `b` に替えたもの）の `grant_request` に `refused_null(..., "target_stale")`。
@@ -96,6 +96,7 @@ JSON の本文で送る経路（T3・T4）は、これに数値（`1`）・null�
 | `upgrade` が重複の検査（`.filter(\|_\| targets.next().is_none())`）を外し、最初の組を使う | T1（`<正>&<正>`） |
 | `upgrade` が最後の組を使い、前の重複を無視する | T1（`&<正>` 空の後に正） |
 | `upgrade` が `parse` に失敗した組を読み飛ばし、次の組を使う | T1（空の後に正） |
+| `upgrade` が切り出しに失敗したとき、`TargetToken([0; 32])` を target にする | T1（拒むケースの `resolves` の増分が 1 になる） |
 | `upgrade` が値を `%xx` で復号してから `parse` する | T1（先頭の `%31`） |
 | `upgrade` が値の末尾の `%20` を取り除いてから `parse` する | T1（`%20`） |
 | `upgrade` が値の `+` を空白に替え、`trim` してから `parse` する | T1（`+`） |
@@ -120,7 +121,7 @@ JSON の本文で送る経路（T3・T4）は、これに数値（`1`）・null�
 | `read_loop` が読めないメッセージに応答を送らない（`continue`） | T3（時間切れで落ちる） |
 | `grant` が view のトークンとの比較を外す | T3（2） |
 | `route` が、Bearer の認証に失敗した要求でも先に `Focus` の JSON を読み、読めなければ 400 を返す | T4（2 が 400 になる） |
-| `Focus` の `target_token` を省けるようにする（`#[serde(default)]`） | T4（欄の欠落） |
+| `Focus` の `target_token` を省けるようにする（`TargetToken` は `Default` を持たないので、`#[serde(default = "...")]` と固定の `TargetToken` を返す関数を足す） | T4（欄の欠落が 503 になる） |
 | Focus が読めない本文に 409 `target_stale` を返す | T4（1） |
 | Focus が読めない本文の 400 の `error` を別の文字列にする | T4（1） |
 
