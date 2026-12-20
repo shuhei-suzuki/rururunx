@@ -2860,12 +2860,25 @@ fn unissued_token(issued: &str) -> String {
     other
 }
 
-/// Close the client and read until the server ends the connection, which
-/// must happen within the timeout.
+/// Close the client and read until the server ends the connection, all
+/// within the timeout. Only an end of the connection counts; any other error
+/// fails with the label.
 async fn close_client(client: &mut Client, label: &str) {
-    let _ = client.close(None).await;
+    use tokio_tungstenite::tungstenite::{Error, error::ProtocolError};
     time::timeout(COCKPIT_HEADER_TIMEOUT, async {
-        while let Some(Ok(_)) = client.next().await {}
+        let _ = client.close(None).await;
+        loop {
+            match client.next().await {
+                Some(Ok(_)) => {}
+                None
+                | Some(Err(
+                    Error::ConnectionClosed
+                    | Error::AlreadyClosed
+                    | Error::Protocol(ProtocolError::ResetWithoutClosingHandshake),
+                )) => return,
+                Some(Err(error)) => panic!("{label}: closing: {error}"),
+            }
+        }
     })
     .await
     .unwrap_or_else(|_| panic!("{label}: the server did not end the connection"));
@@ -2906,14 +2919,17 @@ async fn t_target_token_query_extraction_over_tcp() {
     // Acceptance condition 2: the controls of the refused cases above, each
     // differing from one of them only in what the condition looks at. A
     // deliberate change to refuse them is a change of that contract. Each
-    // opens a view; they stay fewer than `COCKPIT_MAX_VIEWS` (4) with each
-    // connection closed before the next.
+    // opens a view. A view's slot is freed by `close_view` after its
+    // connection ends, so closing one does not free its slot before the next
+    // opens: the reached cases stay at most `COCKPIT_MAX_VIEWS` (4), which can
+    // all be open at once.
     let reached = [
         format!("?target_token={good}"),
         format!("?a=1&target_token={good}&b=2"),
         format!("?target_token={good}&target_token"),
         format!("?Target_Token={ignored}&target_token={good}"),
     ];
+    assert!(reached.len() <= COCKPIT_MAX_VIEWS);
     let auth = json!({ "type": "auth", "token": token });
     for query in &refused {
         let label = format!("query {query:?}");
@@ -3010,8 +3026,9 @@ async fn t_auth_failure_sends_only_auth_required_over_tcp() {
 // `read_loop` mutations: answer an unreadable message with another reason,
 // with no reply or by closing; `grant` mutation: drop the comparison with the
 // view's target token, grant any target the terminal resolves, or drop the
-// held grant on a refusal; and leaving out a null `delivery_id`.
-#[tokio::test]
+// held grant on a refusal; and leaving out a null `delivery_id`. Time is
+// paused, so the first frame stays fresh for the input after the refusals.
+#[tokio::test(start_paused = true)]
 async fn t_grant_request_refuses_malformed_tokens_and_keeps_the_view() {
     let (state, fake, mut spawned) = fixture_with_target(ROUTE_TARGET, Some(ROUTE_OTHER));
     let token = new_token(&state, true);
@@ -3048,10 +3065,17 @@ async fn t_grant_request_refuses_malformed_tokens_and_keeps_the_view() {
     // The view is unchanged: the grant held before the refusals still
     // admits input, which reaches the terminal.
     send_input(&mut client, &held, &frame).await;
-    let child = time::timeout(COCKPIT_HEADER_TIMEOUT, spawned.recv())
-        .await
-        .expect("input with the held grant: no start")
-        .unwrap();
+    // A refusal of the input fails with its reason, not as a missing start.
+    let child = time::timeout(COCKPIT_HEADER_TIMEOUT, async {
+        tokio::select! {
+            child = spawned.recv() => child.expect("input with the held grant: spawner closed"),
+            reply = reply_of(&mut client, "refused") => {
+                panic!("input with the held grant: refused: {reply}")
+            }
+        }
+    })
+    .await
+    .expect("input with the held grant: no start");
     child.finish(Outcome::AcceptedByTmux);
     let delivery = time::timeout(COCKPIT_HEADER_TIMEOUT, reply_of(&mut client, "delivery"))
         .await
@@ -3067,8 +3091,10 @@ async fn t_grant_request_refuses_malformed_tokens_and_keeps_the_view() {
         .unwrap();
 }
 
-// `route` mutations: parse the Focus body, wholly or in part, before the
-// session check (the body itself is read, within its limits, before); Focus
+// `route` mutations: parse the Focus body's `target_token` field before the
+// session check (the body itself is read, within its limits, before; every
+// unauthenticated body here is a JSON object, so a check of the JSON syntax
+// alone before the session check is not covered); Focus
 // mutations: default a missing `target_token`, or answer an unreadable body
 // with another status or error.
 #[tokio::test(start_paused = true)]

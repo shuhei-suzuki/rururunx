@@ -25,7 +25,7 @@
 
 - `malformed_token_texts`・`malformed_token_values`・`with_target_token`：下の崩れたトークンの代表を作り、JSON の本文に入れる（`None` は欄を省く）。
 - `unissued_token(issued)`：発行したトークンの最後の桁だけを替えた、同じ長さの発行していないトークン。
-- `close_client(client, label)`：client を閉じ、サーバーが接続を終えるまで読む。`COCKPIT_HEADER_TIMEOUT` の内に終わらなければ `label` を添えて落ちる（次のケースの接続が前の view と重ならないようにする）。
+- `close_client(client, label)`：close の送信から、サーバーが接続を終えるまで読むことまでを、`COCKPIT_HEADER_TIMEOUT` の内に行う。接続の終わり（ストリームの終わり、`ConnectionClosed`・`AlreadyClosed`、close の手順の無いリセット）だけを成功とし、ほかのエラーと時間切れは `label` を添えて落ちる。接続の終わりを待つだけで、view の枠が空くこと（接続の終わりの後の `close_view`）までは待たない。
 
 崩れたトークンの代表は、正しい値 `<正>`（`fake.target` の `Display` の 64 文字）から作る。
 
@@ -45,7 +45,7 @@ JSON の本文で送る経路（T3・T4）は、これに数値（`1`）・null�
   - 値が空：`?target_token=`
   - 重複：`?target_token=<正>&target_token=<正>`、`?target_token=<正>&target_token=`、`?target_token=&target_token=<正>`
   - 値の書き方：`?target_token=%31a<正の 3 文字目以降>`（先頭の `1` を `%31` にしたもの）、`?target_token=<正>%20`、`?target_token=<正>+`、`?target_token=<正>=x`、`?target_token=<大文字>`
-- 届くケース（受け入れ条件 2）：`?target_token=<正>`、`?a=1&target_token=<正>&b=2`、`?target_token=<正>&target_token`、`?Target_Token=<ROUTE_OTHER>&target_token=<正>` は最初のメッセージが `ready`。最後のものは、綴りの違う名前の組に端末が解決しない別の値を置き、その組の値を取る誤りが拒否として表れるようにする。届くケースは拒むケースの対照（条件の 1 点だけを変えたもの）で、これを拒むように変えるのは受け入れ条件 2 の契約の変更として扱う。どれも view を開くので、`COCKPIT_MAX_VIEWS`（4）を超えないよう、ケースごとに接続を閉じ終えてから次へ進む。
+- 届くケース（受け入れ条件 2）：`?target_token=<正>`、`?a=1&target_token=<正>&b=2`、`?target_token=<正>&target_token`、`?Target_Token=<ROUTE_OTHER>&target_token=<正>` は最初のメッセージが `ready`。最後のものは、綴りの違う名前の組に端末が解決しない別の値を置き、その組の値を取る誤りが拒否として表れるようにする。届くケースは拒むケースの対照（条件の 1 点だけを変えたもの）で、これを拒むように変えるのは受け入れ条件 2 の契約の変更として扱う。どれも view を開く。view の枠は接続の終わりの後の `close_view` で空くので、接続を閉じ終えても次のケースの前に枠が空いているとは限らない。届くケースは同時に開ける数 `COCKPIT_MAX_VIEWS`（4）以下に保ち、試験の中でも件数がこれを超えないことを確かめる。
 
 拒むケースのラベルはクエリの文字列にし、失敗したときにどのケースかが分かるようにする。ケースごとに、接続を閉じ終えた後で `fake.resolves` の増分を確かめる。拒むケースは 0（target が無いので `resolve_pane` を呼ばない）、届くケースは 1。これで、切り出しに失敗したときに別の値を target にして `resolve_pane` に渡す形（その値が `Fake` で `target_stale` になって応答だけでは区別できない形）も区別する。届くケースの 1 は、T2 の 0 の対照にもなる。
 
@@ -63,12 +63,12 @@ JSON の本文で送る経路（T3・T4）は、これに数値（`1`）・null�
 
 ### T3 `t_grant_request_refuses_malformed_tokens_and_keeps_the_view`（受け入れ条件 4）
 
-`fixture_with_target(ROUTE_TARGET, Some(ROUTE_OTHER))` の状態で、`memory_view(&state, fake.target, &token)` で input 可の view を開く。応答を待つ処理（`reply_of`・`spawned.recv`）は、frame が届き続けても終わるように、すべての呼び出しを `time::timeout(COCKPIT_HEADER_TIMEOUT, ...)` で囲む。
+`fixture_with_target(ROUTE_TARGET, Some(ROUTE_OTHER))` の状態で、`memory_view(&state, fake.target, &token)` で input 可の view を開く。時間は止めて流す（`start_paused`）。3 で使う `memory_view` の frame は、拒否の往復の後も鮮度の期限（`COCKPIT_INPUT_FRAME_MAX_AGE`）の内に留まり、実時間の負荷に依らない。応答を待つ処理（`reply_of`・`spawned.recv`）は、frame が届き続けても終わるように、すべての呼び出しを `time::timeout(COCKPIT_HEADER_TIMEOUT, ...)` で囲む。
 
 0. 正しい `grant_request` に `grant`（`grant_id` が UUID）。この grant を拒否の後まで持つ。
 1. 崩れたトークンの代表（JSON の 8 つ）の `grant_request` を順に送る。どれも `refused_null(..., "invalid_input")`。
 2. 形は正しいが view のものでないトークン `ROUTE_OTHER`（端末は解決できることを `fake.resolve_pane` で先に確かめる）の `grant_request` に `refused_null(..., "target_stale")`。
-3. 0 の grant と `memory_view` の frame で `input` を送り、端末の側の開始（`spawned`）が来て、`AcceptedByTmux` で終えると `delivery`（`outcome` は `accepted_by_tmux`）が来る。拒否の後も grant が残り、view が変わっていないことを示す。
+3. 0 の grant と `memory_view` の frame で `input` を送り、端末の側の開始（`spawned`）が来て、`AcceptedByTmux` で終えると `delivery`（`outcome` は `accepted_by_tmux`）が来る。開始を待つ間に `refused` が来たら、その理由を添えて落ちる。拒否の後も grant が残り、view が変わっていないことを示す。
 4. 正しい `grant_request` に `grant`（`grant_id` が UUID）。接続が続くことを示す。
 5. client を閉じ、handler の終了を期限つきで待つ。
 
@@ -77,7 +77,7 @@ JSON の本文で送る経路（T3・T4）は、これに数値（`1`）・null�
 `fixture_with_target` の状態の `server` に `dispatch` で要求を送る（`start_paused`）。この状態の Focus は、正しい本文なら端末の側を 1 回呼んで `terminal_disabled`（503）で終わる。ケースの間に `time::advance(GHOSTTY_FOCUS_MIN_INTERVAL)` を挟み、間隔の制限の順に依らない形にする。
 
 1. 発行したトークンの Bearer と、崩れたトークンの代表（JSON の 8 つ）の本文 → 400 `{"error":"invalid_request"}`。
-2. Bearer なしと、発行していないトークンの Bearer のそれぞれに、崩れた本文（JSON の 8 つすべて）と正しい本文 → 401 `{"error":"unauthorized"}`。本文そのものは認証の前に制限内で読まれるが、`Focus` としての解釈は認証の後であることを、欄の欠落・型の違いを含む全部の形で確かめる。
+2. Bearer なしと、発行していないトークンの Bearer のそれぞれに、崩れた本文（JSON の 8 つすべて）と正しい本文 → 401 `{"error":"unauthorized"}`。本文そのものは認証の前に制限内で読まれるが、`Focus` としての解釈は認証の後であることを、欄の欠落・型の違いを含む全部の形で確かめる。どの本文も JSON のオブジェクトなので、セッションの検査の前に JSON の構文だけを確かめる変異は、この範囲（崩れたトークンの形、受け入れ条件 5）の外で、検出しない。
 3. ここまで `fake.ghostty_calls` が 0 のまま。
 4. 対照：発行したトークンの Bearer と正しい本文 → 503 `{"error":"terminal_disabled"}` で、`fake.ghostty_calls` が 1。
 
