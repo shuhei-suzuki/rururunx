@@ -6,8 +6,10 @@ changed.
 
 ## Host checks
 
-Code SHA `e6b942f752b48a4939f7891156defd2db544bce0` (branch `fix/issue-170`),
-macOS host (Apple M1 Max), rustc and cargo 1.100.1.
+Code SHA `bd07d0a63a2c55508efcaf9d9c743bfaf81a426c` (branch `fix/issue-170`,
+after the first implementation review), macOS host (Apple M1 Max), rustc and
+cargo 1.100.1. The checks and mutations below replace those recorded for the
+earlier `e6b942f752b48a4939f7891156defd2db544bce0`.
 
 | Command | Result |
 | --- | --- |
@@ -29,8 +31,8 @@ after every mutation and at the end. Before the first mutation and after the
 last one, all four tests passed on the unchanged code.
 
 A mutant counts as caught only if it compiles, the four tests run, and a test
-fails at an assertion in `tests.rs`. All 31 mutants from the design compiled
-and were caught.
+fails at an assertion in `tests.rs`. All 38 mutants (the 31 from the design
+and 7 added with the review fixes) compiled and were caught.
 
 | Mutation | Failing test | Where it failed |
 | --- | --- | --- |
@@ -65,6 +67,13 @@ and were caught.
 | `Focus` defaults a missing `target_token` | T4 | the missing field is not 400 |
 | Focus answers an unreadable body with 409 | T4 | status of the first malformed value |
 | Focus answers an unreadable body with another error string | T4 | body of the first malformed value |
+| `upgrade` takes the value of a name that matches ignoring case, while counting exact names | T1 | reached case `Target_Token=<other>&target_token=<good>` gets `refused` |
+| WS replies are sent as binary messages | T1, T2, T3 | the first message is binary, not text |
+| an authentication failure also revokes the control lease | T2 | the control connection is closed with `auth_required` |
+| `grant` uses the view's token when the requested one resolves | T3 | another target gets `grant`, not `refused` |
+| a stale input drops the held grant | T3 | input with the held grant does not start |
+| the `grant` reply leaves out `grant_id` | T3 | the first grant has no `grant_id` |
+| `route` checks the Focus body's shape before the session check | T4 | no bearer with a missing field gets 400, not 401 |
 
 The design listed "empty pair then `<good>`" as the case for the last-pair
 mutant. It failed first on `<good>&<good>`, which T1 checks earlier; the
