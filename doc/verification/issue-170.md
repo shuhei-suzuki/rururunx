@@ -24,11 +24,12 @@ recorded here when it runs.
 
 Run at the same SHA by an untracked helper in the worktree's ignored
 directory. It puts one mutation at a time into the product file, runs
-`cargo test --locked -p rrx --lib` on the four tests, and restores the file.
-The SHA-256 of `ws.rs`, `http.rs` and `authority.rs` under
-`crates/rrx/src/cockpit/server/` matched their values from before the run
-after every mutation and at the end. Before the first mutation and after the
-last one, all four tests passed on the unchanged code.
+`cargo test --locked -p rrx --lib` on the four tests, and writes the file's
+original bytes back after each mutation. At the end, the SHA-256 of `ws.rs`,
+`http.rs` and `authority.rs` under `crates/rrx/src/cockpit/server/` matched
+their values from before the run (the hashes are compared at the end only,
+not after each mutation). Before the first mutation and after the last one,
+all four tests passed on the unchanged code.
 
 A mutant counts as caught only if it compiles, the four tests run, and a test
 fails at an assertion in `tests.rs`. All 38 mutants (the 31 from the design
@@ -69,11 +70,11 @@ and 7 added with the review fixes) compiled and were caught.
 | Focus answers an unreadable body with another error string | T4 | body of the first malformed value |
 | `upgrade` takes the value of a name that matches ignoring case, while counting exact names | T1 | reached case `Target_Token=<other>&target_token=<good>` gets `refused` |
 | WS replies are sent as binary messages | T1, T2, T3 | the first message is binary, not text |
-| an authentication failure also revokes the control lease | T2 | the control connection is closed with `auth_required` |
+| `run` revokes every session on each authentication failure | T2 | the control connection is closed with `auth_required` |
 | `grant` uses the view's token when the requested one resolves | T3 | another target gets `grant`, not `refused` |
-| a stale input drops the held grant | T3 | input with the held grant does not start |
+| `grant` drops the held grant when it refuses a token that is not the view's | T3 | input with the held grant does not start |
 | the `grant` reply leaves out `grant_id` | T3 | the first grant has no `grant_id` |
-| `route` checks the Focus body's shape before the session check | T4 | no bearer with a missing field gets 400, not 401 |
+| `route` checks that the Focus body's `target_token` is a string before the session check | T4 | no bearer with a number body gets 400, not 401 |
 
 The design listed "empty pair then `<good>`" as the case for the last-pair
 mutant. It failed first on `<good>&<good>`, which T1 checks earlier; the
