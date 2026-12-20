@@ -134,7 +134,8 @@ browser.
 
 - `browser.rs`, `terminal_last_activity_is_shown_as_a_local_time`: the
   `terminalFields` body passes `epochClock` to the `last_activity` line and
-  renders `last_activity` once (counting both quote kinds); `epochClock` has
+  renders `last_activity` once (counted in the unprocessed body, so any quote
+  kind counts); `epochClock` has
   the safe-integer, positive and bound guards before
   `clock(seconds * 1000)`; the bound is the largest ECMAScript time value in
   seconds. It checks presence only, not how the guards combine (an `||` in
@@ -150,13 +151,15 @@ browser.
     `sourceText` and their other helpers) loaded from `main` and from the
     working copy, for the same rows: `inferred`, `runtime` and `ambiguous`
     values, `unavailable`, `unknown`, a missing field, a value past the bound,
-    the value 0, a stale row, a tmux server row. Every field must be identical, in the same
-    order, except a `last_activity` value, which must be the old text with
-    the number replaced by its local time (AC2, AC4).
+    the value 0, a stale row, a tmux server row. Every field must be
+    identical, in the same order, except a `last_activity` value, which must
+    be the old text with the number replaced by its local time (AC2, AC4).
   - `node-mutate.mjs`: mutations of a copy of `cockpit.js` (`||` guard, each
-    guard dropped, 0 let through, the bound in milliseconds, `clock(seconds)`, the formatter
-    unwired, the formatter on `elapsed_seconds`, the format applied to the
-    source kind); each must fail one of the two checks.
+    guard dropped, 0 let through, the bound in milliseconds,
+    `clock(seconds)`, the formatter unwired, the formatter on
+    `elapsed_seconds`, the format applied to the source kind); each must make
+    one of the two checks report a `FAIL` line. A check that stops with an
+    error before judging is counted as `ERROR`, not as caught.
 - Headed browser (AC5) with `scripts/test-outside.sh cockpit-accept`, steps
   as in AC5.
 - `scripts/local-ci.sh` before push.

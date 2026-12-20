@@ -1063,7 +1063,7 @@ fn t_overview_poll_reads_one_whole_snapshot() {
 // A tmux card shows `last_activity` (whole seconds since the epoch) as a
 // local time, and only a positive value that is a valid date. Mutations, each
 // failing this test: drop `epochClock` from the `last_activity` line, also
-// render `last_activity` through the shared list (either quote), drop the
+// render `last_activity` through the shared list (any quote), drop the
 // safe-integer guard, the sign check or the bound, let 0 through, or change
 // the bound.
 #[test]
@@ -1076,10 +1076,13 @@ fn terminal_last_activity_is_shown_as_a_local_time() {
         fields.contains(r#"["last_activity",sourceText(item.last_activity,epochClock)]"#),
         "terminalFields: {fields}"
     );
+    // In the unprocessed body, so a name in any kind of quote is counted: the
+    // name of the line and `item.last_activity`, nothing else.
+    let raw = function_body(script, "terminalFields");
     assert_eq!(
-        fields.matches(r#""last_activity""#).count() + fields.matches("'last_activity'").count(),
-        1,
-        "terminalFields renders last_activity once: {fields}"
+        raw.matches("last_activity").count(),
+        2,
+        "terminalFields renders last_activity once: {raw}"
     );
     let formatter = compact(function_body(&code, "epochClock"));
     for guard in [
