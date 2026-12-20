@@ -427,6 +427,8 @@ struct Fake {
     replaced: AtomicBool,
     /// Calls of `resolve_pane`, whatever their result.
     resolves: AtomicUsize,
+    /// Another target that also resolves to the pane.
+    also: Option<TargetToken>,
 }
 
 impl Fake {
@@ -468,7 +470,7 @@ impl Fake {
 impl TerminalBackend for Fake {
     fn resolve_pane(&self, token: TargetToken) -> Result<Pane, Refusal> {
         self.resolves.fetch_add(1, Ordering::SeqCst);
-        (token == self.target)
+        (token == self.target || Some(token) == self.also)
             .then_some(self.pane)
             .ok_or(Refusal::TargetStale)
     }
@@ -535,11 +537,12 @@ fn pane() -> Pane {
 }
 
 fn fixture() -> (Arc<State>, Arc<Fake>, mpsc::UnboundedReceiver<Spawned>) {
-    fixture_with_target(TargetToken([1; 32]))
+    fixture_with_target(TargetToken([1; 32]), None)
 }
 
 fn fixture_with_target(
     target: TargetToken,
+    also: Option<TargetToken>,
 ) -> (Arc<State>, Arc<Fake>, mpsc::UnboundedReceiver<Spawned>) {
     let (spawned, events) = mpsc::unbounded_channel();
     let fake = Arc::new(Fake {
@@ -554,6 +557,7 @@ fn fixture_with_target(
         before_spawn: Mutex::default(),
         replaced: AtomicBool::new(false),
         resolves: AtomicUsize::new(0),
+        also,
     });
     let state = State::new(fake.clone());
     state.admit_fixture(fake.pane);
@@ -2214,9 +2218,13 @@ async fn t_retain_local_socket_round_trip_leaves_no_session_data_on_disk() {
     }
 }
 
+/// The next message, which must be a text message (the page ignores any
+/// other) holding JSON.
 async fn ws_json<S: AsyncRead + AsyncWrite + Unpin>(ws: &mut WebSocketStream<S>) -> Value {
-    let text = next_ws(ws).await.into_text().unwrap();
-    serde_json::from_str(text.as_str()).unwrap()
+    match next_ws(ws).await {
+        Message::Text(text) => serde_json::from_str(text.as_str()).unwrap(),
+        other => panic!("expected a text message, got {other:?}"),
+    }
 }
 
 async fn send_ws_json<S: AsyncRead + AsyncWrite + Unpin>(
@@ -2808,6 +2816,9 @@ fn target_token_deserialize_uses_the_same_check() {
 /// The target of the route tests: `1a` repeated, with digits and letters.
 const ROUTE_TARGET: TargetToken = TargetToken([0x1a; 32]);
 
+/// Another well-formed target, `2b` repeated.
+const ROUTE_OTHER: TargetToken = TargetToken([0x2b; 32]);
+
 /// Malformed target token strings, each derived from the well-formed `good`.
 fn malformed_token_texts(good: &str) -> Vec<(&'static str, String)> {
     let upper = good.to_ascii_uppercase();
@@ -2849,26 +2860,33 @@ fn unissued_token(issued: &str) -> String {
     other
 }
 
-/// Close the client and read until the server ends the connection.
-async fn close_client(client: &mut Client) {
+/// Close the client and read until the server ends the connection, which
+/// must happen within the timeout.
+async fn close_client(client: &mut Client, label: &str) {
     let _ = client.close(None).await;
-    let _ = time::timeout(COCKPIT_HEADER_TIMEOUT, async {
+    time::timeout(COCKPIT_HEADER_TIMEOUT, async {
         while let Some(Ok(_)) = client.next().await {}
     })
-    .await;
+    .await
+    .unwrap_or_else(|_| panic!("{label}: the server did not end the connection"));
 }
 
 // Query mutations of `upgrade` (decode, trim, cut at `=`, ignore a duplicate,
-// fall back to another pair or a fixed target, match the name loosely) and
-// the `run` mutations of the refusal and the `view_unavailable` close.
+// fall back to another pair or a fixed target, match the name loosely, take
+// the value of a loosely matched pair) and the `run` mutations of the
+// refusal (also sent as a binary message) and the `view_unavailable` close.
 #[tokio::test]
 async fn t_target_token_query_extraction_over_tcp() {
-    let (state, fake, _spawned) = fixture_with_target(ROUTE_TARGET);
+    let (state, fake, _spawned) = fixture_with_target(ROUTE_TARGET, None);
     let token = new_token(&state, true);
     let live = LiveServer::start(state).await;
     let good = fake.target.to_string();
     let upper = good.to_ascii_uppercase();
     assert_ne!(upper, good);
+    // A well-formed value that the terminal does not resolve: a pair that
+    // must be ignored carries it, so taking the wrong value is refused.
+    let ignored = ROUTE_OTHER.to_string();
+    assert_ne!(ignored, good);
     let refused = [
         String::new(),
         "?target_token".to_owned(),
@@ -2885,11 +2903,16 @@ async fn t_target_token_query_extraction_over_tcp() {
         format!("?target_token={good}=x"),
         format!("?target_token={upper}"),
     ];
+    // Acceptance condition 2: the controls of the refused cases above, each
+    // differing from one of them only in what the condition looks at. A
+    // deliberate change to refuse them is a change of that contract. Each
+    // opens a view; they stay fewer than `COCKPIT_MAX_VIEWS` (4) with each
+    // connection closed before the next.
     let reached = [
         format!("?target_token={good}"),
         format!("?a=1&target_token={good}&b=2"),
         format!("?target_token={good}&target_token"),
-        format!("?Target_Token={good}&target_token={good}"),
+        format!("?Target_Token={ignored}&target_token={good}"),
     ];
     let auth = json!({ "type": "auth", "token": token });
     for query in &refused {
@@ -2903,8 +2926,8 @@ async fn t_target_token_query_extraction_over_tcp() {
         refused_null(&ws_json(&mut client).await, "target_stale", &label);
         let close = next_ws(&mut client).await;
         assert_close_reason(close, CloseCode::Policy, "view_unavailable", &label);
+        close_client(&mut client, &label).await;
         assert_eq!(fake.resolves.load(Ordering::SeqCst), before, "{label}");
-        close_client(&mut client).await;
     }
     for query in &reached {
         let label = format!("query {query:?}");
@@ -2916,17 +2939,17 @@ async fn t_target_token_query_extraction_over_tcp() {
         send_ws_json(&mut client, auth.clone()).await;
         let reply = ws_json(&mut client).await;
         assert_eq!(reply["type"], "ready", "{label}: {reply}");
+        close_client(&mut client, &label).await;
         assert_eq!(fake.resolves.load(Ordering::SeqCst), before + 1, "{label}");
-        close_client(&mut client).await;
     }
 }
 
 // `run` mutations: check or resolve the target before authentication, change
-// the code or reason of the `auth_required` close, or read a binary message
-// as text.
+// the code or reason of the `auth_required` close, read a binary message as
+// text, or revoke the session on a failure.
 #[tokio::test]
 async fn t_auth_failure_sends_only_auth_required_over_tcp() {
-    let (state, fake, _spawned) = fixture_with_target(ROUTE_TARGET);
+    let (state, fake, _spawned) = fixture_with_target(ROUTE_TARGET, None);
     let token = new_token(&state, true);
     let live = LiveServer::start(state.clone()).await;
     let good = fake.target.to_string();
@@ -2951,12 +2974,31 @@ async fn t_auth_failure_sends_only_auth_required_over_tcp() {
         client.send(first).await.unwrap();
         let close = next_ws(&mut client).await;
         assert_close_reason(close, CloseCode::Policy, "auth_required", &label);
+        close_client(&mut client, &label).await;
     };
     for query in &queries {
         for (name, first) in &failures {
             attempt(query, first.clone(), format!("{name}, query {query:?}")).await;
         }
     }
+    // Control: after the failures the issued token still authenticates as
+    // text, so the binary message was refused for its type. With no target
+    // the reply follows the authentication and resolves nothing.
+    let label = "control, text message";
+    let mut client = live
+        .websocket("?target_token=", &live.origin, &ws::subprotocol())
+        .await
+        .unwrap();
+    client
+        .send(Message::Text(auth(&token).into()))
+        .await
+        .unwrap();
+    refused_null(&ws_json(&mut client).await, "target_stale", label);
+    let close = next_ws(&mut client).await;
+    assert_close_reason(close, CloseCode::Policy, "view_unavailable", label);
+    close_client(&mut client, label).await;
+    // An explicit revocation removes the token, as for an unissued one. The
+    // expiry of a kept entry is `t_auth_launch_idle_and_absolute_expiration`.
     state.revoke(None).await.unwrap();
     for query in &queries {
         let first = Message::Text(auth(&token).into());
@@ -2967,15 +3009,27 @@ async fn t_auth_failure_sends_only_auth_required_over_tcp() {
 
 // `read_loop` mutations: answer an unreadable message with another reason,
 // with no reply or by closing; `grant` mutation: drop the comparison with the
-// view's target token; and leaving out a null `delivery_id`.
+// view's target token, grant any target the terminal resolves, or drop the
+// held grant on a refusal; and leaving out a null `delivery_id`.
 #[tokio::test]
 async fn t_grant_request_refuses_malformed_tokens_and_keeps_the_view() {
-    let (state, fake, _spawned) = fixture_with_target(ROUTE_TARGET);
+    let (state, fake, mut spawned) = fixture_with_target(ROUTE_TARGET, Some(ROUTE_OTHER));
     let token = new_token(&state, true);
-    let (mut client, worker, _, _) = memory_view(&state, fake.target, &token).await;
+    let (mut client, worker, _, frame) = memory_view(&state, fake.target, &token).await;
     let good = fake.target.to_string();
     let request =
         |target: Option<Value>| with_target_token(json!({ "type": "grant_request" }), target);
+    let granted = async |client: &mut Memory, label: &str| {
+        let grant = time::timeout(COCKPIT_HEADER_TIMEOUT, reply_of(client, "grant"))
+            .await
+            .unwrap_or_else(|_| panic!("{label}: no grant"));
+        let id = serde_json::from_value::<Uuid>(grant["grant_id"].clone());
+        assert!(id.is_ok(), "{label}: {grant}");
+        grant
+    };
+    // A grant held before the refusals.
+    send_ws_json(&mut client, request(Some(json!(good)))).await;
+    let held = granted(&mut client, "first grant").await;
     for (label, value) in malformed_token_values(&good) {
         send_ws_json(&mut client, request(value)).await;
         let reply = time::timeout(COCKPIT_HEADER_TIMEOUT, reply_of(&mut client, "refused"))
@@ -2983,28 +3037,43 @@ async fn t_grant_request_refuses_malformed_tokens_and_keeps_the_view() {
             .unwrap_or_else(|_| panic!("{label}: no reply"));
         refused_null(&reply, "invalid_input", label);
     }
-    let other = format!("{}b", &good[..63]);
-    assert_ne!(other, good);
-    send_ws_json(&mut client, request(Some(json!(other)))).await;
+    // Another target that the terminal resolves too: only the view's target
+    // is granted.
+    assert!(fake.resolve_pane(ROUTE_OTHER).is_ok());
+    send_ws_json(&mut client, request(Some(json!(ROUTE_OTHER)))).await;
     let reply = time::timeout(COCKPIT_HEADER_TIMEOUT, reply_of(&mut client, "refused"))
         .await
         .expect("another target: no reply");
     refused_null(&reply, "target_stale", "another target");
-    // The view is unchanged: the well-formed request is granted.
-    send_ws_json(&mut client, request(Some(json!(good)))).await;
-    time::timeout(COCKPIT_HEADER_TIMEOUT, reply_of(&mut client, "grant"))
+    // The view is unchanged: the grant held before the refusals still
+    // admits input, which reaches the terminal.
+    send_input(&mut client, &held, &frame).await;
+    let child = time::timeout(COCKPIT_HEADER_TIMEOUT, spawned.recv())
         .await
-        .expect("no grant");
+        .expect("input with the held grant: no start")
+        .unwrap();
+    child.finish(Outcome::AcceptedByTmux);
+    let delivery = time::timeout(COCKPIT_HEADER_TIMEOUT, reply_of(&mut client, "delivery"))
+        .await
+        .expect("input with the held grant: no delivery");
+    assert_eq!(delivery["outcome"], "accepted_by_tmux", "{delivery}");
+    // The connection continues: a new request is granted.
+    send_ws_json(&mut client, request(Some(json!(good)))).await;
+    granted(&mut client, "last grant").await;
     drop(client);
-    worker.await.unwrap();
+    time::timeout(COCKPIT_HEADER_TIMEOUT, worker)
+        .await
+        .expect("the handler did not end")
+        .unwrap();
 }
 
-// `route` mutation: read the Focus body before the session check; Focus
+// `route` mutations: parse the Focus body, wholly or in part, before the
+// session check (the body itself is read, within its limits, before); Focus
 // mutations: default a missing `target_token`, or answer an unreadable body
 // with another status or error.
 #[tokio::test(start_paused = true)]
 async fn t_ghostty_focus_refuses_a_malformed_body_after_authentication() {
-    let (state, fake, _) = fixture_with_target(ROUTE_TARGET);
+    let (state, fake, _) = fixture_with_target(ROUTE_TARGET, None);
     let token = new_token(&state, false);
     let unissued = unissued_token(&token);
     let server = server(state);
@@ -3018,9 +3087,14 @@ async fn t_ghostty_focus_refuses_a_malformed_body_after_authentication() {
         assert_eq!(error.as_ref(), br#"{"error":"invalid_request"}"#, "{label}");
         time::advance(GHOSTTY_FOCUS_MIN_INTERVAL).await;
     }
-    let malformed = focus(Some(json!(&good[..63])));
+    // Without a session every body, malformed or not, gets the same 401.
     let wellformed = focus(Some(json!(good)));
-    for params in [&malformed, &wellformed] {
+    let mut bodies: Vec<_> = malformed_token_values(&good)
+        .into_iter()
+        .map(|(label, value)| (label, focus(value)))
+        .collect();
+    bodies.push(("well-formed", wellformed.clone()));
+    for (body_label, params) in &bodies {
         for (label, request) in [
             ("no bearer", api(path, params.clone())),
             ("unissued bearer", bearer(path, params.clone(), &unissued)),
@@ -3029,10 +3103,14 @@ async fn t_ghostty_focus_refuses_a_malformed_body_after_authentication() {
             assert_eq!(
                 reply.status(),
                 StatusCode::UNAUTHORIZED,
-                "{label}, {params}"
+                "{label}, {body_label}"
             );
             let error = body(reply).await;
-            assert_eq!(error.as_ref(), br#"{"error":"unauthorized"}"#, "{label}");
+            assert_eq!(
+                error.as_ref(),
+                br#"{"error":"unauthorized"}"#,
+                "{label}, {body_label}"
+            );
             time::advance(GHOSTTY_FOCUS_MIN_INTERVAL).await;
         }
     }

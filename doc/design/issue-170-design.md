@@ -17,14 +17,15 @@
 
 ### 補助
 
-- `fixture_with_target(target: TargetToken)`：今の `fixture()` の中身をこの関数に移し、`fixture()` は `fixture_with_target(TargetToken([1; 32]))` を返す。既存の試験の状態は変わらない。この Issue の試験は `TargetToken([0x1a; 32])`（`1a` の繰り返し。数字と英字の両方を含む）を使う。
-- `Fake` に `resolves: AtomicUsize` を足し、`resolve_pane` の先頭で 1 足す。`Fake` を作るのは `fixture` だけなので、ほかの作り手は無い。
+- `fixture_with_target(target: TargetToken, also: Option<TargetToken>)`：今の `fixture()` の中身をこの関数に移し、`fixture()` は `fixture_with_target(TargetToken([1; 32]), None)` を返す。既存の試験の状態は変わらない。この Issue の試験は `ROUTE_TARGET`＝`TargetToken([0x1a; 32])`（`1a` の繰り返し。数字と英字の両方を含む）を使う。`ROUTE_OTHER`＝`TargetToken([0x2b; 32])` は別の正しい形の値。
+- `Fake` に `resolves: AtomicUsize` を足し、`resolve_pane` の先頭で 1 足す。`also` は `target` のほかに同じ pane へ解決する target（T3 だけが `Some(ROUTE_OTHER)` を使う）。`Fake` を作るのは `fixture` だけなので、ほかの作り手は無い。
+- `ws_json` は、次のメッセージがテキストであることを確かめてから JSON を読む（ページは文字列以外のメッセージを捨てるので、バイナリの応答は届かないのと同じ）。既存の試験の呼び出しも同じ検査を受ける。
 - `assert_close_reason(message, code, reason, label)`：close の code と理由を両方確かめる。失敗の表示に `label`（ケースの名前）を添える。既存の `assert_close` は変えない。
 - `refused_null(reply, reason, label)`：`reply["type"] == "refused"`、`reply["reason"] == reason`、`reply.get("delivery_id") == Some(&Value::Null)`（欄の欠落と null を区別する）を確かめる。
 
 - `malformed_token_texts`・`malformed_token_values`・`with_target_token`：下の崩れたトークンの代表を作り、JSON の本文に入れる（`None` は欄を省く）。
 - `unissued_token(issued)`：発行したトークンの最後の桁だけを替えた、同じ長さの発行していないトークン。
-- `close_client(client)`：client を閉じ、サーバーが接続を終えるまで読む（次のケースの接続が前の view と重ならないようにする）。
+- `close_client(client, label)`：client を閉じ、サーバーが接続を終えるまで読む。`COCKPIT_HEADER_TIMEOUT` の内に終わらなければ `label` を添えて落ちる（次のケースの接続が前の view と重ならないようにする）。
 
 崩れたトークンの代表は、正しい値 `<正>`（`fake.target` の `Display` の 64 文字）から作る。
 
@@ -44,9 +45,9 @@ JSON の本文で送る経路（T3・T4）は、これに数値（`1`）・null�
   - 値が空：`?target_token=`
   - 重複：`?target_token=<正>&target_token=<正>`、`?target_token=<正>&target_token=`、`?target_token=&target_token=<正>`
   - 値の書き方：`?target_token=%31a<正の 3 文字目以降>`（先頭の `1` を `%31` にしたもの）、`?target_token=<正>%20`、`?target_token=<正>+`、`?target_token=<正>=x`、`?target_token=<大文字>`
-- 届くケース（受け入れ条件 2）：`?target_token=<正>`、`?a=1&target_token=<正>&b=2`、`?target_token=<正>&target_token`、`?Target_Token=<正>&target_token=<正>` は最初のメッセージが `ready`。
+- 届くケース（受け入れ条件 2）：`?target_token=<正>`、`?a=1&target_token=<正>&b=2`、`?target_token=<正>&target_token`、`?Target_Token=<ROUTE_OTHER>&target_token=<正>` は最初のメッセージが `ready`。最後のものは、綴りの違う名前の組に端末が解決しない別の値を置き、その組の値を取る誤りが拒否として表れるようにする。届くケースは拒むケースの対照（条件の 1 点だけを変えたもの）で、これを拒むように変えるのは受け入れ条件 2 の契約の変更として扱う。どれも view を開くので、`COCKPIT_MAX_VIEWS`（4）を超えないよう、ケースごとに接続を閉じ終えてから次へ進む。
 
-拒むケースのラベルはクエリの文字列にし、失敗したときにどのケースかが分かるようにする。ケースごとに `fake.resolves` の増分を確かめる。拒むケースは 0（target が無いので `resolve_pane` を呼ばない）、届くケースは 1。これで、切り出しに失敗したときに別の値を target にして `resolve_pane` に渡す形（その値が `Fake` で `target_stale` になって応答だけでは区別できない形）も区別する。届くケースの 1 は、T2 の 0 の対照にもなる。
+拒むケースのラベルはクエリの文字列にし、失敗したときにどのケースかが分かるようにする。ケースごとに、接続を閉じ終えた後で `fake.resolves` の増分を確かめる。拒むケースは 0（target が無いので `resolve_pane` を呼ばない）、届くケースは 1。これで、切り出しに失敗したときに別の値を target にして `resolve_pane` に渡す形（その値が `Fake` で `target_stale` になって応答だけでは区別できない形）も区別する。届くケースの 1 は、T2 の 0 の対照にもなる。
 
 ### T2 `t_auth_failure_sends_only_auth_required_over_tcp`（受け入れ条件 3）
 
@@ -55,25 +56,28 @@ JSON の本文で送る経路（T3・T4）は、これに数値（`1`）・null�
 - 形は正しいが発行していないトークンの `{"type":"auth","token":...}`（発行したトークンと同じ長さの別の値）
 - JSON でない本文（`not json`）
 - 発行済みの有効なトークンを持つ `{"type":"auth","token":...}` を `Message::Binary` で送ったもの（同じ JSON を `Message::Text` で送ると届くことは、T1 の届くケースが示す）
-- 失効させた発行済みのトークン：上の 3 つの後に、`state.revoke(None)` で全セッションを失効させ、その前に発行しておいたトークンで認証する
+- 対照：上の 3 つの後に、発行済みのトークンを `Message::Text` で `?target_token=` に送ると、`refused_null(..., "target_stale")` と `view_unavailable` の close が来る（target が無いので解決しない）。失敗の後もセッションが有効で、バイナリを拒んだ理由が形であることを示す
+- 明示に取り消した発行済みのトークン：対照の後に、`state.revoke(None)` で全セッションを取り消し、その前に発行しておいたトークンで認証する。取り消しはトークンの項目を消すので、発行していないトークンと同じ分岐を通る。項目が残ったままの期限切れは、既存の `t_auth_launch_idle_and_absolute_expiration` が守る
 
-最後に `fake.resolves` が 0 であることを確かめる。T2 は T1 とは別の状態（別の `fixture_with_target`）を使う。
+各接続は close を受けた後に `close_client` で閉じ終える。最後に `fake.resolves` が 0 であることを確かめる。T2 は T1 とは別の状態（別の `fixture_with_target`）を使う。
 
 ### T3 `t_grant_request_refuses_malformed_tokens_and_keeps_the_view`（受け入れ条件 4）
 
-`memory_view(&state, fake.target, &token)` で input 可の view を開く。応答を待つ処理（`reply_of`）は、frame が届き続けても終わるように、最後の `grant` を含むすべての呼び出しを `time::timeout(COCKPIT_HEADER_TIMEOUT, ...)` で囲む。
+`fixture_with_target(ROUTE_TARGET, Some(ROUTE_OTHER))` の状態で、`memory_view(&state, fake.target, &token)` で input 可の view を開く。応答を待つ処理（`reply_of`・`spawned.recv`）は、frame が届き続けても終わるように、すべての呼び出しを `time::timeout(COCKPIT_HEADER_TIMEOUT, ...)` で囲む。
 
+0. 正しい `grant_request` に `grant`（`grant_id` が UUID）。この grant を拒否の後まで持つ。
 1. 崩れたトークンの代表（JSON の 8 つ）の `grant_request` を順に送る。どれも `refused_null(..., "invalid_input")`。
-2. 形は正しいが view のものでないトークン（`<正>` の最後の桁を `b` に替えたもの）の `grant_request` に `refused_null(..., "target_stale")`。
-3. 正しい `grant_request` に `grant`。接続が続き、view が変わっていないことを示す。
-4. client を閉じ、handler の終了を待つ（既存の試験と同じ）。
+2. 形は正しいが view のものでないトークン `ROUTE_OTHER`（端末は解決できることを `fake.resolve_pane` で先に確かめる）の `grant_request` に `refused_null(..., "target_stale")`。
+3. 0 の grant と `memory_view` の frame で `input` を送り、端末の側の開始（`spawned`）が来て、`AcceptedByTmux` で終えると `delivery`（`outcome` は `accepted_by_tmux`）が来る。拒否の後も grant が残り、view が変わっていないことを示す。
+4. 正しい `grant_request` に `grant`（`grant_id` が UUID）。接続が続くことを示す。
+5. client を閉じ、handler の終了を期限つきで待つ。
 
 ### T4 `t_ghostty_focus_refuses_a_malformed_body_after_authentication`（受け入れ条件 5）
 
 `fixture_with_target` の状態の `server` に `dispatch` で要求を送る（`start_paused`）。この状態の Focus は、正しい本文なら端末の側を 1 回呼んで `terminal_disabled`（503）で終わる。ケースの間に `time::advance(GHOSTTY_FOCUS_MIN_INTERVAL)` を挟み、間隔の制限の順に依らない形にする。
 
 1. 発行したトークンの Bearer と、崩れたトークンの代表（JSON の 8 つ）の本文 → 400 `{"error":"invalid_request"}`。
-2. Bearer なしと、発行していないトークンの Bearer のそれぞれに、崩れた本文（代表の 1 つ）と正しい本文 → 401 `{"error":"unauthorized"}`。
+2. Bearer なしと、発行していないトークンの Bearer のそれぞれに、崩れた本文（JSON の 8 つすべて）と正しい本文 → 401 `{"error":"unauthorized"}`。本文そのものは認証の前に制限内で読まれるが、`Focus` としての解釈は認証の後であることを、欄の欠落・型の違いを含む全部の形で確かめる。
 3. ここまで `fake.ghostty_calls` が 0 のまま。
 4. 対照：発行したトークンの Bearer と正しい本文 → 503 `{"error":"terminal_disabled"}` で、`fake.ghostty_calls` が 1。
 
@@ -84,9 +88,9 @@ JSON の本文で送る経路（T3・T4）は、これに数値（`1`）・null�
 
 ## 影響範囲分析
 
-1. 変更対象：`crates/rrx/src/cockpit/server/tests.rs` の試験 4 つ、補助 2 つ（`assert_close_reason`・`refused_null`）、`fixture` の分割（`fixture_with_target`）、`Fake` の欄 `resolves`。製品のコード・公開の API・定数・環境変数は変えない。
-2. 影響を受ける箇所：`fixture()` を使う既存の試験（`grep -n 'fixture()' crates/rrx/src/cockpit/server/tests.rs`）。`fixture()` は同じ target（`[1; 32]`）の状態を返し続けるので、振る舞いは変わらない。`Fake` を作るのは `fixture` の 1 か所だけ（`grep -n 'Fake {' crates/rrx/src/cockpit/server/tests.rs`）。`resolves` は数えるだけで、`resolve_pane` の結果を変えない。`tests/browser.rs` は `Fake` を作らない。新しい補助の名前は既存と重ならない。
-3. 影響種別：機能・互換性の影響なし。試験の時間は、T1 の 18 接続、T2 の 8 接続、T3・T4 の数十の要求で、既存の TCP の試験と同じ程度。
+1. 変更対象：`crates/rrx/src/cockpit/server/tests.rs` の試験 4 つ、補助 2 つ（`assert_close_reason`・`refused_null`）、`fixture` の分割（`fixture_with_target`）、`Fake` の欄 `resolves`・`also`、既存の補助 `ws_json` のテキストの検査。製品のコード・公開の API・定数・環境変数は変えない。
+2. 影響を受ける箇所：`fixture()` を使う既存の試験（`grep -n 'fixture()' crates/rrx/src/cockpit/server/tests.rs`）。`fixture()` は同じ target（`[1; 32]`）の状態を返し続けるので、振る舞いは変わらない。`Fake` を作るのは `fixture` の 1 か所だけ（`grep -n 'Fake {' crates/rrx/src/cockpit/server/tests.rs`）。`resolves` は数えるだけで、`resolve_pane` の結果を変えない。`also` は `fixture()` では `None` なので、既存の試験の解決は変わらない。`ws_json` を使う既存の試験（`grep -c 'ws_json(' crates/rrx/src/cockpit/server/tests.rs` で 33 か所）は、テキストのメッセージだけを受けるようになる。製品は応答をすべて `ws::message` でテキストとして送るので、既存の試験の結果は変わらない（`cockpit::server::tests` の全体を流して確かめる）。`tests/browser.rs` は `Fake` を作らない。新しい補助の名前は既存と重ならない。
+3. 影響種別：機能・互換性の影響なし。試験の時間は、T1 の 18 接続、T2 の 9 接続、T3・T4 の数十の要求で、既存の TCP の試験と同じ程度。
 4. 対応方針：#168 も同じ `tests.rs` に試験を足す。実装は #168 のマージの後に main を取り込んでから行う。
 5. 未影響の根拠：製品のコードを変えないので、ほかの経路と Linux・macOS の差に影響しない。T1・T2 は既存の `t_auth_query_ignored_over_tcp` と同じく `LiveServer`（ループバックの待ち受け）を使う。
 6. マスター設計書：製品の契約は変えない。master の `architecture.md` は «WebSocket は最初のメッセージで認証する» «pane の接続は 1 つの target token に結び付く» を書いており、この Issue の試験はその現状を確かめるだけなので、更新しない。
@@ -128,6 +132,13 @@ JSON の本文で送る経路（T3・T4）は、これに数値（`1`）・null�
 | `Focus` の `target_token` を省けるようにする（`TargetToken` は `Default` を持たないので、`#[serde(default = "...")]` と固定の `TargetToken` を返す関数を足す） | T4（欄の欠落が 503 になる） |
 | Focus が読めない本文に 409 `target_stale` を返す | T4（1） |
 | Focus が読めない本文の 400 の `error` を別の文字列にする | T4（1） |
+| `upgrade` が正しい名前の組があるとき、綴りの違う名前の組も含めて最初の組の値を使う | T1（届くケースの `Target_Token=<ROUTE_OTHER>&...`） |
+| WebSocket の応答（`message`）をバイナリのメッセージで送る | T1（最初の `refused`） |
+| `run` が認証の失敗のたびに全セッションを取り消す | T2（対照） |
+| `grant_request` で、端末が解決できるトークンなら view の target として扱う | T3（2） |
+| `grant` が view のものでないトークンを拒むときに、持っていた grant を消す | T3（3） |
+| `Grant` の応答から `grant_id` を省く | T3（0） |
+| `route` が、セッションの検査の前に Focus の本文の `target_token` が文字列かだけを確かめ、違えば 400 を返す | T4（2 の欄の欠落・数値・null） |
 
 T4 の 3 の `ghostty_calls` は、拒んだ要求が端末の側に届いていないことを、応答とは別に確かめる。これだけで落ちる変異は置かない（本文を読めないときに端末の側を呼ぶ形は、呼ぶためのトークンが無く、自然な変異にならない）。
 
