@@ -36,8 +36,9 @@ per row in `terminalFields` and shows the same list in three places:
 - AC2: the source label stays as it is now: the source kind, the rule ID
   (`pane_last_output_time`) and the observation time
   (`(inferred · pane_last_output_time · <local time>)`).
-- AC3: a value the page cannot turn into a valid date (not a non-negative safe
-  integer, or past the largest JavaScript date) is shown as before: the
+- AC3: 0 (no output time, not 1970) and a value the page cannot turn into a
+  valid date (not a positive safe integer, or past the largest JavaScript
+  date) are shown as before: the
   browser's string of the number `JSON.parse` produced, not `Invalid Date` or
   a wrong date. Recovering integers above `2^53` that `JSON.parse` rounded is
   out of scope.
@@ -53,7 +54,8 @@ per row in `terminalFields` and shows the same list in three places:
      of them in its place;
   3. print in the pane and check that the last activity time advances;
   4. check the same line in the open view's header and in the grant dialog
-     (open it, read it, cancel).
+     (open it, read it, cancel), and that the two times on the line are told
+     apart by their place (value first, observation time inside the label).
   The record names the SHA, the browser's locale and time zone, and has a
   screenshot of each place.
 

@@ -1061,10 +1061,11 @@ fn t_overview_poll_reads_one_whole_snapshot() {
 }
 
 // A tmux card shows `last_activity` (whole seconds since the epoch) as a
-// local time, and only a value that is a valid date. Mutations, each failing
-// this test: drop `epochClock` from the `last_activity` line, also render
-// `last_activity` through the shared list, drop the safe-integer guard, the
-// sign check or the bound, or change the bound.
+// local time, and only a positive value that is a valid date. Mutations, each
+// failing this test: drop `epochClock` from the `last_activity` line, also
+// render `last_activity` through the shared list (either quote), drop the
+// safe-integer guard, the sign check or the bound, let 0 through, or change
+// the bound.
 #[test]
 fn terminal_last_activity_is_shown_as_a_local_time() {
     let script = std::str::from_utf8(served(APP_JS)).unwrap();
@@ -1076,14 +1077,14 @@ fn terminal_last_activity_is_shown_as_a_local_time() {
         "terminalFields: {fields}"
     );
     assert_eq!(
-        fields.matches("last_activity\"").count(),
+        fields.matches(r#""last_activity""#).count() + fields.matches("'last_activity'").count(),
         1,
         "terminalFields renders last_activity once: {fields}"
     );
     let formatter = compact(function_body(&code, "epochClock"));
     for guard in [
         "Number.isSafeInteger(seconds)",
-        "seconds>=0",
+        "seconds>0",
         "seconds<=MAX_DATE_SECONDS",
         "?clock(seconds*1000):String(seconds)",
     ] {

@@ -110,9 +110,9 @@
   const MAX_DATE_SECONDS = 8.64e12;
 
   // A time in whole seconds since the epoch as a local clock time; any other
-  // value as it is.
+  // value as it is. 0 stays a number: it is no output time, not 1970.
   function epochClock(seconds) {
-    return Number.isSafeInteger(seconds) && seconds >= 0 && seconds <= MAX_DATE_SECONDS
+    return Number.isSafeInteger(seconds) && seconds > 0 && seconds <= MAX_DATE_SECONDS
       ? clock(seconds * 1000) : String(seconds);
   }
 

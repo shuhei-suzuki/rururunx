@@ -673,8 +673,9 @@ with an exit code is `stopped` or `failed`. A qualified recent output
 timestamp supports `active`. The page labels these terminal states and their
 rules as `inferred`. A missing, failed or expired observation yields
 `unknown`. A pane's last activity (`#{pane_last_output_time}`, whole seconds
-since the epoch) is shown as a local date and time with its source label; a
-value that is not a valid date is shown as the raw number. Runtime waits stay in the rrxd projection and are counted there.
+since the epoch) is shown as a local date and time with its source label; 0
+and any value that is not a valid date are shown as they are. Runtime waits
+stay in the rrxd projection and are counted there.
 Ghostty provides a working directory for association. Its agent, activity and
 elapsed time are `unavailable`.
 

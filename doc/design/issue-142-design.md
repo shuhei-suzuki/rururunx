@@ -43,12 +43,17 @@ Requirements: `doc/requirements/issue-142-requirements.md`.
    const MAX_DATE_SECONDS = 8.64e12;
 
    // A time in whole seconds since the epoch as a local clock time; any
-   // other value as it is.
+   // other value as it is. 0 stays a number: it is no output time, not 1970.
    function epochClock(seconds) {
-     return Number.isSafeInteger(seconds) && seconds >= 0 && seconds <= MAX_DATE_SECONDS
+     return Number.isSafeInteger(seconds) && seconds > 0 && seconds <= MAX_DATE_SECONDS
        ? clock(seconds * 1000) : String(seconds);
    }
    ```
+
+   The cockpit's tmux row parser accepts `0` for `#{pane_last_output_time}`
+   (`crates/rrx/src/cockpit/tmux/identity.rs`, `optional_number`), and tmux
+   may report 0 for a pane with no output yet (not measured). Shown as a date,
+   it would be a plausible but false `1/1/1970`; it stays `0` as today.
 
    `seconds * 1000` is at most `8.64e15`, below `Number.MAX_SAFE_INTEGER`, so
    the product is exact and `new Date` of it is valid (AC1, AC3). Any other
@@ -97,6 +102,19 @@ Rejected:
 | Overview JSON, `approved_overview_paths` (`browser.rs`) | Contract tests | Not changed: the page only formats differently |
 | Source-shape tests in `browser.rs` (`t_render_app_assets_have_no_markup_or_code_sinks`, identifier and member checks) | Scan `cockpit.js` | The new code uses no sink, no computed member and no new global; they must still pass |
 
+Accepted limits (implementation review r1):
+
+- The value and the observation time now share one format on the line. They
+  are told apart by place: the value first, the observation time inside the
+  label after the rule ID, as AC2 requires. The grant dialog's target is
+  `target` and `frame`; `last_activity` is context. AC5 checks how the dialog
+  reads.
+- A future value (a clock set back) is shown as a future date; before it was
+  a number. `state` does not become `active` for it (`checked_sub`).
+- In right-to-left locales, `toLocaleString` can insert marks that `visible`
+  shows as escapes. This already applies to every `observed at` time and is
+  left to a separate Issue.
+
 The pane header joins fields as `name=value` with spaces, so the local time's
 own spaces and comma appear inside the header line. It stays readable because
 the next field starts with `elapsed_seconds=`; no change to the header format.
@@ -116,27 +134,27 @@ browser.
 
 - `browser.rs`, `terminal_last_activity_is_shown_as_a_local_time`: the
   `terminalFields` body passes `epochClock` to the `last_activity` line and
-  renders `last_activity` once; `epochClock` has the safe-integer, sign and
-  bound guards before `clock(seconds * 1000)`; the bound is the largest
-  ECMAScript time value in seconds. It checks presence only, not how the
-  guards combine (an `||` in place of `&&` passes it); the Node checks below
-  catch that. Mutations of the Rust test: drop the formatter from the wiring;
-  add `last_activity` back to the shared list; drop each guard; change the
-  bound.
+  renders `last_activity` once (counting both quote kinds); `epochClock` has
+  the safe-integer, positive and bound guards before
+  `clock(seconds * 1000)`; the bound is the largest ECMAScript time value in
+  seconds. It checks presence only, not how the guards combine (an `||` in
+  place of `&&` passes it); the Node checks below catch that. Mutations of
+  the Rust test: drop the formatter from the wiring; add `last_activity` back
+  to the shared list; drop each guard; let 0 through; change the bound.
 - Local Node checks, recorded in `doc/verification/issue-142.md` (scripts in
   the ignored `.rrx/i142/`, not part of the test stack):
   - `epoch-clock-check.mjs`: `epochClock` from the source, for a normal value,
-    0, the bound, bound + 1, a negative value, a fraction, `2^53`, a string
+    0, 1, the bound, bound + 1, a negative value, a fraction, `2^53`, a string
     and `null`.
   - `fields-diff.mjs`: `terminalFields` and `currentTerminal` (with
     `sourceText` and their other helpers) loaded from `main` and from the
     working copy, for the same rows: `inferred`, `runtime` and `ambiguous`
     values, `unavailable`, `unknown`, a missing field, a value past the bound,
-    a stale row, a tmux server row. Every field must be identical, in the same
+    the value 0, a stale row, a tmux server row. Every field must be identical, in the same
     order, except a `last_activity` value, which must be the old text with
     the number replaced by its local time (AC2, AC4).
   - `node-mutate.mjs`: mutations of a copy of `cockpit.js` (`||` guard, each
-    guard dropped, the bound in milliseconds, `clock(seconds)`, the formatter
+    guard dropped, 0 let through, the bound in milliseconds, `clock(seconds)`, the formatter
     unwired, the formatter on `elapsed_seconds`, the format applied to the
     source kind); each must fail one of the two checks.
 - Headed browser (AC5) with `scripts/test-outside.sh cockpit-accept`, steps
