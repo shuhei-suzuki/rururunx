@@ -134,8 +134,9 @@ browser.
 
 - `browser.rs`, `terminal_last_activity_is_shown_as_a_local_time`: the
   `terminalFields` body passes `epochClock` to the `last_activity` line and
-  renders `last_activity` once (counted in the unprocessed body, so any quote
-  kind counts); `epochClock` has
+  renders `last_activity` once (counted in the body as written, so any quote
+  kind counts, over the range `code_only` gives, so a brace in a comment or
+  literal does not cut it); `epochClock` has
   the safe-integer, positive and bound guards before
   `clock(seconds * 1000)`; the bound is the largest ECMAScript time value in
   seconds. It checks presence only, not how the guards combine (an `||` in

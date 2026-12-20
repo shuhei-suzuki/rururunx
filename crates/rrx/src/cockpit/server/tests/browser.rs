@@ -1076,9 +1076,14 @@ fn terminal_last_activity_is_shown_as_a_local_time() {
         fields.contains(r#"["last_activity",sourceText(item.last_activity,epochClock)]"#),
         "terminalFields: {fields}"
     );
-    // In the unprocessed body, so a name in any kind of quote is counted: the
-    // name of the line and `item.last_activity`, nothing else.
-    let raw = function_body(script, "terminalFields");
+    // In the body as written, so a name in any kind of quote is counted: the
+    // name of the line and `item.last_activity`, nothing else. The body's
+    // range comes from `code_only`, whose braces exclude comments and
+    // literals and whose byte offsets are those of the source.
+    let blank = code_only(script);
+    let body = function_body(&blank, "terminalFields");
+    let start = body.as_ptr() as usize - blank.as_ptr() as usize;
+    let raw = &script[start..start + body.len()];
     assert_eq!(
         raw.matches("last_activity").count(),
         2,
