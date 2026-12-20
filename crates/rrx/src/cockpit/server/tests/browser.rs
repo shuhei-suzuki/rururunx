@@ -1060,6 +1060,48 @@ fn t_overview_poll_reads_one_whole_snapshot() {
     }
 }
 
+// A tmux card shows `last_activity` (whole seconds since the epoch) as a
+// local time, and only a value that is a valid date. Mutations, each failing
+// this test: drop `epochClock` from the `last_activity` line, also render
+// `last_activity` through the shared list, drop the safe-integer guard, the
+// sign check or the bound, or change the bound.
+#[test]
+fn terminal_last_activity_is_shown_as_a_local_time() {
+    let script = std::str::from_utf8(served(APP_JS)).unwrap();
+    let code = code_with_strings(script);
+    let compact = |text: &str| -> String { text.chars().filter(|c| !c.is_whitespace()).collect() };
+    let fields = compact(function_body(&code, "terminalFields"));
+    assert!(
+        fields.contains(r#"["last_activity",sourceText(item.last_activity,epochClock)]"#),
+        "terminalFields: {fields}"
+    );
+    assert_eq!(
+        fields.matches("last_activity\"").count(),
+        1,
+        "terminalFields renders last_activity once: {fields}"
+    );
+    let formatter = compact(function_body(&code, "epochClock"));
+    for guard in [
+        "Number.isSafeInteger(seconds)",
+        "seconds>=0",
+        "seconds<=MAX_DATE_SECONDS",
+        "?clock(seconds*1000):String(seconds)",
+    ] {
+        assert!(
+            formatter.contains(guard),
+            "epochClock lacks {guard}: {formatter}"
+        );
+    }
+    // The bound is the largest ECMAScript time value (8.64e15 ms) in seconds.
+    let declaration = "constMAX_DATE_SECONDS=";
+    let whole = compact(&code);
+    let at = whole.find(declaration).expect("const MAX_DATE_SECONDS") + declaration.len();
+    let bound: f64 = whole[at..at + whole[at..].find(';').unwrap()]
+        .parse()
+        .unwrap();
+    assert_eq!(bound * 1000.0, 8.64e15);
+}
+
 // Sol r3 M4 mutations, each failing this test: describe a Ghostty Discover
 // candidate from `overview.tasks` (read it in `taskIdText` or
 // `associationGroup`, or pass it from `discoverGhostty` or `renderGhostty`).

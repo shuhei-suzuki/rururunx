@@ -106,6 +106,16 @@
     return new Date(ms).toLocaleString();
   }
 
+  // The largest time a JavaScript Date holds, in seconds since the epoch.
+  const MAX_DATE_SECONDS = 8.64e12;
+
+  // A time in whole seconds since the epoch as a local clock time; any other
+  // value as it is.
+  function epochClock(seconds) {
+    return Number.isSafeInteger(seconds) && seconds >= 0 && seconds <= MAX_DATE_SECONDS
+      ? clock(seconds * 1000) : String(seconds);
+  }
+
   // ---- HTTP ----
 
   // A request with the token its caller started with, never the token of a
@@ -927,7 +937,9 @@
       ["server", inferredText(item.server, "tmux_socket_inventory")],
       ...["session", "window", "title", "cwd"].map((name) => [name, inferredText(item[name], "tmux_list_panes")]),
       ...associatedFields(item.association),
-      ...["agent", "state", "last_activity", "elapsed_seconds"].map((name) => [name, sourceText(item[name])]),
+      ...["agent", "state"].map((name) => [name, sourceText(item[name])]),
+      ["last_activity", sourceText(item.last_activity, epochClock)],
+      ["elapsed_seconds", sourceText(item.elapsed_seconds)],
       ["model", "unavailable"],
       ["PR", "unavailable"],
     ];
