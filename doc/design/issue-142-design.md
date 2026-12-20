@@ -4,16 +4,32 @@ Requirements: `doc/requirements/issue-142-requirements.md`.
 
 ## Current behaviour
 
-- rrxd sends a tmux pane's `last_activity` as
-  `Source<u64>` (`crates/rrx/src/cockpit/assoc/state.rs`, `last_activity`):
-  `{is: "inferred", value: <#{pane_last_output_time}>, rule_id:
-  "pane_last_output_time", observed_at_ms}`, or `unavailable` with a reason.
+- The cockpit's tmux adapter observes the panes and adds them to the overview
+  reply (`crates/rrx/src/cockpit/server/http.rs`, the terminal rows;
+  `crates/rrx/src/cockpit/tmux/observe.rs`, `display`;
+  `crates/rrx/src/cockpit/projection.rs`). A pane's `last_activity` is
+  `PaneState::last_activity` (`crates/rrx/src/cockpit/assoc/state.rs`), a
+  `Source<u64>`:
+  - `{is: "inferred", value: <#{pane_last_output_time}>, rule_id:
+    "pane_last_output_time", observed_at_ms}` when the observation is fresh
+    and the tmux version is in `TMUX_LAST_OUTPUT_PROVEN_VERSIONS`;
+  - `unavailable (pane_last_output_time_unproven_or_missing)` when the value
+    is missing or the version is not proven;
+  - `unavailable (observation_unavailable)` or `(observation_stale)` when the
+    observation failed or expired.
   `#{pane_last_output_time}` is a tmux time: whole seconds since the Unix
   epoch (the same unit `state` compares with `now` in seconds).
-- The page builds the card lines in `terminalFields`
+- The page builds a pane's fields in `terminalFields`
   (`crates/rrx/src/cockpit/assets/cockpit.js`). `last_activity` goes through
   `sourceText(item.last_activity)` with the default format `String`, so the
   value is printed as a number.
+- The same field list is shown in three places: the overview card
+  (`renderTerminals`), the open view's header (`setPaneFields`, kept as
+  `pane.fields`, refreshed with each overview and set by `openPane`) and the
+  input grant dialog (lists `pane.fields`).
+- On the page, a row whose observation TTL has passed is replaced by
+  `currentTerminal`, which sets `last_activity` to
+  `unavailable (observation_stale)` before `terminalFields` runs.
 - `clock(ms)` already turns an epoch time in milliseconds into
   `new Date(ms).toLocaleString()`. It is used for every `observed at` time,
   including the observation time inside the same `last_activity` label.
@@ -35,9 +51,11 @@ Requirements: `doc/requirements/issue-142-requirements.md`.
    ```
 
    `seconds * 1000` is at most `8.64e15`, below `Number.MAX_SAFE_INTEGER`, so
-   the product is exact and `new Date` of it is valid (AC1, AC3). A value
-   above `2^53` has already lost precision in `JSON.parse`, and is not a safe
-   integer, so it is shown as the raw number (AC3).
+   the product is exact and `new Date` of it is valid (AC1, AC3). Any other
+   value is shown with `String`, as today (AC3). From `2^53` on, not every
+   integer is representable: `JSON.parse` has already rounded such a value,
+   and the page shows the rounded number, as today. `2^53` itself is not a
+   safe integer, so it is shown as a number too.
 
 2. In `terminalFields`, pass the formatter only for `last_activity`, keeping
    the field order (`agent`, `state`, `last_activity`, `elapsed_seconds`):
@@ -49,16 +67,18 @@ Requirements: `doc/requirements/issue-142-requirements.md`.
    ```
 
    `sourceText` applies `format` only to the value (`runtime`,
-   `operator_confirmed`, `inferred`, ambiguous candidates), never to the
-   source kind, rule ID, observation time or reason. So the label stays
+   `operator_confirmed`, `inferred`, and the non-null candidates of
+   `ambiguous`), never to the source kind, rule ID, observation time or
+   reason. So the label stays
    `(inferred · pane_last_output_time · <local observed time>)` (AC2), and
-   `unavailable` / `unknown` lines are unchanged (AC4).
+   `unavailable` / `unknown` lines are unchanged (AC4). Because the three
+   places share the list, all three show the local time (AC1).
 
 Rejected:
 
-- Formatting in rrxd (sending a string). It would change the overview
-  contract and its approved key paths (`browser.rs`,
-  `approved_overview_paths`) for a display-only change.
+- Formatting in the server (sending a string). It would change the type and
+  unit of `last_activity.value` in the overview contract for a display-only
+  change.
 - A relative time ("5m ago"). The page avoids relative times because a poll
   discarded by a revision change does not re-render, so they freeze (the
   comment on `observed`).
@@ -70,12 +90,16 @@ Rejected:
 | Changed | Consumers (grep) | Effect |
 | --- | --- | --- |
 | New `epochClock`, `MAX_DATE_SECONDS` in `cockpit.js` | Only `terminalFields` | New names, no shadowing (`grep -n 'epochClock\|MAX_DATE_SECONDS'` is empty before the change) |
-| `terminalFields` (`cockpit.js:930`) | Its only caller renders tmux pane cards; `kind == "tmux_server"` returns earlier and has no `last_activity` | Only the `last_activity` value text changes |
-| `last_activity` in the stale replacement (`cockpit.js:1144`, `unavailable`) | Rendered through `terminalFields` | Unchanged text (`unavailable (observation_stale)`) |
-| Ghostty rows (`cockpit.js:2200`) | Print the constant `unavailable` | Not touched |
+| `terminalFields` | `renderTerminals` (overview card), whose list is also passed to `openPane` and `setPaneFields` (`pane.fields`: open view header) and read by the input grant dialog | Only the `last_activity` value text changes, in all three places; `kind == "tmux_server"` returns earlier and has no `last_activity` |
+| `last_activity` in the stale replacement (`currentTerminal`, `unavailable`) | Rendered through `terminalFields` | Unchanged text (`unavailable (observation_stale)`) |
+| Ghostty rows (the Discover list) | Print the constant `unavailable` | Not touched |
 | `clock` | Many callers | Not changed |
-| Overview JSON, `approved_overview_paths` (`browser.rs:714`) | Contract tests | Not changed: the page only formats differently |
+| Overview JSON, `approved_overview_paths` (`browser.rs`) | Contract tests | Not changed: the page only formats differently |
 | Source-shape tests in `browser.rs` (`t_render_app_assets_have_no_markup_or_code_sinks`, identifier and member checks) | Scan `cockpit.js` | The new code uses no sink, no computed member and no new global; they must still pass |
+
+The pane header joins fields as `name=value` with spaces, so the local time's
+own spaces and comma appear inside the header line. It stays readable because
+the next field starts with `elapsed_seconds=`; no change to the header format.
 
 Security: the value is formatted into text and inserted with `el` (text node),
 as before. No new sink, input or network path.
@@ -90,16 +114,31 @@ The project has no JavaScript runtime in its test stack; `browser.rs` checks
 the app source by shape and the real page is checked by hand in a headed
 browser.
 
-- `browser.rs`: one test that the `terminalFields` body passes `epochClock` to
-  the `last_activity` line, and that `epochClock` guards with
-  `Number.isSafeInteger` and the `MAX_DATE_SECONDS` bound before calling
-  `clock(seconds * 1000)`. Mutations: drop the formatter from the wiring; drop
-  the safe-integer guard; drop the bound. Each must fail the test.
-- Local check of the formatter's behaviour (recorded in
-  `doc/verification/issue-142.md`): load `clock` and `epochClock` from the
-  source in Node and check a normal value, 0, the bound, bound + 1, a negative
-  value, a fraction, `2^53`, a string and `null`.
-- Headed browser (AC5) with `scripts/test-outside.sh cockpit-accept`: open the
-  overview, check that pane A's `last_activity` is a local date and time close
-  to the pane's last output, with its unchanged label; screenshot.
+- `browser.rs`, `terminal_last_activity_is_shown_as_a_local_time`: the
+  `terminalFields` body passes `epochClock` to the `last_activity` line and
+  renders `last_activity` once; `epochClock` has the safe-integer, sign and
+  bound guards before `clock(seconds * 1000)`; the bound is the largest
+  ECMAScript time value in seconds. It checks presence only, not how the
+  guards combine (an `||` in place of `&&` passes it); the Node checks below
+  catch that. Mutations of the Rust test: drop the formatter from the wiring;
+  add `last_activity` back to the shared list; drop each guard; change the
+  bound.
+- Local Node checks, recorded in `doc/verification/issue-142.md` (scripts in
+  the ignored `.rrx/i142/`, not part of the test stack):
+  - `epoch-clock-check.mjs`: `epochClock` from the source, for a normal value,
+    0, the bound, bound + 1, a negative value, a fraction, `2^53`, a string
+    and `null`.
+  - `fields-diff.mjs`: `terminalFields` and `currentTerminal` (with
+    `sourceText` and their other helpers) loaded from `main` and from the
+    working copy, for the same rows: `inferred`, `runtime` and `ambiguous`
+    values, `unavailable`, `unknown`, a missing field, a value past the bound,
+    a stale row, a tmux server row. Every field must be identical, in the same
+    order, except a `last_activity` value, which must be the old text with
+    the number replaced by its local time (AC2, AC4).
+  - `node-mutate.mjs`: mutations of a copy of `cockpit.js` (`||` guard, each
+    guard dropped, the bound in milliseconds, `clock(seconds)`, the formatter
+    unwired, the formatter on `elapsed_seconds`, the format applied to the
+    source kind); each must fail one of the two checks.
+- Headed browser (AC5) with `scripts/test-outside.sh cockpit-accept`, steps
+  as in AC5.
 - `scripts/local-ci.sh` before push.
