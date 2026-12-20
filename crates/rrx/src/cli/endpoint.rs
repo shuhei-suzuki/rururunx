@@ -8,7 +8,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{File, OpenOptions},
-    io::{Read, Write},
+    io::{self, Read, Seek, Write},
     os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::Arc,
@@ -91,7 +91,7 @@ fn control_directory(state: &Path) -> Result<PathBuf> {
     Ok(root.join("control"))
 }
 
-fn private_file(path: &Path, create: bool) -> Result<File> {
+pub(crate) fn private_file(path: &Path, create: bool) -> Result<File> {
     let file = OpenOptions::new()
         .read(true)
         .write(create)
@@ -160,9 +160,11 @@ pub struct ControlEndpoint {
     listener: UnixListener,
     descriptor: Descriptor,
     descriptor_path: PathBuf,
+    descriptor_file: File,
+    descriptor_bytes: Vec<u8>,
     _lock: File,
     _socket_directory: tempfile::TempDir,
-    owner: Arc<RuntimeOwner>,
+    _owner: Arc<RuntimeOwner>,
 }
 /// Only the dedicated listener can construct this accepted peer connection.
 pub struct AcceptedControlConnection(UnixStream);
@@ -256,14 +258,16 @@ impl ControlEndpoint {
         let mut temporary = tempfile::NamedTempFile::new_in(&directory)?;
         temporary.write_all(&bytes)?;
         temporary.as_file().sync_all()?;
-        temporary.persist(&descriptor_path)?;
-        // From here a failure drops the endpoint, whose `Drop` removes the
-        // published descriptor only while it is still this endpoint's own.
+        let descriptor_file = temporary.persist(&descriptor_path)?;
+        // From here a failure drops the endpoint, whose `Drop` withdraws the
+        // published descriptor.
         let endpoint = Self {
-            owner,
+            _owner: owner,
             listener,
             descriptor,
             descriptor_path,
+            descriptor_file,
+            descriptor_bytes: bytes,
             _lock: lock,
             _socket_directory: socket_directory,
         };
@@ -292,13 +296,41 @@ impl ControlEndpoint {
         );
         Ok(AcceptedControlConnection(stream))
     }
+
+    fn withdraw(&mut self) -> Result<()> {
+        let current = match self.descriptor_path.symlink_metadata() {
+            Ok(metadata) => metadata,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        let published = self.descriptor_file.metadata()?;
+        if (current.dev(), current.ino()) != (published.dev(), published.ino()) {
+            return Ok(());
+        }
+
+        self.descriptor_file.rewind()?;
+        let mut bytes = Vec::new();
+        (&self.descriptor_file)
+            .take(DESCRIPTOR_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        ensure!(
+            bytes == self.descriptor_bytes,
+            "control descriptor contents changed"
+        );
+
+        match std::fs::remove_file(&self.descriptor_path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    }
 }
 impl Drop for ControlEndpoint {
     fn drop(&mut self) {
-        if read_descriptor(&self.descriptor_path, self.owner.state_path())
-            .is_ok_and(|d| d == self.descriptor)
-        {
-            let _ = std::fs::remove_file(&self.descriptor_path);
+        if let Err(error) = self.withdraw() {
+            // One write, so that lines from other processes sharing the log do not split it.
+            let line = format!("rrx: control descriptor not removed: {error}\n");
+            let _ = io::stderr().write_all(line.as_bytes());
         }
     }
 }
@@ -387,6 +419,7 @@ async fn connect_inner(state: &Path) -> Result<(ServiceIdentity, BufReader<UnixS
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::{Command, Output};
 
     /// The endpoint publishes a socket in the private directory prepared for this bind.
     #[tokio::test]
@@ -394,7 +427,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let owner = RuntimeOwner::open(&dir.path().join("state.db")).unwrap();
         let (endpoint, prepared) =
-            private_tmp::observation::observe(|| ControlEndpoint::bind(owner));
+            private_tmp::observation::observe(|| ControlEndpoint::bind(owner.clone()));
         let endpoint = endpoint.unwrap();
         assert_eq!(prepared.len(), 1, "bind must prepare exactly one directory");
         let prepared = &prepared[0];
@@ -406,8 +439,7 @@ mod tests {
                 .starts_with(b"rrx-control-"),
             "bind must prepare a control socket directory"
         );
-        let published =
-            read_descriptor(&endpoint.descriptor_path, endpoint.owner.state_path()).unwrap();
+        let published = read_descriptor(&endpoint.descriptor_path, owner.state_path()).unwrap();
         assert_eq!(published, endpoint.descriptor);
         assert!(
             published
@@ -628,8 +660,7 @@ mod tests {
         ));
     }
 
-    /// A failure after publishing removes this endpoint's own descriptor and socket
-    /// directory, and frees the publication lock.
+    /// A failure after publishing removes its descriptor and socket directory and releases the lock.
     #[tokio::test]
     async fn failure_after_publishing_removes_the_own_descriptor() {
         let dir = tempfile::tempdir().unwrap();
@@ -655,14 +686,12 @@ mod tests {
         let _replacement = ControlEndpoint::bind(owner).unwrap();
     }
 
-    /// A failure after publishing keeps a descriptor that no longer matches this
-    /// endpoint's own, whichever field differs.
+    /// A failure after publishing preserves a replacement descriptor with different contents.
     #[tokio::test]
     async fn failure_after_publishing_keeps_a_descriptor_that_is_not_its_own() {
         let dir = tempfile::tempdir().unwrap();
         let owner = RuntimeOwner::open(&dir.path().join("state.db")).unwrap();
-        // A short sibling of the published socket, so the descriptor keeps a valid
-        // shape and `Drop` reaches the comparison.
+        // A short sibling of the published socket keeps the descriptor well formed.
         let changes: [&dyn Fn(&mut Descriptor); 2] = [
             &|descriptor| descriptor.identity.epoch += 1,
             &|descriptor| descriptor.socket = descriptor.socket.with_file_name("other.sock"),
@@ -691,6 +720,231 @@ mod tests {
                 "a descriptor that is not its own must survive the failed bind"
             );
         }
+    }
+
+    /// Dropping an endpoint preserves an identical replacement on a different inode.
+    #[tokio::test]
+    async fn drop_preserves_identical_replacement_descriptor() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = RuntimeOwner::open(&dir.path().join("state.db")).unwrap();
+        let endpoint = ControlEndpoint::bind(owner).unwrap();
+        let path = endpoint.descriptor_path.clone();
+        let bytes = std::fs::read(&path).unwrap();
+        let replacement = path.with_file_name("replacement.json");
+        write_private(&replacement, &bytes);
+        std::fs::rename(&replacement, &path).unwrap();
+        drop(endpoint);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
+
+    /// Withdrawal reports and preserves changes anywhere in the published file.
+    #[tokio::test]
+    async fn withdraw_preserves_in_place_descriptor_changes() {
+        type Change = fn(&mut Descriptor);
+        let cases: [(&str, Option<Change>); 4] = [
+            ("protocol", Some(|descriptor| descriptor.protocol += 1)),
+            ("epoch", Some(|descriptor| descriptor.identity.epoch += 1)),
+            (
+                "socket",
+                Some(|descriptor| descriptor.socket.set_file_name("other.sock")),
+            ),
+            ("trailing space", None),
+        ];
+        for (case, change) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let owner = RuntimeOwner::open(&dir.path().join("state.db")).unwrap();
+            let mut endpoint = ControlEndpoint::bind(owner).unwrap();
+            let path = endpoint.descriptor_path.clone();
+            let before = path.symlink_metadata().unwrap();
+            let bytes = if let Some(change) = change {
+                let mut descriptor = endpoint.descriptor.clone();
+                change(&mut descriptor);
+                serde_json::to_vec(&descriptor).unwrap()
+            } else {
+                let mut bytes = std::fs::read(&path).unwrap();
+                bytes.push(b' ');
+                bytes
+            };
+            std::fs::write(&path, &bytes).unwrap();
+            let after = path.symlink_metadata().unwrap();
+            assert_eq!((before.dev(), before.ino()), (after.dev(), after.ino()));
+            assert!(endpoint.withdraw().is_err(), "{case}: expected an error");
+            drop(endpoint);
+            assert_eq!(std::fs::read(&path).unwrap(), bytes, "{case}");
+        }
+    }
+
+    /// Dropping an endpoint removes its own descriptor even when reopening it for reading fails.
+    #[tokio::test]
+    async fn drop_removes_unreadable_own_descriptor() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = RuntimeOwner::open(&dir.path().join("state.db")).unwrap();
+        let endpoint = ControlEndpoint::bind(owner).unwrap();
+        let path = endpoint.descriptor_path.clone();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o200)).unwrap();
+        assert_eq!(
+            File::open(&path).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        drop(endpoint);
+        assert_eq!(
+            path.symlink_metadata().unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+    }
+
+    struct RestoreControlDirectory<'a>(&'a Path);
+
+    impl Drop for RestoreControlDirectory<'_> {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(self.0, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    fn child_test(name: &str, marker: &str, mode: &str) -> Command {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", name, "--nocapture", "--test-threads=1"])
+            .env(marker, mode);
+        command
+    }
+
+    fn assert_child_passed(output: &Output) {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("running 1 test\n"),
+            "child exited with {}\n{stdout}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    /// A sync failure after publication removes the descriptor even when umask masks owner read access.
+    #[tokio::test]
+    async fn failure_after_publishing_removes_unreadable_own_descriptor() {
+        const MARKER: &str = "RRX_ENDPOINT_UMASK_TEST_CHILD";
+        if std::env::var_os(MARKER).is_none() {
+            let output = rrx_spawn_hygiene::output_std(child_test(
+                "cli::endpoint::tests::failure_after_publishing_removes_unreadable_own_descriptor",
+                MARKER,
+                "1",
+            ))
+            .unwrap();
+            assert_child_passed(&output);
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let owner = RuntimeOwner::open(&dir.path().join("state.db")).unwrap();
+        let directory = control_directory(owner.state_path()).unwrap();
+        let path = directory.join("endpoint.json");
+        assert_eq!(
+            directory.symlink_metadata().unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        let _restore = RestoreControlDirectory(&directory);
+        let mut published = false;
+        let previous_umask = rustix::process::umask(rustix::fs::Mode::RUSR);
+        let result = ControlEndpoint::bind_with(owner, |directory| {
+            assert_eq!(path.symlink_metadata().unwrap().mode() & 0o400, 0);
+            published = true;
+            Ok(File::open(directory)?.sync_all()?)
+        });
+        rustix::process::umask(previous_umask);
+        assert!(
+            published,
+            "bind must reach the directory sync after publishing"
+        );
+        let error = result.err().expect("the directory sync must fail");
+        assert_eq!(
+            error.downcast::<io::Error>().unwrap().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            path.symlink_metadata().unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+    }
+
+    fn assert_withdraw_permission_denied(mode: u32) {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = RuntimeOwner::open(&dir.path().join("state.db")).unwrap();
+        let mut endpoint = ControlEndpoint::bind(owner).unwrap();
+        let path = endpoint.descriptor_path.clone();
+        let directory = path.parent().unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let restore = RestoreControlDirectory(directory);
+        std::fs::set_permissions(directory, std::fs::Permissions::from_mode(mode)).unwrap();
+        let result = endpoint.withdraw();
+        drop(restore);
+        assert_eq!(
+            result.unwrap_err().downcast::<io::Error>().unwrap().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
+
+    /// Withdrawal reports unlink permission errors and preserves the descriptor.
+    #[tokio::test]
+    async fn withdraw_reports_descriptor_removal_failure() {
+        assert_withdraw_permission_denied(0o500);
+    }
+
+    /// Withdrawal reports lookup permission errors and preserves the descriptor.
+    #[tokio::test]
+    async fn withdraw_reports_descriptor_lookup_failure() {
+        assert_withdraw_permission_denied(0o600);
+    }
+
+    /// Drop reports one diagnostic and leaves the result alone even if stderr is broken.
+    #[tokio::test]
+    async fn drop_reports_withdraw_failure_with_best_effort_stderr() {
+        const MARKER: &str = "RRX_ENDPOINT_STDERR_TEST_CHILD";
+        if let Some(mode) = std::env::var_os(MARKER) {
+            let dir = tempfile::tempdir().unwrap();
+            let owner = RuntimeOwner::open(&dir.path().join("state.db")).unwrap();
+            let endpoint = ControlEndpoint::bind(owner).unwrap();
+            let path = endpoint.descriptor_path.clone();
+            let directory = path.parent().unwrap();
+            let restore = RestoreControlDirectory(directory);
+            std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o500)).unwrap();
+            if mode == "broken" {
+                let (reader, writer) = io::pipe().unwrap();
+                drop(reader);
+                rustix::stdio::dup2_stderr(&writer).unwrap();
+                assert_eq!(
+                    io::stderr().write_all(b"probe").unwrap_err().kind(),
+                    io::ErrorKind::BrokenPipe
+                );
+            }
+            drop(endpoint);
+            drop(restore);
+            assert!(path.is_file());
+            return;
+        }
+
+        let command = |mode| {
+            child_test(
+                "cli::endpoint::tests::drop_reports_withdraw_failure_with_best_effort_stderr",
+                MARKER,
+                mode,
+            )
+        };
+        let output = rrx_spawn_hygiene::output_std(command("captured")).unwrap();
+        assert_child_passed(&output);
+        let stderr = std::str::from_utf8(&output.stderr).unwrap();
+        let lines: Vec<_> = stderr.lines().collect();
+        assert_eq!(lines.len(), 1, "{stderr}");
+        assert!(stderr.ends_with('\n'), "{stderr:?}");
+        assert!(
+            lines[0]
+                .strip_prefix("rrx: control descriptor not removed: ")
+                .is_some_and(|reason| !reason.is_empty()),
+            "{stderr}"
+        );
+
+        let output = rrx_spawn_hygiene::output_std(command("broken")).unwrap();
+        assert_child_passed(&output);
     }
 
     #[tokio::test]

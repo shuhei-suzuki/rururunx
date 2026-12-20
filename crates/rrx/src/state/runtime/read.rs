@@ -63,10 +63,10 @@ pub(crate) fn pack<T>(
     }
     Packed::Page(page, more_beyond)
 }
-fn fits(response: &ControlResponse) -> bool {
+pub(super) fn fits(response: &ControlResponse) -> bool {
     super::recorded::fits(response, READ_PAGE_BYTES)
 }
-fn maximum_valid(maximum: usize) -> Result<()> {
+pub(super) fn maximum_valid(maximum: usize) -> Result<()> {
     ensure!(
         (1..=READ_PAGE_MAXIMUM).contains(&maximum),
         "read page maximum must be 1..128"
@@ -131,7 +131,7 @@ fn stored_state<T: serde::de::DeserializeOwned>(value: Option<String>) -> Result
         .map_err(|_| anyhow::anyhow!("stored state invalid"))
 }
 /// Ends a read transaction that wrote nothing, then returns `answer`.
-fn finish(tx: Transaction<'_>, answer: ReadAnswer) -> Result<ReadAnswer> {
+pub(super) fn finish(tx: Transaction<'_>, answer: ReadAnswer) -> Result<ReadAnswer> {
     tx.commit()?;
     Ok(answer)
 }

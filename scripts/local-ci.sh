@@ -12,6 +12,10 @@ if [[ -n ${GITHUB_TOKEN+x}${GH_TOKEN+x}${GH_ENTERPRISE_TOKEN+x}${GITHUB_ENTERPRI
     exit 1
 fi
 
+# Compile from scratch per crate, as CI and the Linux container do: stale
+# incremental state can crash the compiler on correct code.
+export CARGO_INCREMENTAL=0
+
 host_only=false
 allow_partial=false
 for arg in "$@"; do
@@ -140,15 +144,15 @@ else
         --mount type=volume,src=rururunx-local-ci-registry,dst=/cache/registry \
         --mount type=volume,src=rururunx-local-ci-git,dst=/cache/git \
         --mount type=volume,src=rururunx-local-ci-target,dst=/cache/target \
-        rust:1.91.1 chmod 1777 /cache/registry /cache/git /cache/target
+        rust:1.100.1 chmod 1777 /cache/registry /cache/git /cache/target
 
     # Invoked indirectly by run_step, after Docker has made the image available.
     # shellcheck disable=SC2329
     image_metadata() {
         local identity
-        identity=$(docker image inspect --format '{{index .RepoDigests 0}}' rust:1.91.1 2>/dev/null) || identity=''
+        identity=$(docker image inspect --format '{{index .RepoDigests 0}}' rust:1.100.1 2>/dev/null) || identity=''
         if [[ -z "$identity" || "$identity" == '<no value>' ]]; then
-            identity=$(docker image inspect --format '{{.Id}}' rust:1.91.1) || return 1
+            identity=$(docker image inspect --format '{{.Id}}' rust:1.100.1) || return 1
         fi
         [[ -n "$identity" ]] || return 1
         printf 'Linux image %s\n' "$identity"
@@ -177,7 +181,7 @@ else
         --env CARGO_TARGET_DIR=/target/target --env CARGO_INCREMENTAL=0 \
         --env CARGO_PROFILE_DEV_DEBUG=line-tables-only \
         --env CARGO_BUILD_JOBS=2 \
-        rust:1.91.1 flock --exclusive --close /target/.local-ci.lock bash -c '
+        rust:1.100.1 flock --exclusive --close /target/.local-ci.lock bash -c '
             set -u
             failed=0
             run_step() {
@@ -195,12 +199,25 @@ else
             # closing its descriptor in this shell and all checked processes.
             # --touch refreshes source fingerprints after the preceding run.
             run_step linux-setup tar --extract --touch --file /source.tar --directory /src
-            run_step linux-components rustup component add rustfmt clippy
+            components() {
+                rustup component add rustfmt clippy &&
+                    rustc --version && cargo --version &&
+                    cargo fmt --version && cargo clippy --version
+            }
+            run_step linux-components components
             run_step linux-fmt cargo fmt --all -- --check
             run_step linux-clippy cargo clippy --locked --workspace --all-targets -- -D warnings
             run_step linux-test cargo test --locked --workspace --no-fail-fast
             exit "$failed"
         '
+    # The toolchain that ran in the container, not the host's. Every version is required.
+    for name in rustc cargo rustfmt clippy; do
+        if ! grep -m 1 -E "^$name [0-9]" "$log_dir/linux/linux-components.log" |
+            sed 's/^/Linux /' | tee -a "$log_dir/metadata.log" "$summary"; then
+            printf 'Linux %s version was not recorded.\n' "$name" | tee -a "$summary" >&2
+            failed=1
+        fi
+    done
     # Accept exactly one newline-terminated ASCII marker, with no other bytes.
     read_linux_result() {
         local line bytes result seconds

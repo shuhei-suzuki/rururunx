@@ -274,6 +274,9 @@ pub(in crate::state) fn validate_layout(c: &Connection, version: i64) -> Result<
     if version >= crate::state::PIPELINE_LAYOUT_VERSION {
         crate::state::pipeline::install_schema(&tx, version)?;
     }
+    if version >= crate::state::TERMINAL_BINDING_LAYOUT_VERSION {
+        crate::state::runtime::install_terminal_binding_schema(&tx, version)?;
+    }
     let expected = catalog(&tx)?;
     ensure!(
         actual == expected,

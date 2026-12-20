@@ -1,7 +1,6 @@
 use crate::{
     adapter::*,
     config::{Config, WorkflowClass},
-    domain::*,
     state::{Store, WorkflowAccess},
     workflow::*,
 };

@@ -103,6 +103,14 @@ fn pipeline_fingerprint_object(line: &str) -> bool {
         };
     table.is_some_and(|table| pipeline::tables_at(SCHEMA_VERSION).any(|name| name == table))
 }
+
+fn terminal_binding_fingerprint_object(line: &str) -> bool {
+    if line.starts_with("table|") || line.starts_with("index|") {
+        line.split('|').nth(2) == Some("terminal_bindings")
+    } else {
+        line.starts_with("terminal_bindings:")
+    }
+}
 /// Pipeline names inside historical row bodies remain in the migration fingerprint.
 #[test]
 fn b2_fingerprint_preserves_pipeline_named_data() {
@@ -181,6 +189,7 @@ fn genuine_v10(path: &Path) {
     for table in pipeline::tables_at(SCHEMA_VERSION) {
         c.execute_batch(&format!("DROP TABLE {table}")).unwrap();
     }
+    c.execute_batch("DROP TABLE terminal_bindings").unwrap();
     c.execute_batch("DROP INDEX goals_by_project").unwrap();
     for (name, sql) in writer_guards(&c) {
         assert!(sql.contains(&format!("<>{SCHEMA_VERSION}")), "{name}");
@@ -229,6 +238,7 @@ fn genuine_v10_migrates_to_11_adding_only_the_index_and_guards() {
     let rows = |f: &[String]| -> Vec<String> {
         f.iter()
             .filter(|l| !pipeline_fingerprint_object(l))
+            .filter(|l| !terminal_binding_fingerprint_object(l))
             .filter(|l| !l.starts_with("trigger|writer_") && !l.starts_with("user_version"))
             .filter(|l| !l.starts_with("index|goals_by_project"))
             .cloned()
@@ -249,7 +259,7 @@ fn genuine_v10_migrates_to_11_adding_only_the_index_and_guards() {
     let tables: usize = writer_guards(&old).len();
     assert_eq!(
         tables,
-        3 * (execution::MUTABLE_TABLES.len() + pipeline::tables_at(SCHEMA_VERSION).count())
+        3 * (execution::MUTABLE_TABLES.len() + pipeline::tables_at(SCHEMA_VERSION).count() + 1)
     );
 }
 

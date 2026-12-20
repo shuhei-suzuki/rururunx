@@ -74,6 +74,84 @@ fn store_legacy_limit(f: &ControlFixture, project: &mut crate::domain::Project, 
         .unwrap();
 }
 
+// T-RRXD mutation: count a live binding as R4.1 occupancy at selection or at
+// the final claim, or require a verified terminal in Goal/Driver admission.
+#[tokio::test]
+async fn t_rrxd_terminal_bindings_do_not_grant_or_consume_task_capacity() {
+    use std::path::PathBuf;
+
+    let mut f = fixture("claude", true);
+    f.register_real_git_project();
+    let (_, baseline_tasks) = accept(&f, 1).await;
+    let baseline = keys(&f);
+    assert_eq!(baseline.len(), 1);
+    assert_eq!(baseline[0].task_id, baseline_tasks[0].id.to_string());
+    let (common_dir, base_root_commits): (PathBuf, Vec<String>) =
+        serde_json::from_str(&f.project.repository_identity).unwrap();
+    let response = f
+        .runtime
+        .handle_control(
+            &f.socket,
+            f.request(ControlAction::TerminalBindingSet {
+                project: f.project.id,
+                expected_project_version: f.project.version,
+                goal: None,
+                issue: None,
+                target: TerminalBindingTarget::Ghostty {
+                    generation: GhosttyGeneration {
+                        pid: 1,
+                        start_time: (1, 0),
+                        executable_path: "/retired/Example.app/Contents/MacOS/example".into(),
+                        version: "1.0".into(),
+                    },
+                    terminal_id: "unrelated".into(),
+                },
+                worktree: WorktreeKey {
+                    git_dir: common_dir.clone(),
+                    common_dir,
+                    worktree_root: f.project.root.clone(),
+                    root_dev: 1,
+                    root_ino: 1,
+                    base_root_commits,
+                },
+                expected: TerminalBindingExpected::Absent {},
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        response,
+        ControlResponse::TerminalBindingChanged {
+            state: TerminalBindingState::Live,
+            ..
+        }
+    ));
+    let with_binding = keys(&f);
+    assert_eq!(with_binding.len(), 1);
+    assert_eq!(with_binding[0].task_id, baseline[0].task_id);
+
+    let (_, another) = accept(&f, 1).await;
+    let candidates = keys(&f);
+    assert_eq!(candidates.len(), 2);
+    assert!(
+        candidates
+            .iter()
+            .any(|key| key.task_id == another[0].id.to_string())
+    );
+    f.runtime.start().await.unwrap();
+    wait_claims(&f, 1).await;
+    assert!(
+        keys(&f).is_empty(),
+        "the actual open Driver must occupy the Project"
+    );
+    let claimed = candidates
+        .iter()
+        .filter(|key| driver_for(&f, &key.task_id) == 1)
+        .count();
+    assert_eq!(claimed, 1);
+    finish(f).await;
+}
+
 /// C-S2a: with 2 runnable Tasks in 1 Project, the second is never a candidate
 /// while the first is occupied.
 #[tokio::test]
