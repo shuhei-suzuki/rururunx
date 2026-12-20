@@ -66,4 +66,37 @@ The `Deserialize` test reads each case from a JSON value and then from JSON text
 
 ## Full local CI
 
-Not run yet. It will run with `scripts/local-ci.sh` on a clean HEAD that contains these tests. The run will be recorded here with its SHA and results.
+### `scripts/local-ci.sh` at `85979437044a1cc04310350055b69c553386cdeb` (PASS)
+
+- Command: `bash scripts/local-ci.sh` from a clean worktree at the commit above.
+- Started 2026-12-20T06:59:04Z. Darwin arm64 (Apple M1 Max), rustc 1.100.1,
+  cargo 1.100.1, Docker 29.9.3.
+- Linux image: `rust@sha256:197e079cca950a0a98a9f397bc58ba4a2f5880904437a92cd43c02bf42245401`.
+  Versions in the container: rustc 1.100.1, cargo 1.100.1, rustfmt
+  1.11.0-stable, clippy 0.1.100.
+- `origin/main`: `168a211d0b223a1a926d6ce2a960ea8353278671` (contained in the
+  commit).
+- Before the start: no rustup override, and none of the compiler, wrapper or
+  target directory variables in the environment. The 1-minute load average
+  was 3.0 ten minutes before the start and 4.4 at the start.
+
+| Step | Result |
+| --- | --- |
+| metadata, main-contained, host-fmt, host-clippy | PASS |
+| host-test (4732 s) | PASS: 2,117 passed, 0 failed, 45 ignored across all host targets (library 1,821; `git_owner` audit child 44, run one test at a time) |
+| host-release (84 s) | PASS |
+| linux-archive, linux-cache-setup, linux-image, linux-container, linux-setup, linux-components, linux-fmt, linux-clippy | PASS |
+| linux-test (498 s) | PASS: 1,514 passed, 0 failed, 36 ignored (library 1,287; `git_owner` audit child 41 at the default parallelism) |
+| source-unchanged | PASS |
+
+The two new target token tests account for the increase over the #117 run at
+`fcf40fe5` (host library 1,819, Linux library 1,285); the totals outside the
+library are the same as in that run.
+
+The logs of clippy, the tests and the release build contain no compiler or
+Cargo warning on macOS or Linux. The Linux test log has one warning line,
+printed by Git in a test (`re-init: ignored --initial-branch=main`).
+
+An earlier attempt the same day was started from the main clone instead of
+this worktree, so it checked `168a211d` without Cargo on its `PATH`; it is not
+a run of this change and is not counted.
