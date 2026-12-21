@@ -2843,6 +2843,8 @@ mod tests {
         no_values: &'static [&'static str],
         /// Whether the program may sort.
         sorts: bool,
+        /// Whether the program must read only indexes, never a table b-tree.
+        index_only: bool,
     }
 
     impl Probe {
@@ -2854,6 +2856,7 @@ mod tests {
                 guarded: &[],
                 sized_only: &[],
                 no_values: &[],
+                index_only: false,
                 sorts: false,
             }
         }
@@ -2941,12 +2944,14 @@ mod tests {
 
     /// What some registers hold, on every path into one address, for one
     /// capped column: its size in bytes, or NULL; and, on some path, its
-    /// loaded value.
+    /// loaded value. `bound` holds a bound parameter as bound, unchanged by
+    /// any arithmetic: the only operand a size test may decide against.
     #[derive(Clone, Default, PartialEq, Eq)]
     struct Holds {
         size: Registers,
         null: Registers,
         value: Registers,
+        bound: Registers,
     }
 
     impl Holds {
@@ -2956,6 +2961,7 @@ mod tests {
                 size: self.size.intersection(&other.size).copied().collect(),
                 null: self.null.intersection(&other.null).copied().collect(),
                 value: self.value.union(&other.value).copied().collect(),
+                bound: self.bound.intersection(&other.bound).copied().collect(),
             }
         }
     }
@@ -2991,6 +2997,7 @@ mod tests {
             after.size.remove(&register);
             after.null.remove(&register);
             after.value.remove(&register);
+            after.bound.remove(&register);
         }
         match opcode {
             "Function" | "PureFunc" if before.size.contains(&op.p2) => {
@@ -3001,6 +3008,7 @@ mod tests {
                     (&before.size, &mut after.size),
                     (&before.null, &mut after.null),
                     (&before.value, &mut after.value),
+                    (&before.bound, &mut after.bound),
                 ] {
                     if from.contains(&op.p1) {
                         to.insert(op.p2);
@@ -3008,6 +3016,9 @@ mod tests {
                 }
             }
             "Null" => after.null.extend(written(op)),
+            "Variable" => {
+                after.bound.insert(op.p2);
+            }
             _ => {}
         }
         if let Some(read) = read.filter(|read| read.column == capped) {
@@ -3023,7 +3034,10 @@ mod tests {
     /// Whether a conditional jump jumps (`Some(true)`), falls through
     /// (`Some(false)`) or may do either. NULL operands decide as SQLite
     /// does. With `over`, a size of the capped column is larger than every
-    /// value it is compared with, so a size test takes its over-cap branch.
+    /// cap, so a size test against a bound parameter as bound takes its
+    /// over-cap branch. Against anything else (a parameter plus one, a
+    /// literal, another column) it may go either way. The value bound to
+    /// each cap parameter is checked by the reader tests, not here.
     fn decide(op: &Op, before: &Holds, over: bool) -> Option<bool> {
         let opcode = op.opcode.as_str();
         let null = |register: i64| before.null.contains(&register);
@@ -3032,9 +3046,10 @@ mod tests {
             if op.p5 & SQLITE_NULLEQ == 0 && (null(op.p1) || null(op.p3)) {
                 return Some(op.p5 & SQLITE_JUMPIFNULL != 0);
             }
+            let cap = |register: i64| before.bound.contains(&register);
             return match (large(op.p3), large(op.p1)) {
-                (true, false) => Some(matches!(opcode, "Gt" | "Ge" | "Ne")),
-                (false, true) => Some(matches!(opcode, "Lt" | "Le" | "Ne")),
+                (true, false) if cap(op.p1) => Some(matches!(opcode, "Gt" | "Ge" | "Ne")),
+                (false, true) if cap(op.p3) => Some(matches!(opcode, "Lt" | "Le" | "Ne")),
                 _ => None,
             };
         }
@@ -3150,6 +3165,19 @@ mod tests {
         if !probe.sorts && ops.iter().any(|op| SORTS.contains(&op.opcode.as_str())) {
             found.push(String::from("sorts"));
         }
+        let opens_table = |op: &Op| {
+            matches!(op.opcode.as_str(), "OpenRead" | "ReopenIdx")
+                && db
+                    .query_row(
+                        "SELECT type='table' FROM sqlite_schema WHERE rootpage=?1",
+                        [op.p2],
+                        |row| row.get::<_, bool>(0),
+                    )
+                    .unwrap()
+        };
+        if probe.index_only && ops.iter().any(opens_table) {
+            found.push(String::from("opens the table"));
+        }
         for column in probe.sized_only.iter().chain(probe.no_values) {
             let of_column = reads_of(&reads, probe.table, column);
             if of_column.iter().any(|read| !read.sized) {
@@ -3236,8 +3264,18 @@ mod tests {
     //   size test of the Task run.
     // - `project-id-length-cast` and `project-id-or-typeof`: the same two
     //   mutations of the id CASE of the Projects page.
+    // - `goals-key-cap-widened`: the Goals page key guard compares with
+    //   `:key_cap+1`; a size test decides only against a bound parameter as
+    //   bound, so the widened guard is walked both ways and its load reached.
     // - `project-exists-body` and `goal-flags-body`: `AND body<>''` added to
     //   the existence checks of a Project and of a Goal execution profile.
+    // - `project-exists-version`: `AND version>=1` added to the existence
+    //   check of a Project, which must read only the id index (a column
+    //   stored after a large root would load overflow pages).
+    // - `project-exists-other-table`: the same check also probes `goals`;
+    //   an index-only probe opens no table b-tree at all.
+    // - `goal-authority-version`: `AND version=1` added to the Goal
+    //   authority existence check, which is index-only like the Project's.
     // - `goal-body-unguarded`: Goal body selects `body` without its CASE.
     // - `projects-root-guard-dropped`: the Projects page decides version
     //   without `octet_length(root)<=:root_cap`.
@@ -3271,6 +3309,7 @@ mod tests {
         probes.extend([
             Probe {
                 no_values: &["root", "body"],
+                index_only: true,
                 ..Probe::new("Project exists", PROJECT_EXISTS_SQL, "projects")
             },
             Probe {
@@ -3320,10 +3359,12 @@ mod tests {
             },
             Probe {
                 no_values: &["project_id", "definition_sha256", "policy_sha256"],
+                index_only: true,
                 ..Probe::new("Goal authority flag", GOAL_FLAGS_SQL, "goal_authority")
             },
             Probe {
                 no_values: &["project_id", "body"],
+                index_only: true,
                 ..Probe::new(
                     "Goal profile flag",
                     GOAL_FLAGS_SQL,
@@ -3462,10 +3503,43 @@ mod tests {
             "reads id past the cap of id",
         );
         mutated(
+            "goals-key-cap-widened",
+            "Goals page",
+            (
+                "CASE WHEN octet_length(id)<=:key_cap THEN id END",
+                "CASE WHEN octet_length(id)<=:key_cap+1 THEN id END",
+            ),
+            "reads id past the cap of id",
+        );
+        mutated(
             "project-exists-body",
             "Project exists",
             ("id=?1", "id=?1 AND body<>''"),
             "reads the value of body",
+        );
+        mutated(
+            "project-exists-version",
+            "Project exists",
+            ("id=?1", "id=?1 AND version>=1"),
+            "opens the table",
+        );
+        mutated(
+            "project-exists-other-table",
+            "Project exists",
+            (
+                "id=?1",
+                "id=?1 AND NOT EXISTS(SELECT 1 FROM goals WHERE project_id=?1 AND version<1)",
+            ),
+            "opens the table",
+        );
+        mutated(
+            "goal-authority-version",
+            "Goal authority flag",
+            (
+                "FROM goal_authority WHERE goal_id=?1",
+                "FROM goal_authority WHERE goal_id=?1 AND version=1",
+            ),
+            "opens the table",
         );
         mutated(
             "goal-flags-body",
