@@ -6,10 +6,11 @@ changed.
 
 ## Host checks
 
-Code SHA `bd07d0a63a2c55508efcaf9d9c743bfaf81a426c` (branch `fix/issue-170`,
-after the first implementation review), macOS host (Apple M1 Max), rustc and
+Code SHA `d66b22c3a9f4aa434883a1ae9957504bde1360e2` (branch `fix/issue-170`,
+after the second implementation review), macOS host (Apple M1 Max), rustc and
 cargo 1.100.1. The checks and mutations below replace those recorded for the
-earlier `e6b942f752b48a4939f7891156defd2db544bce0`.
+earlier `e6b942f752b48a4939f7891156defd2db544bce0` and
+`bd07d0a63a2c55508efcaf9d9c743bfaf81a426c`.
 
 | Command | Result |
 | --- | --- |
@@ -22,8 +23,17 @@ recorded here when it runs.
 
 ## Mutations
 
-Run at the same SHA by an untracked helper in the worktree's ignored
-directory. It puts one mutation at a time into the product file, runs
+The 38 mutants were run at `62053c7aa205b91b8f472b7e20cd63b38e7dc5c9`. The
+next commit, `d66b22c3`, changes only `close_client` in the tests: it also
+counts a transport error of a peer that has already dropped the connection
+(broken pipe, reset, abort, unexpected EOF) as the end of the connection,
+since the handler returns right after its close frame. That can only make a
+case pass that failed inside `close_client`. In the run at `62053c7a`, one
+mutant failed there (`run` checks the target before authentication, T1 at
+`close_client` with a broken pipe); it was run again at `d66b22c3` and is
+still caught by T2. Every other mutant failed outside `close_client`.
+
+Run by an untracked helper in the worktree's ignored directory. It puts one mutation at a time into the product file, runs
 `cargo test --locked -p rrx --lib` on the four tests, and writes the file's
 original bytes back after each mutation. At the end, the SHA-256 of `ws.rs`,
 `http.rs` and `authority.rs` under `crates/rrx/src/cockpit/server/` matched
@@ -72,7 +82,7 @@ and 7 added with the review fixes) compiled and were caught.
 | WS replies are sent as binary messages | T1, T2, T3 | the first message is binary, not text |
 | `run` revokes every session on each authentication failure | T2 | the control connection is closed with `auth_required` |
 | `grant` uses the view's token when the requested one resolves | T3 | another target gets `grant`, not `refused` |
-| `grant` drops the held grant when it refuses a token that is not the view's | T3 | input with the held grant does not start |
+| `grant` drops the held grant when it refuses a token that is not the view's | T3 | input with the held grant is refused with `grant_required` |
 | the `grant` reply leaves out `grant_id` | T3 | the first grant has no `grant_id` |
 | `route` checks that the Focus body's `target_token` is a string before the session check | T4 | no bearer with a number body gets 400, not 401 |
 
