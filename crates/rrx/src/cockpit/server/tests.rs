@@ -2861,9 +2861,12 @@ fn unissued_token(issued: &str) -> String {
 }
 
 /// Close the client and read until the server ends the connection, all
-/// within the timeout. Only an end of the connection counts; any other error
-/// fails with the label.
+/// within the timeout. Only an end of the connection counts, including the
+/// transport errors of a peer that has already dropped it (the handler
+/// returns right after its close frame, so the reply to it can meet a closed
+/// socket); any other error fails with the label.
 async fn close_client(client: &mut Client, label: &str) {
+    use std::io::ErrorKind;
     use tokio_tungstenite::tungstenite::{Error, error::ProtocolError};
     time::timeout(COCKPIT_HEADER_TIMEOUT, async {
         let _ = client.close(None).await;
@@ -2876,6 +2879,17 @@ async fn close_client(client: &mut Client, label: &str) {
                     | Error::AlreadyClosed
                     | Error::Protocol(ProtocolError::ResetWithoutClosingHandshake),
                 )) => return,
+                Some(Err(Error::Io(error)))
+                    if matches!(
+                        error.kind(),
+                        ErrorKind::BrokenPipe
+                            | ErrorKind::ConnectionReset
+                            | ErrorKind::ConnectionAborted
+                            | ErrorKind::UnexpectedEof
+                    ) =>
+                {
+                    return;
+                }
                 Some(Err(error)) => panic!("{label}: closing: {error}"),
             }
         }
