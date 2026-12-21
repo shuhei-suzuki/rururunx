@@ -25,7 +25,7 @@
 
 - `malformed_token_texts`・`malformed_token_values`・`with_target_token`：下の崩れたトークンの代表を作り、JSON の本文に入れる（`None` は欄を省く）。
 - `unissued_token(issued)`：発行したトークンの最後の桁だけを替えた、同じ長さの発行していないトークン。
-- `close_client(client, label)`：close の送信から、サーバーが接続を終えるまで読むことまでを、`COCKPIT_HEADER_TIMEOUT` の内に行う。接続の終わり（ストリームの終わり、`ConnectionClosed`・`AlreadyClosed`、close の手順の無いリセット、相手が既に手放した接続の I/O のエラー（broken pipe・接続のリセットと中断・予期しない EOF）。handler は close を送るとすぐ戻るので、close への返信が閉じた接続に当たりうる）だけを成功とし、ほかのエラーと時間切れは `label` を添えて落ちる。接続の終わりを待つだけで、view の枠が空くこと（接続の終わりの後の `close_view`）までは待たない。
+- `close_client(client, label)`：close の送信から、サーバーが接続を終えるまで読むことまでを、`COCKPIT_HEADER_TIMEOUT` の内に行う。接続の終わり（ストリームの終わり、`ConnectionClosed`・`AlreadyClosed`、close の手順の無いリセット、相手が既に手放した接続の I/O のエラー（broken pipe・接続のリセットと中断・予期しない EOF）。handler は close を送るとすぐ戻るので、close への返信が閉じた接続に当たりうる）だけを成功とし、読み取りのほかのエラーと時間切れは `label` を添えて落ちる。close の送信の結果は捨て、その後の読み取りで判断する。接続の終わりを待つだけで、view の枠が空くこと（接続の終わりの後の `close_view`）までは待たない。
 
 崩れたトークンの代表は、正しい値 `<正>`（`fake.target` の `Display` の 64 文字）から作る。
 
