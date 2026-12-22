@@ -4529,6 +4529,29 @@ mod tests {
         };
         assert!(reports(&reads_column(999), "cannot name the column at 2"));
         assert!(!reports(&reads_column(body), "cannot name the column"));
+        // An index's expression column has no name; its rowid has one.
+        db.execute("CREATE INDEX tasks_lower_id ON tasks(lower(id))", [])
+            .unwrap();
+        let expression: i64 = db
+            .query_row(
+                "SELECT rootpage FROM sqlite_schema WHERE name='tasks_lower_id'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let reads_index = |column: i64| {
+            vec![
+                synthetic("Init", 0, 1, 0),
+                synthetic("OpenRead", 0, expression, 0),
+                synthetic("Column", 0, column, 3),
+                synthetic("Halt", 0, 0, 0),
+            ]
+        };
+        assert!(
+            reports(&reads_index(0), "cannot name the column at 2"),
+            "expression"
+        );
+        assert!(!reports(&reads_index(1), "cannot name the column"), "rowid");
         let guarded = Probe {
             guarded: &[("body", &["body"])],
             caps: &[("body", "?1")],
