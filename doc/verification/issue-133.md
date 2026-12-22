@@ -82,15 +82,16 @@ expected to fail.
 ## Limits
 
 - A value computed from a loaded value (`Concat`, arithmetic) carries no
-  value mark, and the arguments of `AggStep` are not checked for one. A
-  load on the over-cap path is found from the `Column` itself, so
-  `col || ''` is still reported as a load. What is missed is a function
-  or an aggregate that receives a value computed from the capped column's
-  loaded value (for example `instr(col || '', ?)`). Follow-up: #176.
+  value mark. A load on the over-cap path is found from the `Column`
+  itself, so `col || ''` is still reported as a load. What is missed is a
+  function that receives a value computed from the capped column's loaded
+  value (for example `instr(col || '', ?)`), and any aggregate argument:
+  the arguments of `AggStep` are not checked for a value mark, computed or
+  not. Follow-up: #176.
 - The test checks that the opcodes with a write class are those with a
   flow class, but not that each opcode is on exactly one write list. No
-  opcode is on two today; one put on two lists would lose its value mark.
-  Follow-up: #177.
+  opcode is on two today; one put on two lists could incorrectly clear a
+  value mark. Follow-up: #177.
 - `@name` and `$name` parameters, and functions whose argument count is
   not fixed (a negative count in `p4`), are refused, failing closed.
 - A probe with a cap also refuses correct SQL that reads its table as two
@@ -117,6 +118,7 @@ expected to fail.
 | 2 | Opus (fix diff) | Medium 1, Low 6 | fixed in `ef953922`, and the design and this record |
 | 3 | Sol (fix diff) | Low 1 (a limit worded wrongly) | fixed in the design and this record |
 | 3 | Opus (fix diff) | Low 1 (one write class per opcode is not checked) | recorded as a limit above; #177 |
+| confirmation | Sol (doc fix) | Low 2 (wording of the two limits above) | reworded as suggested |
 
 Two of the round 2 findings were raised by both reviewers: an opcode with a
 write arm but no class, and a cursor number opened on two b-trees.
