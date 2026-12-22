@@ -39,8 +39,9 @@ past every `Column`.
 ## Host checks
 
 Code SHA `ef953922` (branch `fix/issue-133`, after the second implementation
-review), macOS host (Apple M1 Max), rustc and cargo 1.100.1, from a clean
-worktree.
+review). The checks ran at `a35ce14e`, which changes only `doc/` after it,
+from a clean worktree, on the macOS host (Apple M1 Max) with rustc and
+cargo 1.100.1.
 
 | Command | Result |
 | --- | --- |
