@@ -2698,7 +2698,6 @@ mod tests {
         "ElseEq",
         "Filter",
         "Found",
-        "Gosub",
         "IdxGE",
         "IdxGT",
         "IdxLE",
@@ -2734,14 +2733,90 @@ mod tests {
     ];
     /// Opcodes that put rows in order: a sorter, or a b-tree built to sort.
     const SORTS: [&str; 3] = ["OpenEphemeral", "SorterOpen", "Sort"];
-    /// Opcodes that write the register P1, P2 or P3, as far as the probes
-    /// need: an opcode left out keeps what the walk knows of its output.
-    const WRITES_P1: &[&str] = &["Gosub", "InitCoroutine", "SoftNull", "Yield"];
-    const WRITES_P2: &[&str] = &[
+    /// Comparison affinity (sqliteInt.h): the low bits of a comparison's P5.
+    /// A TEXT comparison compares a size as text, so no cap decides it.
+    const SQLITE_AFF_MASK: i64 = 0x47;
+    const SQLITE_AFF_TEXT: i64 = 0x42;
+    /// How each opcode the walk accepts writes registers (vdbe.c). An
+    /// opcode on none of these lists, nor handled by `writes` itself, is
+    /// unknown: the probe reports it, since neither its writes nor its
+    /// jumps are known. Which of them jump is decided by `successors`.
+    ///
+    /// Opcodes that write no register.
+    const NO_WRITES: &[&str] = &[
+        "Close",
+        "ColumnsUsed",
+        "Compare",
+        "CursorHint",
+        "DeferredSeek",
+        "ElseEq",
+        "EndCoroutine",
+        "Eq",
+        "Explain",
+        "Filter",
+        "FinishSeek",
+        "Found",
+        "Ge",
+        "Goto",
+        "Gt",
+        "Halt",
+        "IdxGE",
+        "IdxGT",
+        "IdxLE",
+        "IdxLT",
+        "If",
+        "IfEmpty",
+        "IfNoHope",
+        "IfNot",
+        "IfNotOpen",
+        "IfSizeBetween",
+        "Init",
+        "IsNull",
+        "IsType",
+        "Jump",
+        "Last",
+        "Le",
+        "Lt",
+        "Ne",
+        "Next",
+        "NoConflict",
+        "Noop",
+        "NotExists",
+        "NotFound",
+        "NotNull",
+        "NullRow",
+        "Once",
+        "OpenEphemeral",
+        "OpenPseudo",
+        "OpenRead",
+        "Prev",
+        "ReleaseReg",
+        "ReopenIdx",
+        "ResultRow",
+        "Return",
+        "Rewind",
+        "SeekEnd",
+        "SeekGE",
+        "SeekGT",
+        "SeekLE",
+        "SeekLT",
+        "SeekRowid",
+        "SeekScan",
+        "Sort",
+        "SorterInsert",
+        "SorterNext",
+        "SorterOpen",
+        "SorterSort",
+        "TableLock",
+        "Transaction",
+        "IdxInsert",
+    ];
+    /// Opcodes that overwrite the register P1, P2 or P3.
+    const OVER_P1: &[&str] = &["CollSeq", "Gosub", "InitCoroutine", "SoftNull", "Yield"];
+    const OVER_P2: &[&str] = &[
         "BeginSubrtn",
         "BitNot",
         "Blob",
-        "Copy",
         "Count",
         "IdxRowid",
         "Int64",
@@ -2751,7 +2826,6 @@ mod tests {
         "Real",
         "RowData",
         "Rowid",
-        "SCopy",
         "Sequence",
         "SorterData",
         "String",
@@ -2759,7 +2833,7 @@ mod tests {
         "Variable",
         "ZeroOrNull",
     ];
-    const WRITES_P3: &[&str] = &[
+    const OVER_P3: &[&str] = &[
         "Add",
         "AggValue",
         "And",
@@ -2769,7 +2843,6 @@ mod tests {
         "Concat",
         "Divide",
         "Function",
-        "MakeRecord",
         "Multiply",
         "Offset",
         "Or",
@@ -2779,6 +2852,20 @@ mod tests {
         "ShiftRight",
         "Subtract",
     ];
+    /// Opcodes that change the register P1 or P3 in place, or only on some
+    /// paths: what was loaded into it may still be there.
+    const REWRITE_P1: &[&str] = &[
+        "AddImm",
+        "AggFinal",
+        "Cast",
+        "DecrJumpZero",
+        "IfNotZero",
+        "IfPos",
+        "MustBeInt",
+        "RealAffinity",
+        "RowSetTest",
+    ];
+    const REWRITE_P3: &[&str] = &["AggStep", "IfNullRow"];
     /// The `pipeline_runs` keys stored before `state`, sized by `RUN_HEAD`.
     const RUN_KEYS: &[&str] = &["id", "task_id", "goal_id", "project_id"];
     const RUN_STATE: &[&str] = &["id", "task_id", "goal_id", "project_id", "state"];
@@ -2804,13 +2891,49 @@ mod tests {
         "worktree",
         "branch",
     ];
+    /// The cap parameter of each capped column of the run probes.
+    const GOAL_RUN_CAPS: &[(&str, &str)] = &[
+        ("id", ":key_cap"),
+        ("task_id", ":key_cap"),
+        ("goal_id", ":key_cap"),
+        ("project_id", ":key_cap"),
+        ("state", ":word_cap"),
+    ];
+    const TASK_RUN_CAPS: &[(&str, &str)] = &[
+        ("id", ":key_cap"),
+        ("task_id", ":key_cap"),
+        ("goal_id", ":key_cap"),
+        ("project_id", ":key_cap"),
+        ("state", ":word_cap"),
+        ("base_commit", ":key_cap"),
+        ("head_commit", ":key_cap"),
+        ("worktree", ":path_cap"),
+        ("branch", ":branch_cap"),
+    ];
 
     struct Op {
         opcode: String,
         p1: i64,
         p2: i64,
         p3: i64,
+        p4: Option<String>,
         p5: i64,
+    }
+
+    impl Op {
+        /// The function an `OP_Function` calls, as `EXPLAIN` shows its P4
+        /// (`name(arguments)`).
+        fn function(&self) -> Option<&str> {
+            self.p4.as_deref()?.split_once('(').map(|(name, _)| name)
+        }
+
+        /// The number of arguments of an `OP_Function`, from its P4; `None`
+        /// when P4 does not give a count of zero or more.
+        fn arguments(&self) -> Option<i64> {
+            let (_, rest) = self.p4.as_deref()?.split_once('(')?;
+            let count: i64 = rest.strip_suffix(')')?.parse().ok()?;
+            (count >= 0).then_some(count)
+        }
     }
 
     /// One `OP_Column` on a b-tree of a table: its address, whether it reads
@@ -2845,6 +2968,10 @@ mod tests {
         sorts: bool,
         /// Whether the program must read only indexes, never a table b-tree.
         index_only: bool,
+        /// Each column a guard names, and the parameter (`:name` or `?N`)
+        /// bound to its cap: a size test of the column decides only against
+        /// that parameter.
+        caps: &'static [(&'static str, &'static str)],
     }
 
     impl Probe {
@@ -2858,24 +2985,37 @@ mod tests {
                 no_values: &[],
                 index_only: false,
                 sorts: false,
+                caps: &[],
             }
         }
     }
 
-    fn explain(db: &Connection, sql: &str) -> Vec<Op> {
+    /// The bytecode of `sql`, and the name of each of its parameters (the
+    /// first is parameter 1): `:name` for a named one, `?N` for a numbered.
+    fn explain(db: &Connection, sql: &str) -> (Vec<Op>, Vec<Option<String>>) {
         let mut statement = db.prepare(&format!("EXPLAIN {sql}")).unwrap();
+        let names = (1..=statement.parameter_count())
+            .map(|index| statement.parameter_name(index).map(String::from))
+            .collect();
         // EXPLAIN only compiles the statement; its parameters stay unbound (NULL).
         let unbound = vec![rusqlite::types::Null; statement.parameter_count()];
         let ops = statement.query_map(rusqlite::params_from_iter(unbound), |row| {
+            let p4 = match row.get::<_, rusqlite::types::Value>(5)? {
+                rusqlite::types::Value::Text(text) => Some(text),
+                rusqlite::types::Value::Integer(number) => Some(number.to_string()),
+                _ => None,
+            };
             Ok(Op {
                 opcode: row.get(1)?,
                 p1: row.get(2)?,
                 p2: row.get(3)?,
                 p3: row.get(4)?,
+                p4,
                 p5: row.get(6)?,
             })
         });
-        ops.unwrap().collect::<rusqlite::Result<_>>().unwrap()
+        let ops = ops.unwrap().collect::<rusqlite::Result<_>>().unwrap();
+        (ops, names)
     }
 
     fn names(db: &Connection, sql: &str, name: &str) -> Vec<Option<String>> {
@@ -2943,87 +3083,131 @@ mod tests {
     type Registers = std::collections::BTreeSet<i64>;
 
     /// What some registers hold, on every path into one address, for one
-    /// capped column: its size in bytes, or NULL; and, on some path, its
-    /// loaded value. `bound` holds a bound parameter as bound, unchanged by
-    /// any arithmetic: the only operand a size test may decide against.
+    /// capped column: the output of its length-only read (`length`), one
+    /// `octet_length` of that (`size`, its size in bytes), NULL, or its cap
+    /// parameter as bound, unchanged by any arithmetic (`cap`, the only
+    /// operand a size test may decide against); and, on some path, its
+    /// loaded value.
     #[derive(Clone, Default, PartialEq, Eq)]
     struct Holds {
+        length: Registers,
         size: Registers,
         null: Registers,
         value: Registers,
-        bound: Registers,
+        cap: Registers,
     }
 
     impl Holds {
         /// What holds on both of two paths that meet.
         fn join(&self, other: &Self) -> Self {
             Self {
+                length: self.length.intersection(&other.length).copied().collect(),
                 size: self.size.intersection(&other.size).copied().collect(),
                 null: self.null.intersection(&other.null).copied().collect(),
                 value: self.value.union(&other.value).copied().collect(),
-                bound: self.bound.intersection(&other.bound).copied().collect(),
+                cap: self.cap.intersection(&other.cap).copied().collect(),
             }
         }
     }
 
-    /// The registers an opcode writes, as far as the probes need to know.
-    fn written(op: &Op) -> Vec<i64> {
+    /// The registers an opcode writes, each with whether what was loaded
+    /// into it may still be there after (an in-place change, or a write on
+    /// some paths only); `None` for an opcode the walk does not know.
+    fn writes(op: &Op) -> Option<Vec<(i64, bool)>> {
         let opcode = op.opcode.as_str();
-        if opcode == "Null" {
-            return (op.p2..=op.p3.max(op.p2)).collect();
-        }
-        let mut registers = Vec::new();
-        if WRITES_P1.contains(&opcode) {
-            registers.push(op.p1);
-        }
-        if WRITES_P2.contains(&opcode) {
-            registers.push(op.p2);
-        }
-        if WRITES_P3.contains(&opcode) {
-            registers.push(op.p3);
-        }
-        registers
+        let range = |first: i64, count: i64| first..first + count.max(0);
+        let found: Vec<(i64, bool)> = match opcode {
+            "Null" => (op.p2..=op.p3.max(op.p2)).map(|r| (r, false)).collect(),
+            "Copy" => (op.p2..=op.p2 + op.p3.max(0)).map(|r| (r, false)).collect(),
+            "SCopy" => vec![(op.p2, false)],
+            "Affinity" => range(op.p1, op.p2).map(|r| (r, true)).collect(),
+            "MakeRecord" => range(op.p1, op.p2)
+                .map(|r| (r, true))
+                .chain([(op.p3, false)])
+                .collect(),
+            "RowSetRead" => vec![(op.p1, true), (op.p3, false)],
+            _ => {
+                let lists = [
+                    (OVER_P1, op.p1, false),
+                    (OVER_P2, op.p2, false),
+                    (OVER_P3, op.p3, false),
+                    (REWRITE_P1, op.p1, true),
+                    (REWRITE_P3, op.p3, true),
+                ];
+                if !NO_WRITES.contains(&opcode)
+                    && !lists.iter().any(|(list, _, _)| list.contains(&opcode))
+                {
+                    return None;
+                }
+                lists
+                    .iter()
+                    .filter(|(list, _, _)| list.contains(&opcode))
+                    .map(|(_, register, keeps)| (*register, *keeps))
+                    .collect()
+            }
+        };
+        Some(found)
     }
 
     /// What holds after `op`, which reads `read` of the table (if any), for
-    /// the capped column `capped`. A function of its size is a size (the
-    /// `ifnull` around `octet_length` is coded inline), a copy keeps what
-    /// its source held, and a `Column` of it yields its size (length flag)
-    /// or its value (no flag; a `typeof()` read yields neither).
-    fn step(op: &Op, read: Option<&ColumnRead>, capped: &str, before: &Holds) -> Holds {
+    /// the capped column `capped` with the cap parameters `caps` (their
+    /// numbers). A `Column` of it yields its length (length flag) or its
+    /// value (no flag; a `typeof()` read yields neither), `octet_length` of
+    /// that length is its size (the `ifnull` around it is coded inline), a
+    /// copy keeps what its source held, and `Variable` of a cap parameter
+    /// holds the cap. A write clears what held in the register, except a
+    /// loaded value an in-place change may leave there.
+    fn step(
+        op: &Op,
+        read: Option<&ColumnRead>,
+        capped: &str,
+        caps: &Registers,
+        before: &Holds,
+    ) -> Holds {
         let opcode = op.opcode.as_str();
         let mut after = before.clone();
-        for register in written(op) {
-            after.size.remove(&register);
-            after.null.remove(&register);
-            after.value.remove(&register);
-            after.bound.remove(&register);
+        let written = writes(op).unwrap_or_default();
+        for (register, keeps) in &written {
+            after.length.remove(register);
+            after.size.remove(register);
+            after.null.remove(register);
+            after.cap.remove(register);
+            if !keeps {
+                after.value.remove(register);
+            }
         }
         match opcode {
-            "Function" | "PureFunc" if before.size.contains(&op.p2) => {
+            "Function" | "PureFunc"
+                if op.function() == Some("octet_length") && before.length.contains(&op.p2) =>
+            {
                 after.size.insert(op.p3);
             }
             "Copy" | "SCopy" => {
-                for (from, to) in [
-                    (&before.size, &mut after.size),
-                    (&before.null, &mut after.null),
-                    (&before.value, &mut after.value),
-                    (&before.bound, &mut after.bound),
-                ] {
-                    if from.contains(&op.p1) {
-                        to.insert(op.p2);
+                let last = if opcode == "Copy" { op.p3.max(0) } else { 0 };
+                for offset in 0..=last {
+                    let (source, target) = (op.p1 + offset, op.p2 + offset);
+                    for (from, to) in [
+                        (&before.length, &mut after.length),
+                        (&before.size, &mut after.size),
+                        (&before.null, &mut after.null),
+                        (&before.value, &mut after.value),
+                        (&before.cap, &mut after.cap),
+                    ] {
+                        if from.contains(&source) {
+                            to.insert(target);
+                        }
                     }
                 }
             }
-            "Null" => after.null.extend(written(op)),
-            "Variable" => {
-                after.bound.insert(op.p2);
+            "Null" => after.null.extend(written.iter().map(|(register, _)| *register)),
+            "Variable" if caps.contains(&op.p1) => {
+                after.cap.insert(op.p2);
             }
             _ => {}
         }
         if let Some(read) = read.filter(|read| read.column == capped) {
             if read.bytes {
-                after.size.insert(read.register);
+                after.length.insert(read.register);
             } else if !read.sized {
                 after.value.insert(read.register);
             }
@@ -3034,10 +3218,11 @@ mod tests {
     /// Whether a conditional jump jumps (`Some(true)`), falls through
     /// (`Some(false)`) or may do either. NULL operands decide as SQLite
     /// does. With `over`, a size of the capped column is larger than every
-    /// cap, so a size test against a bound parameter as bound takes its
-    /// over-cap branch. Against anything else (a parameter plus one, a
-    /// literal, another column) it may go either way. The value bound to
-    /// each cap parameter is checked by the reader tests, not here.
+    /// cap, so a numeric size test against its cap parameter as bound takes
+    /// its over-cap branch. Against anything else (another parameter, a
+    /// parameter plus one, a literal, another column), or compared as text,
+    /// it may go either way. The value bound to each cap parameter is
+    /// checked by the reader tests, not here.
     fn decide(op: &Op, before: &Holds, over: bool) -> Option<bool> {
         let opcode = op.opcode.as_str();
         let null = |register: i64| before.null.contains(&register);
@@ -3046,7 +3231,10 @@ mod tests {
             if op.p5 & SQLITE_NULLEQ == 0 && (null(op.p1) || null(op.p3)) {
                 return Some(op.p5 & SQLITE_JUMPIFNULL != 0);
             }
-            let cap = |register: i64| before.bound.contains(&register);
+            if op.p5 & SQLITE_AFF_MASK == SQLITE_AFF_TEXT {
+                return None;
+            }
+            let cap = |register: i64| before.cap.contains(&register);
             return match (large(op.p3), large(op.p1)) {
                 (true, false) if cap(op.p1) => Some(matches!(opcode, "Gt" | "Ge" | "Ne")),
                 (false, true) if cap(op.p3) => Some(matches!(opcode, "Lt" | "Le" | "Ne")),
@@ -3070,10 +3258,11 @@ mod tests {
         None
     }
 
-    /// The addresses the instruction at `at` may continue at. A subroutine
-    /// entered in line falls through its `Return`; a called one returns
-    /// after its `Gosub`, which is followed both ways. A co-routine is
-    /// entered or resumed at any `Yield`, and ends at a `Yield`'s P2.
+    /// The addresses the instruction at `at` may continue at. A `Gosub`
+    /// enters its subroutine, whose `Return` continues after every `Gosub`
+    /// of the same return register, and falls through when the subroutine
+    /// was entered in line (P3). A co-routine is entered or resumed at any
+    /// `Yield`, and ends at a `Yield`'s P2.
     fn successors(ops: &[Op], at: usize, decided: Option<bool>) -> Vec<usize> {
         let op = &ops[at];
         let opcode = op.opcode.as_str();
@@ -3081,12 +3270,21 @@ mod tests {
         let jump = address(op.p2);
         let mut next: Vec<usize> = match opcode {
             "Halt" => Vec::new(),
-            "Goto" | "Init" => jump.into_iter().collect(),
+            "Goto" | "Init" | "Gosub" => jump.into_iter().collect(),
             "Jump" => [op.p1, op.p2, op.p3]
                 .into_iter()
                 .filter_map(address)
                 .collect(),
-            "Return" if op.p3 == 0 => Vec::new(),
+            "Return" => (op.p3 != 0)
+                .then_some(at + 1)
+                .into_iter()
+                .chain(
+                    ops.iter()
+                        .enumerate()
+                        .filter(|(_, other)| other.opcode == "Gosub" && other.p1 == op.p1)
+                        .map(|(index, _)| index + 1),
+                )
+                .collect(),
             "InitCoroutine" => vec![jump.unwrap_or(at + 1)],
             "Yield" => ops
                 .iter()
@@ -3119,14 +3317,16 @@ mod tests {
     }
 
     /// Every address the program reaches from its start, with what holds
-    /// there for the capped column `capped` of `table`. With `over`, its
-    /// size is above every cap: each size test of it takes only its
-    /// over-cap branch, and every other test both branches.
+    /// there for the capped column `capped` of `table`, whose cap is bound
+    /// to the parameters `caps`. With `over`, its size is above its cap:
+    /// each size test of it against the cap takes only its over-cap branch,
+    /// and every other test both branches.
     fn walk(
         ops: &[Op],
         reads: &[ColumnRead],
         table: &str,
         capped: &str,
+        caps: &Registers,
         over: bool,
     ) -> std::collections::BTreeMap<usize, Holds> {
         let read_at: std::collections::BTreeMap<usize, &ColumnRead> = reads
@@ -3149,7 +3349,7 @@ mod tests {
             };
             reached.insert(at, before.clone());
             let op = &ops[at];
-            let after = step(op, read_at.get(&at).copied(), capped, &before);
+            let after = step(op, read_at.get(&at).copied(), capped, caps, &before);
             for next in successors(ops, at, decide(op, &before, over)) {
                 pending.push((next, after.clone()));
             }
@@ -3159,9 +3359,40 @@ mod tests {
 
     /// What the bytecode of a probe reads that it must not.
     fn violations(db: &Connection, probe: &Probe) -> Vec<String> {
-        let ops = explain(db, &probe.sql);
-        let reads = column_reads(db, &ops);
+        let (ops, names) = explain(db, &probe.sql);
+        program_violations(db, probe, &ops, &names)
+    }
+
+    /// Whether a cap is declared by a parameter name SQLite gives:
+    /// `:name`, or `?N` for a numbered parameter.
+    fn cap_name(name: &str) -> bool {
+        if let Some(rest) = name.strip_prefix(':') {
+            return !rest.is_empty();
+        }
+        name.strip_prefix('?')
+            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+    }
+
+    /// What a program `ops`, with the parameter names `names`, reads that
+    /// the probe must not; every check of a probe is here.
+    fn program_violations(
+        db: &Connection,
+        probe: &Probe,
+        ops: &[Op],
+        names: &[Option<String>],
+    ) -> Vec<String> {
+        let reads = column_reads(db, ops);
         let mut found = Vec::new();
+        for (at, op) in ops.iter().enumerate() {
+            if writes(op).is_none() {
+                found.push(format!("unknown opcode {} at {at}", op.opcode));
+            }
+            if matches!(op.opcode.as_str(), "Function" | "PureFunc") && op.arguments().is_none()
+            {
+                let name = op.function().unwrap_or(&op.opcode);
+                found.push(format!("cannot read the arguments of {name} at {at}"));
+            }
+        }
         if !probe.sorts && ops.iter().any(|op| SORTS.contains(&op.opcode.as_str())) {
             found.push(String::from("sorts"));
         }
@@ -3202,7 +3433,36 @@ mod tests {
             .collect();
         capped.sort_unstable();
         capped.dedup();
+        for (column, name) in probe.caps {
+            if !cap_name(name) {
+                found.push(format!("declares the cap {name} of {column} without : or ?"));
+            } else if !names.iter().any(|known| known.as_deref() == Some(*name)) {
+                found.push(format!(
+                    "declares the cap {name} the statement does not have"
+                ));
+            }
+            if !capped.contains(column) {
+                found.push(format!("declares a cap for {column}, which no guard names"));
+            }
+        }
         for cap in capped {
+            let declared: Vec<&str> = probe
+                .caps
+                .iter()
+                .filter(|(column, _)| *column == cap)
+                .map(|(_, name)| *name)
+                .collect();
+            if declared.is_empty() {
+                found.push(format!("declares no cap for {cap}"));
+            }
+            let parameters: Registers = (1..)
+                .zip(names)
+                .filter(|(_, name)| {
+                    name.as_deref()
+                        .is_some_and(|name| declared.contains(&name))
+                })
+                .map(|(number, _)| number)
+                .collect();
             if !reads_of(&reads, probe.table, cap)
                 .iter()
                 .any(|read| read.bytes)
@@ -3211,7 +3471,7 @@ mod tests {
             }
             // The over-cap path reaches no load of the column, nor of a
             // column it guards.
-            let reached = walk(&ops, &reads, probe.table, cap, true);
+            let reached = walk(ops, &reads, probe.table, cap, &parameters, true);
             for read in &reads {
                 let guarded = probe
                     .guarded
@@ -3229,11 +3489,12 @@ mod tests {
                 }
             }
             // Its size comes from a length-only read: no function, on any
-            // path, receives its loaded value.
-            for (at, holds) in walk(&ops, &reads, probe.table, cap, false) {
+            // path, receives its loaded value as any of its arguments.
+            for (at, holds) in walk(ops, &reads, probe.table, cap, &parameters, false) {
                 let op = &ops[at];
+                let arguments = op.arguments().unwrap_or(0);
                 if matches!(op.opcode.as_str(), "Function" | "PureFunc")
-                    && holds.value.contains(&op.p2)
+                    && (op.p2..op.p2 + arguments).any(|register| holds.value.contains(&register))
                 {
                     found.push(format!("passes the value of {cap} to a function at {at}"));
                 }
@@ -3250,8 +3511,13 @@ mod tests {
     // is walked with that column larger than every cap: each size test of it
     // takes only its over-cap branch, every other test both. No `Column`
     // without a length-only flag, of the column or of a column it guards, may
-    // be reachable on that walk. A capped column's size also comes only from
-    // a length-only read: no function receives its value on any path. The
+    // be reachable on that walk. A size test decides only as a number, of
+    // one `octet_length` of a length-only read, against the cap parameter
+    // declared for that column (`caps`); every capped column declares one,
+    // by a name the statement has. Every opcode of every probe is one the
+    // walk knows how it writes. A capped column's size also comes only from
+    // a length-only read: no function receives its value, as any argument,
+    // on any path; a function whose argument count is unknown fails. The
     // over-cap walk alone passes `root-length-cast`, since the WHERE clause of
     // Project fields already skips an over-cap row. Only the Tasks page may
     // sort (`OpenEphemeral`, `SorterOpen` or `Sort`), after the inventory has
@@ -3282,6 +3548,15 @@ mod tests {
     // - `inventory-order-by-id`: the Task inventory sorts by the key value.
     // - `inventory-order-by-size`: the Task inventory sorts by `key_bytes`,
     //   its sizes only, and fails by the sort itself.
+    // - `projects-id-root-cap`, `goals-key-project`: a key guard compares
+    //   with the cap of another column, or with a parameter that is no cap.
+    // - `goals-key-cap-cast-text`: the cap is compared as text.
+    // - `goals-key-size-sign`, `goals-key-size-twice`: the guard compares a
+    //   function of the size, or the size of the size.
+    // - `goals-key-cap-left-widened`: the cap on the left, plus one. The
+    //   same guard with the cap on the left as bound passes.
+    // - `task-body-cap-*`: the declaration names a parameter the statement
+    //   lacks, a name of the wrong form, no cap, or a column no guard names.
     #[test]
     fn t_a_work_bytecode_reads_sizes_before_values() {
         let goals = Scope::Goals(ProjectId(Uuid::nil()));
@@ -3291,11 +3566,13 @@ mod tests {
             probes.push(Probe {
                 guarded: &[("id", &["id"]), ("version", &["id", "root"])],
                 sized_only: &["root", "body"],
+                caps: &[("id", ":key_cap"), ("root", ":root_cap")],
                 ..Probe::new("Projects page", Scope::Projects.scan_sql(after), "projects")
             });
             probes.push(Probe {
                 guarded: &[("id", &["id"]), ("version", &["id"])],
                 sized_only: &["body"],
+                caps: &[("id", ":key_cap")],
                 ..Probe::new("Goals page", goals.scan_sql(after), "goals")
             });
             // The inventory sizes the Task keys before this scan sorts them.
@@ -3303,6 +3580,7 @@ mod tests {
                 guarded: &[("project_id", &["project_id"])],
                 no_values: &["body"],
                 sorts: true,
+                caps: &[("project_id", ":key_cap")],
                 ..Probe::new("Tasks page", tasks.scan_sql(after), "tasks")
             });
         }
@@ -3315,6 +3593,7 @@ mod tests {
             Probe {
                 guarded: &[("project_id", &["project_id"])],
                 no_values: &["body"],
+                caps: &[("project_id", "?3")],
                 ..Probe::new("Goal cursor", GOAL_CURSOR_SQL, "goals")
             },
             Probe {
@@ -3323,10 +3602,12 @@ mod tests {
                     ("goal_id", &["project_id", "goal_id"]),
                 ],
                 no_values: &["body"],
+                caps: &[("project_id", "?4"), ("goal_id", "?4")],
                 ..Probe::new("Task cursor", TASK_CURSOR_SQL, "tasks")
             },
             Probe {
                 guarded: &[("root", &["root"]), ("body", &["root", "body"])],
+                caps: &[("root", "?2"), ("body", "?3")],
                 ..Probe::new("Project fields", PROJECT_FIELDS_SQL, "projects")
             },
             Probe {
@@ -3334,6 +3615,7 @@ mod tests {
                     ("project_id", &["project_id"]),
                     ("body", &["project_id", "body"]),
                 ],
+                caps: &[("project_id", "?4"), ("body", "?3")],
                 ..Probe::new("Goal body", GOAL_BODY_SQL, "goals")
             },
             Probe {
@@ -3342,6 +3624,7 @@ mod tests {
                     ("version", &["project_id"]),
                 ],
                 sized_only: &["body"],
+                caps: &[("project_id", "?3")],
                 ..Probe::new("Task Goal header", TASK_GOAL_SQL, "goals")
             },
             Probe {
@@ -3355,6 +3638,7 @@ mod tests {
             },
             Probe {
                 guarded: &[("body", &["body"])],
+                caps: &[("body", "?2")],
                 ..Probe::new("Task body", TASK_BODY_SQL, "tasks")
             },
             Probe {
@@ -3374,6 +3658,7 @@ mod tests {
             Probe {
                 guarded: &[("project_id", RUN_KEYS), ("state", RUN_STATE)],
                 no_values: &["worktree", "branch", "body"],
+                caps: GOAL_RUN_CAPS,
                 ..Probe::new("Goal run", goal_run_sql(), "pipeline_runs")
             },
             Probe {
@@ -3386,6 +3671,7 @@ mod tests {
                     ("branch", RUN_BRANCH),
                 ],
                 no_values: &["body"],
+                caps: TASK_RUN_CAPS,
                 ..Probe::new("Task run", task_run_sql(), "pipeline_runs")
             },
             Probe {
@@ -3394,6 +3680,7 @@ mod tests {
                     ("state", &["kind", "provider", "state"]),
                 ],
                 no_values: &["body"],
+                caps: &[("kind", "?2"), ("provider", "?2"), ("state", "?2")],
                 ..Probe::new("pipeline step", PIPELINE_STEP_SQL, "pipeline_steps")
             },
         ]);
@@ -3574,6 +3861,337 @@ mod tests {
             ("LIMIT ?2", "ORDER BY key_bytes LIMIT ?2"),
             "sorts",
         );
+        // A size test decides only against the cap declared for its column,
+        // as a number, of one `octet_length` of a length-only read.
+        let id_guard = "CASE WHEN octet_length(id)<=:key_cap THEN id END";
+        for (name, what, to) in [
+            (
+                "projects-id-root-cap",
+                "Projects page",
+                "CASE WHEN octet_length(id)<=:root_cap THEN id END",
+            ),
+            (
+                "goals-key-project",
+                "Goals page",
+                "CASE WHEN octet_length(id)<=:project THEN id END",
+            ),
+            (
+                "goals-key-cap-cast-text",
+                "Goals page",
+                "CASE WHEN octet_length(id)<=CAST(:key_cap AS TEXT) THEN id END",
+            ),
+            (
+                "goals-key-size-sign",
+                "Goals page",
+                "CASE WHEN sign(octet_length(id))<=:key_cap THEN id END",
+            ),
+            (
+                "goals-key-size-twice",
+                "Goals page",
+                "CASE WHEN octet_length(octet_length(id))<=:key_cap THEN id END",
+            ),
+            (
+                "goals-key-cap-left-widened",
+                "Goals page",
+                "CASE WHEN :key_cap+1>=octet_length(id) THEN id END",
+            ),
+        ] {
+            mutated(name, what, (id_guard, to), "reads id past the cap of id");
+        }
+        // The cap on the left decides as well.
+        let mut kept = probes
+            .iter()
+            .find(|probe| probe.what == "Goals page")
+            .unwrap()
+            .clone();
+        kept.sql = kept.sql.replace(
+            id_guard,
+            "CASE WHEN :key_cap>=octet_length(id) THEN id END",
+        );
+        let found = violations(db, &kept);
+        assert!(found.is_empty(), "goals-key-cap-left: {found:?}");
+        // Declarations of the caps.
+        let declared = |name: &str, caps: &'static [(&'static str, &'static str)], expected: &str| {
+            let mut mutant = probes
+                .iter()
+                .find(|probe| probe.what == "Task body")
+                .unwrap()
+                .clone();
+            mutant.caps = caps;
+            let found = violations(db, &mutant);
+            assert!(
+                found.iter().any(|found| found.starts_with(expected)),
+                "{name}: {found:?}"
+            );
+        };
+        declared(
+            "task-body-cap-missing",
+            &[("body", "?9")],
+            "declares the cap ?9 the statement does not have",
+        );
+        declared(
+            "task-body-cap-bad-name",
+            &[("body", "2")],
+            "declares the cap 2 of body without : or ?",
+        );
+        declared("task-body-cap-undeclared", &[], "declares no cap for body");
+        declared(
+            "task-body-cap-stale-column",
+            &[("body", "?2"), ("id", "?2")],
+            "declares a cap for id, which no guard names",
+        );
+        // The affinity mask and the TEXT affinity match the SQLite built in.
+        let comparison = |sql: &str| {
+            let (ops, _) = explain(db, sql);
+            let compare = ops
+                .iter()
+                .find(|op| COMPARE_JUMPS.contains(&op.opcode.as_str()))
+                .unwrap();
+            compare.p5 & SQLITE_AFF_MASK
+        };
+        assert_eq!(
+            comparison("SELECT 1 FROM projects WHERE octet_length(id)<=CAST(?1 AS TEXT)"),
+            SQLITE_AFF_TEXT
+        );
+        assert_ne!(
+            comparison("SELECT 1 FROM projects WHERE octet_length(id)<=?1"),
+            SQLITE_AFF_TEXT
+        );
+    }
+
+    fn synthetic(opcode: &str, p1: i64, p2: i64, p3: i64) -> Op {
+        Op {
+            opcode: opcode.into(),
+            p1,
+            p2,
+            p3,
+            p4: None,
+            p5: 0,
+        }
+    }
+
+    fn registers(of: &[i64]) -> Registers {
+        of.iter().copied().collect()
+    }
+
+    // T-A-WORK walk rules, on programs built by hand: each case is paired
+    // with one that differs in the single point the rule decides.
+    #[test]
+    fn t_a_work_walk_decides_size_tests_only_against_caps() {
+        // A comparison jumps when `r[P3] <op> r[P1]`; the size is larger.
+        // (opcode, jumps with the size in P3, jumps with the size in P1)
+        let truth = [
+            ("Lt", false, true),
+            ("Le", false, true),
+            ("Gt", true, false),
+            ("Ge", true, false),
+            ("Eq", false, false),
+            ("Ne", true, true),
+        ];
+        for (opcode, size_in_p3, size_in_p1) in truth {
+            for (p1, p3, jumps) in [(1, 2, size_in_p3), (2, 1, size_in_p1)] {
+                let op = synthetic(opcode, p1, 9, p3);
+                let holds = Holds {
+                    size: registers(&[2]),
+                    cap: registers(&[1]),
+                    ..Holds::default()
+                };
+                assert_eq!(decide(&op, &holds, true), Some(jumps), "{opcode} {p1} {p3}");
+                assert_eq!(decide(&op, &holds, false), None, "{opcode} not over");
+                let uncapped = Holds {
+                    cap: Registers::new(),
+                    ..holds.clone()
+                };
+                assert_eq!(decide(&op, &uncapped, true), None, "{opcode} no cap");
+                let length = Holds {
+                    size: Registers::new(),
+                    length: registers(&[2]),
+                    ..holds.clone()
+                };
+                assert_eq!(decide(&op, &length, true), None, "{opcode} length");
+            }
+        }
+        // A text comparison is not decided; blob and numeric ones are.
+        let holds = Holds {
+            size: registers(&[2]),
+            cap: registers(&[1]),
+            ..Holds::default()
+        };
+        for (affinity, decided) in [(0x42, false), (0x41, true), (0x43, true)] {
+            let op = Op {
+                p5: affinity,
+                ..synthetic("Gt", 1, 9, 2)
+            };
+            assert_eq!(decide(&op, &holds, true).is_some(), decided, "{affinity:#x}");
+        }
+
+        let none = Registers::new();
+        let caps = registers(&[3]);
+        let run = |op: &Op, before: &Holds| step(op, None, "x", &caps, before);
+        // Only the declared cap parameter holds the cap; another one
+        // overwrites what its register held.
+        let after = run(&synthetic("Variable", 3, 5, 0), &Holds::default());
+        assert!(after.cap.contains(&5));
+        let before = Holds {
+            cap: registers(&[5]),
+            ..Holds::default()
+        };
+        assert!(!run(&synthetic("Variable", 4, 5, 0), &before).cap.contains(&5));
+        // Paths that meet keep a cap only if both hold it, and a value if
+        // either does.
+        let one = Holds {
+            cap: registers(&[5]),
+            value: registers(&[7]),
+            ..Holds::default()
+        };
+        let joined = one.join(&Holds::default());
+        assert!(joined.cap.is_empty());
+        assert_eq!(joined.value, registers(&[7]));
+        // Copy writes P3 + 1 registers, SCopy one.
+        let before = Holds {
+            value: registers(&[10]),
+            cap: registers(&[11]),
+            null: registers(&[6]),
+            ..Holds::default()
+        };
+        let after = run(&synthetic("Copy", 10, 5, 1), &before);
+        assert!(after.value.contains(&5) && after.cap.contains(&6) && !after.null.contains(&6));
+        let after = run(&synthetic("SCopy", 10, 5, 0), &before);
+        assert!(after.value.contains(&5) && !after.cap.contains(&6) && after.null.contains(&6));
+        // An overwrite clears everything of its register only.
+        let before = Holds {
+            cap: registers(&[5, 6]),
+            value: registers(&[5]),
+            ..Holds::default()
+        };
+        let after = run(&synthetic("Integer", 0, 5, 0), &before);
+        assert_eq!((after.cap, after.value), (registers(&[6]), none.clone()));
+        // An in-place change, or a write on some paths, keeps the value.
+        let before = Holds {
+            size: registers(&[5]),
+            null: registers(&[5]),
+            value: registers(&[5]),
+            cap: registers(&[5, 6]),
+            ..Holds::default()
+        };
+        for op in [
+            synthetic("Cast", 5, 0, 0),
+            synthetic("MustBeInt", 5, 0, 0),
+            synthetic("IfNullRow", 0, 0, 5),
+        ] {
+            let after = run(&op, &before);
+            assert!(after.size.is_empty() && after.null.is_empty(), "{}", op.opcode);
+            assert_eq!(after.cap, registers(&[6]), "{}", op.opcode);
+            assert_eq!(after.value, registers(&[5]), "{}", op.opcode);
+        }
+        // Range writes.
+        let before = Holds {
+            cap: registers(&[5, 6, 7, 9]),
+            value: registers(&[9]),
+            ..Holds::default()
+        };
+        let after = run(&synthetic("Affinity", 5, 2, 0), &before);
+        assert_eq!(after.cap, registers(&[7, 9]));
+        let after = run(&synthetic("MakeRecord", 5, 2, 9), &before);
+        assert_eq!((after.cap, after.value), (registers(&[7]), none.clone()));
+        let before = Holds {
+            cap: registers(&[5, 6, 7, 8]),
+            ..Holds::default()
+        };
+        let after = run(&synthetic("Null", 0, 5, 0), &before);
+        assert_eq!((after.cap, after.null), (registers(&[6, 7, 8]), registers(&[5])));
+        let after = run(&synthetic("Null", 0, 5, 7), &before);
+        assert_eq!((after.cap, after.null), (registers(&[8]), registers(&[5, 6, 7])));
+        // Only one octet_length of a length-only read is a size.
+        let function = |name: &str| Op {
+            p4: Some(String::from(name)),
+            ..synthetic("Function", 0, 1, 2)
+        };
+        let length = Holds {
+            length: registers(&[1]),
+            ..Holds::default()
+        };
+        assert!(run(&function("octet_length(1)"), &length).size.contains(&2));
+        assert!(!run(&function("sign(1)"), &length).size.contains(&2));
+        let size = Holds {
+            size: registers(&[1]),
+            ..Holds::default()
+        };
+        assert!(!run(&function("octet_length(1)"), &size).size.contains(&2));
+
+        // A subroutine's writes reach the address after its Gosub.
+        let subroutine = |writes: i64| {
+            vec![
+                synthetic("Init", 0, 1, 0),
+                synthetic("Variable", 3, 5, 0),
+                synthetic("Gosub", 9, 5, 0),
+                synthetic("Le", 5, 4, 6),
+                synthetic("Halt", 0, 0, 0),
+                synthetic("Integer", 0, writes, 0),
+                synthetic("Return", 9, 0, 0),
+            ]
+        };
+        let at_compare = |ops: &[Op]| walk(ops, &[], "tasks", "x", &caps, true)[&3].clone();
+        assert!(!at_compare(&subroutine(5)).cap.contains(&5));
+        assert!(at_compare(&subroutine(7)).cap.contains(&5));
+
+        // The checks every probe runs, guarded columns or not.
+        let store = Store::memory().unwrap();
+        let db = &store.connection;
+        let unguarded = Probe::new("synthetic", "", "tasks");
+        let program = |middle: Op| {
+            vec![
+                synthetic("Init", 0, 1, 0),
+                middle,
+                synthetic("Halt", 0, 0, 0),
+            ]
+        };
+        let found = program_violations(db, &unguarded, &program(synthetic("Frobnicate", 0, 0, 0)), &[]);
+        assert!(found.iter().any(|found| found.starts_with("unknown opcode Frobnicate")), "{found:?}");
+        let found = program_violations(db, &unguarded, &program(synthetic("Noop", 0, 0, 0)), &[]);
+        assert!(found.is_empty(), "{found:?}");
+        for p4 in [None, Some("instr"), Some("instr(x)"), Some("printf(-1)")] {
+            let op = Op {
+                p4: p4.map(String::from),
+                ..synthetic("Function", 0, 1, 2)
+            };
+            let found = program_violations(db, &unguarded, &program(op), &[]);
+            assert!(
+                found.iter().any(|found| found.starts_with("cannot read the arguments")),
+                "{p4:?}: {found:?}"
+            );
+        }
+        let found = program_violations(db, &unguarded, &program(function("random(0)")), &[]);
+        assert!(found.is_empty(), "{found:?}");
+        // Every argument of a function is checked for a loaded value.
+        let root: i64 = db
+            .query_row("SELECT rootpage FROM sqlite_schema WHERE name='tasks'", [], |row| row.get(0))
+            .unwrap();
+        let body: i64 = db
+            .query_row("SELECT cid FROM pragma_table_info('tasks') WHERE name='body'", [], |row| row.get(0))
+            .unwrap();
+        let guarded = Probe {
+            guarded: &[("body", &["body"])],
+            caps: &[("body", "?1")],
+            ..Probe::new("synthetic", "", "tasks")
+        };
+        let passes = |first: i64| {
+            let ops = vec![
+                synthetic("Init", 0, 1, 0),
+                synthetic("OpenRead", 0, root, 0),
+                synthetic("Column", 0, body, 3),
+                Op {
+                    p4: Some(String::from("instr(2)")),
+                    ..synthetic("Function", 0, first, 4)
+                },
+                synthetic("Halt", 0, 0, 0),
+            ];
+            program_violations(db, &guarded, &ops, &[Some(String::from("?1"))])
+                .iter()
+                .any(|found| found.starts_with("passes the value of body"))
+        };
+        assert!(passes(2), "the second argument");
+        assert!(!passes(5), "no argument");
     }
 
     fn insert_run(
