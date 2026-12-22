@@ -59,6 +59,17 @@
 - 流れの種類：次へ進む、`P2` へ飛ぶか次へ進む（今の `COMPARE_JUMPS`・`TEST_JUMPS`・`OTHER_JUMPS`）、今の `successors` の特別な扱い（`Halt`・`Goto`・`Init`・`Jump`・`InitCoroutine`・`Yield`・`EndCoroutine`）と下のサブルーチン。
 - サブルーチン：`Gosub` は飛び先だけへ進む。`Return` は、`P3 ≠ 0` なら次の命令へ（行の中で入ったサブルーチンの終わり）、加えて `P1` が同じ `Gosub` それぞれの次の命令へ進む。これでサブルーチンの中の書き込みが戻り先に届く（呼び出し元が複数あれば、戻り先で合流する）。
 - 表の命令と分類は、組み込みの SQLite の `vdbe.c` の説明から決める。製品の SQL のすべての probe の `EXPLAIN` に現れる命令が表にあることは、受け入れ条件 8（今の probe に違反が無い）で確かめる。命令ごとの分類の理由は、検証の記録（`doc/verification/issue-133.md`）の表に書く。
+- 実装レビューで決めた分類の細目：
+  - 流れの分類があることを `writes` の唯一の入口にする。流れの分類（`NEXT_ONLY`・比較と判定の飛び・`OTHER_JUMPS`・`SPECIAL_FLOW`）に無い命令は、`writes` の腕に当たっても分からない命令として扱う。試験は、書き込みの分類がある命令の集合と、流れの分類がある命令の集合が等しいことを確かめる。
+  - `RowData`（行全体を 1 つのレジスタへ読む）は表に入れない。列の名前を経ずに値を運ぶため。
+  - `IntCopy` は `SCopy` と同じく `P1` の印を `P2` へ写す。`BeginSubrtn` は `Null` と同じ範囲（`P2`〜`max(P2, P3)`）を書くが、NULL の印は付けない。`RowSetRead` は `P1` と `P3` をどちらも条件つきの書き込みとして扱う。
+  - 比較の affinity は `P5 & SQLITE_AFF_MASK` で見る（`SQLITE_JUMPIFNULL` などの旗が付いても同じ affinity）。
+- 次の形も、判断できない側に倒して報告する：
+  - `Gosub` の無い `Return`（`P3 = 0` で、`P1` が同じ `Gosub` が無い）：`return without a gosub at {address}`。
+  - probe の表の列のうち、名前の分からない列（索引の式の列、列の一覧の外）の `Column`：`cannot name the column at {address}`。索引の rowid は名前 `''` で数える。
+  - 1 つのカーソルの番号を、根のページが違う b-tree（または並べ替えの表）で開く：`opens cursor {n} on more than one b-tree`。
+  - 上限のある probe が、その表を 2 つ以上の行として読む：`opens {table} with more than one cursor`。1 つの行と数えるのは、表のカーソル 1 つ、または索引のカーソル（`P1`）が `DeferredSeek` で動かす表のカーソル（`P3`）との組 1 つだけ。
+  - 1 つの列に上限を 2 つ以上宣言する：`declares more than one cap for {column}`。
 
 ### 3. 比較の affinity を見る（受け入れ条件 3）
 
@@ -99,6 +110,7 @@
 | `task-body-cap-bad-name` | `&[("body", "2")]` | `declares the cap 2 of body without : or ?` |
 | `task-body-cap-undeclared` | `&[]` | `declares no cap for body` |
 | `task-body-cap-stale-column` | `&[("body", "?2"), ("id", "?2")]` | `declares a cap for id, which no guard names` |
+| `task-body-cap-twice` | `&[("body", "?2"), ("body", "?2")]` | `declares more than one cap for body` |
 
 SQL の対照は、どれも複数の規則に当たりうる（`CAST` は書き換えの命令と affinity の両方）。規則ごとの検出は 6 の合成の試験で 1 つずつ確かめ、SQL の対照は、実際の SQLite が作る命令でも規則が効くことを示す役にする。
 
@@ -143,10 +155,12 @@ worktree の Git に無視される場所の補助で、1 つずつ試験のコ�
 | `Affinity`・`MakeRecord` の範囲を先頭だけにする | 合成（範囲） |
 | 表に無い命令を受け付ける | 合成（分類） |
 | `Return` が戻り先へ進まない（今の動き） | 合成（サブルーチン） |
-| affinity を見ない | 合成（affinity） |
-| どの関数の結果も大きさにする | 合成（関数）、`goals-key-size-sign` |
+| affinity を見ない | 合成（affinity）。`goals-key-cap-cast-text` は `Cast` が上限の印を消すので、この変異では落ちない |
+| どの関数の結果も大きさにする | 合成（関数）。`goals-key-size-sign` は `sign` が大きさを受け取るので、この変異では落ちない |
 | `size` を受け取る `octet_length` の結果も大きさにする | 合成（関数）、`goals-key-size-twice` |
 | 値を受け取る関数の検査が第 1 引数だけを見る | 合成（関数の引数の第 2 引数） |
+
+実装レビューで足した規則（命令の分類、`Return`、列の名前、カーソル、上限の 2 重の宣言、写しと書き込みの範囲）の変異と、その結果は検証の記録に書く。
 
 ## 影響範囲分析
 
@@ -161,6 +175,10 @@ worktree の Git に無視される場所の補助で、1 つずつ試験のコ�
 - 値の印は、表に従って写す命令（`Copy`・`SCopy`）と、その場の書き換えでしか運ばない。表に «上書き» として置いた命令が別のレジスタへ値を運ぶ形（例 `Move` を表に入れる場合）は、運び先に値の印が付かない。値を運ぶ命令を表に入れるときは、写しとして扱う。
 - 値の検査は、値が関数に渡ることと、守られた列の値の読み込みに届くことを見る。比較などほかの命令が値を受け取ることは見ない（今と同じ）。
 - 命令の分類は組み込みの SQLite の版の意味に依る。版を上げたときに分類が変わっても、新しい命令は «表に無い命令» で落ちるが、既にある命令の意味の変化は検出しない。
+- 計算で作った値（`Concat`・算術・`AggStep` の引数など）は値の印を持たない。例えば守られた列の値に `|| ''` を付けて返す形は、値の読み込みとして数えない。製品の SQL は WHERE で上限を超える行を落とすので、読み込み自体は守られている。続きは #176 で扱う。
+- 名前付きの引数のうち `@name`・`$name` と、引数の数が決まらない関数（`p4` の引数の数が負）は、判断できない側に倒して拒む。
+- 上限のある probe は、同じ表を 2 つの行として読む正しい形も拒む：同じ表の自己結合、同じ表への `EXISTS`・`IN (SELECT …)`・スカラーのサブクエリ（索引だけを読むものも含む）、`IdxRowid` から `SeekRowid`・`NotExists` で同じ行に結ぶ形。行の対応を経路ごとに追っていないため。
+- 1 つのカーソルの番号を別の b-tree で開き直す正しい形（OR の最適化など）も拒む。
 
 ## マスター設計書
 

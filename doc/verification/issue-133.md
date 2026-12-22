@@ -1,0 +1,114 @@
+# #133 verification
+
+Scope: the T-A-WORK bytecode walk in the test module of
+`crates/rrx/src/state/runtime/cockpit.rs` (`doc/design/issue-133-design.md`).
+The product code and the product SQL are not changed.
+
+## Opcode classes
+
+The walk knows an opcode only if it has both a write class and a flow
+class (`writes` returns `None` for an opcode with no flow class). The walk
+test checks that the opcodes with a write class are exactly those with a
+flow class, that every opcode `writes` handles itself is known, and that
+no opcode that only goes on is also a jump. Every opcode that the
+`EXPLAIN` of a product probe contains is in the table: the bytecode test
+reports none unknown (acceptance criterion 8). The meanings are those of
+`vdbe.c` of the bundled SQLite.
+
+| Write class | Opcodes | Why |
+| --- | --- | --- |
+| none | `Close`, `ColumnsUsed`, `Compare`, `CursorHint`, `DeferredSeek`, `Delete`, `ElseEq`, `EndCoroutine`, `Eq`, `Explain`, `Filter`, `FinishSeek`, `Found`, `Ge`, `Goto`, `Gt`, `Halt`, `IdxGE`, `IdxGT`, `IdxInsert`, `IdxLE`, `IdxLT`, `If`, `IfEmpty`, `IfNoHope`, `IfNot`, `IfNotOpen`, `IfSizeBetween`, `Init`, `IsNull`, `IsType`, `Jump`, `Last`, `Le`, `Lt`, `Ne`, `Next`, `NoConflict`, `Noop`, `NotExists`, `NotFound`, `NotNull`, `NullRow`, `Once`, `OpenEphemeral`, `OpenPseudo`, `OpenRead`, `Prev`, `ReleaseReg`, `ReopenIdx`, `ResultRow`, `Return`, `Rewind`, `SeekEnd`, `SeekGE`, `SeekGT`, `SeekLE`, `SeekLT`, `SeekRowid`, `SeekScan`, `Sort`, `SorterInsert`, `SorterNext`, `SorterOpen`, `SorterSort`, `TableLock`, `Transaction` | They move cursors, compare, jump, or write a b-tree or sorter, not a register. `Delete` removes a row of an ephemeral table |
+| overwrite P1 | `CollSeq`, `Gosub`, `InitCoroutine`, `SoftNull`, `Yield` | Each stores a flag, a return address or NULL in P1 |
+| overwrite P2 | `BitNot`, `Blob`, `Count`, `IdxRowid`, `Int64`, `Integer`, `Not`, `Real`, `Rowid`, `Sequence`, `SorterData`, `String`, `String8`, `Variable`, `ZeroOrNull` | Each stores a new value in P2 |
+| overwrite P3 | `Add`, `AggValue`, `And`, `BitAnd`, `BitOr`, `Column`, `Concat`, `Divide`, `Function`, `Multiply`, `Offset`, `Or`, `PureFunc`, `Remainder`, `ShiftLeft`, `ShiftRight`, `Subtract` | Each stores a new value in P3 |
+| in place or on some paths, P1 | `AddImm`, `AggFinal`, `Cast`, `DecrJumpZero`, `IfNotZero`, `IfPos`, `MustBeInt`, `RealAffinity`, `RowSetTest` | They change P1 where it is, or write it only on some paths: a loaded value may still be there |
+| in place or on some paths, P3 | `AggStep`, `IfNullRow` | The same, for P3 |
+| own | `Null` and `BeginSubrtn` (P2 to max(P2, P3); `Null` adds the NULL mark), `Copy` (P2 to P2 + P3, copying the marks of P1 + i), `SCopy` and `IntCopy` (P2, copying the marks of P1), `Affinity` (P1 to P1 + P2 − 1 in place), `MakeRecord` (the same, and overwrites P3), `RowSetRead` (P1 and P3 on some paths) | A range, or a copy of marks |
+
+| Flow class | Opcodes |
+| --- | --- |
+| a compare jump to P2 or next | `Lt`, `Le`, `Gt`, `Ge`, `Eq`, `Ne` (they jump when `r[P3] <op> r[P1]`; a calibration in the bytecode test checks this order for each operator) |
+| a test jump to P2 or next | `If`, `IfNot`, `IsNull`, `NotNull` |
+| another jump to P2 or next | `DecrJumpZero`, `ElseEq`, `Filter`, `Found`, `IdxGE`, `IdxGT`, `IdxLE`, `IdxLT`, `IfEmpty`, `IfNoHope`, `IfNotOpen`, `IfNotZero`, `IfNullRow`, `IfPos`, `IfSizeBetween`, `IsType`, `Last`, `MustBeInt`, `Next`, `NoConflict`, `NotExists`, `NotFound`, `Once`, `Prev`, `Rewind`, `RowSetRead`, `RowSetTest`, `SeekGE`, `SeekGT`, `SeekLE`, `SeekLT`, `SeekRowid`, `SeekScan`, `Sort`, `SorterNext`, `SorterSort` |
+| special | `Halt` (ends), `Goto`, `Init` and `Jump` (jump), `Gosub` (enters its subroutine only), `Return` (after every `Gosub` of the same P1, and next when P3 ≠ 0), `InitCoroutine`, `Yield`, `EndCoroutine` |
+| next only | every other opcode with a write class |
+
+`RowData` is not in the table: it loads a whole record into one register,
+past every `Column`.
+
+## Host checks
+
+Code SHA `ef953922` (branch `fix/issue-133`, after the second implementation
+review), macOS host (Apple M1 Max), rustc and cargo 1.100.1, from a clean
+worktree.
+
+| Command | Result |
+| --- | --- |
+| `cargo fmt --all -- --check` | pass |
+| `cargo clippy --locked -p rrx --all-targets -- -D warnings` | pass |
+| `cargo test --locked -p rrx --lib -- state::runtime::cockpit::tests::t_a_work` | 5 passed, 0 failed |
+
+## Mutations
+
+Each mutant was applied to `cockpit.rs` at `ef953922`, the two T-A-WORK
+tests (`t_a_work_bytecode_reads_sizes_before_values` and
+`t_a_work_walk_decides_size_tests_only_against_caps`) were run, and the
+file was restored (its sha256 matched after the run). Both tests passed
+before and after the run. 63 mutants: 61 caught, 1 survived as expected, 1
+equivalent.
+
+| Mutants | Result |
+| --- | --- |
+| The 27 of the design's table (§7), and the 28 added for the first review (classes, copies, ranges, subroutines, cursors, column names, caps declared twice, function arguments) | all caught except `unknown_accepted` |
+| `unknown_accepted` (`writes` gives an empty list for an opcode on no list) | survives: equivalent. The flow-class gate refuses such an opcode first, so the default arm is not reached. The gate is checked by `flows_gate_removed_with_arm` |
+| `flows_gate_removed_with_arm` (no gate, and a `writes` arm for `RowData`) | caught (synthetic `RowData`) |
+| `arm_without_class_gated` (a `writes` arm for `RowData`, gate kept) | survives, as expected: the gate still refuses it |
+| `no_reopen_check`, `sorter_not_a_target` | caught (a cursor opened on two b-trees, or reused for a sorter) |
+| `pair_roles_ignored`, `pairs_count_once`, `alone_only` | caught (two tables tied, two pairs, a pair and a table) |
+| `return_check_any_gosub` | caught (a `Gosub` of another register) |
+
+Which of the two tests failed for each mutant is in the run summary kept
+with the review records; the design's table says which check each was
+expected to fail.
+
+- `affinity_ignored` and `any_function_size` are caught by the synthetic
+  test only. `goals-key-cap-cast-text` does not fail them, because `Cast`
+  clears the cap mark. `goals-key-size-sign` does not fail them, because
+  `sign` receives a size.
+- `caps_of_all_columns` and the four `no_check_*` mutants are caught by the
+  SQL controls only, as designed.
+
+## Limits
+
+- A value computed from a loaded value (`Concat`, arithmetic, the
+  arguments of `AggStep`) carries no value mark. For example, returning
+  the guarded value with `|| ''` appended is not counted as a load. The
+  product SQL drops the over-cap rows in its WHERE clause, so the load
+  itself is guarded. Follow-up: #176.
+- `@name` and `$name` parameters, and functions whose argument count is
+  not fixed (a negative count in `p4`), are refused, failing closed.
+- A probe with a cap also refuses correct SQL that reads its table as two
+  rows: a self-join, an `EXISTS`, `IN (SELECT …)` or scalar subquery on the
+  same table (index-only ones included), and `IdxRowid` tied to the same
+  row by `SeekRowid` or `NotExists`. The walk does not follow which row
+  each path reads.
+- A cursor number reopened on another b-tree (as the OR optimization may
+  do) is refused.
+- Only `Copy`, `SCopy`, `IntCopy` and the in-place changes carry a value.
+  An opcode put in the table as an overwrite that moves a value to another
+  register (`Move`, if added) would drop the value mark.
+- The classes follow the bundled SQLite. A new opcode after an upgrade is
+  reported as unknown, but a changed meaning of a known opcode is not
+  detected.
+
+## Reviews
+
+| Round | Reviewer | Findings | Handling |
+| --- | --- | --- | --- |
+| 1 | Sol (implementation diff) | Medium 8, Low 4 | fixed in `7cf06a27` and `1a5059f4` |
+| 1 | Opus (security and contract) | Medium 2, Low 9 | fixed, except two recorded as limits above and one as a design and record change |
+| 2 | Sol (fix diff) | Medium 3, Low 1 | fixed in `ef953922` |
+| 2 | Opus (fix diff) | Medium 1, Low 6 | fixed in `ef953922`, and the design and this record |
+
+Two of the round 2 findings were raised by both reviewers: an opcode with a
+write arm but no class, and a cursor number opened on two b-trees.
