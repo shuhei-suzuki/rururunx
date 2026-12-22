@@ -71,7 +71,7 @@
 - `Holds` に `length` を足す。大きさだけを読む `Column`（`OPFLAG_BYTELENARG`）の出力に `length` を付ける（今は `size`）。
 - `Function`・`PureFunc` は、`p4` の関数名（`(` より前）が `octet_length` で、`P2` が `length` を持つときだけ、`P3` に `size` を付ける。`size` を受け取る `octet_length` や、ほかの関数の結果には付けない。
 - `decide` が上限と比べるのは `size` だけである。
-- 値を受け取る関数の検査は、`p4` の引数の数（`(n)`）から `P2`〜`P2 + n − 1` のすべてを見る。`p4` を読めないとき、`n` が負（可変長の関数の `printf(-1)` など）のとき、`n` が 0 でないのに数を確定できないときは、`cannot read the arguments of {name} at {address}` を報告する。
+- 値を受け取る関数の検査は、`p4` の引数の数（`(n)`）から `P2`〜`P2 + n − 1` のすべてを見る。`p4` を読めないとき、`n` が負（可変長の関数の `printf(-1)` など）のとき、`n` が 0 でないのに数を確定できないときは、`cannot read the arguments of {name} at {address}` を報告する。この引数の数の検査は、上限の列のループの外で、probe のすべての `Function`・`PureFunc` に対して行う（`guarded` が空の probe でも走る）。
 - `p4` の書き方（`octet_length(1)` など）は組み込みの SQLite に依る。今の製品の SQL がこの規則で違反なしに通ること（受け入れ条件 8）が、書き方の確認を兼ねる。
 
 ### 5. SQL の負の対照（受け入れ条件 5）
@@ -117,7 +117,7 @@ SQL の対照は、どれも複数の規則に当たりうる（`CAST` は書き
 - 関数：`length = {1}` で `Function`（`P2 = 1`・`P3 = 2`、`p4 = octet_length(1)`）は `2` に `size`。`p4 = sign(1)` は付けない。`size = {2}` を受け取る `octet_length` の結果にも付けない。
 - サブルーチン：`Variable`（上限）→ `Gosub` → サブルーチンの中の `Integer` で同じレジスタを上書き → `Return` → 比較、の列を `walk` すると、比較の時点で `cap` が無い。サブルーチンが書かなければ `cap` がある。
 - `Null`：`Null`（`P2 = 5`・`P3 = 0`）は `5` の `cap` を消して `null` を付ける。`Null`（`P2 = 5`・`P3 = 7`）は `5`〜`7` に同じことをし、`8` を残す。
-- 関数の引数：第 2 引数（`P2 + 1`）に値を渡す `Function`（`p4 = instr(2)`）の列を `program_violations` に渡すと `passes the value` を報告する。`p4 = printf(-1)` の列は `cannot read the arguments` を報告する。
+- 関数の引数：第 2 引数（`P2 + 1`）に値を渡す `Function`（`p4 = instr(2)`）の列を `program_violations` に渡すと `passes the value` を報告する。`guarded` が空の probe で、`p4` が `None`・`instr`（引数の数が無い）・`instr(x)`（数でない）・`printf(-1)`（負）の `Function` を含む列は、それぞれ `cannot read the arguments` を報告する。`p4 = random(0)`（引数 0）の列は違反が無い（正しい対照）。
 - 分類：`guarded` が空の probe と、表に無い命令名の `Op` を含む列を `program_violations` に渡すと `unknown opcode` を報告する。表にある命令だけの同じ形の列は、違反が無い。
 
 ### 7. 変異（受け入れ条件 7）
@@ -133,7 +133,8 @@ worktree の Git に無視される場所の補助で、1 つずつ試験のコ�
 | 列ごとの宣言を見ず、probe のすべての上限を使う | `projects-id-root-cap` |
 | 宣言の検査を外す（4 つそれぞれ） | 宣言の対照のそれぞれ |
 | `Null` の範囲を `P2`〜`P3` にする | 合成（`Null` の `P3 = 0`） |
-| 引数の数を確定できない関数を受け付ける | 合成（関数の引数の `printf(-1)`） |
+| 引数の数を確定できない関数を受け付ける（`p4` が無い・数が無い・数でない・負を、それぞれ引数 0 として扱う） | 合成（関数の引数の該当するケース） |
+| 引数の数の検査を上限の列のループの中に戻す | 合成（`guarded` が空の probe の関数の引数） |
 | `guarded` が空の probe で命令の分類を検査しない | 合成（分類） |
 | 合流で `cap` を和にする | 合成（合流） |
 | `Copy` を先頭の 1 つだけにする | 合成（写し） |
