@@ -2749,6 +2749,7 @@ mod tests {
         "Compare",
         "CursorHint",
         "DeferredSeek",
+        "Delete",
         "ElseEq",
         "EndCoroutine",
         "Eq",
