@@ -2877,10 +2877,9 @@ mod tests {
     ];
     /// How each opcode the walk accepts continues: opcodes that only go on to
     /// the next address. The jumps are `COMPARE_JUMPS`, `TEST_JUMPS`,
-    /// `OTHER_JUMPS` and `SPECIAL_FLOW`. The opcodes with a flow class are
-    /// exactly those with a write class (the walk test checks it), so an
-    /// opcode with no write class, which the probe reports, has no flow
-    /// class either.
+    /// `OTHER_JUMPS` and `SPECIAL_FLOW`. `writes` knows an opcode only if
+    /// it has a flow class, and the walk test checks that the opcodes with
+    /// a flow class are exactly those with a write class.
     const NEXT_ONLY: &[&str] = &[
         "Add",
         "AddImm",
@@ -2963,6 +2962,16 @@ mod tests {
         "Yield",
         "EndCoroutine",
     ];
+
+    /// Whether the walk knows how `opcode` continues: the one gate of
+    /// `writes`, so an opcode is known only with a flow class.
+    fn flows(opcode: &str) -> bool {
+        NEXT_ONLY.contains(&opcode)
+            || SPECIAL_FLOW.contains(&opcode)
+            || COMPARE_JUMPS.contains(&opcode)
+            || TEST_JUMPS.contains(&opcode)
+            || OTHER_JUMPS.contains(&opcode)
+    }
     /// The `pipeline_runs` keys stored before `state`, sized by `RUN_HEAD`.
     const RUN_KEYS: &[&str] = &["id", "task_id", "goal_id", "project_id"];
     const RUN_STATE: &[&str] = &["id", "task_id", "goal_id", "project_id", "state"];
@@ -3217,6 +3226,11 @@ mod tests {
     /// some paths only); `None` for an opcode the walk does not know.
     fn writes(op: &Op) -> Option<Vec<(i64, bool)>> {
         let opcode = op.opcode.as_str();
+        // An opcode with no flow class is unknown, whatever arm below
+        // would match it.
+        if !flows(opcode) {
+            return None;
+        }
         let range = |first: i64, count: i64| first..first + count.max(0);
         let found: Vec<(i64, bool)> = match opcode {
             "Null" | "BeginSubrtn" => (op.p2..=op.p3.max(op.p2)).map(|r| (r, false)).collect(),
@@ -3519,6 +3533,24 @@ mod tests {
                 }
             }
         }
+        // A cursor names one b-tree: `cursors` keeps the last open of each
+        // number, so a number opened on two would name the columns of one
+        // read by the other.
+        let mut targets: std::collections::BTreeMap<i64, std::collections::BTreeSet<(&str, i64)>> =
+            std::collections::BTreeMap::new();
+        for op in ops {
+            let target = match op.opcode.as_str() {
+                "OpenRead" | "ReopenIdx" => ("b-tree", op.p2),
+                "OpenEphemeral" | "OpenPseudo" | "SorterOpen" => (op.opcode.as_str(), 0),
+                _ => continue,
+            };
+            targets.entry(op.p1).or_default().insert(target);
+        }
+        for (cursor, opened_on) in &targets {
+            if opened_on.len() > 1 {
+                found.push(format!("opens cursor {cursor} on more than one b-tree"));
+            }
+        }
         if !probe.sorts && ops.iter().any(|op| SORTS.contains(&op.opcode.as_str())) {
             found.push(String::from("sorts"));
         }
@@ -3561,33 +3593,41 @@ mod tests {
         capped.dedup();
         // A size test and the load it guards must be of one row: the cursors
         // on the table are one cursor, or an index cursor and the table
-        // cursor its `DeferredSeek` moves.
+        // cursor its `DeferredSeek` moves (P1 the index, P3 the table).
         if !capped.is_empty() {
-            let on_table: Vec<i64> = opened
-                .iter()
-                .filter(|(_, (table, _))| table == probe.table)
-                .map(|(cursor, _)| *cursor)
-                .collect();
-            let linked = |cursor: &i64| {
-                ops.iter().any(|op| {
-                    op.opcode == "DeferredSeek"
-                        && on_table.contains(&op.p1)
-                        && on_table.contains(&op.p3)
-                        && (op.p1 == *cursor || op.p3 == *cursor)
-                })
+            let on_table = |index: bool| -> Vec<i64> {
+                ops.iter()
+                    .filter(|op| matches!(op.opcode.as_str(), "OpenRead" | "ReopenIdx"))
+                    .filter(|op| {
+                        db.query_row(
+                            "SELECT tbl_name=?2 AND (type='index')=?3 \
+                             FROM sqlite_schema WHERE rootpage=?1",
+                            rusqlite::params![op.p2, probe.table, index],
+                            |row| row.get::<_, bool>(0),
+                        )
+                        .unwrap()
+                    })
+                    .map(|op| op.p1)
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into_iter()
+                    .collect()
             };
-            let alone = on_table.iter().filter(|cursor| !linked(cursor)).count();
-            let pairs = ops
+            let (indexes, tables) = (on_table(true), on_table(false));
+            let pairs: std::collections::BTreeSet<(i64, i64)> = ops
                 .iter()
                 .filter(|op| {
                     op.opcode == "DeferredSeek"
-                        && on_table.contains(&op.p1)
-                        && on_table.contains(&op.p3)
+                        && indexes.contains(&op.p1)
+                        && tables.contains(&op.p3)
                 })
                 .map(|op| (op.p1, op.p3))
-                .collect::<std::collections::BTreeSet<_>>()
-                .len();
-            if alone + pairs > 1 {
+                .collect();
+            let alone = indexes
+                .iter()
+                .chain(&tables)
+                .filter(|cursor| !pairs.iter().any(|(i, t)| i == *cursor || t == *cursor))
+                .count();
+            if alone + pairs.len() > 1 {
                 found.push(format!("opens {} with more than one cursor", probe.table));
             }
         }
@@ -4264,14 +4304,22 @@ mod tests {
         assert!(joined == with(Holds::default(), &[5, 7], &[]));
         // Copy writes P3 + 1 registers and SCopy and IntCopy one, each with
         // what its source holds (nothing, for an empty source).
-        let before = all(&[5, 6, 7, 10]);
+        let before = with(all(&[5, 6, 7, 10]), &[11], &[]);
         let after = run(&synthetic("Copy", 10, 5, 1), &before);
-        assert!(after == all(&[5, 7, 10]), "Copy");
+        assert!(after == with(all(&[5, 7, 10]), &[6, 11], &[]), "Copy");
         for opcode in ["SCopy", "IntCopy"] {
             let after = run(&synthetic(opcode, 10, 5, 1), &before);
-            assert!(after == all(&[5, 6, 7, 10]), "{opcode}");
+            assert!(after == before, "{opcode}");
             let after = run(&synthetic(opcode, 11, 5, 0), &before);
-            assert!(after == all(&[6, 7, 10]), "{opcode} from nothing");
+            assert!(
+                after == with(all(&[6, 7, 10]), &[5, 11], &[]),
+                "{opcode} of a value"
+            );
+            let after = run(&synthetic(opcode, 12, 5, 0), &before);
+            assert!(
+                after == with(all(&[6, 7, 10]), &[11], &[]),
+                "{opcode} from nothing"
+            );
         }
         // An overwrite clears everything of its register only.
         let after = run(&synthetic("Integer", 0, 5, 0), &all(&[4, 5, 6]));
@@ -4495,6 +4543,19 @@ mod tests {
             &program(synthetic("Return", 9, 0, 1)),
             "return without a gosub"
         ));
+        let called = |register: i64| {
+            vec![
+                synthetic("Init", 0, 1, 0),
+                synthetic("Gosub", register, 3, 0),
+                synthetic("Halt", 0, 0, 0),
+                synthetic("Return", 9, 0, 0),
+            ]
+        };
+        assert!(
+            reports(&called(8), "return without a gosub at 3"),
+            "a gosub of another register"
+        );
+        assert!(!reports(&called(9), "return without a gosub"), "its gosub");
 
         let root: i64 = db
             .query_row(
@@ -4598,6 +4659,74 @@ mod tests {
         assert!(
             !reports(&opens(synthetic("OpenRead", 1, root, 0), noop()), more),
             "no cap, no row to match"
+        );
+        // A pair counts only an index moving the table, and a pair with
+        // another cursor, or two pairs, are more than one row.
+        assert!(
+            guarded_reports(
+                &opens(
+                    synthetic("OpenRead", 1, root, 0),
+                    synthetic("DeferredSeek", 1, 0, 0)
+                ),
+                more
+            ),
+            "two tables tied"
+        );
+        let pair = |index_cursor: i64, table_cursor: i64| {
+            [
+                synthetic("OpenRead", table_cursor, root, 0),
+                synthetic("OpenRead", index_cursor, index, 0),
+                synthetic("DeferredSeek", index_cursor, 0, table_cursor),
+            ]
+        };
+        let program_of = |parts: &[Op]| {
+            let mut ops = vec![synthetic("Init", 0, 1, 0)];
+            ops.extend_from_slice(parts);
+            ops.push(synthetic("Halt", 0, 0, 0));
+            ops
+        };
+        assert!(!guarded_reports(&program_of(&pair(1, 0)), more), "one pair");
+        let mut parts = pair(1, 0).to_vec();
+        parts.push(synthetic("OpenRead", 2, root, 0));
+        assert!(
+            guarded_reports(&program_of(&parts), more),
+            "a pair and a table"
+        );
+        let mut parts = pair(1, 0).to_vec();
+        parts.extend_from_slice(&pair(3, 2));
+        assert!(guarded_reports(&program_of(&parts), more), "two pairs");
+        // A cursor opened on two b-trees would name one's columns for the
+        // other; reopened on the same one it is still one cursor.
+        let twice = "opens cursor 0 on more than one b-tree";
+        assert!(
+            reports(
+                &program_of(&[
+                    synthetic("OpenRead", 0, index, 0),
+                    synthetic("ReopenIdx", 0, expression, 0)
+                ]),
+                twice
+            ),
+            "reopened on another"
+        );
+        assert!(
+            reports(
+                &program_of(&[
+                    synthetic("OpenRead", 0, root, 0),
+                    synthetic("OpenEphemeral", 0, 2, 0)
+                ]),
+                twice
+            ),
+            "reused for a sorter"
+        );
+        assert!(
+            !reports(
+                &program_of(&[
+                    synthetic("OpenRead", 0, index, 0),
+                    synthetic("ReopenIdx", 0, index, 0)
+                ]),
+                "opens cursor"
+            ),
+            "reopened on the same"
         );
         // Every argument of a function, and no register past the last, is
         // checked for a loaded value.
