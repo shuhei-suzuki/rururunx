@@ -18,8 +18,37 @@ earlier `e6b942f752b48a4939f7891156defd2db544bce0` and
 | `cargo clippy --locked -p rrx --all-targets -- -D warnings` | pass |
 | `cargo test --locked -p rrx --lib -- cockpit::server::tests` | 65 passed, 0 failed, 0 ignored (the four new tests included) |
 
-The full `scripts/local-ci.sh` run is still required before push and is
-recorded here when it runs.
+## `scripts/local-ci.sh` at `6824874356552d57440cb2ffcf93170d91d6c01b` (PASS)
+
+The branch with the current `main` merged in, after `d72839e8` (a doc comment
+of `close_client` only, from the third review).
+
+- Command: `bash scripts/local-ci.sh` from a clean worktree at the commit above.
+- Started 2026-12-22T10:33:15Z. Darwin arm64 (Apple M1 Max), rustc 1.100.1,
+  cargo 1.100.1, Docker 29.9.3.
+- Linux image: `rust@sha256:197e079cca950a0a98a9f397bc58ba4a2f5880904437a92cd43c02bf42245401`.
+  Versions in the container: rustc 1.100.1, cargo 1.100.1, rustfmt
+  1.11.0-stable, clippy 0.1.100.
+- `origin/main`: `5526e0e403ce82b1e449b06f33ac26444345b60e` (contained in the
+  commit).
+- Before the start: CPU used was 7.4% and 8.4% over 5 seconds, measured a
+  minute apart, and no other heavy check ran on the machine.
+
+| Step | Result |
+| --- | --- |
+| metadata, main-contained, host-fmt, host-clippy | PASS |
+| host-test (4652 s) | PASS: 2,121 passed, 0 failed, 45 ignored across all host targets (library 1,825; `git_owner` audit child 44, run one test at a time) |
+| host-release (101 s) | PASS |
+| linux-archive, linux-cache-setup, linux-image, linux-container, linux-setup, linux-components, linux-fmt, linux-clippy | PASS |
+| linux-test (507 s) | PASS: 1,518 passed, 0 failed, 36 ignored (library 1,291; `git_owner` audit child 41 at the default parallelism) |
+| source-unchanged | PASS |
+
+The library counts are four more than in the #125 run at `b59bf7fb`: the four
+tests this change adds.
+
+The logs of clippy, the tests and the release build contain no compiler or
+Cargo warning on macOS or Linux. The Linux test log has one warning line,
+printed by Git in a test (`re-init: ignored --initial-branch=main`).
 
 ## Mutations
 
