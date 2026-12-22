@@ -2815,17 +2815,14 @@ mod tests {
     /// Opcodes that overwrite the register P1, P2 or P3.
     const OVER_P1: &[&str] = &["CollSeq", "Gosub", "InitCoroutine", "SoftNull", "Yield"];
     const OVER_P2: &[&str] = &[
-        "BeginSubrtn",
         "BitNot",
         "Blob",
         "Count",
         "IdxRowid",
         "Int64",
-        "IntCopy",
         "Integer",
         "Not",
         "Real",
-        "RowData",
         "Rowid",
         "Sequence",
         "SorterData",
@@ -2867,6 +2864,112 @@ mod tests {
         "RowSetTest",
     ];
     const REWRITE_P3: &[&str] = &["AggStep", "IfNullRow"];
+    /// Opcodes `writes` handles itself.
+    const WRITES_OWN: &[&str] = &[
+        "Null",
+        "BeginSubrtn",
+        "Copy",
+        "SCopy",
+        "IntCopy",
+        "Affinity",
+        "MakeRecord",
+        "RowSetRead",
+    ];
+    /// How each opcode the walk accepts continues: opcodes that only go on to
+    /// the next address. The jumps are `COMPARE_JUMPS`, `TEST_JUMPS`,
+    /// `OTHER_JUMPS` and `SPECIAL_FLOW`. An opcode needs both a write class
+    /// and a flow class to be known.
+    const NEXT_ONLY: &[&str] = &[
+        "Add",
+        "AddImm",
+        "Affinity",
+        "AggFinal",
+        "AggStep",
+        "AggValue",
+        "And",
+        "BeginSubrtn",
+        "BitAnd",
+        "BitNot",
+        "BitOr",
+        "Blob",
+        "Cast",
+        "Close",
+        "CollSeq",
+        "Column",
+        "ColumnsUsed",
+        "Compare",
+        "Concat",
+        "Copy",
+        "Count",
+        "CursorHint",
+        "DeferredSeek",
+        "Delete",
+        "Divide",
+        "Explain",
+        "FinishSeek",
+        "Function",
+        "IdxInsert",
+        "IdxRowid",
+        "Int64",
+        "IntCopy",
+        "Integer",
+        "MakeRecord",
+        "Multiply",
+        "Noop",
+        "Not",
+        "Null",
+        "NullRow",
+        "Offset",
+        "OpenEphemeral",
+        "OpenPseudo",
+        "OpenRead",
+        "Or",
+        "PureFunc",
+        "Real",
+        "RealAffinity",
+        "ReleaseReg",
+        "Remainder",
+        "ReopenIdx",
+        "ResultRow",
+        "Rowid",
+        "SCopy",
+        "SeekEnd",
+        "Sequence",
+        "ShiftLeft",
+        "ShiftRight",
+        "SoftNull",
+        "SorterData",
+        "SorterInsert",
+        "SorterOpen",
+        "String",
+        "String8",
+        "Subtract",
+        "TableLock",
+        "Transaction",
+        "Variable",
+        "ZeroOrNull",
+    ];
+    /// Opcodes `successors` handles itself.
+    const SPECIAL_FLOW: &[&str] = &[
+        "Halt",
+        "Goto",
+        "Init",
+        "Gosub",
+        "Jump",
+        "Return",
+        "InitCoroutine",
+        "Yield",
+        "EndCoroutine",
+    ];
+
+    /// Whether the walk knows how `opcode` continues.
+    fn flows(opcode: &str) -> bool {
+        NEXT_ONLY.contains(&opcode)
+            || SPECIAL_FLOW.contains(&opcode)
+            || COMPARE_JUMPS.contains(&opcode)
+            || TEST_JUMPS.contains(&opcode)
+            || OTHER_JUMPS.contains(&opcode)
+    }
     /// The `pipeline_runs` keys stored before `state`, sized by `RUN_HEAD`.
     const RUN_KEYS: &[&str] = &["id", "task_id", "goal_id", "project_id"];
     const RUN_STATE: &[&str] = &["id", "task_id", "goal_id", "project_id", "state"];
@@ -2912,6 +3015,7 @@ mod tests {
         ("branch", ":branch_cap"),
     ];
 
+    #[derive(Clone)]
     struct Op {
         opcode: String,
         p1: i64,
@@ -2950,7 +3054,8 @@ mod tests {
         register: i64,
     }
 
-    /// The table and the column names of each b-tree cursor a program opens.
+    /// The table and the column names of each b-tree cursor a program opens
+    /// (`Some("")` for an index's rowid, `None` for an expression column).
     type Cursors = std::collections::BTreeMap<i64, (String, Vec<Option<String>>)>;
 
     /// A reader's SQL text and what its bytecode may read of `table`.
@@ -3036,8 +3141,11 @@ mod tests {
                         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                     )
                     .unwrap();
+                // An index names its rowid '' (no column has that name) and
+                // an expression column NULL.
                 let columns = if kind == "index" {
-                    "SELECT name FROM pragma_index_xinfo(?1) ORDER BY seqno"
+                    "SELECT CASE WHEN cid=-1 THEN '' ELSE name END \
+                     FROM pragma_index_xinfo(?1) ORDER BY seqno"
                 } else {
                     "SELECT name FROM pragma_table_info(?1) ORDER BY cid"
                 };
@@ -3118,15 +3226,15 @@ mod tests {
         let opcode = op.opcode.as_str();
         let range = |first: i64, count: i64| first..first + count.max(0);
         let found: Vec<(i64, bool)> = match opcode {
-            "Null" => (op.p2..=op.p3.max(op.p2)).map(|r| (r, false)).collect(),
+            "Null" | "BeginSubrtn" => (op.p2..=op.p3.max(op.p2)).map(|r| (r, false)).collect(),
             "Copy" => (op.p2..=op.p2 + op.p3.max(0)).map(|r| (r, false)).collect(),
-            "SCopy" => vec![(op.p2, false)],
+            "SCopy" | "IntCopy" => vec![(op.p2, false)],
             "Affinity" => range(op.p1, op.p2).map(|r| (r, true)).collect(),
             "MakeRecord" => range(op.p1, op.p2)
                 .map(|r| (r, true))
                 .chain([(op.p3, false)])
                 .collect(),
-            "RowSetRead" => vec![(op.p1, true), (op.p3, false)],
+            "RowSetRead" => vec![(op.p1, true), (op.p3, true)],
             _ => {
                 let lists = [
                     (OVER_P1, op.p1, false),
@@ -3183,7 +3291,7 @@ mod tests {
             {
                 after.size.insert(op.p3);
             }
-            "Copy" | "SCopy" => {
+            "Copy" | "SCopy" | "IntCopy" => {
                 let last = if opcode == "Copy" { op.p3.max(0) } else { 0 };
                 for offset in 0..=last {
                     let (source, target) = (op.p1 + offset, op.p2 + offset);
@@ -3385,14 +3493,37 @@ mod tests {
         names: &[Option<String>],
     ) -> Vec<String> {
         let reads = column_reads(db, ops);
+        let opened = cursors(db, ops);
         let mut found = Vec::new();
         for (at, op) in ops.iter().enumerate() {
-            if writes(op).is_none() {
+            if writes(op).is_none() || !flows(&op.opcode) {
                 found.push(format!("unknown opcode {} at {at}", op.opcode));
             }
             if matches!(op.opcode.as_str(), "Function" | "PureFunc") && op.arguments().is_none() {
                 let name = op.function().unwrap_or(&op.opcode);
                 found.push(format!("cannot read the arguments of {name} at {at}"));
+            }
+            // A `Return` that no `Gosub` enters ends no path the walk knows.
+            if op.opcode == "Return"
+                && op.p3 == 0
+                && !ops
+                    .iter()
+                    .any(|other| other.opcode == "Gosub" && other.p1 == op.p1)
+            {
+                found.push(format!("return without a gosub at {at}"));
+            }
+            // Every column of the table read by the program is one the walk
+            // can name: not an expression of an index, not past the list.
+            if op.opcode == "Column"
+                && let Some((table, columns)) = opened.get(&op.p1)
+            {
+                let named = usize::try_from(op.p2)
+                    .ok()
+                    .and_then(|index| columns.get(index))
+                    .is_some_and(Option::is_some);
+                if table == probe.table && !named {
+                    found.push(format!("cannot name the column at {at}"));
+                }
             }
         }
         if !probe.sorts && ops.iter().any(|op| SORTS.contains(&op.opcode.as_str())) {
@@ -3435,6 +3566,38 @@ mod tests {
             .collect();
         capped.sort_unstable();
         capped.dedup();
+        // A size test and the load it guards must be of one row: the cursors
+        // on the table are one cursor, or an index cursor and the table
+        // cursor its `DeferredSeek` moves.
+        if !capped.is_empty() {
+            let on_table: Vec<i64> = opened
+                .iter()
+                .filter(|(_, (table, _))| table == probe.table)
+                .map(|(cursor, _)| *cursor)
+                .collect();
+            let linked = |cursor: &i64| {
+                ops.iter().any(|op| {
+                    op.opcode == "DeferredSeek"
+                        && on_table.contains(&op.p1)
+                        && on_table.contains(&op.p3)
+                        && (op.p1 == *cursor || op.p3 == *cursor)
+                })
+            };
+            let alone = on_table.iter().filter(|cursor| !linked(cursor)).count();
+            let pairs = ops
+                .iter()
+                .filter(|op| {
+                    op.opcode == "DeferredSeek"
+                        && on_table.contains(&op.p1)
+                        && on_table.contains(&op.p3)
+                })
+                .map(|op| (op.p1, op.p3))
+                .collect::<std::collections::BTreeSet<_>>()
+                .len();
+            if alone + pairs > 1 {
+                found.push(format!("opens {} with more than one cursor", probe.table));
+            }
+        }
         for (column, name) in probe.caps {
             if !cap_name(name) {
                 found.push(format!(
@@ -3458,6 +3621,9 @@ mod tests {
                 .collect();
             if declared.is_empty() {
                 found.push(format!("declares no cap for {cap}"));
+            }
+            if declared.len() > 1 {
+                found.push(format!("declares more than one cap for {cap}"));
             }
             let parameters: Registers = (1..)
                 .zip(names)
@@ -3516,7 +3682,11 @@ mod tests {
     // one `octet_length` of a length-only read, against the cap parameter
     // declared for that column (`caps`); every capped column declares one,
     // by a name the statement has. Every opcode of every probe is one the
-    // walk knows how it writes. A capped column's size also comes only from
+    // walk knows how it writes and how it continues; every `Return` has a
+    // `Gosub`; every column read of the table has a name; and a probe with a
+    // cap opens its table with one cursor (or an index cursor and the table
+    // cursor its `DeferredSeek` moves), so a size test and the load it guards
+    // are of one row. A capped column's size also comes only from
     // a length-only read: no function receives its value, as any argument,
     // on any path; a function whose argument count is unknown fails. The
     // over-cap walk alone passes `root-length-cast`, since the WHERE clause of
@@ -3905,6 +4075,7 @@ mod tests {
             .find(|probe| probe.what == "Goals page")
             .unwrap()
             .clone();
+        assert_eq!(kept.sql.matches(id_guard).count(), 1, "goals-key-cap-left");
         kept.sql = kept
             .sql
             .replace(id_guard, "CASE WHEN :key_cap>=octet_length(id) THEN id END");
@@ -3941,6 +4112,39 @@ mod tests {
             &[("body", "?2"), ("id", "?2")],
             "declares a cap for id, which no guard names",
         );
+        declared(
+            "task-body-cap-twice",
+            &[("body", "?2"), ("body", "?2")],
+            "declares more than one cap for body",
+        );
+        // A comparison jumps when `r[P3] <op> r[P1]`: SQLite codes the left
+        // operand of `<op>` (or of its negation) in P3 and the right in P1.
+        for (op, same, negation) in [
+            ("<", "Lt", "Ge"),
+            ("<=", "Le", "Gt"),
+            (">", "Gt", "Le"),
+            (">=", "Ge", "Lt"),
+            ("=", "Eq", "Ne"),
+            ("<>", "Ne", "Eq"),
+        ] {
+            let (ops, _) = explain(db, &format!("SELECT 1 WHERE ?1 {op} ?2"));
+            let loads = |number: i64| {
+                ops.iter()
+                    .find(|load| load.opcode == "Variable" && load.p1 == number)
+                    .map(|load| load.p2)
+                    .unwrap()
+            };
+            let compare = ops
+                .iter()
+                .find(|compare| COMPARE_JUMPS.contains(&compare.opcode.as_str()))
+                .unwrap();
+            assert!(
+                [same, negation].contains(&compare.opcode.as_str()),
+                "{op}: {}",
+                compare.opcode
+            );
+            assert_eq!((compare.p3, compare.p1), (loads(1), loads(2)), "{op}");
+        }
         // The affinity mask and the TEXT affinity match the SQLite built in.
         let comparison = |sql: &str| {
             let (ops, _) = explain(db, sql);
@@ -4018,125 +4222,151 @@ mod tests {
             cap: registers(&[1]),
             ..Holds::default()
         };
-        for (affinity, decided) in [(0x42, false), (0x41, true), (0x43, true)] {
+        for (p5, decided) in [
+            (SQLITE_AFF_TEXT, None),
+            (SQLITE_AFF_TEXT | SQLITE_JUMPIFNULL, None),
+            (0x41, Some(true)),
+            (0x43, Some(true)),
+            (0x43 | SQLITE_JUMPIFNULL, Some(true)),
+        ] {
             let op = Op {
-                p5: affinity,
+                p5,
                 ..synthetic("Gt", 1, 9, 2)
             };
-            assert_eq!(
-                decide(&op, &holds, true).is_some(),
-                decided,
-                "{affinity:#x}"
-            );
+            assert_eq!(decide(&op, &holds, true), decided, "{p5:#x}");
         }
 
-        let none = Registers::new();
         let caps = registers(&[3]);
         let run = |op: &Op, before: &Holds| step(op, None, "x", &caps, before);
+        // Every mark on each of `of`.
+        let all = |of: &[i64]| Holds {
+            length: registers(of),
+            size: registers(of),
+            null: registers(of),
+            value: registers(of),
+            cap: registers(of),
+        };
+        let with = |mut holds: Holds, value: &[i64], null: &[i64]| {
+            holds.value.extend(value);
+            holds.null.extend(null);
+            holds
+        };
         // Only the declared cap parameter holds the cap; another one
         // overwrites what its register held.
         let after = run(&synthetic("Variable", 3, 5, 0), &Holds::default());
-        assert!(after.cap.contains(&5));
-        let before = Holds {
-            cap: registers(&[5]),
-            ..Holds::default()
-        };
         assert!(
-            !run(&synthetic("Variable", 4, 5, 0), &before)
-                .cap
-                .contains(&5)
+            after
+                == Holds {
+                    cap: registers(&[5]),
+                    ..Holds::default()
+                }
         );
-        // Paths that meet keep a cap only if both hold it, and a value if
-        // either does.
-        let one = Holds {
-            cap: registers(&[5]),
-            value: registers(&[7]),
-            ..Holds::default()
-        };
-        let joined = one.join(&Holds::default());
-        assert!(joined.cap.is_empty());
-        assert_eq!(joined.value, registers(&[7]));
-        // Copy writes P3 + 1 registers, SCopy one.
-        let before = Holds {
-            value: registers(&[10]),
-            cap: registers(&[11]),
-            null: registers(&[6]),
-            ..Holds::default()
-        };
+        let after = run(&synthetic("Variable", 4, 5, 0), &Holds::default());
+        assert!(after == Holds::default());
+        let after = run(&synthetic("Variable", 4, 5, 0), &all(&[4, 5, 6]));
+        assert!(after == all(&[4, 6]));
+        // Paths that meet keep a length, size, NULL or cap only if both
+        // hold it, and a value if either does.
+        let joined = all(&[5]).join(&with(Holds::default(), &[7], &[]));
+        assert!(joined == with(Holds::default(), &[5, 7], &[]));
+        // Copy writes P3 + 1 registers and SCopy and IntCopy one, each with
+        // what its source holds (nothing, for an empty source).
+        let before = all(&[5, 6, 7, 10]);
         let after = run(&synthetic("Copy", 10, 5, 1), &before);
-        assert!(after.value.contains(&5) && after.cap.contains(&6) && !after.null.contains(&6));
-        let after = run(&synthetic("SCopy", 10, 5, 0), &before);
-        assert!(after.value.contains(&5) && !after.cap.contains(&6) && after.null.contains(&6));
+        assert!(after == all(&[5, 7, 10]), "Copy");
+        for opcode in ["SCopy", "IntCopy"] {
+            let after = run(&synthetic(opcode, 10, 5, 1), &before);
+            assert!(after == all(&[5, 6, 7, 10]), "{opcode}");
+            let after = run(&synthetic(opcode, 11, 5, 0), &before);
+            assert!(after == all(&[6, 7, 10]), "{opcode} from nothing");
+        }
         // An overwrite clears everything of its register only.
-        let before = Holds {
-            cap: registers(&[5, 6]),
-            value: registers(&[5]),
-            ..Holds::default()
-        };
-        let after = run(&synthetic("Integer", 0, 5, 0), &before);
-        assert_eq!((after.cap, after.value), (registers(&[6]), none.clone()));
-        // An in-place change, or a write on some paths, keeps the value.
-        let before = Holds {
-            size: registers(&[5]),
-            null: registers(&[5]),
-            value: registers(&[5]),
-            cap: registers(&[5, 6]),
-            ..Holds::default()
-        };
+        let after = run(&synthetic("Integer", 0, 5, 0), &all(&[4, 5, 6]));
+        assert!(after == all(&[4, 6]));
+        // An in-place change, or a write on some paths, keeps only the value.
         for op in [
             synthetic("Cast", 5, 0, 0),
             synthetic("MustBeInt", 5, 0, 0),
             synthetic("IfNullRow", 0, 0, 5),
         ] {
-            let after = run(&op, &before);
-            assert!(
-                after.size.is_empty() && after.null.is_empty(),
-                "{}",
-                op.opcode
-            );
-            assert_eq!(after.cap, registers(&[6]), "{}", op.opcode);
-            assert_eq!(after.value, registers(&[5]), "{}", op.opcode);
+            let after = run(&op, &all(&[4, 5, 6]));
+            assert!(after == with(all(&[4, 6]), &[5], &[]), "{}", op.opcode);
         }
+        let after = run(&synthetic("RowSetRead", 5, 0, 6), &all(&[4, 5, 6, 7]));
+        assert!(after == with(all(&[4, 7]), &[5, 6], &[]), "RowSetRead");
         // Range writes.
-        let before = Holds {
-            cap: registers(&[5, 6, 7, 9]),
-            value: registers(&[9]),
-            ..Holds::default()
+        let after = run(&synthetic("Affinity", 5, 2, 0), &all(&[4, 5, 6, 7]));
+        assert!(after == with(all(&[4, 7]), &[5, 6], &[]), "Affinity");
+        let after = run(&synthetic("MakeRecord", 5, 2, 9), &all(&[4, 5, 6, 7, 9]));
+        assert!(after == with(all(&[4, 7]), &[5, 6], &[]), "MakeRecord");
+        let after = run(&synthetic("Null", 0, 5, 0), &all(&[4, 5, 6]));
+        assert!(after == with(all(&[4, 6]), &[], &[5]), "Null P3 = 0");
+        let after = run(&synthetic("Null", 0, 5, 7), &all(&[4, 5, 6, 7, 8]));
+        assert!(after == with(all(&[4, 8]), &[], &[5, 6, 7]), "Null P3 = 7");
+        let after = run(&synthetic("BeginSubrtn", 0, 5, 7), &all(&[4, 5, 6, 7, 8]));
+        assert!(after == all(&[4, 8]), "BeginSubrtn");
+        // A `Column` of the capped column yields its length (length flag) or
+        // its value (no flag); a `typeof()` read, or another column, neither.
+        let column = |name: &str, sized: bool, bytes: bool| {
+            let read = ColumnRead {
+                at: 0,
+                table: String::from("tasks"),
+                column: String::from(name),
+                sized,
+                bytes,
+                register: 5,
+            };
+            step(
+                &synthetic("Column", 0, 0, 5),
+                Some(&read),
+                "x",
+                &caps,
+                &all(&[4, 5, 6]),
+            )
         };
-        let after = run(&synthetic("Affinity", 5, 2, 0), &before);
-        assert_eq!(after.cap, registers(&[7, 9]));
-        let after = run(&synthetic("MakeRecord", 5, 2, 9), &before);
-        assert_eq!((after.cap, after.value), (registers(&[7]), none.clone()));
-        let before = Holds {
-            cap: registers(&[5, 6, 7, 8]),
-            ..Holds::default()
-        };
-        let after = run(&synthetic("Null", 0, 5, 0), &before);
-        assert_eq!(
-            (after.cap, after.null),
-            (registers(&[6, 7, 8]), registers(&[5]))
+        let mut length = all(&[4, 6]);
+        length.length.insert(5);
+        assert!(column("x", true, true) == length, "length");
+        assert!(column("x", true, false) == all(&[4, 6]), "typeof");
+        assert!(
+            column("x", false, false) == with(all(&[4, 6]), &[5], &[]),
+            "value"
         );
-        let after = run(&synthetic("Null", 0, 5, 7), &before);
-        assert_eq!(
-            (after.cap, after.null),
-            (registers(&[8]), registers(&[5, 6, 7]))
-        );
-        // Only one octet_length of a length-only read is a size.
-        let function = |name: &str| Op {
+        assert!(column("y", false, false) == all(&[4, 6]), "another column");
+
+        // Only one octet_length of a length-only read is a size, from a
+        // `Function` or a `PureFunc`.
+        let call = |opcode: &str, name: &str| Op {
             p4: Some(String::from(name)),
-            ..synthetic("Function", 0, 1, 2)
+            ..synthetic(opcode, 0, 1, 2)
         };
+        let function = |name: &str| call("Function", name);
         let length = Holds {
             length: registers(&[1]),
             ..Holds::default()
         };
-        assert!(run(&function("octet_length(1)"), &length).size.contains(&2));
-        assert!(!run(&function("sign(1)"), &length).size.contains(&2));
         let size = Holds {
             size: registers(&[1]),
             ..Holds::default()
         };
-        assert!(!run(&function("octet_length(1)"), &size).size.contains(&2));
+        for opcode in ["Function", "PureFunc"] {
+            assert!(
+                run(&call(opcode, "octet_length(1)"), &length)
+                    .size
+                    .contains(&2),
+                "{opcode}"
+            );
+            assert!(
+                !run(&call(opcode, "sign(1)"), &length).size.contains(&2),
+                "{opcode} sign"
+            );
+            assert!(
+                !run(&call(opcode, "octet_length(1)"), &size)
+                    .size
+                    .contains(&2),
+                "{opcode} twice"
+            );
+        }
 
         // A subroutine's writes reach the address after its Gosub.
         let subroutine = |writes: i64| {
@@ -4150,11 +4380,68 @@ mod tests {
                 synthetic("Return", 9, 0, 0),
             ]
         };
-        let at_compare = |ops: &[Op]| walk(ops, &[], "tasks", "x", &caps, true)[&3].clone();
+        let at_compare = |ops: &[Op]| {
+            walk(ops, &[], "tasks", "x", &caps, true)
+                .get(&3)
+                .cloned()
+                .expect("the compare after the subroutine is reached")
+        };
         assert!(!at_compare(&subroutine(5)).cap.contains(&5));
         assert!(at_compare(&subroutine(7)).cap.contains(&5));
+        // A Gosub goes only to its subroutine. Its Return goes on after
+        // every Gosub of the same register, not of another, and to the next
+        // address when the subroutine was entered in line (P3).
+        let calls = |p3: i64| {
+            vec![
+                synthetic("Init", 0, 1, 0),
+                synthetic("Gosub", 9, 6, 0),
+                synthetic("Halt", 0, 0, 0),
+                synthetic("Gosub", 9, 6, 0),
+                synthetic("Halt", 0, 0, 0),
+                synthetic("Gosub", 8, 6, 0),
+                synthetic("Return", 9, 0, p3),
+                synthetic("Halt", 0, 0, 0),
+            ]
+        };
+        assert_eq!(successors(&calls(0), 1, None), vec![6], "Gosub");
+        assert_eq!(successors(&calls(0), 6, None), vec![2, 4], "Return");
+        assert_eq!(
+            successors(&calls(1), 6, None),
+            vec![7, 2, 4],
+            "Return in line"
+        );
 
-        // The checks every probe runs, guarded columns or not.
+        // Every opcode the walk knows has a write class and a flow class,
+        // and an opcode that only goes on is no jump.
+        let jumps: Vec<&str> = COMPARE_JUMPS
+            .iter()
+            .chain(&TEST_JUMPS)
+            .chain(OTHER_JUMPS)
+            .chain(SPECIAL_FLOW)
+            .copied()
+            .collect();
+        let written: std::collections::BTreeSet<&str> = [
+            NO_WRITES, OVER_P1, OVER_P2, OVER_P3, REWRITE_P1, REWRITE_P3, WRITES_OWN,
+        ]
+        .concat()
+        .into_iter()
+        .collect();
+        let flowing: std::collections::BTreeSet<&str> =
+            NEXT_ONLY.iter().chain(&jumps).copied().collect();
+        assert!(
+            written == flowing,
+            "{:?}",
+            written.symmetric_difference(&flowing).collect::<Vec<_>>()
+        );
+        for opcode in &written {
+            assert!(writes(&synthetic(opcode, 0, 0, 0)).is_some(), "{opcode}");
+        }
+        for opcode in NEXT_ONLY {
+            assert!(!jumps.contains(opcode), "{opcode}");
+        }
+
+        // The checks every probe runs, guarded columns or not, at every
+        // address, reached or not.
         let store = Store::memory().unwrap();
         let db = &store.connection;
         let unguarded = Probe::new("synthetic", "", "tasks");
@@ -4165,18 +4452,24 @@ mod tests {
                 synthetic("Halt", 0, 0, 0),
             ]
         };
-        let found = program_violations(
-            db,
-            &unguarded,
-            &program(synthetic("Frobnicate", 0, 0, 0)),
-            &[],
-        );
-        assert!(
-            found
+        let skipped = |middle: Op| {
+            vec![
+                synthetic("Init", 0, 2, 0),
+                middle,
+                synthetic("Halt", 0, 0, 0),
+            ]
+        };
+        let reports = |ops: &[Op], expected: &str| {
+            program_violations(db, &unguarded, ops, &[])
                 .iter()
-                .any(|found| found.starts_with("unknown opcode Frobnicate")),
-            "{found:?}"
-        );
+                .any(|found| found.starts_with(expected))
+        };
+        for ops in [
+            program(synthetic("Frobnicate", 0, 0, 0)),
+            skipped(synthetic("Frobnicate", 0, 0, 0)),
+        ] {
+            assert!(reports(&ops, "unknown opcode Frobnicate"));
+        }
         let found = program_violations(db, &unguarded, &program(synthetic("Noop", 0, 0, 0)), &[]);
         assert!(found.is_empty(), "{found:?}");
         for p4 in [None, Some("instr"), Some("instr(x)"), Some("printf(-1)")] {
@@ -4184,20 +4477,38 @@ mod tests {
                 p4: p4.map(String::from),
                 ..synthetic("Function", 0, 1, 2)
             };
-            let found = program_violations(db, &unguarded, &program(op), &[]);
             assert!(
-                found
-                    .iter()
-                    .any(|found| found.starts_with("cannot read the arguments")),
-                "{p4:?}: {found:?}"
+                reports(&program(op.clone()), "cannot read the arguments"),
+                "{p4:?}"
+            );
+            assert!(
+                reports(&skipped(op), "cannot read the arguments"),
+                "{p4:?} skipped"
             );
         }
         let found = program_violations(db, &unguarded, &program(function("random(0)")), &[]);
         assert!(found.is_empty(), "{found:?}");
-        // Every argument of a function is checked for a loaded value.
+        // A Return that no Gosub enters ends a path unknown.
+        assert!(reports(
+            &program(synthetic("Return", 9, 0, 0)),
+            "return without a gosub at 1"
+        ));
+        assert!(!reports(
+            &program(synthetic("Return", 9, 0, 1)),
+            "return without a gosub"
+        ));
+
         let root: i64 = db
             .query_row(
                 "SELECT rootpage FROM sqlite_schema WHERE name='tasks'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let index: i64 = db
+            .query_row(
+                "SELECT rootpage FROM sqlite_schema \
+                 WHERE type='index' AND tbl_name='tasks' ORDER BY name LIMIT 1",
                 [],
                 |row| row.get(0),
             )
@@ -4209,28 +4520,88 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
+        // A column of the table is one the walk can name.
+        let reads_column = |column: i64| {
+            vec![
+                synthetic("Init", 0, 1, 0),
+                synthetic("OpenRead", 0, root, 0),
+                synthetic("Column", 0, column, 3),
+                synthetic("Halt", 0, 0, 0),
+            ]
+        };
+        assert!(reports(&reads_column(999), "cannot name the column at 2"));
+        assert!(!reports(&reads_column(body), "cannot name the column"));
         let guarded = Probe {
             guarded: &[("body", &["body"])],
             caps: &[("body", "?1")],
             ..Probe::new("synthetic", "", "tasks")
         };
-        let passes = |first: i64| {
+        let cap_names = [Some(String::from("?1"))];
+        let guarded_reports = |ops: &[Op], expected: &str| {
+            program_violations(db, &guarded, ops, &cap_names)
+                .iter()
+                .any(|found| found.starts_with(expected))
+        };
+        // A size test and the load it guards are of one row: one cursor on
+        // the table, or an index cursor and the table cursor it moves.
+        let opens = |second: Op, third: Op| {
+            vec![
+                synthetic("Init", 0, 1, 0),
+                synthetic("OpenRead", 0, root, 0),
+                second,
+                third,
+                synthetic("Halt", 0, 0, 0),
+            ]
+        };
+        let more = "opens tasks with more than one cursor";
+        let noop = || synthetic("Noop", 0, 0, 0);
+        assert!(!guarded_reports(&opens(noop(), noop()), more), "one cursor");
+        assert!(
+            guarded_reports(&opens(synthetic("OpenRead", 1, root, 0), noop()), more),
+            "two"
+        );
+        assert!(
+            !guarded_reports(
+                &opens(
+                    synthetic("OpenRead", 1, index, 0),
+                    synthetic("DeferredSeek", 1, 0, 0)
+                ),
+                more
+            ),
+            "an index and the table it moves"
+        );
+        assert!(
+            guarded_reports(&opens(synthetic("OpenRead", 1, index, 0), noop()), more),
+            "an index and the table apart"
+        );
+        assert!(
+            !reports(&opens(synthetic("OpenRead", 1, root, 0), noop()), more),
+            "no cap, no row to match"
+        );
+        // Every argument of a function, and no register past the last, is
+        // checked for a loaded value.
+        let passes = |opcode: &str, name: &str, first: i64| {
             let ops = vec![
                 synthetic("Init", 0, 1, 0),
                 synthetic("OpenRead", 0, root, 0),
                 synthetic("Column", 0, body, 3),
                 Op {
-                    p4: Some(String::from("instr(2)")),
-                    ..synthetic("Function", 0, first, 4)
+                    p4: Some(String::from(name)),
+                    ..synthetic(opcode, 0, first, 4)
                 },
                 synthetic("Halt", 0, 0, 0),
             ];
-            program_violations(db, &guarded, &ops, &[Some(String::from("?1"))])
-                .iter()
-                .any(|found| found.starts_with("passes the value of body"))
+            guarded_reports(&ops, "passes the value of body")
         };
-        assert!(passes(2), "the second argument");
-        assert!(!passes(5), "no argument");
+        for opcode in ["Function", "PureFunc"] {
+            assert!(
+                passes(opcode, "instr(2)", 2),
+                "{opcode}: the second argument"
+            );
+            assert!(!passes(opcode, "instr(2)", 1), "{opcode}: past the last");
+            assert!(!passes(opcode, "instr(2)", 4), "{opcode}: before the first");
+            assert!(!passes(opcode, "random(0)", 3), "{opcode}: no argument");
+        }
     }
 
     fn insert_run(
