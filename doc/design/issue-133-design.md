@@ -28,6 +28,7 @@
   - 上限のある列に宣言が無い：`declares no cap for {column}`
   - 宣言した名前が `:` か `?` で始まらない：`declares the cap {name} of {column} without : or ?`
   - 宣言した名前が文の引数に無い：`declares the cap {name} the statement does not have`
+  - 宣言した列が、どの守りにも現れない：`declares a cap for {column}, which no guard names`（宣言が古くなったことの検出）
 - 上限の列 `capped` を辿るときは、その列に宣言した名前の引数の番号の集合を `walk` に渡す。`Holds.bound` を `cap` に改め、`step` の `Variable` は `P1`（1 から数える引数の番号）がその集合にあるときだけ `P2` に `cap` を付ける。ほかの `Variable` は `P2` を上書きする（古い `cap` も消える）。`decide` は `cap` だけを見る。
 - 宣言（実装のときに SQL の各サイズテストから確かめる）：
 
@@ -42,17 +43,19 @@
 | Goal body | `project_id` → `?4`、`body` → `?3` |
 | Task Goal header | `project_id` → `?3` |
 | Task body | `body` → `?2` |
-| Goal run・Task run | 鍵の列・`base_commit`・`head_commit` → `:key_cap`、`state` → `:word_cap`、`worktree` → `:path_cap`、`branch` → `:branch_cap`（run の 2 つで同じ一覧の定数を使う） |
+| Goal run | `RUN_KEYS` の 4 列 → `:key_cap`、`state` → `:word_cap` |
+| Task run | Goal run の宣言に加えて、`base_commit`・`head_commit` → `:key_cap`、`worktree` → `:path_cap`、`branch` → `:branch_cap` |
 | pipeline step | `kind`・`provider`・`state` → `?2` |
 
 ### 2. 命令を分類し、分類に無い命令を拒む（受け入れ条件 2）
 
+- `violations` を 2 段に分ける。`violations(db, probe)` は `explain` して、命令の列と引数の名前を `program_violations(db, probe, ops, names)` に渡すだけにする。検査はすべて `program_violations` が行う。合成の試験は、手で組んだ命令の列を同じ `program_violations` に渡す（`guarded` が空の probe でも、命令の分類の検査が走ることを確かめるため）。
 - 命令ごとに «書き込み» と «流れ» を 1 つの表 `OPCODES` で決める。表に無い命令が probe の命令の列にあれば、`violations` は `unknown opcode {name} at {address}` を報告する（書き込みも流れも分からないので、判断できない側に倒す）。今の `WRITES_*`・`OTHER_JUMPS` の一覧はこの表に置き換える。
 - 書き込みの種類：
   - なし（`Goto`・`Init`・`Halt`・`Transaction`・`OpenRead`・`ReopenIdx`・`ResultRow`・比較と判定の飛び・カーソルの移動など）。
   - 上書き：範囲のレジスタの印をすべて消す。`Integer`・`String8`・`Variable`・`Column`・`Function` など（今の `WRITES_*` の命令のうち、その場の書き換えでないもの）。
   - その場の書き換え・条件つきの書き込み：範囲のレジスタの `length`・`size`・`null`・`cap` を消し、`value` は残す。`Cast`・`AddImm`・`MustBeInt`・`RealAffinity`・`IfPos`・`DecrJumpZero`・`IfNotZero`・`AggFinal`（`P1`）、`IfNullRow`・`AggStep`（`P3`）、`RowSetTest`（`P1`）、`RowSetRead`（`P1` と `P3`）。
-  - 範囲：`Null`（`P2`〜`P3`）、`Copy`（`P2`〜`P2 + P3`、`P1 + i` の印を `P2 + i` へ写す）、`SCopy`（`P2` の 1 つ、印を写す）、`Affinity`（`P1`〜`P1 + P2 − 1` のその場の書き換え）、`MakeRecord`（`P1`〜`P1 + P2 − 1` のその場の書き換えと `P3` の上書き）。
+  - 範囲：`Null`（`P2`〜`max(P2, P3)`。今の `written` と同じで、`P3` が `P2` 以下なら `P2` の 1 つ。範囲のレジスタの印を消して `null` を付ける）、`Copy`（`P2`〜`P2 + P3`、`P1 + i` の印を `P2 + i` へ写す）、`SCopy`（`P2` の 1 つ、印を写す）、`Affinity`（`P1`〜`P1 + P2 − 1` のその場の書き換え）、`MakeRecord`（`P1`〜`P1 + P2 − 1` のその場の書き換えと `P3` の上書き）。
 - 流れの種類：次へ進む、`P2` へ飛ぶか次へ進む（今の `COMPARE_JUMPS`・`TEST_JUMPS`・`OTHER_JUMPS`）、今の `successors` の特別な扱い（`Halt`・`Goto`・`Init`・`Jump`・`InitCoroutine`・`Yield`・`EndCoroutine`）と下のサブルーチン。
 - サブルーチン：`Gosub` は飛び先だけへ進む。`Return` は、`P3 ≠ 0` なら次の命令へ（行の中で入ったサブルーチンの終わり）、加えて `P1` が同じ `Gosub` それぞれの次の命令へ進む。これでサブルーチンの中の書き込みが戻り先に届く（呼び出し元が複数あれば、戻り先で合流する）。
 - 表の命令と分類は、組み込みの SQLite の `vdbe.c` の説明から決める。製品の SQL のすべての probe の `EXPLAIN` に現れる命令が表にあることは、受け入れ条件 8（今の probe に違反が無い）で確かめる。命令ごとの分類の理由は、検証の記録（`doc/verification/issue-133.md`）の表に書く。
@@ -68,7 +71,7 @@
 - `Holds` に `length` を足す。大きさだけを読む `Column`（`OPFLAG_BYTELENARG`）の出力に `length` を付ける（今は `size`）。
 - `Function`・`PureFunc` は、`p4` の関数名（`(` より前）が `octet_length` で、`P2` が `length` を持つときだけ、`P3` に `size` を付ける。`size` を受け取る `octet_length` や、ほかの関数の結果には付けない。
 - `decide` が上限と比べるのは `size` だけである。
-- 値を受け取る関数の検査は、`p4` の引数の数（`(n)`）から `P2`〜`P2 + n − 1` のすべてを見る。`p4` を読めなければ `cannot read the arguments of {name} at {address}` を報告する。
+- 値を受け取る関数の検査は、`p4` の引数の数（`(n)`）から `P2`〜`P2 + n − 1` のすべてを見る。`p4` を読めないとき、`n` が負（可変長の関数の `printf(-1)` など）のとき、`n` が 0 でないのに数を確定できないときは、`cannot read the arguments of {name} at {address}` を報告する。
 - `p4` の書き方（`octet_length(1)` など）は組み込みの SQLite に依る。今の製品の SQL がこの規則で違反なしに通ること（受け入れ条件 8）が、書き方の確認を兼ねる。
 
 ### 5. SQL の負の対照（受け入れ条件 5）
@@ -95,6 +98,7 @@
 | `task-body-cap-missing` | `&[("body", "?9")]` | `declares the cap ?9 the statement does not have` |
 | `task-body-cap-bad-name` | `&[("body", "2")]` | `declares the cap 2 of body without : or ?` |
 | `task-body-cap-undeclared` | `&[]` | `declares no cap for body` |
+| `task-body-cap-stale-column` | `&[("body", "?2"), ("id", "?2")]` | `declares a cap for id, which no guard names` |
 
 SQL の対照は、どれも複数の規則に当たりうる（`CAST` は書き換えの命令と affinity の両方）。規則ごとの検出は 6 の合成の試験で 1 つずつ確かめ、SQL の対照は、実際の SQLite が作る命令でも規則が効くことを示す役にする。
 
@@ -112,7 +116,9 @@ SQL の対照は、どれも複数の規則に当たりうる（`CAST` は書き
 - 範囲：`Affinity`（`P1 = 5`・`P2 = 2`）は `5`・`6` の `cap` を消し、`7` を残す。`MakeRecord`（`P1 = 5`・`P2 = 2`・`P3 = 9`）は `5`・`6` の `cap` を消し、`9` を上書きする。
 - 関数：`length = {1}` で `Function`（`P2 = 1`・`P3 = 2`、`p4 = octet_length(1)`）は `2` に `size`。`p4 = sign(1)` は付けない。`size = {2}` を受け取る `octet_length` の結果にも付けない。
 - サブルーチン：`Variable`（上限）→ `Gosub` → サブルーチンの中の `Integer` で同じレジスタを上書き → `Return` → 比較、の列を `walk` すると、比較の時点で `cap` が無い。サブルーチンが書かなければ `cap` がある。
-- 分類：表に無い命令名の `Op` を含む列で、`violations` の命令の検査に当たる関数が `unknown opcode` を返す。
+- `Null`：`Null`（`P2 = 5`・`P3 = 0`）は `5` の `cap` を消して `null` を付ける。`Null`（`P2 = 5`・`P3 = 7`）は `5`〜`7` に同じことをし、`8` を残す。
+- 関数の引数：第 2 引数（`P2 + 1`）に値を渡す `Function`（`p4 = instr(2)`）の列を `program_violations` に渡すと `passes the value` を報告する。`p4 = printf(-1)` の列は `cannot read the arguments` を報告する。
+- 分類：`guarded` が空の probe と、表に無い命令名の `Op` を含む列を `program_violations` に渡すと `unknown opcode` を報告する。表にある命令だけの同じ形の列は、違反が無い。
 
 ### 7. 変異（受け入れ条件 7）
 
@@ -125,7 +131,10 @@ worktree の Git に無視される場所の補助で、1 つずつ試験のコ�
 | 上限が左の枝の飛ぶ条件を逆にする | 合成（比較の真理値）、`goals-key-cap-left` か `goals-key-cap-left-widened` |
 | `Variable` がどの引数にも `cap` を付ける | 合成（上限の引数）、`goals-key-project` |
 | 列ごとの宣言を見ず、probe のすべての上限を使う | `projects-id-root-cap` |
-| 宣言の検査を外す（3 つそれぞれ） | 宣言の対照のそれぞれ |
+| 宣言の検査を外す（4 つそれぞれ） | 宣言の対照のそれぞれ |
+| `Null` の範囲を `P2`〜`P3` にする | 合成（`Null` の `P3 = 0`） |
+| 引数の数を確定できない関数を受け付ける | 合成（関数の引数の `printf(-1)`） |
+| `guarded` が空の probe で命令の分類を検査しない | 合成（分類） |
 | 合流で `cap` を和にする | 合成（合流） |
 | `Copy` を先頭の 1 つだけにする | 合成（写し） |
 | 書き換えの命令が `value` も消す | 合成（書き換え） |
@@ -136,7 +145,7 @@ worktree の Git に無視される場所の補助で、1 つずつ試験のコ�
 | affinity を見ない | 合成（affinity） |
 | どの関数の結果も大きさにする | 合成（関数）、`goals-key-size-sign` |
 | `size` を受け取る `octet_length` の結果も大きさにする | 合成（関数）、`goals-key-size-twice` |
-| 値を受け取る関数の検査が第 1 引数だけを見る | 合成に、第 2 引数に値を渡す `Function` のケースを足し、それで落ちる |
+| 値を受け取る関数の検査が第 1 引数だけを見る | 合成（関数の引数の第 2 引数） |
 
 ## 影響範囲分析
 
