@@ -2877,8 +2877,10 @@ mod tests {
     ];
     /// How each opcode the walk accepts continues: opcodes that only go on to
     /// the next address. The jumps are `COMPARE_JUMPS`, `TEST_JUMPS`,
-    /// `OTHER_JUMPS` and `SPECIAL_FLOW`. An opcode needs both a write class
-    /// and a flow class to be known.
+    /// `OTHER_JUMPS` and `SPECIAL_FLOW`. The opcodes with a flow class are
+    /// exactly those with a write class (the walk test checks it), so an
+    /// opcode with no write class, which the probe reports, has no flow
+    /// class either.
     const NEXT_ONLY: &[&str] = &[
         "Add",
         "AddImm",
@@ -2961,15 +2963,6 @@ mod tests {
         "Yield",
         "EndCoroutine",
     ];
-
-    /// Whether the walk knows how `opcode` continues.
-    fn flows(opcode: &str) -> bool {
-        NEXT_ONLY.contains(&opcode)
-            || SPECIAL_FLOW.contains(&opcode)
-            || COMPARE_JUMPS.contains(&opcode)
-            || TEST_JUMPS.contains(&opcode)
-            || OTHER_JUMPS.contains(&opcode)
-    }
     /// The `pipeline_runs` keys stored before `state`, sized by `RUN_HEAD`.
     const RUN_KEYS: &[&str] = &["id", "task_id", "goal_id", "project_id"];
     const RUN_STATE: &[&str] = &["id", "task_id", "goal_id", "project_id", "state"];
@@ -3496,7 +3489,7 @@ mod tests {
         let opened = cursors(db, ops);
         let mut found = Vec::new();
         for (at, op) in ops.iter().enumerate() {
-            if writes(op).is_none() || !flows(&op.opcode) {
+            if writes(op).is_none() {
                 found.push(format!("unknown opcode {} at {at}", op.opcode));
             }
             if matches!(op.opcode.as_str(), "Function" | "PureFunc") && op.arguments().is_none() {
@@ -4470,6 +4463,11 @@ mod tests {
         ] {
             assert!(reports(&ops, "unknown opcode Frobnicate"));
         }
+        // `RowData` loads a whole record past every `Column`: not accepted.
+        assert!(reports(
+            &program(synthetic("RowData", 0, 5, 0)),
+            "unknown opcode RowData"
+        ));
         let found = program_violations(db, &unguarded, &program(synthetic("Noop", 0, 0, 0)), &[]);
         assert!(found.is_empty(), "{found:?}");
         for p4 in [None, Some("instr"), Some("instr(x)"), Some("printf(-1)")] {
