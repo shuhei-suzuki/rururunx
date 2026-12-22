@@ -3199,7 +3199,9 @@ mod tests {
                     }
                 }
             }
-            "Null" => after.null.extend(written.iter().map(|(register, _)| *register)),
+            "Null" => after
+                .null
+                .extend(written.iter().map(|(register, _)| *register)),
             "Variable" if caps.contains(&op.p1) => {
                 after.cap.insert(op.p2);
             }
@@ -3387,8 +3389,7 @@ mod tests {
             if writes(op).is_none() {
                 found.push(format!("unknown opcode {} at {at}", op.opcode));
             }
-            if matches!(op.opcode.as_str(), "Function" | "PureFunc") && op.arguments().is_none()
-            {
+            if matches!(op.opcode.as_str(), "Function" | "PureFunc") && op.arguments().is_none() {
                 let name = op.function().unwrap_or(&op.opcode);
                 found.push(format!("cannot read the arguments of {name} at {at}"));
             }
@@ -3435,7 +3436,9 @@ mod tests {
         capped.dedup();
         for (column, name) in probe.caps {
             if !cap_name(name) {
-                found.push(format!("declares the cap {name} of {column} without : or ?"));
+                found.push(format!(
+                    "declares the cap {name} of {column} without : or ?"
+                ));
             } else if !names.iter().any(|known| known.as_deref() == Some(*name)) {
                 found.push(format!(
                     "declares the cap {name} the statement does not have"
@@ -3457,10 +3460,7 @@ mod tests {
             }
             let parameters: Registers = (1..)
                 .zip(names)
-                .filter(|(_, name)| {
-                    name.as_deref()
-                        .is_some_and(|name| declared.contains(&name))
-                })
+                .filter(|(_, name)| name.as_deref().is_some_and(|name| declared.contains(&name)))
                 .map(|(number, _)| number)
                 .collect();
             if !reads_of(&reads, probe.table, cap)
@@ -3904,26 +3904,26 @@ mod tests {
             .find(|probe| probe.what == "Goals page")
             .unwrap()
             .clone();
-        kept.sql = kept.sql.replace(
-            id_guard,
-            "CASE WHEN :key_cap>=octet_length(id) THEN id END",
-        );
+        kept.sql = kept
+            .sql
+            .replace(id_guard, "CASE WHEN :key_cap>=octet_length(id) THEN id END");
         let found = violations(db, &kept);
         assert!(found.is_empty(), "goals-key-cap-left: {found:?}");
         // Declarations of the caps.
-        let declared = |name: &str, caps: &'static [(&'static str, &'static str)], expected: &str| {
-            let mut mutant = probes
-                .iter()
-                .find(|probe| probe.what == "Task body")
-                .unwrap()
-                .clone();
-            mutant.caps = caps;
-            let found = violations(db, &mutant);
-            assert!(
-                found.iter().any(|found| found.starts_with(expected)),
-                "{name}: {found:?}"
-            );
-        };
+        let declared =
+            |name: &str, caps: &'static [(&'static str, &'static str)], expected: &str| {
+                let mut mutant = probes
+                    .iter()
+                    .find(|probe| probe.what == "Task body")
+                    .unwrap()
+                    .clone();
+                mutant.caps = caps;
+                let found = violations(db, &mutant);
+                assert!(
+                    found.iter().any(|found| found.starts_with(expected)),
+                    "{name}: {found:?}"
+                );
+            };
         declared(
             "task-body-cap-missing",
             &[("body", "?9")],
@@ -4022,7 +4022,11 @@ mod tests {
                 p5: affinity,
                 ..synthetic("Gt", 1, 9, 2)
             };
-            assert_eq!(decide(&op, &holds, true).is_some(), decided, "{affinity:#x}");
+            assert_eq!(
+                decide(&op, &holds, true).is_some(),
+                decided,
+                "{affinity:#x}"
+            );
         }
 
         let none = Registers::new();
@@ -4036,7 +4040,11 @@ mod tests {
             cap: registers(&[5]),
             ..Holds::default()
         };
-        assert!(!run(&synthetic("Variable", 4, 5, 0), &before).cap.contains(&5));
+        assert!(
+            !run(&synthetic("Variable", 4, 5, 0), &before)
+                .cap
+                .contains(&5)
+        );
         // Paths that meet keep a cap only if both hold it, and a value if
         // either does.
         let one = Holds {
@@ -4080,7 +4088,11 @@ mod tests {
             synthetic("IfNullRow", 0, 0, 5),
         ] {
             let after = run(&op, &before);
-            assert!(after.size.is_empty() && after.null.is_empty(), "{}", op.opcode);
+            assert!(
+                after.size.is_empty() && after.null.is_empty(),
+                "{}",
+                op.opcode
+            );
             assert_eq!(after.cap, registers(&[6]), "{}", op.opcode);
             assert_eq!(after.value, registers(&[5]), "{}", op.opcode);
         }
@@ -4099,9 +4111,15 @@ mod tests {
             ..Holds::default()
         };
         let after = run(&synthetic("Null", 0, 5, 0), &before);
-        assert_eq!((after.cap, after.null), (registers(&[6, 7, 8]), registers(&[5])));
+        assert_eq!(
+            (after.cap, after.null),
+            (registers(&[6, 7, 8]), registers(&[5]))
+        );
         let after = run(&synthetic("Null", 0, 5, 7), &before);
-        assert_eq!((after.cap, after.null), (registers(&[8]), registers(&[5, 6, 7])));
+        assert_eq!(
+            (after.cap, after.null),
+            (registers(&[8]), registers(&[5, 6, 7]))
+        );
         // Only one octet_length of a length-only read is a size.
         let function = |name: &str| Op {
             p4: Some(String::from(name)),
@@ -4146,8 +4164,18 @@ mod tests {
                 synthetic("Halt", 0, 0, 0),
             ]
         };
-        let found = program_violations(db, &unguarded, &program(synthetic("Frobnicate", 0, 0, 0)), &[]);
-        assert!(found.iter().any(|found| found.starts_with("unknown opcode Frobnicate")), "{found:?}");
+        let found = program_violations(
+            db,
+            &unguarded,
+            &program(synthetic("Frobnicate", 0, 0, 0)),
+            &[],
+        );
+        assert!(
+            found
+                .iter()
+                .any(|found| found.starts_with("unknown opcode Frobnicate")),
+            "{found:?}"
+        );
         let found = program_violations(db, &unguarded, &program(synthetic("Noop", 0, 0, 0)), &[]);
         assert!(found.is_empty(), "{found:?}");
         for p4 in [None, Some("instr"), Some("instr(x)"), Some("printf(-1)")] {
@@ -4157,7 +4185,9 @@ mod tests {
             };
             let found = program_violations(db, &unguarded, &program(op), &[]);
             assert!(
-                found.iter().any(|found| found.starts_with("cannot read the arguments")),
+                found
+                    .iter()
+                    .any(|found| found.starts_with("cannot read the arguments")),
                 "{p4:?}: {found:?}"
             );
         }
@@ -4165,10 +4195,18 @@ mod tests {
         assert!(found.is_empty(), "{found:?}");
         // Every argument of a function is checked for a loaded value.
         let root: i64 = db
-            .query_row("SELECT rootpage FROM sqlite_schema WHERE name='tasks'", [], |row| row.get(0))
+            .query_row(
+                "SELECT rootpage FROM sqlite_schema WHERE name='tasks'",
+                [],
+                |row| row.get(0),
+            )
             .unwrap();
         let body: i64 = db
-            .query_row("SELECT cid FROM pragma_table_info('tasks') WHERE name='body'", [], |row| row.get(0))
+            .query_row(
+                "SELECT cid FROM pragma_table_info('tasks') WHERE name='body'",
+                [],
+                |row| row.get(0),
+            )
             .unwrap();
         let guarded = Probe {
             guarded: &[("body", &["body"])],
