@@ -2882,6 +2882,27 @@ mod tests {
         "Subtract",
     ];
     const COMPUTES_P2: &[&str] = &["BitNot", "Not"];
+    /// Overwrites of P3 or P2 that carry no value of a register: a load, a
+    /// constant, a count or a result checked where its inputs are given.
+    /// With `COMPUTES_P3` and `COMPUTES_P2` they split `OVER_P3` and
+    /// `OVER_P2`, as the walk test checks, so a new overwrite must be put on
+    /// one side.
+    const FRESH_P3: &[&str] = &["AggValue", "Column", "Function", "Offset", "PureFunc"];
+    const FRESH_P2: &[&str] = &[
+        "Blob",
+        "Count",
+        "IdxRowid",
+        "Int64",
+        "Integer",
+        "Real",
+        "Rowid",
+        "Sequence",
+        "SorterData",
+        "String",
+        "String8",
+        "Variable",
+        "ZeroOrNull",
+    ];
     /// Opcodes `writes` handles itself; its arms apply to these only. Each
     /// opcode is on exactly one of the write lists, as the walk test checks.
     const WRITES_OWN: &[&str] = &[
@@ -4174,11 +4195,28 @@ mod tests {
             ),
             "passes the value of body to a function",
             &|ops, op| {
+                // The reported `instr` receives the result of a `Concat` of
+                // a register loaded from `body`.
+                let body: i64 = db
+                    .query_row(
+                        "SELECT cid FROM pragma_table_info('tasks') WHERE name='body'",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                let from_body = |register: i64| {
+                    ops.iter().any(|load| {
+                        load.opcode == "Column" && load.p2 == body && load.p3 == register
+                    })
+                };
                 let arguments = op.p2..op.p2 + op.arguments().unwrap_or(0);
                 matches!(op.opcode.as_str(), "Function" | "PureFunc")
-                    && ops
-                        .iter()
-                        .any(|concat| concat.opcode == "Concat" && arguments.contains(&concat.p3))
+                    && op.function() == Some("instr")
+                    && ops.iter().any(|concat| {
+                        concat.opcode == "Concat"
+                            && arguments.contains(&concat.p3)
+                            && (from_body(concat.p1) || from_body(concat.p2))
+                    })
             },
         );
         let aggregated = format!("max({body_guard})");
@@ -4340,12 +4378,24 @@ mod tests {
             (row.p1..row.p1 + row.p2).contains(&concat.p3),
             "the row reads the Concat output"
         );
-        // An aggregate's `AggStep` takes P5 arguments, from P2 on: each
-        // written before it.
-        for (sql, count) in [
-            ("SELECT count(*) FROM tasks WHERE id=?1", 0),
-            ("SELECT max(body) FROM tasks WHERE id=?1", 1),
-            ("SELECT group_concat(id, body) FROM tasks WHERE id=?1", 2),
+        // An aggregate's `AggStep` takes P5 arguments, from P2 on: the last
+        // write before it of each register of `P2 .. P2 + P5` is the load of
+        // its argument, in order, and the registers just outside hold none.
+        let column = |name: &str| -> i64 {
+            db.query_row(
+                "SELECT cid FROM pragma_table_info('tasks') WHERE name=?1",
+                [name],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        for (sql, arguments) in [
+            ("SELECT count(*) FROM tasks WHERE id=?1", vec![]),
+            ("SELECT max(body) FROM tasks WHERE id=?1", vec!["body"]),
+            (
+                "SELECT group_concat(goal_id, body) FROM tasks WHERE id=?1",
+                vec!["goal_id", "body"],
+            ),
         ] {
             let (ops, _) = explain(db, sql);
             let at = ops
@@ -4353,16 +4403,33 @@ mod tests {
                 .position(|op| op.opcode == "AggStep")
                 .unwrap_or_else(|| panic!("{sql}: no AggStep"));
             let aggregate = &ops[at];
-            assert_eq!(aggregate.p5, count, "{sql}");
-            for register in aggregate.p2..aggregate.p2 + count {
-                assert!(
-                    ops[..at].iter().any(|op| {
+            let loaded = |register: i64| {
+                ops[..at]
+                    .iter()
+                    .rev()
+                    .find(|op| {
                         writes(op)
                             .unwrap_or_default()
                             .iter()
                             .any(|(written, _)| *written == register)
-                    }),
-                    "{sql}: argument {register}"
+                    })
+                    .filter(|op| op.opcode == "Column")
+                    .map(|op| op.p2)
+            };
+            let count = i64::try_from(arguments.len()).unwrap();
+            assert_eq!(aggregate.p5, count, "{sql}");
+            for (offset, name) in (0..).zip(&arguments) {
+                assert_eq!(
+                    loaded(aggregate.p2 + offset),
+                    Some(column(name)),
+                    "{sql}: argument {offset}"
+                );
+            }
+            for outside in [aggregate.p2 - 1, aggregate.p2 + count] {
+                let columns: Vec<i64> = arguments.iter().map(|name| column(name)).collect();
+                assert!(
+                    loaded(outside).is_none_or(|read| !columns.contains(&read)),
+                    "{sql}: register {outside} holds an argument"
                 );
             }
         }
@@ -4419,12 +4486,27 @@ mod tests {
             twice_flowing.is_empty(),
             "on more than one flow list: {twice_flowing:?}"
         );
-        // An opcode that carries a value into a register overwrites it.
-        for (computes, overwrites) in [(COMPUTES_P3, OVER_P3), (COMPUTES_P2, OVER_P2)] {
-            for opcode in computes {
+        // An opcode that carries a value into a register overwrites it, and
+        // each overwrite of P3 or P2 is put on exactly one side: carries the
+        // value of an input, or carries none.
+        for (computes, fresh, overwrites) in [
+            (COMPUTES_P3, FRESH_P3, OVER_P3),
+            (COMPUTES_P2, FRESH_P2, OVER_P2),
+        ] {
+            for opcode in computes.iter().chain(fresh) {
                 assert!(
                     overwrites.contains(opcode),
                     "{opcode} carries into a register it does not overwrite"
+                );
+            }
+            for opcode in overwrites {
+                let sides = [computes, fresh]
+                    .iter()
+                    .filter(|side| side.contains(opcode))
+                    .count();
+                assert!(
+                    sides == 1,
+                    "{opcode} is on {sides} of the carry lists of its overwrite"
                 );
             }
         }
@@ -4542,10 +4624,10 @@ mod tests {
         // here, not taken from `COMPUTES_P3` and `COMPUTES_P2`, so an opcode
         // dropped from those fails its own case.
         let marks = Holds {
-            length: registers(&[1]),
-            size: registers(&[2]),
+            length: registers(&[1, 2]),
+            size: registers(&[1, 2]),
             null: registers(&[1, 2]),
-            cap: registers(&[2]),
+            cap: registers(&[1, 2]),
             ..Holds::default()
         };
         let mut joined = marks.clone();
@@ -4575,31 +4657,47 @@ mod tests {
             // The output's old marks go, a value included.
             let before = with(joined.clone(), &[7], &[]);
             assert!(run(&op, &before) == marks, "{opcode} without a value");
+            // A value in an input is carried to an output that held none;
+            // its other marks are not.
             for input in inputs {
-                let before = with(joined.clone(), &[*input, 7], &[]);
+                let before = with(joined.clone(), &[*input], &[]);
                 assert!(
                     run(&op, &before) == with(marks.clone(), &[*input, 7], &[]),
                     "{opcode} of a value in {input}"
                 );
             }
         }
-        // The output may be an input: its value stays.
+        // The output may be an input: it keeps the value and loses the rest.
+        let mut rest = marks.clone();
+        for set in [
+            &mut rest.length,
+            &mut rest.size,
+            &mut rest.null,
+            &mut rest.cap,
+        ] {
+            set.remove(&1);
+        }
         let after = run(
             &synthetic("Concat", 1, 2, 1),
             &with(marks.clone(), &[1], &[]),
         );
-        assert!(after.value == registers(&[1]), "Concat into its input");
-        let after = run(
-            &synthetic("Not", 1, 1, 0),
-            &with(Holds::default(), &[1], &[]),
+        assert!(
+            after == with(rest.clone(), &[1], &[]),
+            "Concat into its input"
         );
-        assert!(after.value == registers(&[1]), "Not into its input");
-        // A plain overwrite carries nothing.
+        let after = run(&synthetic("Not", 1, 1, 0), &with(marks.clone(), &[1], &[]));
+        assert!(after == with(rest, &[1], &[]), "Not into its input");
+        // A plain overwrite or a comparison result carries nothing.
         let after = run(
             &synthetic("Integer", 1, 7, 0),
             &with(Holds::default(), &[1], &[]),
         );
-        assert!(after.value == registers(&[1]), "Integer");
+        assert!(after == with(Holds::default(), &[1], &[]), "Integer");
+        let after = run(
+            &synthetic("ZeroOrNull", 1, 7, 2),
+            &with(Holds::default(), &[1, 2], &[]),
+        );
+        assert!(after == with(Holds::default(), &[1, 2], &[]), "ZeroOrNull");
         // An in-place change, or a write on some paths, keeps only the value.
         for op in [
             synthetic("Cast", 5, 0, 0),
@@ -5074,7 +5172,26 @@ mod tests {
         assert!(aggregate(6, 1, true), "a computed value");
         assert!(!aggregate(6, 1, false), "no computed value");
         // An aggregate with a negative count is reported in every probe, at
-        // every address; the guarded walk adds nothing for it.
+        // every address; the guarded walk takes it as one of no arguments,
+        // so it adds no report of its own.
+        let negative = vec![
+            synthetic("Init", 0, 1, 0),
+            synthetic("OpenRead", 0, root, 0),
+            synthetic("Column", 0, body, 3),
+            Op {
+                p5: -1,
+                ..synthetic("AggStep", 0, 3, 9)
+            },
+            synthetic("Halt", 0, 0, 0),
+        ];
+        assert!(guarded_reports(
+            &negative,
+            "cannot count the arguments of an aggregate at 3"
+        ));
+        assert!(!guarded_reports(
+            &negative,
+            "passes the value of body to an aggregate"
+        ));
         let negative = Op {
             p5: -1,
             ..synthetic("AggStep", 0, 3, 9)
