@@ -3813,8 +3813,9 @@ mod tests {
     // cap opens its table with one cursor (or an index cursor and the table
     // cursor its `DeferredSeek` moves), so a size test and the load it guards
     // are of one row. A capped column's size also comes only from
-    // a length-only read: no function receives its value, as any argument,
-    // on any path; a function whose argument count is unknown fails. The
+    // a length-only read: no function or aggregate receives its value, or a
+    // value computed from it, as any argument, on any path; a function whose
+    // argument count is unknown, or an aggregate with a negative count, fails. The
     // over-cap walk alone passes `root-length-cast`, since the WHERE clause of
     // Project fields already skips an over-cap row. Only the Tasks page may
     // sort (`OpenEphemeral`, `SorterOpen` or `Sort`), after the inventory has
@@ -3854,6 +3855,8 @@ mod tests {
     //   same guard with the cap on the left as bound passes.
     // - `task-body-cap-*`: the declaration names a parameter the statement
     //   lacks, a name of the wrong form, no cap, or a column no guard names.
+    // - `task-body-computed`: Task body passes `body || ''` to `instr`.
+    // - `task-body-aggregate`: Task body takes `max` of its guarded `body`.
     #[test]
     fn t_a_work_bytecode_reads_sizes_before_values() {
         let goals = Scope::Goals(ProjectId(Uuid::nil()));
