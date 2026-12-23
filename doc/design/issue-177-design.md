@@ -4,21 +4,22 @@
 
 ## 1. 変更
 
-走査の試験 `t_a_work_walk_decides_size_tests_only_against_caps` は、今も 7 つの書き込みの一覧をつないで集合 `written` を作り、流れの分類の集合 `flowing` と等しいことを確かめている。その手前で、つないだ列 `classes` を残し、`written` の各命令が `classes` に何回現れるかを数える。2 回以上現れる命令があれば、その名前の一覧を示して落とす。
+走査の試験 `t_a_work_walk_decides_size_tests_only_against_caps` は、7 つの書き込みの一覧をつないで集合 `written` を作り、流れの分類の集合 `flowing` と等しいことを確かめている。試験の先頭で、つないだ列 `classes` の各命令が何回現れるかを数え、2 回以上現れる命令があれば、その名前を示して落とす。後の `written` は同じ `classes` から作る。
 
 ```rust
 let classes = [
     NO_WRITES, OVER_P1, OVER_P2, OVER_P3, REWRITE_P1, REWRITE_P3, WRITES_OWN,
 ]
 .concat();
-let written: BTreeSet<&str> = classes.iter().copied().collect();
-let twice: Vec<&str> = written
+let twice: BTreeSet<&str> = classes
     .iter()
     .copied()
     .filter(|opcode| classes.iter().filter(|c| *c == opcode).count() > 1)
     .collect();
 assert!(twice.is_empty(), "on more than one write list: {twice:?}");
 ```
+
+検査を試験の先頭に置くのは、重なった命令が、その命令の書き込みを確かめる合成の検査（たとえば «その場の書き換えは値の印だけを残す»）を先に落とすことがあるからである。一覧の誤りを、それが壊す規則より先に名前で示す。
 
 1 つの一覧の中で 2 回現れる命令も同じ検査で落ちる。それは書き方の誤りで、害は無いが、落ちてよい。
 

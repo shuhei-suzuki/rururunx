@@ -4216,6 +4216,20 @@ mod tests {
     // with one that differs in the single point the rule decides.
     #[test]
     fn t_a_work_walk_decides_size_tests_only_against_caps() {
+        // Each opcode is on exactly one write list: `writes` adds up the
+        // lists an opcode is on, and its own arms win over them. Checked
+        // first, so a list error is named before any rule it breaks.
+        let classes = [
+            NO_WRITES, OVER_P1, OVER_P2, OVER_P3, REWRITE_P1, REWRITE_P3, WRITES_OWN,
+        ]
+        .concat();
+        let twice: std::collections::BTreeSet<&str> = classes
+            .iter()
+            .copied()
+            .filter(|opcode| classes.iter().filter(|c| *c == opcode).count() > 1)
+            .collect();
+        assert!(twice.is_empty(), "on more than one write list: {twice:?}");
+
         // A comparison jumps when `r[P3] <op> r[P1]`; the size is larger.
         // (opcode, jumps with the size in P3, jumps with the size in P1)
         let truth = [
@@ -4461,19 +4475,7 @@ mod tests {
             .chain(SPECIAL_FLOW)
             .copied()
             .collect();
-        let classes = [
-            NO_WRITES, OVER_P1, OVER_P2, OVER_P3, REWRITE_P1, REWRITE_P3, WRITES_OWN,
-        ]
-        .concat();
         let written: std::collections::BTreeSet<&str> = classes.iter().copied().collect();
-        // Each opcode is on exactly one write list: `writes` adds up the
-        // lists an opcode is on, and its own arms win over them.
-        let twice: Vec<&str> = written
-            .iter()
-            .copied()
-            .filter(|opcode| classes.iter().filter(|c| *c == opcode).count() > 1)
-            .collect();
-        assert!(twice.is_empty(), "on more than one write list: {twice:?}");
         let flowing: std::collections::BTreeSet<&str> =
             NEXT_ONLY.iter().chain(&jumps).copied().collect();
         assert!(
