@@ -15,7 +15,7 @@ T-A-WORK のバイトコードの検査（`crates/rrx/src/state/runtime/cockpit.
 
 もう 1 つ、同じ形の穴がある。`writes`・`step`・`successors` は、専用の腕を名前で選んでいて、その命令が腕の一覧（`WRITES_OWN`・`SPECIAL_FLOW`）に載っているかを見ていない。ほかの一覧に載った命令に腕を足すと、その一覧への記載が黙って腕に負ける。`decide` は、命令が飛びの一覧に載っていることは見ているが、一覧の中で名前の規則が無い命令に既定の判断（比較では «飛ばない»、検査では `NotNull` の規則）を黙って当てる。
 
-今の一覧に重なりは無く、今の腕はどれも `WRITES_OWN`・`SPECIAL_FLOW` の命令のものである。#133 の検証の記録（`doc/verification/issue-133.md` の «Limits»）に、書き込みの分類のこの検査が無いことを残した。分類を移すときに古い一覧から消し忘れる、腕だけを足す、という保守の穴を塞ぐ。
+今の一覧に重なりは無く、`writes`・`successors` の専用の腕と `step` の写し・null の腕は、どれも `WRITES_OWN`・`SPECIAL_FLOW` の命令のものである。#133 の検証の記録（`doc/verification/issue-133.md` の «Limits»）に、書き込みの分類のこの検査が無いことを残した。分類を移すときに古い一覧から消し忘れる、腕だけを足す、という保守の穴を塞ぐ。
 
 ## 対象
 
@@ -42,8 +42,8 @@ T-A-WORK のバイトコードの検査（`crates/rrx/src/state/runtime/cockpit.
 4. 変異で確かめる（`doc/verification/issue-177.md`）。
    - 一覧どうしの重なり：`Cast` を `OVER_P1` にも、`Copy` を `NO_WRITES` にも、`IfNot` を `COMPARE_JUMPS` にも足す。
    - 1 つの一覧の中の重なり：`Cast` を `REWRITE_P1` に 2 回書く。
-   - 腕と一覧の結びつき：`Copy` を `OVER_P2` に、`Copy` を `NO_WRITES` に、`Return` を `NEXT_ONLY` に移す。`step` の腕だけで決まる組として、`SCopy` と `Null` を `OVER_P2` に移す（`writes` の書き込みは `OVER_P2` と同じか、`Null` の P3 = 0 では同じになる）。規則の無い命令を一覧に置く：`Noop` を `WRITES_OWN`・`SPECIAL_FLOW` に、`Filter` を `OTHER_JUMPS` から `TEST_JUMPS`・`COMPARE_JUMPS` に移す。
-   - 対照：重なりの変異は、受け入れ条件 1 の検査を外して流す。`Copy`・`Return` の移動は、結びつきを外して（腕をその名前に効かせて）流す。`SCopy`・`Null` の移動は、`step` の結びつきだけを外して流す。`Filter` の移動は、`decide` の名前の規則を前の既定の判断に戻して流す。対照が生き残る（又は、ほかの検査の別の箇所で落ちる）ことを記録し、その検査が要る根拠にする。
+   - 腕と一覧の結びつき：`Copy` を `OVER_P2` に、`Copy` を `NO_WRITES` に、`Return` を `NEXT_ONLY` に移す。`step` の腕だけで決まる組として `SCopy` を `OVER_P2` に移す（`writes` の書き込みは `OVER_P2` と同じ）。`Null` も `OVER_P2` に移す（P3 = 0 では `writes` の書き込みが同じになるが、範囲の書き込みも変わる）。規則の無い命令を一覧に置く：`Noop` を `WRITES_OWN`・`SPECIAL_FLOW` に、`Filter` を `OTHER_JUMPS` から `TEST_JUMPS`・`COMPARE_JUMPS` に移す。
+   - 対照：重なりの変異は、受け入れ条件 1 の検査を外して流す。`Copy`・`Return` の移動は、結びつきを外して（腕をその名前に効かせて）流す。`SCopy`・`Null` の移動は、`step` の結びつきだけを外して流す。`Filter` の移動は、`decide` の名前の規則を前の既定の判断に戻して流す。対照が生き残れば、外した結びつきや検査が要る根拠になる。ほかの検査で落ちれば、その変異ではほかの検査と重なっていると記録する（要る根拠にはしない）。
 5. 今の製品の SQL の probe には新しい違反が無く、T-A-WORK の試験がすべて通る。
 6. 検証の記録 `doc/verification/issue-177.md` に、試験・変異・全件確認（`scripts/local-ci.sh`）の結果を書く。
 
