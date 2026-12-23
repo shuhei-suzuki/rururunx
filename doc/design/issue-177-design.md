@@ -36,7 +36,7 @@ assert!(twice_flowing.is_empty(), "on more than one flow list: {twice_flowing:?}
 命令の名前で選ぶ規則は、どれもその規則の一覧の命令だけに当てる。
 
 - `writes`：`WRITES_OWN.contains(&opcode)` のときだけ専用の腕の `match` に入る。腕の無い命令は `None`（知らない命令）を返す。それ以外の命令は、今までどおり一覧の書き込みを足し合わせる。
-- `step`：`Copy`・`SCopy`・`IntCopy` の印の写しと、`Null` の null の印は、`WRITES_OWN` の命令だけに当てる（`writes` の腕と組になる）。`Function`・`PureFunc` と `Variable` の規則は、書き込みの一覧の代わりではなく印を足すだけなので、そのままにする。
+- `step`：`Copy`・`SCopy`・`IntCopy` の印の写しと、`Null` の null の印は、`WRITES_OWN` の命令だけに当てる（`writes` の腕と組になる）。`Function`・`PureFunc`（`octet_length` の大きさの印を P3 に置く）と `Variable`（上限の印を P2 に置く）の腕も名前で選んでいて、印を置くレジスタは `OVER_P3`・`OVER_P2` が消すレジスタと組になっている。この Issue ではこの 2 つを一覧に結びつけない（残る限界。#179 で扱う）。大きさ・上限の印は `decide` が枝を選ぶ材料なので、結びつけないと、命令をほかの一覧へ移したときに見逃す側に倒れうる。
 - `successors`：`SPECIAL_FLOW.contains(&opcode)` のときだけ専用の腕の `match` に入る。腕の無い命令は `unreachable!` で panic する。それ以外は、飛びの一覧なら `decide` で枝を選び、ほかは次の番地へ進む。
 - `decide`：`COMPARE_JUMPS` の規則を命令ごとの表（大きさが P3 のとき飛ぶか、P1 のとき飛ぶか）にし、`TEST_JUMPS` の規則にも `NotNull` を名前で書く。どちらも、表に無い命令は `unreachable!` で panic する。表は一覧の分岐の頭で引くので、NULL の早い判断より前に決まる。
 
@@ -56,16 +56,20 @@ assert!(twice_flowing.is_empty(), "on more than one flow list: {twice_flowing:?}
 | `cast_also_over_p1`：`Cast` を `OVER_P1` にも足す | `on more than one write list: {"Cast"}` で落ちる |
 | `copy_also_no_writes`：`Copy` を `NO_WRITES` にも足す | `on more than one write list: {"Copy"}` で落ちる |
 | `cast_twice_in_rewrite_p1`：`REWRITE_P1` に `Cast` を 2 回書く | `on more than one write list: {"Cast"}` で落ちる |
-| `ifnot_also_compare`：`IfNot` を `COMPARE_JUMPS` にも足す（`decide` が比較の規則で判断する組） | `on more than one flow list: {"IfNot"}` で落ちる |
+| `ifnot_also_compare`：`IfNot` を `COMPARE_JUMPS` にも足す（1.2 の名前の表が無ければ `decide` が比較の既定の判断を当てる組） | `on more than one flow list: {"IfNot"}` で落ちる |
 | `copy_moved_to_over_p2`：`Copy` を `WRITES_OWN` から `OVER_P2` へ移す | 腕が使われず、`Copy` の範囲の合成の検査で落ちる |
 | `copy_moved_to_no_writes`：`Copy` を `WRITES_OWN` から `NO_WRITES` へ移す | 腕が使われず、`Copy` の範囲の合成の検査で落ちる |
 | `return_moved_to_next_only`：`Return` を `SPECIAL_FLOW` から `NEXT_ONLY` へ移す | 腕が使われず、`Return` の戻り先の合成の検査で落ちる |
 | `noop_to_writes_own`：`Noop` を `NO_WRITES` から `WRITES_OWN` へ移す | `writes` が `None` を返し、落ちる |
 | `noop_to_special_flow`：`Noop` を `NEXT_ONLY` から `SPECIAL_FLOW` へ移す | `successors` が panic し、落ちる |
 | `filter_to_test_jumps`：`Filter` を `OTHER_JUMPS` から `TEST_JUMPS` へ移す | `decide` が panic し、落ちる |
-| 対照（重なり 4 つ）：同じ 4 つの変異で、ちょうど 1 つの検査を外す | ほかの検査が捕まえるかを記録する |
+| `filter_to_compare_jumps`：`Filter` を `OTHER_JUMPS` から `COMPARE_JUMPS` へ移す | `decide` が panic し、落ちる（走査の試験の `decide` の呼び出しが `COMPARE_JUMPS` も回ることの確認） |
+| `scopy_moved_to_over_p2`：`SCopy` を `WRITES_OWN` から `OVER_P2` へ移す（`writes` の書き込みは腕と同じ P2 だけ） | `step` が印を写さず、`SCopy` の合成の検査で落ちる |
+| `null_moved_to_over_p2`：`Null` を `WRITES_OWN` から `OVER_P2` へ移す（P3 = 0 では `writes` の書き込みは腕と同じ P2 だけ） | `step` が null の印を置かず、`Null P3 = 0` の合成の検査で落ちる |
+| 対照（重なり 4 つ）：同じ 4 つの変異で、ちょうど 1 つの検査を外す | ほかの検査が捕まえるかを記録する（`ifnot_also_compare` は、1.2 の名前の表で `decide` が panic する見込み） |
 | 対照（腕の移動 3 つ）：`copy_moved_to_over_p2`・`copy_moved_to_no_writes` で `writes`・`step` の `Copy` の結びつきを外し、`return_moved_to_next_only` で `successors` の `Return` の結びつきを外す | 生き残れば、結びつきが要る根拠になる |
-| 対照（`filter_to_test_jumps`）：`decide` の `TEST_JUMPS` の表に無い命令を `NotNull` の規則にする | 生き残れば、名前の規則が要る根拠になる |
+| 対照（`step` だけ 2 つ）：`scopy_moved_to_over_p2` で `step` の写しの結びつきだけを外し、`null_moved_to_over_p2` で `step` の null の結びつきだけを外す | `SCopy` は生き残れば、`step` の結びつきが要る根拠になる。`Null` は `writes` の範囲のずれで `Null P3 = 7` の検査で落ちる見込みで、落ちる箇所が `Null P3 = 0` から変わることで区別する |
+| 対照（`Filter` の移動 2 つ）：`decide` の表に無い命令を前の既定の判断（検査は `NotNull` の規則、比較は «飛ばない»）にする | 生き残れば（又は panic でなく別の検査で落ちれば）、名前の規則が要る根拠になる |
 
 - 全件確認（`scripts/local-ci.sh`）。
 
