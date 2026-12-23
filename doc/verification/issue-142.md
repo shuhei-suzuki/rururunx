@@ -41,11 +41,58 @@ of the machine).
 
 ## Rust tests and mutations
 
-**Not run yet.**
+The Rust source-shape test
+`cockpit::server::tests::browser::terminal_last_activity_is_shown_as_a_local_time`
+was run on `1089847854e312e333eac15cdcde3491defe5c39`, clean tree, from
+2026-12-23T10:37Z to 10:48Z. A script kept with the work records (SHA-256
+`80b7d03d261794fe86608869002e015b0b2d2b49f929a3ff44fc9261e4e11ddf`) applied each
+mutation to `cockpit.js`, ran that one test, and restored the file; the file's
+SHA-256 matched
+`bba5780e426579a9ddb1f079a3f273f2d7d8125393099e86a66cfbf7792243e7` after the
+run.
+
+| Run | Result |
+| --- | --- |
+| baseline before | pass |
+| formatter not passed to `last_activity` | caught (the field list check) |
+| `last_activity` moved back into the shared field list | caught (`terminalFields renders last_activity once`) |
+| safe-integer guard dropped | caught (`epochClock lacks Number.isSafeInteger(seconds)`) |
+| sign guard dropped | caught (`epochClock lacks seconds>0`) |
+| bound guard dropped | caught (`epochClock lacks seconds<=MAX_DATE_SECONDS`) |
+| 0 let through (`>= 0`) | caught (`epochClock lacks seconds>0`) |
+| bound changed | caught (the bound value check) |
+| baseline after | pass |
+
+7 of 7 mutations caught; both baselines pass.
 
 ## Headed browser (AC5)
 
-**Not run yet.**
+**Not proven.** The owner chose to record AC5 as not proven
+(question `142-1223-2`, answer a). Follow-up: #167.
+
+- Entry: `/bin/bash scripts/test-outside.sh cockpit-accept` on
+  `1089847854e312e333eac15cdcde3491defe5c39`, clean tree, from
+  2026-12-23T11:25:20Z. macOS `Darwin 27.2.0`.
+  - tmux 3.8a SHA-256
+    `493727cd856ce1ffb57d4f66dcf6d7b26ffe894a3518b3b0fd64c6a57d3ea2a0`
+  - harness SHA-256
+    `b71f9e3f8d5253267dfb88b7fa72b0b79cfb206ddbc2a1b2f7c26ee1753df400`
+  - release `rrx` SHA-256
+    `7572310e1a1fcaa09cea485dcaa9109ab14e4b6bfb38132c7f876894adc51ed7`
+- Passed: the release override, fixture-not-admitted, and the refusal of an
+  unproven tmux (`client_unsupported`).
+- The product-path versions reported tmux as `unproven` (client and server
+  3.8a), so no pane could be admitted and the page never showed a
+  `last_activity` row. The fixture reached its 30-minute timeout; P-T10 and
+  P-T11 are `not_proven`.
+- Cleanup: the temporary directory was gone, the cockpit port no longer
+  listened, and no tmux process was left.
+- The browser that was offered for the check is not on the machine that ran
+  the cockpit, so it could not reach `127.0.0.1`; the launch code was never
+  used.
+
+The page behaviour itself is covered by the Node checks and the Rust
+source-shape test above.
 
 ## `scripts/local-ci.sh`
 
