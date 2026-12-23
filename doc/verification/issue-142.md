@@ -94,6 +94,31 @@ run.
 The page behaviour itself is covered by the Node checks and the Rust
 source-shape test above.
 
-## `scripts/local-ci.sh`
+## `scripts/local-ci.sh` at `a4a6c84c115707cf09dcff2c03acd0ac6a770cdc` (PASS)
 
-**Not run yet.**
+The code is the same as at `1089847854e312e333eac15cdcde3491defe5c39`; the
+commit after it changes only `doc/verification/`.
+
+- Command: `bash scripts/local-ci.sh` from a clean worktree at the commit above.
+- Started 2026-12-23T18:27:40Z, ended 2026-12-23T19:56:17Z. Darwin arm64
+  (Apple M1 Max), rustc 1.100.1, cargo 1.100.1, Docker 29.9.3.
+- Linux image: `rust@sha256:197e079cca950a0a98a9f397bc58ba4a2f5880904437a92cd43c02bf42245401`.
+  Versions in the container: rustc 1.100.1, cargo 1.100.1, rustfmt
+  1.11.0-stable, clippy 0.1.100.
+- `origin/main`: `e6e369ba1bf8ef31d4d7f91f2c7e0f2164b34881` (contained in the
+  commit).
+- Before the start: CPU used was 8.8% and 6.9% over 5 seconds, measured a
+  minute apart.
+
+| Step | Result |
+| --- | --- |
+| metadata, main-contained, host-fmt, host-clippy | PASS |
+| host-test (4738 s) | PASS: 2,123 passed, 0 failed, 45 ignored across all host targets (library 1,827; `git_owner` audit child 44, run one test at a time) |
+| host-release | PASS |
+| linux-archive, linux-cache-setup, linux-image, linux-container, linux-setup, linux-components, linux-fmt, linux-clippy | PASS |
+| linux-test (499 s) | PASS: 1,520 passed, 0 failed, 36 ignored (library 1,293; `git_owner` audit child 41 at the default parallelism) |
+| source-unchanged | PASS |
+
+The logs of clippy, the tests and the release build contain no compiler or
+Cargo warning on macOS or Linux. The Linux test log has one warning line,
+printed by Git in a test (`re-init: ignored --initial-branch=main`).
