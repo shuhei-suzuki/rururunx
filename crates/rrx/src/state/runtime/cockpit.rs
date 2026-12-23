@@ -4195,27 +4195,37 @@ mod tests {
             ),
             "passes the value of body to a function",
             &|ops, op| {
-                // The reported `instr` receives the result of a `Concat` of
-                // a register loaded from `body`.
-                let body: i64 = db
-                    .query_row(
-                        "SELECT cid FROM pragma_table_info('tasks') WHERE name='body'",
-                        [],
-                        |row| row.get(0),
-                    )
-                    .unwrap();
-                let from_body = |register: i64| {
-                    ops.iter().any(|load| {
-                        load.opcode == "Column" && load.p2 == body && load.p3 == register
-                    })
+                // The reported `instr` receives the result of a `Concat`
+                // whose input was last written, before the `Concat`, by a
+                // load of the content of `body`.
+                let reads = column_reads(db, ops);
+                let written = |op: &Op, register: i64| {
+                    writes(op)
+                        .unwrap_or_default()
+                        .iter()
+                        .any(|(write, _)| *write == register)
+                };
+                let from_body = |register: i64, before: usize| {
+                    ops[..before]
+                        .iter()
+                        .rposition(|op| written(op, register))
+                        .is_some_and(|at| {
+                            reads.iter().any(|read| {
+                                read.at == at
+                                    && read.table == "tasks"
+                                    && read.column == "body"
+                                    && !read.sized
+                                    && read.register == register
+                            })
+                        })
                 };
                 let arguments = op.p2..op.p2 + op.arguments().unwrap_or(0);
                 matches!(op.opcode.as_str(), "Function" | "PureFunc")
                     && op.function() == Some("instr")
-                    && ops.iter().any(|concat| {
+                    && ops.iter().enumerate().any(|(at, concat)| {
                         concat.opcode == "Concat"
                             && arguments.contains(&concat.p3)
-                            && (from_body(concat.p1) || from_body(concat.p2))
+                            && (from_body(concat.p1, at) || from_body(concat.p2, at))
                     })
             },
         );
@@ -4695,9 +4705,10 @@ mod tests {
         assert!(after == with(Holds::default(), &[1], &[]), "Integer");
         let after = run(
             &synthetic("ZeroOrNull", 1, 7, 2),
-            &with(Holds::default(), &[1, 2], &[]),
+            &with(joined.clone(), &[1, 2, 7], &[]),
         );
-        assert!(after == with(Holds::default(), &[1, 2], &[]), "ZeroOrNull");
+        // Its output loses every old mark, and gets none of its inputs'.
+        assert!(after == with(marks.clone(), &[1, 2], &[]), "ZeroOrNull");
         // An in-place change, or a write on some paths, keeps only the value.
         for op in [
             synthetic("Cast", 5, 0, 0),
