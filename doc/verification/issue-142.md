@@ -65,6 +65,24 @@ run.
 
 7 of 7 mutations caught; both baselines pass.
 
+Two more mutations check the count of `last_activity` in the raw card body,
+added for the second and third re-reviews. They were run with the same test on
+`7a511d140bca1cae7c31e757cac57cb6d0d7bede` (the same `cockpit.js`, SHA-256
+`bba5780e426579a9ddb1f079a3f273f2d7d8125393099e86a66cfbf7792243e7`), clean
+tree, from about 2026-12-23T21:59Z to 22:05Z, by the same script with these two
+added (SHA-256
+`387d1bc4264920d74b337a59d4adea6879d874e2fdeeb8afba331aaa3e44fff5`); the file's
+SHA-256 matched after the run.
+
+| Run | Result |
+| --- | --- |
+| baseline before | pass |
+| a second `last_activity` field, its name in backquotes | caught (`terminalFields renders last_activity once`) |
+| the same, after a `// }` comment line in the body | caught (`terminalFields renders last_activity once`) |
+| baseline after | pass |
+
+2 of 2 mutations caught; both baselines pass.
+
 ## Headed browser (AC5)
 
 **Not proven.** The owner chose to record AC5 as not proven
