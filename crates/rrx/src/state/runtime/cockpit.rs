@@ -4461,12 +4461,19 @@ mod tests {
             .chain(SPECIAL_FLOW)
             .copied()
             .collect();
-        let written: std::collections::BTreeSet<&str> = [
+        let classes = [
             NO_WRITES, OVER_P1, OVER_P2, OVER_P3, REWRITE_P1, REWRITE_P3, WRITES_OWN,
         ]
-        .concat()
-        .into_iter()
-        .collect();
+        .concat();
+        let written: std::collections::BTreeSet<&str> = classes.iter().copied().collect();
+        // Each opcode is on exactly one write list: `writes` adds up the
+        // lists an opcode is on, and its own arms win over them.
+        let twice: Vec<&str> = written
+            .iter()
+            .copied()
+            .filter(|opcode| classes.iter().filter(|c| *c == opcode).count() > 1)
+            .collect();
+        assert!(twice.is_empty(), "on more than one write list: {twice:?}");
         let flowing: std::collections::BTreeSet<&str> =
             NEXT_ONLY.iter().chain(&jumps).copied().collect();
         assert!(
