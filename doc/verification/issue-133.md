@@ -49,6 +49,36 @@ cargo 1.100.1.
 | `cargo clippy --locked -p rrx --all-targets -- -D warnings` | pass |
 | `cargo test --locked -p rrx --lib -- state::runtime::cockpit::tests::t_a_work` | 5 passed, 0 failed |
 
+## `scripts/local-ci.sh` at `9ab583f3ffe1f47e03ea56ceeb4e26d839672d70` (PASS)
+
+The branch after the third implementation review and the confirmation of its
+doc fix. The code is the same as at `ef953922`; the commits after it change
+only `doc/`.
+
+- Command: `bash scripts/local-ci.sh` from a clean worktree at the commit above.
+- Started 2026-12-22T23:15:40Z, ended 2026-12-23T00:46:19Z. Darwin arm64
+  (Apple M1 Max), rustc 1.100.1, cargo 1.100.1, Docker 29.9.3.
+- Linux image: `rust@sha256:197e079cca950a0a98a9f397bc58ba4a2f5880904437a92cd43c02bf42245401`.
+  Versions in the container: rustc 1.100.1, cargo 1.100.1, rustfmt
+  1.11.0-stable, clippy 0.1.100.
+- `origin/main`: `ffbcce7fdab3d41ea4527b57827960657013736f` (contained in the
+  commit).
+- Before the start: CPU used was 40.8% and 20.9% over 5 seconds, measured a
+  minute apart.
+
+| Step | Result |
+| --- | --- |
+| metadata, main-contained, host-fmt, host-clippy | PASS |
+| host-test (4717 s) | PASS: 2,122 passed, 0 failed, 45 ignored across all host targets (library 1,826; `git_owner` audit child 44, run one test at a time) |
+| host-release (96 s) | PASS |
+| linux-archive, linux-cache-setup, linux-image, linux-container, linux-setup, linux-components, linux-fmt, linux-clippy | PASS |
+| linux-test (551 s) | PASS: 1,519 passed, 0 failed, 36 ignored (library 1,292; `git_owner` audit child 41 at the default parallelism) |
+| source-unchanged | PASS |
+
+The logs of clippy, the tests and the release build contain no compiler or
+Cargo warning on macOS or Linux. The Linux test log has one warning line,
+printed by Git in a test (`re-init: ignored --initial-branch=main`).
+
 ## Mutations
 
 Each mutant was applied to `cockpit.rs` at `ef953922`, the two T-A-WORK
