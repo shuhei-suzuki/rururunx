@@ -4164,7 +4164,7 @@ mod tests {
                            what: &str,
                            (from, to): (&str, &str),
                            expected: &str,
-                           at_op: &dyn Fn(&[Op], &Op) -> bool| {
+                           at_op: &dyn Fn(&[Op], usize) -> bool| {
             let mut mutant = probes
                 .iter()
                 .find(|probe| probe.what == what)
@@ -4180,7 +4180,7 @@ mod tests {
                         .strip_prefix(expected)
                         .and_then(|rest| rest.strip_prefix(" at "))
                         .and_then(|at| at.parse::<usize>().ok())
-                        .is_some_and(|at| at_op(&ops, &ops[at]))
+                        .is_some_and(|at| at < ops.len() && at_op(&ops, at))
                 }),
                 "{name}: {found:?}"
             );
@@ -4194,38 +4194,40 @@ mod tests {
                 "CASE WHEN octet_length(body)<=?2 THEN instr(body || '', 'x') END",
             ),
             "passes the value of body to a function",
-            &|ops, op| {
-                // The reported `instr` receives the result of a `Concat`
-                // whose input was last written, before the `Concat`, by a
-                // load of the content of `body`.
+            &|ops, at| {
+                // An argument of the reported `instr` was last written,
+                // before it, by a `Concat`, and an input of that `Concat`,
+                // before the `Concat`, by a load of the content of `body`.
                 let reads = column_reads(db, ops);
-                let written = |op: &Op, register: i64| {
-                    writes(op)
-                        .unwrap_or_default()
-                        .iter()
-                        .any(|(write, _)| *write == register)
+                let last = |register: i64, before: usize| {
+                    ops[..before].iter().rposition(|op| {
+                        writes(op)
+                            .unwrap_or_default()
+                            .iter()
+                            .any(|(write, _)| *write == register)
+                    })
                 };
                 let from_body = |register: i64, before: usize| {
-                    ops[..before]
-                        .iter()
-                        .rposition(|op| written(op, register))
-                        .is_some_and(|at| {
-                            reads.iter().any(|read| {
-                                read.at == at
-                                    && read.table == "tasks"
-                                    && read.column == "body"
-                                    && !read.sized
-                                    && read.register == register
-                            })
+                    last(register, before).is_some_and(|load| {
+                        reads.iter().any(|read| {
+                            read.at == load
+                                && read.table == "tasks"
+                                && read.column == "body"
+                                && !read.sized
+                                && read.register == register
                         })
+                    })
                 };
-                let arguments = op.p2..op.p2 + op.arguments().unwrap_or(0);
+                let op = &ops[at];
                 matches!(op.opcode.as_str(), "Function" | "PureFunc")
                     && op.function() == Some("instr")
-                    && ops.iter().enumerate().any(|(at, concat)| {
-                        concat.opcode == "Concat"
-                            && arguments.contains(&concat.p3)
-                            && (from_body(concat.p1, at) || from_body(concat.p2, at))
+                    && (op.p2..op.p2 + op.arguments().unwrap_or(0)).any(|register| {
+                        last(register, at).is_some_and(|written| {
+                            let concat = &ops[written];
+                            concat.opcode == "Concat"
+                                && concat.p3 == register
+                                && (from_body(concat.p1, written) || from_body(concat.p2, written))
+                        })
                     })
             },
         );
@@ -4235,7 +4237,7 @@ mod tests {
             "Task body",
             (body_guard, aggregated.as_str()),
             "passes the value of body to an aggregate",
-            &|_, op| op.opcode == "AggStep",
+            &|ops, at| ops[at].opcode == "AggStep",
         );
         // A size test decides only against the cap declared for its column,
         // as a number, of one `octet_length` of a length-only read.
@@ -4597,7 +4599,8 @@ mod tests {
                 == Holds {
                     cap: registers(&[5]),
                     ..Holds::default()
-                }
+                },
+            "Variable of the cap parameter"
         );
         let after = run(&synthetic("Variable", 4, 5, 0), &Holds::default());
         assert!(after == Holds::default());
@@ -4703,12 +4706,9 @@ mod tests {
             &with(Holds::default(), &[1], &[]),
         );
         assert!(after == with(Holds::default(), &[1], &[]), "Integer");
-        let after = run(
-            &synthetic("ZeroOrNull", 1, 7, 2),
-            &with(joined.clone(), &[1, 2, 7], &[]),
-        );
+        let after = run(&synthetic("ZeroOrNull", 1, 7, 2), &all(&[1, 2, 7]));
         // Its output loses every old mark, and gets none of its inputs'.
-        assert!(after == with(marks.clone(), &[1, 2], &[]), "ZeroOrNull");
+        assert!(after == all(&[1, 2]), "ZeroOrNull");
         // An in-place change, or a write on some paths, keeps only the value.
         for op in [
             synthetic("Cast", 5, 0, 0),
