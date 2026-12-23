@@ -37,7 +37,18 @@ as **not run**, never as passed.
 
 ## Host checks
 
-**Not run yet.**
+On `d9f5efed38b8bc82c170d333d0c1398210bcb45f`, clean tree, macOS
+`Darwin 27.2.0`, toolchain `1.100.1` (`rust-toolchain.toml`),
+`CARGO_INCREMENTAL=0`, at low priority with 2 jobs, 2026-12-23 at about
+13:50Z:
+
+| Command | Result |
+| --- | --- |
+| `cargo fmt --all -- --check` | pass |
+| `cargo clippy --locked -p rrx --all-targets -- -D warnings` | pass |
+| `cargo test --locked -p rrx --lib -- state::runtime::cockpit::tests::t_a_work` | 5 passed, 0 failed |
+
+The full workspace run is under `scripts/local-ci.sh` below.
 
 ## Mutations
 
