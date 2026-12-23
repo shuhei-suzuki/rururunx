@@ -117,7 +117,9 @@ expected to fail.
   function that receives a value computed from the capped column's loaded
   value (for example `instr(col || '', ?)`), and any aggregate argument:
   the arguments of `AggStep` are not checked for a value mark, computed or
-  not. Follow-up: #176.
+  not. Follow-up: #176, which carries the value mark through the computing
+  opcodes and checks the arguments of `AggStep`
+  (`doc/verification/issue-176.md`).
 - The test checks that the opcodes with a write class are those with a
   flow class, but not that each opcode is on exactly one write list. No
   opcode is on two today; one put on two lists could incorrectly clear a
@@ -134,7 +136,9 @@ expected to fail.
   do) is refused.
 - Only `Copy`, `SCopy`, `IntCopy` and the in-place changes carry a value.
   An opcode put in the table as an overwrite that moves a value to another
-  register (`Move`, if added) would drop the value mark.
+  register (`Move`, if added) would drop the value mark. Since #176 the
+  computing opcodes (`COMPUTES_P3`, `COMPUTES_P2`) carry it as well; an
+  opcode that moves a value and is on neither list still drops it.
 - The classes follow the bundled SQLite. A new opcode after an upgrade is
   reported as unknown, but a changed meaning of a known opcode is not
   detected.

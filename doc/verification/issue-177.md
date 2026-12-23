@@ -24,7 +24,8 @@ as **not run**, never as passed.
 ## Limits
 
 1. The `Function`/`PureFunc` and `Variable` arms of `step` are chosen by
-   name and not tied to `OVER_P3`/`OVER_P2` (#179).
+   name and not tied to `OVER_P3`/`OVER_P2` (#179). #176 ties them
+   (`doc/verification/issue-176.md`).
 2. The null tie of `step` is not told apart by a mutation: moving `Null` off
    `WRITES_OWN` also changes what `writes` gives for a range, which another
    check catches (see the last control below). The copy tie is told apart
