@@ -3305,7 +3305,9 @@ mod tests {
             {
                 after.size.insert(op.p3);
             }
-            "Copy" | "SCopy" | "IntCopy" => {
+            // The copy and null arms go with the arms of `writes`: they apply
+            // to the opcodes of `WRITES_OWN` only.
+            "Copy" | "SCopy" | "IntCopy" if WRITES_OWN.contains(&opcode) => {
                 let last = if opcode == "Copy" { op.p3.max(0) } else { 0 };
                 for offset in 0..=last {
                     let (source, target) = (op.p1 + offset, op.p2 + offset);
@@ -3322,7 +3324,7 @@ mod tests {
                     }
                 }
             }
-            "Null" => after
+            "Null" if WRITES_OWN.contains(&opcode) => after
                 .null
                 .extend(written.iter().map(|(register, _)| *register)),
             "Variable" if caps.contains(&op.p1) => {
@@ -3352,7 +3354,17 @@ mod tests {
         let opcode = op.opcode.as_str();
         let null = |register: i64| before.null.contains(&register);
         let large = |register: i64| over && before.size.contains(&register);
+        // Each rule below is chosen by name within its list, and an opcode
+        // on the list without a rule panics rather than takes another's.
         if COMPARE_JUMPS.contains(&opcode) {
+            // (jumps with the size in P3, jumps with the size in P1)
+            let (when_p3, when_p1) = match opcode {
+                "Lt" | "Le" => (false, true),
+                "Gt" | "Ge" => (true, false),
+                "Eq" => (false, false),
+                "Ne" => (true, true),
+                _ => unreachable!("{opcode} is on COMPARE_JUMPS with no rule"),
+            };
             if op.p5 & SQLITE_NULLEQ == 0 && (null(op.p1) || null(op.p3)) {
                 return Some(op.p5 & SQLITE_JUMPIFNULL != 0);
             }
@@ -3361,8 +3373,8 @@ mod tests {
             }
             let cap = |register: i64| before.cap.contains(&register);
             return match (large(op.p3), large(op.p1)) {
-                (true, false) if cap(op.p1) => Some(matches!(opcode, "Gt" | "Ge" | "Ne")),
-                (false, true) if cap(op.p3) => Some(matches!(opcode, "Lt" | "Le" | "Ne")),
+                (true, false) if cap(op.p1) => Some(when_p3),
+                (false, true) if cap(op.p3) => Some(when_p1),
                 _ => None,
             };
         }
@@ -3371,7 +3383,8 @@ mod tests {
                 "If" => (op.p3 != 0, true),
                 "IfNot" => (op.p3 != 0, false),
                 "IsNull" => (true, false),
-                _ => (false, true),
+                "NotNull" => (false, true),
+                _ => unreachable!("{opcode} is on TEST_JUMPS with no rule"),
             };
             if null(op.p1) {
                 return Some(if_null);
@@ -4498,9 +4511,10 @@ mod tests {
         );
 
         // Every opcode the walk knows has a write class and a flow class,
-        // and each opcode `writes` or `successors` handles by name has its
-        // arm (an opcode of `WRITES_OWN` without one is unknown, one of
-        // `SPECIAL_FLOW` without one panics).
+        // and each opcode `writes`, `successors` or `decide` handles by name
+        // has its arm (an opcode of `WRITES_OWN` without one is unknown, one
+        // of `SPECIAL_FLOW`, `COMPARE_JUMPS` or `TEST_JUMPS` without one
+        // panics).
         let written: std::collections::BTreeSet<&str> = classes.iter().copied().collect();
         let flowing: std::collections::BTreeSet<&str> = flows_lists.iter().copied().collect();
         assert!(
@@ -4513,6 +4527,9 @@ mod tests {
         }
         for opcode in SPECIAL_FLOW {
             successors(&[synthetic(opcode, 0, 0, 0)], 0, None);
+        }
+        for opcode in COMPARE_JUMPS.iter().chain(&TEST_JUMPS) {
+            decide(&synthetic(opcode, 0, 0, 0), &Holds::default(), false);
         }
 
         // The checks every probe runs, guarded columns or not, at every

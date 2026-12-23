@@ -16,9 +16,11 @@ fn twice(all: &[&'static str]) -> BTreeSet<&'static str> {
         .collect()
 }
 let classes = [NO_WRITES, OVER_P1, OVER_P2, OVER_P3, REWRITE_P1, REWRITE_P3, WRITES_OWN].concat();
-assert!(twice(&classes).is_empty(), "on more than one write list: {..:?}");
+let twice_written = twice(&classes);
+assert!(twice_written.is_empty(), "on more than one write list: {twice_written:?}");
 let flows_lists = [NEXT_ONLY, &COMPARE_JUMPS[..], &TEST_JUMPS[..], OTHER_JUMPS, SPECIAL_FLOW].concat();
-assert!(twice(&flows_lists).is_empty(), "on more than one flow list: {..:?}");
+let twice_flowing = twice(&flows_lists);
+assert!(twice_flowing.is_empty(), "on more than one flow list: {twice_flowing:?}");
 ```
 
 数えるのは、集合にする前の列なので、1 つの一覧の中で 2 回現れる命令も落ちる。失敗の文面は `on more than one write list: {"Cast"}` の形になる（`BTreeSet` の表示）。
@@ -27,13 +29,22 @@ assert!(twice(&flows_lists).is_empty(), "on more than one flow list: {..:?}");
 
 後の «書き込みの集合 = 流れの集合» の検査は、同じ `classes` と `flows_lists` から集合を作る。今までの «次へ進むだけの命令は飛ばない» の検査は、流れの一覧のちょうど 1 つの検査に含まれるので外す。
 
-試験の `classes` と、`writes` の中の一覧の並び（`lists` と `NO_WRITES`、腕の `WRITES_OWN`）は、別々に書いてある。一覧を新しく足すときは両方に足す。新しい一覧を `writes` だけに足し、そこにしか載らない命令は «書き込みの集合 = 流れの集合» で落ちる。ほかの一覧にも載る命令を新しい一覧に足したときの重なりは、`classes` に足すまで見えない（残る限界）。
+試験の `classes` と、`writes` の中の一覧の並び（`lists` と `NO_WRITES`、腕の `WRITES_OWN`）は、別々に書いてある。一覧を新しく足すときは両方に足す。新しい一覧を `writes` だけに足すと、その一覧にしか載らない命令は、流れの一覧に載っていれば «書き込みの集合 = 流れの集合» で落ちる。流れの一覧にも載っていなければ `flows` がその命令を知らないので、`writes` は `None` を返し、走査はそれを知らない命令として扱う。ほかの書き込みの一覧にも載る命令を新しい一覧に足したときの重なりは、`classes` に足すまで見えない（残る限界）。
 
-### 1.2 腕を一覧に結びつける
+### 1.2 名前で選ぶ規則を一覧に結びつける
+
+命令の名前で選ぶ規則は、どれもその規則の一覧の命令だけに当てる。
 
 - `writes`：`WRITES_OWN.contains(&opcode)` のときだけ専用の腕の `match` に入る。腕の無い命令は `None`（知らない命令）を返す。それ以外の命令は、今までどおり一覧の書き込みを足し合わせる。
-- `successors`：`SPECIAL_FLOW.contains(&opcode)` のときだけ専用の腕の `match` に入る。腕の無い命令は `unreachable!` で panic する（試験の中なので、試験が落ちる。辿る先を減らして見逃す側に倒すことはしない）。それ以外は、飛びの一覧なら `decide` で枝を選び、ほかは次の番地へ進む。
-- 走査の試験は、書き込みの一覧のすべての命令で `writes` が `Some` を返すこと（今まで）と、`SPECIAL_FLOW` のすべての命令で `successors` が panic しないことを確かめる。
+- `step`：`Copy`・`SCopy`・`IntCopy` の印の写しと、`Null` の null の印は、`WRITES_OWN` の命令だけに当てる（`writes` の腕と組になる）。`Function`・`PureFunc` と `Variable` の規則は、書き込みの一覧の代わりではなく印を足すだけなので、そのままにする。
+- `successors`：`SPECIAL_FLOW.contains(&opcode)` のときだけ専用の腕の `match` に入る。腕の無い命令は `unreachable!` で panic する。それ以外は、飛びの一覧なら `decide` で枝を選び、ほかは次の番地へ進む。
+- `decide`：`COMPARE_JUMPS` の規則を命令ごとの表（大きさが P3 のとき飛ぶか、P1 のとき飛ぶか）にし、`TEST_JUMPS` の規則にも `NotNull` を名前で書く。どちらも、表に無い命令は `unreachable!` で panic する。表は一覧の分岐の頭で引くので、NULL の早い判断より前に決まる。
+
+`unreachable!` は試験モジュールの中だけにあり、発火の条件は定数の一覧の誤りだけである（入力のバイトコードでは決まらない）。走査の試験は、`SPECIAL_FLOW` のすべての命令で `successors` を、`COMPARE_JUMPS`・`TEST_JUMPS` のすべての命令で `decide` を呼ぶので、誤りがあればそこで落ちる。辿る先を黙って減らしたり、ほかの命令の規則を当てたりして、見逃す側に倒すことはしない。
+
+走査の試験は、書き込みの一覧のすべての命令で `writes` が `Some` を返すことも今までどおり確かめる。
+
+名前の腕から一覧への向き（腕の名前が一覧にあること）は確かめない。命令を `WRITES_OWN`・`SPECIAL_FLOW` から外すと、腕は使われず、移した先の一覧の規則になる。捕まるのは、その命令の合成の検査があるときだけである（残る限界）。
 
 ## 2. 試験の方針
 
@@ -46,25 +57,27 @@ assert!(twice(&flows_lists).is_empty(), "on more than one flow list: {..:?}");
 | `copy_also_no_writes`：`Copy` を `NO_WRITES` にも足す | `on more than one write list: {"Copy"}` で落ちる |
 | `cast_twice_in_rewrite_p1`：`REWRITE_P1` に `Cast` を 2 回書く | `on more than one write list: {"Cast"}` で落ちる |
 | `ifnot_also_compare`：`IfNot` を `COMPARE_JUMPS` にも足す（`decide` が比較の規則で判断する組） | `on more than one flow list: {"IfNot"}` で落ちる |
-| `copy_moved_to_no_writes`：`Copy` を `WRITES_OWN` から `NO_WRITES` へ移す | 腕が使われず、`Copy` の範囲の合成の検査で落ちる（要件の対象外の例が、今は捕まることの確認） |
 | `copy_moved_to_over_p2`：`Copy` を `WRITES_OWN` から `OVER_P2` へ移す | 腕が使われず、`Copy` の範囲の合成の検査で落ちる |
+| `copy_moved_to_no_writes`：`Copy` を `WRITES_OWN` から `NO_WRITES` へ移す | 腕が使われず、`Copy` の範囲の合成の検査で落ちる |
 | `return_moved_to_next_only`：`Return` を `SPECIAL_FLOW` から `NEXT_ONLY` へ移す | 腕が使われず、`Return` の戻り先の合成の検査で落ちる |
 | `noop_to_writes_own`：`Noop` を `NO_WRITES` から `WRITES_OWN` へ移す | `writes` が `None` を返し、落ちる |
 | `noop_to_special_flow`：`Noop` を `NEXT_ONLY` から `SPECIAL_FLOW` へ移す | `successors` が panic し、落ちる |
-| 対照（重なり 4 つ）：同じ変異で、ちょうど 1 つの検査を外す | ほかの検査が捕まえるかを記録する |
-| 対照（腕の移動 2 つ）：同じ変異で、腕をその名前に効かせる | 生き残れば、結びつきが要る根拠になる |
+| `filter_to_test_jumps`：`Filter` を `OTHER_JUMPS` から `TEST_JUMPS` へ移す | `decide` が panic し、落ちる |
+| 対照（重なり 4 つ）：同じ 4 つの変異で、ちょうど 1 つの検査を外す | ほかの検査が捕まえるかを記録する |
+| 対照（腕の移動 3 つ）：`copy_moved_to_over_p2`・`copy_moved_to_no_writes` で `writes`・`step` の `Copy` の結びつきを外し、`return_moved_to_next_only` で `successors` の `Return` の結びつきを外す | 生き残れば、結びつきが要る根拠になる |
+| 対照（`filter_to_test_jumps`）：`decide` の `TEST_JUMPS` の表に無い命令を `NotNull` の規則にする | 生き残れば、名前の規則が要る根拠になる |
 
 - 全件確認（`scripts/local-ci.sh`）。
 
 ## 3. 影響範囲分析
 
-1. 変更対象：`crates/rrx/src/state/runtime/cockpit.rs` の試験モジュールの `writes`・`successors` と、走査の試験の分類の検査。一覧の定義のコメント。シンボル・API・DB スキーマ・共通モジュール・環境変数・定数・閾値は変えない。一覧の中身も変えない。
+1. 変更対象：`crates/rrx/src/state/runtime/cockpit.rs` の試験モジュールの `writes`・`step`・`decide`・`successors` と、走査の試験の分類の検査。一覧の定義のコメント。シンボル・API・DB スキーマ・共通モジュール・環境変数・定数・閾値は変えない。一覧の中身も変えない。
 2. 影響を受ける箇所：
-   - 一覧を読むのは `flows`・`writes`・`decide`・`successors` と、走査の試験の分類の検査・合成の検査（`grep -n -E 'NO_WRITES|WRITES_OWN|OVER_P|REWRITE_P|NEXT_ONLY|SPECIAL_FLOW|COMPARE_JUMPS|TEST_JUMPS|OTHER_JUMPS'`）。`flows`・`decide` は変えない。
-   - `writes`・`successors` を呼ぶのは `step`・`walk` と合成の検査だけで、今の一覧と腕では返す値が変わらない（腕はどれも `WRITES_OWN`・`SPECIAL_FLOW` の命令のもの）。
+   - 一覧を読むのは `flows`・`writes`・`step`・`decide`・`successors` と、走査の試験の分類の検査・合成の検査（`grep -n -E 'NO_WRITES|WRITES_OWN|OVER_P|REWRITE_P|NEXT_ONLY|SPECIAL_FLOW|COMPARE_JUMPS|TEST_JUMPS|OTHER_JUMPS'`）。`flows` は変えない。
+   - `writes` を呼ぶのは `step`、`program_violations`（`None` なら知らない命令として報告する）と合成の検査。`successors`・`decide` を呼ぶのは `walk` と合成の検査（`grep -n -E 'writes\(|successors\(|decide\('`）。今の一覧では、名前の規則はどれも自分の一覧の命令のものなので、`writes` の返す値、知らない命令の判定、`step` の印、`decide` の判断、`successors` の辿る先は変わらない。`decide` の比較の表は、前の `matches!` と同じ値を返す（`Lt`・`Le` は大きさが P1 のとき、`Gt`・`Ge` は P3 のとき、`Ne` はどちらでも飛び、`Eq` はどちらでも飛ばない）。
    - `include_str!("cockpit.rs")` でこのファイルを読む試験が 4 か所ある。3 か所は `#[cfg(test)]` より前の製品のコードだけを読み、1 か所は製品の SQL の文字列 `ORDER BY seq DESC, attempt DESC LIMIT 1` があることだけを見る。試験モジュールの変更はどれにも影響しない。
-3. 影響種別：機能（試験の検査が増え、腕が一覧に結びつく）。性能・セキュリティ・互換性への影響は無い。
-4. 対応方針：今の一覧に重なりは無く、腕の無い命令も無いので、ほかの変更は要らない。
-5. 未影響の根拠：製品のコードは変えない。bytecode の試験は、一覧の中身と、腕が返す値が変わらないので同じ結果になる。
+3. 影響種別：機能（試験の検査が増え、名前の規則が一覧に結びつく）。性能・セキュリティ・互換性への影響は無い。
+4. 対応方針：今の一覧に重なりは無く、規則の無い命令も無いので、ほかの変更は要らない。
+5. 未影響の根拠：製品のコードは変えない。bytecode の試験は、一覧の中身と、規則が返す値が変わらないので同じ結果になる。
 
 マスター設計書は変えない（試験だけの変更）。
