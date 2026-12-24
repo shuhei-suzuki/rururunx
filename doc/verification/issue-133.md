@@ -111,13 +111,14 @@ expected to fail.
 
 ## Limits
 
-- A value computed from a loaded value (`Concat`, arithmetic) carries no
-  value mark. A load on the over-cap path is found from the `Column`
-  itself, so `col || ''` is still reported as a load. What is missed is a
-  function that receives a value computed from the capped column's loaded
-  value (for example `instr(col || '', ?)`), and any aggregate argument:
-  the arguments of `AggStep` are not checked for a value mark, computed or
-  not. Follow-up: #176.
+- Resolved by #176 (`doc/verification/issue-176.md`): the walk now carries
+  the value mark through the computing opcodes and checks the arguments of
+  `AggStep`. As #133 left it, a value computed from a loaded value
+  (`Concat`, arithmetic) carried no value mark. A load on the over-cap path
+  was found from the `Column` itself, so `col || ''` was still reported as
+  a load; what was missed was a function that receives a value computed
+  from the capped column's loaded value (for example
+  `instr(col || '', ?)`), and any aggregate argument.
 - The test checks that the opcodes with a write class are those with a
   flow class, but not that each opcode is on exactly one write list. No
   opcode is on two today; one put on two lists could incorrectly clear a
@@ -132,9 +133,12 @@ expected to fail.
   each path reads.
 - A cursor number reopened on another b-tree (as the OR optimization may
   do) is refused.
-- Only `Copy`, `SCopy`, `IntCopy` and the in-place changes carry a value.
-  An opcode put in the table as an overwrite that moves a value to another
-  register (`Move`, if added) would drop the value mark.
+- `Copy`, `SCopy`, `IntCopy`, the in-place changes and, since #176, the
+  computing opcodes (`COMPUTES_P3`, `COMPUTES_P2`) carry a value. An
+  overwrite of P3 or P2 must be put on `COMPUTES_*` or `FRESH_*`, as the
+  walk test checks; an opcode put in the table with another write class
+  that moves a value to another register (`Move`, if added) would drop the
+  value mark.
 - The classes follow the bundled SQLite. A new opcode after an upgrade is
   reported as unknown, but a changed meaning of a known opcode is not
   detected.
