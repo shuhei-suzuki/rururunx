@@ -110,6 +110,30 @@ the check it pairs with.
 | `function_to_no_writes_unbound` (control) | survives |
 | `purefunc_to_no_writes_unbound` (control) | survives |
 
-## scripts/local-ci.sh
+## scripts/local-ci.sh at `a47787010af8da15f0fea1846538567c358a43af` (PASS)
 
-**Not run yet.**
+- Command: `bash scripts/local-ci.sh` from a clean worktree at the commit above.
+- Started 2026-12-24T06:48:44Z, ended 2026-12-24T08:24:16Z. Darwin arm64
+  (Apple M1 Max), rustc 1.100.1, cargo 1.100.1, Docker 29.9.3.
+- Linux image: `rust@sha256:197e079cca950a0a98a9f397bc58ba4a2f5880904437a92cd43c02bf42245401`.
+  Versions in the container: rustc 1.100.1, cargo 1.100.1, rustfmt
+  1.11.0-stable, clippy 0.1.100.
+- `origin/main`: `dc7f633cd8f9748c5d1457de968e0802e788ac60` (contained in the
+  commit).
+- Load average at the start: 7.37, 6.28, 5.01.
+
+| Step | Result |
+| --- | --- |
+| metadata, main-contained, host-fmt, host-clippy | PASS |
+| host-test (5039 s) | PASS: 2,123 passed, 0 failed, 45 ignored across all host targets (library 1,827; `git_owner` audit child 44, run one test at a time) |
+| host-release (95 s) | PASS |
+| linux-archive, linux-cache-setup, linux-image, linux-container, linux-setup, linux-components, linux-fmt, linux-clippy | PASS |
+| linux-test (520 s) | PASS: 1,520 passed, 0 failed, 36 ignored (library 1,293; `git_owner` audit child 41 at the default parallelism) |
+| source-unchanged | PASS |
+
+The counts equal those of the #177 run: this change edits the bodies of the
+existing T-A-WORK tests and adds no test.
+
+The logs of clippy and the release build contain no compiler or Cargo warning
+on macOS or Linux. Each test log has one warning line, printed by Git in a
+test (`re-init: ignored --initial-branch=main`).
