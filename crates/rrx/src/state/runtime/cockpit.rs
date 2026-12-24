@@ -4682,27 +4682,30 @@ mod tests {
                     "{opcode} of a value in {input}"
                 );
             }
+            // The output may be an input, each in turn: it keeps the value
+            // and loses the rest.
+            for input in inputs {
+                let op = if inputs.len() == 2 {
+                    synthetic(opcode, 1, 2, *input)
+                } else {
+                    synthetic(opcode, 1, *input, 0)
+                };
+                let mut rest = marks.clone();
+                for set in [
+                    &mut rest.length,
+                    &mut rest.size,
+                    &mut rest.null,
+                    &mut rest.cap,
+                ] {
+                    set.remove(input);
+                }
+                let before = with(marks.clone(), &[*input], &[]);
+                assert!(
+                    run(&op, &before) == with(rest, &[*input], &[]),
+                    "{opcode} into its input {input}"
+                );
+            }
         }
-        // The output may be an input: it keeps the value and loses the rest.
-        let mut rest = marks.clone();
-        for set in [
-            &mut rest.length,
-            &mut rest.size,
-            &mut rest.null,
-            &mut rest.cap,
-        ] {
-            set.remove(&1);
-        }
-        let after = run(
-            &synthetic("Concat", 1, 2, 1),
-            &with(marks.clone(), &[1], &[]),
-        );
-        assert!(
-            after == with(rest.clone(), &[1], &[]),
-            "Concat into its input"
-        );
-        let after = run(&synthetic("Not", 1, 1, 0), &with(marks.clone(), &[1], &[]));
-        assert!(after == with(rest, &[1], &[]), "Not into its input");
         // A plain overwrite or a comparison result carries nothing.
         let after = run(
             &synthetic("Integer", 1, 7, 0),
