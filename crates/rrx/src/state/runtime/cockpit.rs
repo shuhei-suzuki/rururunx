@@ -2864,7 +2864,8 @@ mod tests {
         "RowSetTest",
     ];
     const REWRITE_P3: &[&str] = &["AggStep", "IfNullRow"];
-    /// Opcodes `writes` handles itself.
+    /// Opcodes `writes` handles itself; its arms apply to these only. Each
+    /// opcode is on exactly one of the write lists, as the walk test checks.
     const WRITES_OWN: &[&str] = &[
         "Null",
         "BeginSubrtn",
@@ -2878,8 +2879,9 @@ mod tests {
     /// How each opcode the walk accepts continues: opcodes that only go on to
     /// the next address. The jumps are `COMPARE_JUMPS`, `TEST_JUMPS`,
     /// `OTHER_JUMPS` and `SPECIAL_FLOW`. `writes` knows an opcode only if
-    /// it has a flow class, and the walk test checks that the opcodes with
-    /// a flow class are exactly those with a write class.
+    /// it has a flow class, and the walk test checks that each opcode is on
+    /// exactly one flow list and that the opcodes with a flow class are
+    /// exactly those with a write class.
     const NEXT_ONLY: &[&str] = &[
         "Add",
         "AddImm",
@@ -2950,7 +2952,8 @@ mod tests {
         "Variable",
         "ZeroOrNull",
     ];
-    /// Opcodes `successors` handles itself.
+    /// Opcodes `successors` handles itself; its named arms apply to these
+    /// only.
     const SPECIAL_FLOW: &[&str] = &[
         "Halt",
         "Goto",
@@ -3232,35 +3235,39 @@ mod tests {
             return None;
         }
         let range = |first: i64, count: i64| first..first + count.max(0);
-        let found: Vec<(i64, bool)> = match opcode {
-            "Null" | "BeginSubrtn" => (op.p2..=op.p3.max(op.p2)).map(|r| (r, false)).collect(),
-            "Copy" => (op.p2..=op.p2 + op.p3.max(0)).map(|r| (r, false)).collect(),
-            "SCopy" | "IntCopy" => vec![(op.p2, false)],
-            "Affinity" => range(op.p1, op.p2).map(|r| (r, true)).collect(),
-            "MakeRecord" => range(op.p1, op.p2)
-                .map(|r| (r, true))
-                .chain([(op.p3, false)])
-                .collect(),
-            "RowSetRead" => vec![(op.p1, true), (op.p3, true)],
-            _ => {
-                let lists = [
-                    (OVER_P1, op.p1, false),
-                    (OVER_P2, op.p2, false),
-                    (OVER_P3, op.p3, false),
-                    (REWRITE_P1, op.p1, true),
-                    (REWRITE_P3, op.p3, true),
-                ];
-                if !NO_WRITES.contains(&opcode)
-                    && !lists.iter().any(|(list, _, _)| list.contains(&opcode))
-                {
-                    return None;
-                }
-                lists
-                    .iter()
-                    .filter(|(list, _, _)| list.contains(&opcode))
-                    .map(|(_, register, keeps)| (*register, *keeps))
-                    .collect()
+        // The arms below apply to the opcodes of `WRITES_OWN` only, so an
+        // arm cannot overrule the list an opcode is on.
+        let found: Vec<(i64, bool)> = if WRITES_OWN.contains(&opcode) {
+            match opcode {
+                "Null" | "BeginSubrtn" => (op.p2..=op.p3.max(op.p2)).map(|r| (r, false)).collect(),
+                "Copy" => (op.p2..=op.p2 + op.p3.max(0)).map(|r| (r, false)).collect(),
+                "SCopy" | "IntCopy" => vec![(op.p2, false)],
+                "Affinity" => range(op.p1, op.p2).map(|r| (r, true)).collect(),
+                "MakeRecord" => range(op.p1, op.p2)
+                    .map(|r| (r, true))
+                    .chain([(op.p3, false)])
+                    .collect(),
+                "RowSetRead" => vec![(op.p1, true), (op.p3, true)],
+                _ => return None,
             }
+        } else {
+            let lists = [
+                (OVER_P1, op.p1, false),
+                (OVER_P2, op.p2, false),
+                (OVER_P3, op.p3, false),
+                (REWRITE_P1, op.p1, true),
+                (REWRITE_P3, op.p3, true),
+            ];
+            if !NO_WRITES.contains(&opcode)
+                && !lists.iter().any(|(list, _, _)| list.contains(&opcode))
+            {
+                return None;
+            }
+            lists
+                .iter()
+                .filter(|(list, _, _)| list.contains(&opcode))
+                .map(|(_, register, keeps)| (*register, *keeps))
+                .collect()
         };
         Some(found)
     }
@@ -3298,7 +3305,9 @@ mod tests {
             {
                 after.size.insert(op.p3);
             }
-            "Copy" | "SCopy" | "IntCopy" => {
+            // The copy and null arms go with the arms of `writes`: they apply
+            // to the opcodes of `WRITES_OWN` only.
+            "Copy" | "SCopy" | "IntCopy" if WRITES_OWN.contains(&opcode) => {
                 let last = if opcode == "Copy" { op.p3.max(0) } else { 0 };
                 for offset in 0..=last {
                     let (source, target) = (op.p1 + offset, op.p2 + offset);
@@ -3315,7 +3324,7 @@ mod tests {
                     }
                 }
             }
-            "Null" => after
+            "Null" if WRITES_OWN.contains(&opcode) => after
                 .null
                 .extend(written.iter().map(|(register, _)| *register)),
             "Variable" if caps.contains(&op.p1) => {
@@ -3345,7 +3354,17 @@ mod tests {
         let opcode = op.opcode.as_str();
         let null = |register: i64| before.null.contains(&register);
         let large = |register: i64| over && before.size.contains(&register);
+        // Each rule below is chosen by name within its list, and an opcode
+        // on the list without a rule panics rather than takes another's.
         if COMPARE_JUMPS.contains(&opcode) {
+            // (jumps with the size in P3, jumps with the size in P1)
+            let (when_p3, when_p1) = match opcode {
+                "Lt" | "Le" => (false, true),
+                "Gt" | "Ge" => (true, false),
+                "Eq" => (false, false),
+                "Ne" => (true, true),
+                _ => unreachable!("{opcode} is on COMPARE_JUMPS with no rule"),
+            };
             if op.p5 & SQLITE_NULLEQ == 0 && (null(op.p1) || null(op.p3)) {
                 return Some(op.p5 & SQLITE_JUMPIFNULL != 0);
             }
@@ -3354,8 +3373,8 @@ mod tests {
             }
             let cap = |register: i64| before.cap.contains(&register);
             return match (large(op.p3), large(op.p1)) {
-                (true, false) if cap(op.p1) => Some(matches!(opcode, "Gt" | "Ge" | "Ne")),
-                (false, true) if cap(op.p3) => Some(matches!(opcode, "Lt" | "Le" | "Ne")),
+                (true, false) if cap(op.p1) => Some(when_p3),
+                (false, true) if cap(op.p3) => Some(when_p1),
                 _ => None,
             };
         }
@@ -3364,7 +3383,8 @@ mod tests {
                 "If" => (op.p3 != 0, true),
                 "IfNot" => (op.p3 != 0, false),
                 "IsNull" => (true, false),
-                _ => (false, true),
+                "NotNull" => (false, true),
+                _ => unreachable!("{opcode} is on TEST_JUMPS with no rule"),
             };
             if null(op.p1) {
                 return Some(if_null);
@@ -3386,49 +3406,54 @@ mod tests {
         let opcode = op.opcode.as_str();
         let address = |p: i64| usize::try_from(p).ok().filter(|address| *address > 0);
         let jump = address(op.p2);
-        let mut next: Vec<usize> = match opcode {
-            "Halt" => Vec::new(),
-            "Goto" | "Init" | "Gosub" => jump.into_iter().collect(),
-            "Jump" => [op.p1, op.p2, op.p3]
-                .into_iter()
-                .filter_map(address)
-                .collect(),
-            "Return" => (op.p3 != 0)
-                .then_some(at + 1)
-                .into_iter()
-                .chain(
-                    ops.iter()
-                        .enumerate()
-                        .filter(|(_, other)| other.opcode == "Gosub" && other.p1 == op.p1)
-                        .map(|(index, _)| index + 1),
-                )
-                .collect(),
-            "InitCoroutine" => vec![jump.unwrap_or(at + 1)],
-            "Yield" => ops
-                .iter()
-                .enumerate()
-                .filter_map(|(index, other)| match other.opcode.as_str() {
-                    "Yield" => Some(index + 1),
-                    "InitCoroutine" => address(other.p3),
-                    _ => None,
-                })
-                .collect(),
-            "EndCoroutine" => ops
-                .iter()
-                .filter(|other| other.opcode == "Yield")
-                .filter_map(|other| address(other.p2))
-                .collect(),
-            _ if COMPARE_JUMPS.contains(&opcode)
-                || TEST_JUMPS.contains(&opcode)
-                || OTHER_JUMPS.contains(&opcode) =>
-            {
-                match decided {
-                    Some(true) => jump.into_iter().collect(),
-                    Some(false) => vec![at + 1],
-                    None => std::iter::once(at + 1).chain(jump).collect(),
-                }
+        // The named arms apply to the opcodes of `SPECIAL_FLOW` only, so an
+        // arm cannot overrule the flow class an opcode is on.
+        let mut next: Vec<usize> = if SPECIAL_FLOW.contains(&opcode) {
+            match opcode {
+                "Halt" => Vec::new(),
+                "Goto" | "Init" | "Gosub" => jump.into_iter().collect(),
+                "Jump" => [op.p1, op.p2, op.p3]
+                    .into_iter()
+                    .filter_map(address)
+                    .collect(),
+                "Return" => (op.p3 != 0)
+                    .then_some(at + 1)
+                    .into_iter()
+                    .chain(
+                        ops.iter()
+                            .enumerate()
+                            .filter(|(_, other)| other.opcode == "Gosub" && other.p1 == op.p1)
+                            .map(|(index, _)| index + 1),
+                    )
+                    .collect(),
+                "InitCoroutine" => vec![jump.unwrap_or(at + 1)],
+                "Yield" => ops
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, other)| match other.opcode.as_str() {
+                        "Yield" => Some(index + 1),
+                        "InitCoroutine" => address(other.p3),
+                        _ => None,
+                    })
+                    .collect(),
+                "EndCoroutine" => ops
+                    .iter()
+                    .filter(|other| other.opcode == "Yield")
+                    .filter_map(|other| address(other.p2))
+                    .collect(),
+                _ => unreachable!("{opcode} is on SPECIAL_FLOW with no arm"),
             }
-            _ => vec![at + 1],
+        } else if COMPARE_JUMPS.contains(&opcode)
+            || TEST_JUMPS.contains(&opcode)
+            || OTHER_JUMPS.contains(&opcode)
+        {
+            match decided {
+                Some(true) => jump.into_iter().collect(),
+                Some(false) => vec![at + 1],
+                None => std::iter::once(at + 1).chain(jump).collect(),
+            }
+        } else {
+            vec![at + 1]
         };
         next.retain(|address| *address < ops.len());
         next
@@ -4216,6 +4241,39 @@ mod tests {
     // with one that differs in the single point the rule decides.
     #[test]
     fn t_a_work_walk_decides_size_tests_only_against_caps() {
+        // Each opcode is on exactly one write list and one flow list:
+        // `writes` adds up the write lists an opcode is on, and `decide`
+        // takes the first jump list it is on. Checked first, so a list
+        // error is named before any rule it breaks.
+        fn twice(all: &[&'static str]) -> std::collections::BTreeSet<&'static str> {
+            all.iter()
+                .copied()
+                .filter(|opcode| all.iter().filter(|other| *other == opcode).count() > 1)
+                .collect()
+        }
+        let classes = [
+            NO_WRITES, OVER_P1, OVER_P2, OVER_P3, REWRITE_P1, REWRITE_P3, WRITES_OWN,
+        ]
+        .concat();
+        let twice_written = twice(&classes);
+        assert!(
+            twice_written.is_empty(),
+            "on more than one write list: {twice_written:?}"
+        );
+        let flows_lists = [
+            NEXT_ONLY,
+            &COMPARE_JUMPS[..],
+            &TEST_JUMPS[..],
+            OTHER_JUMPS,
+            SPECIAL_FLOW,
+        ]
+        .concat();
+        let twice_flowing = twice(&flows_lists);
+        assert!(
+            twice_flowing.is_empty(),
+            "on more than one flow list: {twice_flowing:?}"
+        );
+
         // A comparison jumps when `r[P3] <op> r[P1]`; the size is larger.
         // (opcode, jumps with the size in P3, jumps with the size in P1)
         let truth = [
@@ -4453,22 +4511,12 @@ mod tests {
         );
 
         // Every opcode the walk knows has a write class and a flow class,
-        // and an opcode that only goes on is no jump.
-        let jumps: Vec<&str> = COMPARE_JUMPS
-            .iter()
-            .chain(&TEST_JUMPS)
-            .chain(OTHER_JUMPS)
-            .chain(SPECIAL_FLOW)
-            .copied()
-            .collect();
-        let written: std::collections::BTreeSet<&str> = [
-            NO_WRITES, OVER_P1, OVER_P2, OVER_P3, REWRITE_P1, REWRITE_P3, WRITES_OWN,
-        ]
-        .concat()
-        .into_iter()
-        .collect();
-        let flowing: std::collections::BTreeSet<&str> =
-            NEXT_ONLY.iter().chain(&jumps).copied().collect();
+        // and each opcode `writes`, `successors` or `decide` handles by name
+        // has its arm (an opcode of `WRITES_OWN` without one is unknown, one
+        // of `SPECIAL_FLOW`, `COMPARE_JUMPS` or `TEST_JUMPS` without one
+        // panics).
+        let written: std::collections::BTreeSet<&str> = classes.iter().copied().collect();
+        let flowing: std::collections::BTreeSet<&str> = flows_lists.iter().copied().collect();
         assert!(
             written == flowing,
             "{:?}",
@@ -4477,8 +4525,11 @@ mod tests {
         for opcode in &written {
             assert!(writes(&synthetic(opcode, 0, 0, 0)).is_some(), "{opcode}");
         }
-        for opcode in NEXT_ONLY {
-            assert!(!jumps.contains(opcode), "{opcode}");
+        for opcode in SPECIAL_FLOW {
+            successors(&[synthetic(opcode, 0, 0, 0)], 0, None);
+        }
+        for opcode in COMPARE_JUMPS.iter().chain(&TEST_JUMPS) {
+            decide(&synthetic(opcode, 0, 0, 0), &Holds::default(), false);
         }
 
         // The checks every probe runs, guarded columns or not, at every

@@ -121,7 +121,8 @@ expected to fail.
 - The test checks that the opcodes with a write class are those with a
   flow class, but not that each opcode is on exactly one write list. No
   opcode is on two today; one put on two lists could incorrectly clear a
-  value mark. Follow-up: #177.
+  value mark. Follow-up: #177, which adds the check
+  (`doc/verification/issue-177.md`).
 - `@name` and `$name` parameters, and functions whose argument count is
   not fixed (a negative count in `p4`), are refused, failing closed.
 - A probe with a cap also refuses correct SQL that reads its table as two
