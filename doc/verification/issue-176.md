@@ -34,6 +34,16 @@ as **not run**, never as passed.
   only to a probe with `sorts`.
 - Whether an overwrite carries a value is decided by hand when it is put on
   `COMPUTES_*` or `FRESH_*`; a wrong side is not caught.
+- For example, an aggregate `ORDER BY` such as
+  `group_concat(project_id, ',' ORDER BY id)` over the query of the Tasks
+  page would pass the value through an ephemeral table and not be reported.
+  This was checked with `EXPLAIN` on a local `sqlite3` 3.54.0, not with the
+  bundled SQLite.
+- `Concat` is the only computing opcode whose register roles are checked
+  with the bundled SQLite; the others are checked in the synthetic walk.
+- Synthetic cases outside the acceptance criteria (a separate output with
+  both inputs marked, `P1 == P2`, a negative `P5` on an `AggStep` that the cap walk
+  of a guarded probe does not reach) are tracked in #182.
 
 ## Host checks
 
@@ -52,7 +62,53 @@ The full workspace run is under `scripts/local-ci.sh` below.
 
 ## Mutations
 
-**Not run yet.**
+On `e1908120dac17e2389b6dd1cfcd1ddda23d724f1`, clean tree, macOS
+`Darwin 27.2.0`, toolchain `1.100.1`, 2026-12-24 03:53Z-05:10Z (two runs:
+parts 1-6, then parts 7-12). 31 mutations of the test module of
+`crates/rrx/src/state/runtime/cockpit.rs`, in 12 parts. Each part runs the
+two T-A-WORK tests (`t_a_work_walk_decides_size_tests_only_against_caps`,
+`t_a_work_bytecode_reads_sizes_before_values`) before and after its
+mutations; all 24 baselines passed, and the file was restored to the same
+sha256 after each part. A mutation meets its expectation when a test fails
+with the expected message (`fails=` exact, `fails:` contained); a control
+meets it when both tests pass, or a check fails with another message, after
+the check it pairs with.
+
+**31 of 31 met.**
+
+| Mutation | Result |
+| --- | --- |
+| `carry_p3_dropped` | fails: `Add of a value in 1` |
+| `carry_p2_dropped` | fails: `BitNot of a value in 1` |
+| `multiply_moved_to_fresh` | fails: `Multiply of a value in 1` |
+| `not_moved_to_fresh` | fails: `Not of a value in 1` |
+| `multiply_off_both` | fails: `Multiply is on 0 of the carry lists of its overwrite` |
+| `multiply_on_both` | fails: `Multiply is on 2 of the carry lists of its overwrite` |
+| `carry_from_p2_only` | fails: `Add of a value in 1` |
+| `carry_from_p1_only` | fails: `Add of a value in 2` |
+| `carry_other_marks` | fails: `Add without a value` |
+| `clear_skipped_p3_on_p2` | fails: `Add into its input 2, values in []` |
+| `clear_skipped_subtract_on_p1` | fails: `Subtract into its input 1, values in []` |
+| `carry_other_skipped_on_overlap` | fails: `Add into its input 1, values in [2]` |
+| `negative_p5_moved_to_cap_walk` | fails: the `cannot count the arguments of an aggregate at 1` check |
+| `aggregate_unchecked` | fails: `the only argument` |
+| `aggregate_range_shifted` | fails: `the only argument` |
+| `aggregate_at_least_one` | fails: `no argument` |
+| `aggregate_any_argument` | fails: `past the last` |
+| `negative_p5_unchecked` | fails: the `cannot count the arguments of an aggregate at 3` check |
+| `real_in_computes` | fails: `Real carries into a register it does not overwrite` |
+| `variable_to_no_writes` | fails: `Variable of the cap parameter` |
+| `function_to_no_writes` | fails: `Function` |
+| `purefunc_to_no_writes` | fails: `PureFunc` |
+| `offset_off_fresh` | fails: `Offset is on 0 of the carry lists of its overwrite` |
+| `explain_arguments_swapped` | fails: `SELECT group_concat(goal_id, body) FROM tasks WHERE id=?1: argument 0` |
+| `explain_arguments_shifted` | fails: `SELECT max(body) FROM tasks WHERE id=?1: argument 0` |
+| `explain_outside_inside` | fails: `SELECT max(body) FROM tasks WHERE id=?1: register 4 holds an argument` |
+| `offset_off_fresh_unchecked` (control) | survives |
+| `real_in_computes_unchecked` (control) | survives |
+| `variable_to_no_writes_unbound` (control) | overlap: fails a later check of the same test (`after == all(&[4, 6])`), after the `Variable of the cap parameter` check passed |
+| `function_to_no_writes_unbound` (control) | survives |
+| `purefunc_to_no_writes_unbound` (control) | survives |
 
 ## scripts/local-ci.sh
 
