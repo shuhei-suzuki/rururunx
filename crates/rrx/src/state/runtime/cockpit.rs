@@ -4682,8 +4682,9 @@ mod tests {
                     "{opcode} of a value in {input}"
                 );
             }
-            // The output may be an input, each in turn: it keeps the value
-            // and loses the rest.
+            // The output may be an input, each in turn: with a value in none,
+            // either or both of the inputs, the output holds a value if any
+            // input did, and no other mark; a value in the other input stays.
             for input in inputs {
                 let op = if inputs.len() == 2 {
                     synthetic(opcode, 1, 2, *input)
@@ -4699,11 +4700,19 @@ mod tests {
                 ] {
                     set.remove(input);
                 }
-                let before = with(marks.clone(), &[*input], &[]);
-                assert!(
-                    run(&op, &before) == with(rest, &[*input], &[]),
-                    "{opcode} into its input {input}"
-                );
+                for value in [&[][..], &[1], &[2], &[1, 2]] {
+                    if !value.iter().all(|register| inputs.contains(register)) {
+                        continue;
+                    }
+                    let mut expected = with(rest.clone(), value, &[]);
+                    if !value.is_empty() {
+                        expected.value.insert(*input);
+                    }
+                    assert!(
+                        run(&op, &with(marks.clone(), value, &[])) == expected,
+                        "{opcode} into its input {input}, values in {value:?}"
+                    );
+                }
             }
         }
         // A plain overwrite or a comparison result carries nothing.
