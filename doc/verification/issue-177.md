@@ -91,6 +91,31 @@ shows only that another check overlaps it for that mutant.
 | control `scopy_moved_to_over_p2_step_ungated` (only the copy tie of `step` taken away) | survives: the `step` tie is what catches the move |
 | control `null_moved_to_over_p2_step_ungated` (only the null tie of `step` taken away) | caught elsewhere, by `Null P3 = 7` instead of `Null P3 = 0`, as the design expects: moving `Null` also changes what `writes` gives for a range (limit 2) |
 
-## `scripts/local-ci.sh`
+## `scripts/local-ci.sh` at `b1e69565fdeb129e780e0f2d7bbbefc90126432c` (PASS)
 
-**Not run yet.**
+The branch at `25f679f4fb551db99561500c299f10db98927500` with `main` at
+`875c135ef5a2a3ce9aefc418d241de29ed2a934c` merged in.
+
+- Command: `bash scripts/local-ci.sh` from a clean worktree at the commit above.
+- Started 2026-12-23T22:31:48Z, ended 2026-12-24T00:03:44Z. Darwin arm64
+  (Apple M1 Max), rustc 1.100.1, cargo 1.100.1, Docker 29.9.3.
+- Linux image: `rust@sha256:197e079cca950a0a98a9f397bc58ba4a2f5880904437a92cd43c02bf42245401`.
+  Versions in the container: rustc 1.100.1, cargo 1.100.1, rustfmt
+  1.11.0-stable, clippy 0.1.100.
+- `origin/main`: `875c135ef5a2a3ce9aefc418d241de29ed2a934c` (contained in the
+  commit).
+- Before the start: CPU used was 43.2% and 38.8% over 5 seconds, measured a
+  minute apart.
+
+| Step | Result |
+| --- | --- |
+| metadata, main-contained, host-fmt, host-clippy | PASS |
+| host-test (4838 s) | PASS: 2,123 passed, 0 failed, 45 ignored across all host targets (library 1,827; `git_owner` audit child 44, run one test at a time) |
+| host-release (93 s) | PASS |
+| linux-archive, linux-cache-setup, linux-image, linux-container, linux-setup, linux-components, linux-fmt, linux-clippy | PASS |
+| linux-test (507 s) | PASS: 1,520 passed, 0 failed, 36 ignored (library 1,293; `git_owner` audit child 41 at the default parallelism) |
+| source-unchanged | PASS |
+
+The logs of clippy, the tests and the release build contain no compiler or
+Cargo warning on macOS or Linux. The Linux test log has one warning line,
+printed by Git in a test (`re-init: ignored --initial-branch=main`).
